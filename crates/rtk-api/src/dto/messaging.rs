@@ -22,6 +22,16 @@ pub struct SpaceCreateRequest {
     /// Full edited template policy; evaluated together with the explicit constraints above.
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
+    #[serde(default)]
+    pub profile: CryptoProfile,
+    #[serde(default)]
+    pub history_policy: HistoryPolicy,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub archive_custodians: Vec<PrincipalId>,
+    pub witnesses: Option<WitnessPolicy>,
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub kt_max_staleness: Option<DurationMs>,
 }
 
 /// Current visible space and its earned label.
@@ -61,6 +71,13 @@ pub struct SpaceUpdateRequest {
     pub required_capabilities: Option<Vec<CapabilityId>>,
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub policy: Option<rtk_policy::TemplatePolicy>,
+    pub profile: Option<CryptoProfile>,
+    pub history_policy: Option<HistoryPolicy>,
+    #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
+    pub archive_custodians: Option<Vec<PrincipalId>>,
+    pub witnesses: Option<WitnessPolicy>,
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub kt_max_staleness: Option<DurationMs>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -99,6 +116,8 @@ pub struct ThreadView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DmRequest {
+    #[serde(default)]
+    pub new: bool,
     pub target: PrincipalTarget,
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub from_bridged: Option<SpaceId>,

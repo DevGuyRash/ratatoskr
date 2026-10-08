@@ -596,3 +596,96 @@ impl WireSchema for rtk_policy::Right {
         json_schema!({"type":"string", "minLength":1, "maxLength":128})
     }
 }
+
+use std::collections::BTreeMap;
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "EvidenceRequirement")]
+enum EvidenceRequirementSchema {
+    None,
+    SecurityGuarantee,
+    VerifiedClaim,
+    Interoperability,
+    StorageRecovery,
+    CrossOs,
+    BoundUseOpacity,
+    Ceremony,
+}
+impl WireSchema for rtk_labels::evidence::EvidenceRequirement {
+    const NAME: &'static str = "EvidenceRequirement";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        EvidenceRequirementSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "CapabilityEvidence")]
+struct CapabilityEvidenceSchema {
+    pub capability: Via<CapabilityId>,
+    pub statuses: BTreeSet<Via<EvidenceStatus>>,
+    pub requirement: Via<rtk_labels::evidence::EvidenceRequirement>,
+    pub configuration: String,
+}
+impl WireSchema for rtk_labels::evidence::CapabilityEvidence {
+    const NAME: &'static str = "CapabilityEvidence";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        CapabilityEvidenceSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "PairCoverage")]
+struct PairCoverageSchema {
+    pub first: Via<CapabilityId>,
+    pub second: Via<CapabilityId>,
+    pub first_class: String,
+    pub second_class: String,
+    pub covered: bool,
+}
+impl WireSchema for rtk_labels::evidence::PairCoverage {
+    const NAME: &'static str = "PairCoverage";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        PairCoverageSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "GroupCoverage")]
+struct GroupCoverageSchema {
+    pub id: String,
+    pub covered: bool,
+}
+impl WireSchema for rtk_labels::evidence::GroupCoverage {
+    const NAME: &'static str = "GroupCoverage";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        GroupCoverageSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "EvidenceManifest")]
+struct EvidenceManifestSchema {
+    pub build_hash: [u8; 32],
+    pub configuration: String,
+    pub capabilities: BTreeMap<Via<CapabilityId>, Via<rtk_labels::evidence::CapabilityEvidence>>,
+    pub security_relevant_set: BTreeSet<Via<CapabilityId>>,
+    pub outside_security_relevant_set: BTreeSet<Via<CapabilityId>>,
+    pub parameter_partitions: BTreeMap<Via<CapabilityId>, Vec<String>>,
+    pub pairs: Vec<Via<rtk_labels::evidence::PairCoverage>>,
+    pub groups: Vec<Via<rtk_labels::evidence::GroupCoverage>>,
+    pub bound_parameters: BTreeSet<Via<Param>>,
+
+    #[schemars(length(min = 64, max = 64))]
+    pub signature: Option<Vec<u8>>,
+}
+impl WireSchema for rtk_labels::evidence::EvidenceManifest {
+    const NAME: &'static str = "EvidenceManifest";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        EvidenceManifestSchema::json_schema(g)
+    }
+}

@@ -436,6 +436,16 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    Evidence: "evidence", Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
+    SpacePolicySetEnvelope: "space.policy.set_envelope", EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
+    SpaceLegalHoldApply: "space.legal_hold.apply", LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
+    CallSetSpeakingMode: "call.set_speaking_mode", SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
+    ApprovalRevoke: "approval.revoke", MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
+    SubscriptionRequest: "subscription.request", crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
+    ReputationInspect: "reputation.inspect", PageRequest => Page<ReputationInput>, Read, false, "Read the caller's local reputation inputs and whether their evidence survives.";
+    ReputationRespond: "reputation.respond", ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
+    HandleIssue: "handle.issue", HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
+    HandleRename: "handle.rename", HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";

@@ -141,3 +141,63 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
         );
     }
 }
+
+#[test]
+fn the_spec_operations_are_expressible_by_all_surfaces() {
+    for id in [
+        "evidence",
+        "space.policy.set_envelope",
+        "space.legal_hold.apply",
+        "call.set_speaking_mode",
+        "approval.revoke",
+        "subscription.request",
+        "reputation.inspect",
+        "reputation.respond",
+        "handle.issue",
+        "handle.rename",
+    ] {
+        assert!(operation(id).is_ok(), "missing {id}");
+    }
+}
+
+#[test]
+fn policy_and_discovery_inputs_preserve_the_spec_choices() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let principal = PrincipalId::from_bytes([2; 16]);
+    check(
+        "space.create",
+        json!({"name":"team","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"retention":null,"policy":null,"profile":"standard","history_policy":"archive","archive_custodians":[principal],"witnesses":{"witnesses":["01".repeat(32),"02".repeat(32)],"threshold":2},"kt_max_staleness":3600000}),
+    );
+    check(
+        "space.policy.set_envelope",
+        json!({"space":space,"if_generation":1,"retention":{"floor":100,"ceiling":1000},"allowed_triggers":["at-time","after-duration"],"default_burn":{"after-duration":{"after":500}},"compact_tombstones":false,"force_mls_update":true,"reporting":true,"auditor":principal}),
+    );
+    check(
+        "space.legal_hold.apply",
+        json!({"space":space,"if_generation":1,"floor":1000,"ceiling":2000}),
+    );
+    check(
+        "dm",
+        json!({"target":{"kind":"id","principal":principal},"from_bridged":null,"new":true}),
+    );
+    check(
+        "call.set_speaking_mode",
+        json!({"space":space,"if_generation":1,"hidden_speaking":true}),
+    );
+    check(
+        "link.create",
+        json!({"space":space,"level":"L1","verb":"view","mode":"repeatable","messages":[],"expiry":1000,"rights":["read"],"gateway":null,"approval":null,"shortener":{"origin":"https://short.example","credential":rtk_types::SecretHandleId::from_bytes([4;16]),"max_visits":5,"tags":["report"]}}),
+    );
+    check(
+        "handle.issue",
+        json!({"principal":principal,"handle":"member@example.test"}),
+    );
+    check(
+        "handle.rename",
+        json!({"principal":principal,"from":"old@example.test","to":"new@example.test","forward_until":null}),
+    );
+    check(
+        "subscription.request",
+        json!({"space":space,"thread":rtk_types::ThreadId::from_bytes([3;16]),"principal":principal}),
+    );
+}

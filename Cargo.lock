@@ -4724,6 +4724,7 @@ dependencies = [
  "proptest",
  "rtk-codec",
  "rtk-delivery",
+ "rtk-labels",
  "rtk-policy",
  "rtk-proto",
  "rtk-types",

@@ -1,5 +1,842 @@
 [
   {
+    "name": "evidence",
+    "description": "Read the exact build and configuration evidence manifest, including uncovered combinations.",
+    "inputSchema": {
+      "$defs": {
+        "Empty": {
+          "additionalProperties": false,
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.evidence:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "space_policy_set_envelope",
+    "description": "Sequence the complete retention envelope and burn, reporting and auditor policy.",
+    "inputSchema": {
+      "$defs": {
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "BurnTriggerKind": {
+          "enum": [
+            "view-once",
+            "after-n-reads",
+            "at-time",
+            "after-duration",
+            "after-ack",
+            "on-operational-close",
+            "on-dispute-close",
+            "on-space-close"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnvelopeRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTriggerKind"
+              },
+              "type": "array"
+            },
+            "auditor": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "compact_tombstones": {
+              "type": "boolean"
+            },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnTrigger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "force_mls_update": {
+              "type": "boolean"
+            },
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "reporting": {
+              "type": "boolean"
+            },
+            "retention": {
+              "$ref": "#/$defs/RetentionClass"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation",
+            "retention",
+            "allowed_triggers",
+            "compact_tombstones",
+            "force_mls_update",
+            "reporting"
+          ],
+          "type": "object"
+        },
+        "Generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RetentionClass": {
+          "description": "Durations in milliseconds; floor must not exceed ceiling.",
+          "properties": {
+            "ceiling": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "floor": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "floor",
+            "ceiling"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.policy.set_envelope:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_triggers": {
+          "items": {
+            "$ref": "#/$defs/BurnTriggerKind"
+          },
+          "type": "array"
+        },
+        "auditor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compact_tombstones": {
+          "type": "boolean"
+        },
+        "default_burn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BurnTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "force_mls_update": {
+          "type": "boolean"
+        },
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "reporting": {
+          "type": "boolean"
+        },
+        "retention": {
+          "$ref": "#/$defs/RetentionClass"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation",
+        "retention",
+        "allowed_triggers",
+        "compact_tombstones",
+        "force_mls_update",
+        "reporting"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "space_legal_hold_apply",
+    "description": "Raise the retention floor and, when required, ceiling for messages not already deleted.",
+    "inputSchema": {
+      "$defs": {
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "Generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "LegalHoldRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "ceiling": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "floor": {
+              "$ref": "#/$defs/DurationMs"
+            },
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation",
+            "floor"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.legal_hold.apply:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationMs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "floor": {
+          "$ref": "#/$defs/DurationMs"
+        },
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation",
+        "floor"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_set_speaking_mode",
+    "description": "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.",
+    "inputSchema": {
+      "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpeakingModeRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "hidden_speaking": {
+              "type": "boolean"
+            },
+            "if_generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "if_generation",
+            "hidden_speaking"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.set_speaking_mode:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "hidden_speaking": {
+          "type": "boolean"
+        },
+        "if_generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "if_generation",
+        "hidden_speaking"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "approval_revoke",
+    "description": "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.revoke:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "subscription_request",
+    "description": "Offer a thread subscription to a principal; expands delivery audience and grants no authority.",
+    "inputSchema": {
+      "$defs": {
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SubscriptionRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "thread": {
+              "$ref": "#/$defs/ThreadId"
+            }
+          },
+          "required": [
+            "space",
+            "thread",
+            "principal"
+          ],
+          "type": "object"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.subscription.request:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "thread": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "space",
+        "thread",
+        "principal"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "reputation_inspect",
+    "description": "Read the caller's local reputation inputs and whether their evidence survives.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "reputation_respond",
+    "description": "Attach the subject's response to a local reputation input; no global score exists.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "ReputationResponseRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "evidence": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "response": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "evidence",
+            "response"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.reputation.respond:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "response": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence",
+        "response"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_issue",
+    "description": "Ask the org authority to issue a handle under controller policy and non-reuse rules.",
+    "inputSchema": {
+      "$defs": {
+        "HandleIssueRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "handle": {
+              "type": "string"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            }
+          },
+          "required": [
+            "principal",
+            "handle"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.issue:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "handle": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        }
+      },
+      "required": [
+        "principal",
+        "handle"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_rename",
+    "description": "Rename within the same org with optional bounded forwarding and permanent retirement.",
+    "inputSchema": {
+      "$defs": {
+        "HandleRenameRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "forward_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "type": "string"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "principal",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.rename:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "forward_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "up",
     "description": "Bootstrap identity, recovery ceremony and a solo space.",
     "inputSchema": {
@@ -333,11 +1170,23 @@
           ],
           "type": "string"
         },
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
             "CC-2",
             "CC-3"
+          ],
+          "type": "string"
+        },
+        "CryptoProfile": {
+          "enum": [
+            "standard",
+            "long-term-confidential"
           ],
           "type": "string"
         },
@@ -349,11 +1198,24 @@
           ],
           "type": "string"
         },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "EnforcementClass": {
           "enum": [
             "X0",
             "X1",
             "X2"
+          ],
+          "type": "string"
+        },
+        "HistoryPolicy": {
+          "enum": [
+            "none",
+            "archive",
+            "re-share"
           ],
           "type": "string"
         },
@@ -363,6 +1225,10 @@
             "invite-only",
             "auto-admit"
           ],
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "RetentionClass": {
@@ -395,11 +1261,32 @@
           "additionalProperties": false,
           "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
           "properties": {
+            "archive_custodians": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "history_policy": {
+              "$ref": "#/$defs/HistoryPolicy",
+              "default": "none"
+            },
+            "kt_max_staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "type": "string"
@@ -414,6 +1301,10 @@
                 }
               ],
               "description": "Full edited template policy; evaluated together with the explicit constraints above."
+            },
+            "profile": {
+              "$ref": "#/$defs/CryptoProfile",
+              "default": "standard"
             },
             "required_capabilities": {
               "items": {
@@ -433,6 +1324,16 @@
             },
             "template": {
               "$ref": "#/$defs/CapabilityId"
+            },
+            "witnesses": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WitnessPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -593,6 +1494,29 @@
             "floor"
           ],
           "type": "object"
+        },
+        "WitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/ControllerKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.space.create:request",
@@ -600,11 +1524,32 @@
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
       "properties": {
+        "archive_custodians": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "confidentiality": {
           "$ref": "#/$defs/Confidentiality"
         },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
+        },
+        "history_policy": {
+          "$ref": "#/$defs/HistoryPolicy",
+          "default": "none"
+        },
+        "kt_max_staleness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationMs"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "name": {
           "type": "string"
@@ -619,6 +1564,10 @@
             }
           ],
           "description": "Full edited template policy; evaluated together with the explicit constraints above."
+        },
+        "profile": {
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "standard"
         },
         "required_capabilities": {
           "items": {
@@ -638,6 +1587,16 @@
         },
         "template": {
           "$ref": "#/$defs/CapabilityId"
+        },
+        "witnesses": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WitnessPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -798,11 +1757,23 @@
           ],
           "type": "string"
         },
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
             "CC-2",
             "CC-3"
+          ],
+          "type": "string"
+        },
+        "CryptoProfile": {
+          "enum": [
+            "standard",
+            "long-term-confidential"
           ],
           "type": "string"
         },
@@ -813,6 +1784,11 @@
             "private"
           ],
           "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "EnforcementClass": {
           "enum": [
@@ -827,12 +1803,24 @@
           "minimum": 0,
           "type": "integer"
         },
+        "HistoryPolicy": {
+          "enum": [
+            "none",
+            "archive",
+            "re-share"
+          ],
+          "type": "string"
+        },
         "JoinMode": {
           "enum": [
             "request-to-join",
             "invite-only",
             "auto-admit"
           ],
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "RetentionClass": {
@@ -869,6 +1857,15 @@
           "additionalProperties": false,
           "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
           "properties": {
+            "archive_custodians": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "confidentiality": {
               "anyOf": [
                 {
@@ -889,13 +1886,43 @@
                 }
               ]
             },
+            "history_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
+            },
+            "kt_max_staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "policy": {
               "anyOf": [
                 {
                   "$ref": "#/$defs/TemplatePolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "profile": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CryptoProfile"
                 },
                 {
                   "type": "null"
@@ -923,6 +1950,16 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "witnesses": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WitnessPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1080,6 +2117,29 @@
             "floor"
           ],
           "type": "object"
+        },
+        "WitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/ControllerKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.space.update:request",
@@ -1087,6 +2147,15 @@
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
       "properties": {
+        "archive_custodians": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "confidentiality": {
           "anyOf": [
             {
@@ -1107,13 +2176,43 @@
             }
           ]
         },
+        "history_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistoryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
+        },
+        "kt_max_staleness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationMs"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "policy": {
           "anyOf": [
             {
               "$ref": "#/$defs/TemplatePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CryptoProfile"
             },
             {
               "type": "null"
@@ -1141,6 +2240,16 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "witnesses": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WitnessPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1325,11 +2434,23 @@
           ],
           "type": "string"
         },
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
             "CC-2",
             "CC-3"
+          ],
+          "type": "string"
+        },
+        "CryptoProfile": {
+          "enum": [
+            "standard",
+            "long-term-confidential"
           ],
           "type": "string"
         },
@@ -1340,6 +2461,11 @@
             "private"
           ],
           "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "EnforcementClass": {
           "enum": [
@@ -1373,6 +2499,14 @@
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
         },
+        "HistoryPolicy": {
+          "enum": [
+            "none",
+            "archive",
+            "re-share"
+          ],
+          "type": "string"
+        },
         "JoinMode": {
           "enum": [
             "request-to-join",
@@ -1399,6 +2533,10 @@
             "header_digest"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "RetentionClass": {
           "description": "Durations in milliseconds; floor must not exceed ceiling.",
@@ -1435,11 +2573,32 @@
           "additionalProperties": false,
           "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
           "properties": {
+            "archive_custodians": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "history_policy": {
+              "$ref": "#/$defs/HistoryPolicy",
+              "default": "none"
+            },
+            "kt_max_staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "type": "string"
@@ -1454,6 +2613,10 @@
                 }
               ],
               "description": "Full edited template policy; evaluated together with the explicit constraints above."
+            },
+            "profile": {
+              "$ref": "#/$defs/CryptoProfile",
+              "default": "standard"
             },
             "required_capabilities": {
               "items": {
@@ -1473,6 +2636,16 @@
             },
             "template": {
               "$ref": "#/$defs/CapabilityId"
+            },
+            "witnesses": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WitnessPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -1635,6 +2808,29 @@
             "andon_pre_wired",
             "min_label",
             "floor"
+          ],
+          "type": "object"
+        },
+        "WitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/ControllerKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
           ],
           "type": "object"
         }
@@ -2028,11 +3224,23 @@
           ],
           "type": "string"
         },
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
             "CC-2",
             "CC-3"
+          ],
+          "type": "string"
+        },
+        "CryptoProfile": {
+          "enum": [
+            "standard",
+            "long-term-confidential"
           ],
           "type": "string"
         },
@@ -2044,11 +3252,24 @@
           ],
           "type": "string"
         },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "EnforcementClass": {
           "enum": [
             "X0",
             "X1",
             "X2"
+          ],
+          "type": "string"
+        },
+        "HistoryPolicy": {
+          "enum": [
+            "none",
+            "archive",
+            "re-share"
           ],
           "type": "string"
         },
@@ -2058,6 +3279,10 @@
             "invite-only",
             "auto-admit"
           ],
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "RetentionClass": {
@@ -2090,11 +3315,32 @@
           "additionalProperties": false,
           "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
           "properties": {
+            "archive_custodians": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "history_policy": {
+              "$ref": "#/$defs/HistoryPolicy",
+              "default": "none"
+            },
+            "kt_max_staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "type": "string"
@@ -2109,6 +3355,10 @@
                 }
               ],
               "description": "Full edited template policy; evaluated together with the explicit constraints above."
+            },
+            "profile": {
+              "$ref": "#/$defs/CryptoProfile",
+              "default": "standard"
             },
             "required_capabilities": {
               "items": {
@@ -2128,6 +3378,16 @@
             },
             "template": {
               "$ref": "#/$defs/CapabilityId"
+            },
+            "witnesses": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WitnessPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -2301,6 +3561,29 @@
             "floor"
           ],
           "type": "object"
+        },
+        "WitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/ControllerKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.template.apply:request",
@@ -2339,6 +3622,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "new": {
+              "default": false,
+              "type": "boolean"
             },
             "target": {
               "$ref": "#/$defs/PrincipalTarget"
@@ -2410,6 +3697,10 @@
               "type": "null"
             }
           ]
+        },
+        "new": {
+          "default": false,
+          "type": "boolean"
         },
         "target": {
           "$ref": "#/$defs/PrincipalTarget"
@@ -6562,11 +7853,23 @@
           ],
           "type": "string"
         },
+        "ControllerKeyId": {
+          "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
         "ControllerSeparation": {
           "enum": [
             "CC-1",
             "CC-2",
             "CC-3"
+          ],
+          "type": "string"
+        },
+        "CryptoProfile": {
+          "enum": [
+            "standard",
+            "long-term-confidential"
           ],
           "type": "string"
         },
@@ -6703,6 +8006,14 @@
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
         },
+        "HistoryPolicy": {
+          "enum": [
+            "none",
+            "archive",
+            "re-share"
+          ],
+          "type": "string"
+        },
         "IngestOrigin": {
           "enum": [
             "generate",
@@ -6802,6 +8113,16 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "shortener": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ShortenerInput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -7543,15 +8864,65 @@
           "minimum": 0,
           "type": "integer"
         },
+        "ShortenerInput": {
+          "additionalProperties": false,
+          "properties": {
+            "credential": {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            "max_visits": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "origin",
+            "credential",
+            "max_visits",
+            "tags"
+          ],
+          "type": "object"
+        },
         "SpaceCreateRequest": {
           "additionalProperties": false,
           "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
           "properties": {
+            "archive_custodians": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "history_policy": {
+              "$ref": "#/$defs/HistoryPolicy",
+              "default": "none"
+            },
+            "kt_max_staleness": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "type": "string"
@@ -7566,6 +8937,10 @@
                 }
               ],
               "description": "Full edited template policy; evaluated together with the explicit constraints above."
+            },
+            "profile": {
+              "$ref": "#/$defs/CryptoProfile",
+              "default": "standard"
             },
             "required_capabilities": {
               "items": {
@@ -7585,6 +8960,16 @@
             },
             "template": {
               "$ref": "#/$defs/CapabilityId"
+            },
+            "witnesses": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WitnessPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -7934,6 +9319,29 @@
               "type": "object"
             }
           ]
+        },
+        "WitnessPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "threshold": {
+              "description": "Independent co-signatures required; evaluated against the §3.9 bound by the daemon.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "witnesses": {
+              "description": "Witness public-key identifiers from the configured, authenticated registry.",
+              "items": {
+                "$ref": "#/$defs/ControllerKeyId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "witnesses",
+            "threshold"
+          ],
+          "type": "object"
         }
       },
       "$id": "urn:ratatoskr:cli.json.preflight:request",
@@ -9377,6 +10785,16 @@
               },
               "type": "array"
             },
+            "shortener": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ShortenerInput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
@@ -9445,10 +10863,43 @@
             "once"
           ]
         },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Seq": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "ShortenerInput": {
+          "additionalProperties": false,
+          "properties": {
+            "credential": {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            "max_visits": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "origin",
+            "credential",
+            "max_visits",
+            "tags"
+          ],
+          "type": "object"
         },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
@@ -9505,6 +10956,16 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "shortener": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShortenerInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
