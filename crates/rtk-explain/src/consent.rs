@@ -48,8 +48,8 @@ pub fn evaluate(
     )
 }
 
-/// A denial never includes a cause unless the *published* denying rule opted into reveal.
-/// No constructor accepts a private evaluator result or arbitrary denial text.
+/// The published manifest and its evaluation for `explain consent`, not a denial payload.
+/// Use `Denial::from_consent` to discard decision and manifest before reporting a denial.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsentView {
     principal: PrincipalId,

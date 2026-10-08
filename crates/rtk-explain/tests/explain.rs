@@ -698,3 +698,61 @@ fn disclosure_inspection_never_grants_other_object_or_consent_access() {
         Outcome::NotFound
     );
 }
+
+#[test]
+fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
+    let item = Item::Message(MessageReport {
+        message: message(),
+        kind: Kind::Text,
+        burn: HeaderBurnClass {
+            triggers: BurnClass::new([]),
+            hide_until_floor: false,
+        },
+    });
+    for action in [
+        ConsentAction::Contact,
+        ConsentAction::Wake,
+        ConsentAction::Mention,
+    ] {
+        for reveal in [false, true] {
+            let view = ConsentView::evaluate(
+                principal(2),
+                Some(&publication(ConsentDecision::Deny, reveal)),
+                now(),
+                action,
+                &Default::default(),
+                PrincipalKind::Human,
+            );
+            let render = |denial| {
+                assemble(
+                    SnapshotId([1; 32]),
+                    now(),
+                    Visibility::Object,
+                    &item,
+                    &Trace {
+                        denials: vec![denial],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let consent = render(Denial::from_consent(&view).unwrap());
+            let json = serde_json::to_value(&consent).unwrap();
+            assert!(!json.to_string().contains("published"));
+            assert!(!json.to_string().contains("\"decision\""));
+            if reveal {
+                assert_eq!(
+                    json["trace"]["denials"][0]["Recipient"]["revealed_rule"],
+                    serde_json::to_value(view.revealed_rule()).unwrap()
+                );
+            } else {
+                // Role and rate-limit denials carry only this same recipient-policy outcome.
+                let other = render(Denial::Outcome(view.outcome().unwrap().clone()));
+                assert_eq!(
+                    serde_json::to_vec(&consent).unwrap(),
+                    serde_json::to_vec(&other).unwrap()
+                );
+            }
+        }
+    }
+}

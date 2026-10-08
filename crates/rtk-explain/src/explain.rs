@@ -113,11 +113,40 @@ pub struct WakeTrace {
     pub tier: Option<WakeTier>,
     pub at: Timestamp,
 }
-/// Only a shared outcome or a publication-checked consent view; no arbitrary reason strings.
+/// Recipient-policy denials share one shape across consent, roles and rate limits.
+/// Only a rule reference explicitly permitted by `reveal` may accompany the outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Denial {
     Outcome(Outcome),
-    Consent(Box<ConsentView>),
+    Recipient {
+        outcome: Outcome,
+        revealed_rule: Option<rtk_policy::RuleRef>,
+    },
+}
+impl Denial {
+    /// Projects only the permitted denial metadata, never the manifest or consent decision.
+    pub fn from_consent(view: &ConsentView) -> Option<Self> {
+        view.outcome().map(|outcome| Self::Recipient {
+            outcome: outcome.clone(),
+            revealed_rule: view.revealed_rule().cloned(),
+        })
+    }
+
+    fn normalized(&self) -> Self {
+        match self {
+            Self::Outcome(
+                outcome @ (Outcome::DeclinedByRecipientPolicy
+                | Outcome::WakeDenied {
+                    reason: Some(WakeReason::RecipientPolicy),
+                }
+                | Outcome::NotNotifiedRecipientPolicy),
+            ) => Self::Recipient {
+                outcome: outcome.clone(),
+                revealed_rule: None,
+            },
+            other => other.clone(),
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AttemptTrace {
@@ -765,6 +794,7 @@ pub fn assemble(
     } else {
         let item = item.clone();
         let mut trace = trace.clone();
+        trace.denials = trace.denials.iter().map(Denial::normalized).collect();
         // A join request denial never distinguishes the cause, including for its requester.
         if matches!(item, Item::JoinRequest(_)) {
             trace.denials = trace
