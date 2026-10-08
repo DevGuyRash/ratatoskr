@@ -20,6 +20,22 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ## Serialization, errors, logging
 
+### `sfv`
+
+- **Version · license:** 0.16.0 · `MIT OR Apache-2.0`
+- **Why:** parses and re-serializes RFC 9421 `Signature-Input` and `Signature` structured fields without accepting a second, subtly different HTTP signature grammar.
+- **Alternatives considered:** a hand-written structured-field parser (rejected: RFC 9651 escaping and parameter rules are easy to get wrong); `httpsig` (rejected in `docs/notes/webhooks.md` because it uses a second Ed25519 implementation and reads the wall clock).
+- **Attack surface:** parses attacker-controlled signature headers; the first-party verifier bounds header length and rejects unsupported component parameters before using parsed values; pure Rust, no native code; small maintained parser; ownership: `sfv` contributors.
+- **Features:** `default-features = false`; `parsed-types` for owned `Dictionary`, `List` and `InnerList` values.
+
+### `time`
+
+- **Version · license:** 0.3.55 · `MIT OR Apache-2.0`
+- **Why:** formats and parses CloudEvents RFC 3339 timestamps while keeping the injected `rtk_types::Timestamp` as the only source of current time.
+- **Alternatives considered:** `chrono` (larger dependency surface); hand-written RFC 3339 parsing (rejected: standards-compliant offsets and fractional seconds need a maintained parser).
+- **Attack surface:** parses untrusted timestamp strings under the CloudEvents field-size bound; pure Rust with no network or native code; actively maintained; ownership: time-rs project.
+- **Features:** `default-features = false`; `formatting`, `parsing`.
+
 ### `serde`
 
 - **Version · license:** 1.0.229 · `MIT OR Apache-2.0`
@@ -228,10 +244,12 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `age`
 
 - **Version · license:** 0.11.5 · `MIT OR Apache-2.0`
-- **Why:** link boxes (§22.6 A-12, `rtk-links`): L1/L2 boxes are `age` files that R2 readers open with stock tools.
+- **Why:** link boxes (§22.6 A-12, `rtk-links`): L1/L2 boxes are `age` files that R2 readers open with stock tools. `rtk-webhooks` encrypts the complete CloudEvents envelope to a sink's X25519 age recipient before freezing and signing the resulting ciphertext (§17.3).
 - **Alternatives considered:** `age-core` alone plus first-party recipient code (smaller tree, but the recipient and passphrase handling is the security-relevant part); a custom box format (breaks the R2 reach contract).
-- **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; publishers — 122 crates beneath it, including the localization stack (`i18n-embed`, `fluent`) that the library always pulls; maintenance — active; ownership — str4d (rage).
-- **Features:** none (its defaults are empty).
+- **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; publishers — 122 crates beneath it, including the localization stack (`i18n-embed`, `fluent`) that the library always pulls; maintenance — age is active, but its build-time `proc-macro-error2` 2.0.1 dependency is unmaintained (RUSTSEC-2026-0173); ownership — str4d (rage).
+- **Features:** `default-features = false`; none (its defaults are empty).
+- **Integration:** age 0.11.5's unavoidable localization dependencies introduce `rustc-hash` 1.1.0 beside 2.1.3 and build-time `toml` 0.5.11 beside 0.9.12. `deny.toml` records these two exact-version exceptions with their age/i18n-embed cause; additional versions still fail the duplicate-version policy.
+- **Advisory exception:** RUSTSEC-2026-0173 has no patched release. The only active path is `age 0.11.5 → i18n-embed-fl 0.9.4 → proc-macro-error2 2.0.1`; both localization dependencies are mandatory, so disabling optional age features cannot remove it. The exception accepts this build-time maintenance risk for the adopted age format, not a runtime security finding. Remove it when age drops or updates the path; other advisories remain enforced.
 
 ### `pgp`
 

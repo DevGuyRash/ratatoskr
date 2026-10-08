@@ -131,7 +131,7 @@ fn http_statuses_and_first_byte_boundary_preserve_at_most_once() {
     }
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let out = m.response(None, None, t(2)).unwrap();
+    let out = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(out, &key).unwrap(),
@@ -244,7 +244,7 @@ fn received_status_without_details_cannot_become_a_pre_call_failure() {
 fn response_without_start_does_not_wedge_a_journaled_retry() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let outcome = m.response(None, None, t(2)).unwrap();
+    let outcome = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(outcome, &key).unwrap(),
@@ -285,7 +285,7 @@ fn response_without_start_does_not_wedge_a_journaled_retry() {
     for withhold in [false, true] {
         let mut retry = m.clone();
         let outcome = if withhold {
-            retry.withhold(Outcome::PolicyDenied, t(5)).unwrap()
+            retry.withhold(Outcome::PolicyDenied, Seq(5), t(5)).unwrap()
         } else {
             let permit = retry.start(&ek, &checks(), t(5)).unwrap();
             assert_eq!(permit.attempt_id, a(2));
@@ -401,7 +401,7 @@ fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
             m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
                 .unwrap();
         }
-        let record = m.withhold(Outcome::PolicyInputStale, now).unwrap();
+        let record = m.withhold(Outcome::PolicyInputStale, Seq(5), now).unwrap();
         let event = m
             .record_outcome(
                 Signed::sign(record, &key).unwrap(),
@@ -509,7 +509,7 @@ fn dead_letter_reconciliation_exposes_terminal_results() {
 fn outbound_retry_exposes_failures_and_next_attempt() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtLeastOnce);
     m.start(&ek, &checks(), t(1)).unwrap();
-    let outcome = m.response(None, None, t(2)).unwrap();
+    let outcome = m.response(None, Some(Seq(2)), t(2)).unwrap();
     let event = m
         .record_outcome(
             Signed::sign(outcome, &key).unwrap(),
@@ -725,7 +725,7 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     .unwrap();
     let event = m
         .reconcile(
-            resolution,
+            resolution.clone(),
             &binding(&key, d(1)),
             ReconcilerDecision::Authorized,
             t(4),
@@ -736,5 +736,49 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     assert_eq!(
         m.disclosure_state(),
         Some(rtk_proto::DisclosureState::NotOccurred)
+    );
+    let snapshot = m.snapshot().unwrap();
+    assert!(
+        OutboundMachine::restore(&snapshot).is_err(),
+        "a checkpoint alone cannot restore epoch 1"
+    );
+    let proof = EpochResolution {
+        record: resolution.clone(),
+        binding: binding(&key, d(1)),
+        decision: ReconcilerDecision::Authorized,
+    };
+    let restored =
+        OutboundMachine::restore_with_epochs(&snapshot, std::slice::from_ref(&proof)).unwrap();
+    assert_eq!(restored.effect().attempt_epoch(), 1);
+    assert_eq!(
+        restored.effect().external_key(&ek),
+        m.effect().external_key(&ek)
+    );
+    assert_eq!(restored.disclosure_state(), m.disclosure_state());
+    let mut denied = proof.clone();
+    denied.decision = ReconcilerDecision::NotAuthorized;
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[denied])
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut other = resolution.statement.clone();
+    other.request_id = r(2);
+    let mut wrong = proof.clone();
+    wrong.record = Signed::sign(other, &key).unwrap();
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[wrong])
+            .unwrap_err()
+            .outcome(),
+        Outcome::HeaderMismatch
+    );
+    let mut forged = proof;
+    forged.record = Signed::sign(resolution.statement, &signer(2)).unwrap();
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[forged])
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
     );
 }

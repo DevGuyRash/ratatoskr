@@ -12,9 +12,9 @@ use rtk_types::{
     E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
     defaults,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundKind {
     EgressWebhook,
     Ping,
@@ -159,7 +159,7 @@ pub fn authorize_notify(a: &NotifyAuthorization) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundState {
     Queued,
     Deferred,
@@ -178,7 +178,7 @@ pub enum RedriveMode {
     Automatic,
     Manual,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboundMachine {
     kind: OutboundKind,
     event_id: EffectId,
@@ -200,7 +200,7 @@ impl OutboundMachine {
         contract: EffectClassification,
         now: Timestamp,
     ) -> Result<Self> {
-        if contract.stance() != kind.default_stance() {
+        if contract.stance() != kind.default_stance() && kind != OutboundKind::EgressWebhook {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(Self {
@@ -216,6 +216,35 @@ impl OutboundMachine {
             payload_commitment: None,
             unknown_before_dlq: false,
         })
+    }
+    /// Persist in the authenticated local outbox transaction, along with the immutable payload.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        rtk_codec::to_vec(self).map_err(|_| Outcome::Malformed.into())
+    }
+    /// Restore an epoch-zero trusted checkpoint. Nonzero epochs require `restore_with_epochs`.
+    /// Replay any newer independent evidence before acting, using `recover` and, for newer
+    /// reconciliations, `reconcile` followed by their durable `journal_result`.
+    pub fn restore(bytes: &[u8]) -> Result<Self> {
+        Self::restore_with_epochs(bytes, &[])
+    }
+    /// Restore trusted local state and clocks, validating the complete committed
+    /// confirmed-not-done chain through the checkpoint's epoch. Bindings and authorization
+    /// decisions must come from the authority projection, never from checkpoint bytes.
+    pub fn restore_with_epochs(bytes: &[u8], epochs: &[crate::EpochResolution]) -> Result<Self> {
+        let machine: Self = rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 4 * 1024 * 1024,
+                max_depth: 64,
+                max_seq_len: 100_000,
+            },
+        )
+        .map_err(|_| Outcome::Malformed)?;
+        machine.effect.validate_checkpoint_epoch(epochs)?;
+        Ok(machine)
+    }
+    pub const fn dead_lettered_at(&self) -> Option<Timestamp> {
+        self.dead_lettered_at
     }
     pub const fn state(&self) -> OutboundState {
         self.state
@@ -423,28 +452,31 @@ impl OutboundMachine {
         } else {
             match status {
                 Some(200..=299) => ExternalResult::Done,
-                Some(code) if (400..500).contains(&code) && !matches!(code, 408 | 425 | 429) => {
+                Some(code)
+                    if self.kind != OutboundKind::Ping
+                        && (400..500).contains(&code)
+                        && !matches!(code, 408 | 425 | 429) =>
+                {
                     ExternalResult::FailedDefinite
                 }
                 _ => ExternalResult::Ambiguous,
             }
         };
-        let record = self.effect.observe(
-            result,
-            (result != ExternalResult::PreCallFailure)
-                .then_some(details)
-                .flatten(),
-            now,
-        )?;
+        let record = self.effect.observe(result, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
 
-    pub fn withhold(&mut self, reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+    pub fn withhold(
+        &mut self,
+        reason: Outcome,
+        details: Seq,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if self.state != OutboundState::Journaled {
             return Err(Outcome::PolicyDenied.into());
         }
-        let record = self.effect.withhold(reason, now)?;
+        let record = self.effect.withhold(reason, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
@@ -469,8 +501,37 @@ impl OutboundMachine {
         complete: bool,
         effect_key: &EffectKey,
     ) -> Result<crate::RecoveryAction> {
-        let action = self.effect.recover(
-            record, outcome, binding, op, args, target, complete, effect_key,
+        self.recover_with_pre_call_failure(
+            record, outcome, binding, op, args, target, complete, effect_key, false,
+        )
+    }
+    /// As `EffectMachine::recover_with_pre_call_failure`, using authenticated sealed details.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_with_pre_call_failure<
+        A: serde::Serialize + ?Sized,
+        T: serde::Serialize + ?Sized,
+    >(
+        &mut self,
+        record: Signed<rtk_proto::AttemptRecord>,
+        outcome: Option<crate::RecoveredOutcome>,
+        binding: &SignerBinding,
+        op: &str,
+        args: &A,
+        target: &T,
+        complete: bool,
+        effect_key: &EffectKey,
+        pre_call_failure: bool,
+    ) -> Result<crate::RecoveryAction> {
+        let action = self.effect.recover_with_pre_call_failure(
+            record,
+            outcome,
+            binding,
+            op,
+            args,
+            target,
+            complete,
+            effect_key,
+            pre_call_failure,
         )?;
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,

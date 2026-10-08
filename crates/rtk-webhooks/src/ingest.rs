@@ -1,0 +1,691 @@
+//! E4 profiles and verified ingest. Provider event ids outside signed bytes never enter dedup
+//! identity. GitHub has no signed delivery timestamp: its reviewed profile uses permanent body
+//! hash tombstones rather than inventing freshness from an unsigned header.
+use crate::{
+    Error, Result,
+    signing::{self, MacAdapter, MacInput, SigningMode, TrustedKey},
+};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_proto::{DedupKey, ExternalPayload, Payload, Signed, Statement};
+use rtk_types::{DurationMs, Kind, Outcome, Param, Timestamp, WakeLevel, defaults};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeaderSet {
+    Standard,
+    Svix,
+}
+impl HeaderSet {
+    fn names(self) -> [&'static str; 3] {
+        match self {
+            Self::Standard => ["webhook-id", "webhook-timestamp", "webhook-signature"],
+            Self::Svix => ["svix-id", "svix-timestamp", "svix-signature"],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scheme {
+    Standard {
+        mode: SigningMode,
+        headers: HeaderSet,
+    },
+    Github,
+    Telnyx,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretHolder {
+    Source,
+    SourceAndMemberCustodian,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventIdentity {
+    SignedWebhookId,
+    BodyPointer(String),
+    SignedBodyHash,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeFormat {
+    Rfc3339,
+    UnixSeconds,
+    UnixMilliseconds,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreationTime {
+    pub pointer: String,
+    pub format: TimeFormat,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Freshness {
+    SignedAttemptFiveMinutes,
+    BodyHashTombstone,
+}
+/// Published with a deployment's egress. Trust only after verifying the sender profile's
+/// signature against an independently pinned sender profile key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderProfile {
+    pub source: String,
+    pub scheme: Scheme,
+    pub secret_holder: SecretHolder,
+    pub event_id: EventIdentity,
+    pub creation_time: Option<CreationTime>,
+    pub freshness: Freshness,
+    pub retry_and_redrive_horizon: Option<DurationMs>,
+    pub max_body: u64,
+}
+impl Statement for SenderProfile {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.webhook.sender-profile", KeyClass::Device)
+    }
+}
+impl SenderProfile {
+    pub fn ratatoskr(source: String, mode: SigningMode) -> Self {
+        Self {
+            source,
+            scheme: Scheme::Standard {
+                mode,
+                headers: HeaderSet::Standard,
+            },
+            secret_holder: if mode == SigningMode::Ed25519 {
+                SecretHolder::Source
+            } else {
+                SecretHolder::SourceAndMemberCustodian
+            },
+            event_id: EventIdentity::SignedWebhookId,
+            creation_time: Some(CreationTime {
+                pointer: "/time".into(),
+                format: TimeFormat::Rfc3339,
+            }),
+            freshness: Freshness::SignedAttemptFiveMinutes,
+            retry_and_redrive_horizon: Some(
+                defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW),
+            ),
+            max_body: defaults::INGEST_BODY_MAX_SIZE,
+        }
+    }
+    fn validate(&self) -> Result<()> {
+        if self.source.is_empty()
+            || self.source.len() > 2048
+            || self.max_body == 0
+            || self.max_body > defaults::INGEST_BODY_DECLARED_MAX
+        {
+            return Err(Error::malformed("sender profile"));
+        }
+        let symmetric = matches!(
+            self.scheme,
+            Scheme::Github
+                | Scheme::Standard {
+                    mode: SigningMode::CompatHmac,
+                    ..
+                }
+        );
+        if symmetric != (self.secret_holder == SecretHolder::SourceAndMemberCustodian) {
+            return Err(Error::policy("profile secret holder mismatch"));
+        }
+        if matches!(self.event_id, EventIdentity::SignedWebhookId)
+            && !matches!(self.scheme, Scheme::Standard { .. })
+        {
+            return Err(Error::policy("event id is not signed"));
+        }
+        if self.scheme == Scheme::Github
+            && (self.event_id != EventIdentity::SignedBodyHash
+                || self.freshness != Freshness::BodyHashTombstone)
+        {
+            return Err(Error::policy("GitHub unsigned headers"));
+        }
+        if self.scheme != Scheme::Github && self.freshness != Freshness::SignedAttemptFiveMinutes {
+            return Err(Error::policy("profile freshness rule"));
+        }
+        for pointer in self
+            .creation_time
+            .as_ref()
+            .map(|t| &t.pointer)
+            .into_iter()
+            .chain(match &self.event_id {
+                EventIdentity::BodyPointer(p) => Some(p),
+                _ => None,
+            })
+        {
+            if !pointer.starts_with('/') || pointer.len() > 256 {
+                return Err(Error::malformed("profile JSON pointer"));
+            }
+        }
+        Ok(())
+    }
+}
+/// Cannot be manufactured by deserializing a registrant's unsigned declaration.
+#[derive(Clone)]
+pub struct VerifiedProfile(SenderProfile);
+impl VerifiedProfile {
+    pub fn decode_signed(bytes: &[u8], pin: &VerifyingKey) -> Result<Self> {
+        let record = rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 64 * 1024,
+                max_depth: 16,
+                max_seq_len: 256,
+            },
+        )
+        .map_err(|_| Error::malformed("sender profile encoding"))?;
+        Self::from_signed(record, pin)
+    }
+    pub fn from_signed(profile: Signed<SenderProfile>, pin: &VerifyingKey) -> Result<Self> {
+        profile.statement.validate()?;
+        profile
+            .verify(pin)
+            .map_err(|_| Error::signature("sender profile signature"))?;
+        Ok(Self(profile.statement))
+    }
+    /// Reviewed GitHub convention: HMAC-SHA256 over the raw body; the delivery id is unsigned.
+    pub fn github(source: String) -> Result<Self> {
+        let p = SenderProfile {
+            source,
+            scheme: Scheme::Github,
+            secret_holder: SecretHolder::SourceAndMemberCustodian,
+            event_id: EventIdentity::SignedBodyHash,
+            creation_time: None,
+            freshness: Freshness::BodyHashTombstone,
+            retry_and_redrive_horizon: None,
+            max_body: defaults::INGEST_BODY_DECLARED_MAX,
+        };
+        p.validate()?;
+        Ok(Self(p))
+    }
+    /// Reviewed Telnyx convention: Ed25519 over `timestamp|raw body`, event id and creation time
+    /// in signed JSON data. Horizon remains unknown, so retain the full deployment window.
+    pub fn telnyx(source: String) -> Result<Self> {
+        let p = SenderProfile {
+            source,
+            scheme: Scheme::Telnyx,
+            secret_holder: SecretHolder::Source,
+            event_id: EventIdentity::BodyPointer("/data/id".into()),
+            creation_time: Some(CreationTime {
+                pointer: "/data/occurred_at".into(),
+                format: TimeFormat::Rfc3339,
+            }),
+            freshness: Freshness::SignedAttemptFiveMinutes,
+            retry_and_redrive_horizon: None,
+            max_body: defaults::INGEST_BODY_MAX_SIZE,
+        };
+        p.validate()?;
+        Ok(Self(p))
+    }
+    pub fn declaration(&self) -> &SenderProfile {
+        &self.0
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Placement {
+    Member {
+        member_controlled_domain: bool,
+        tls_passthrough: bool,
+        host_holds_secret: bool,
+    },
+    Host,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provenance {
+    MemberVerified,
+    HostAsserted,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Forgeability {
+    SourceKeyHolder,
+    SourceAndMember,
+    Host,
+}
+/// Registration identity and capability lineage, retained for authority-feed removals.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IngestConfig {
+    pub id: rtk_types::RegistrationId,
+    pub registrant: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub space: rtk_types::SpaceId,
+    pub capability: rtk_proto::CapabilityRef,
+    /// Origin only. The callback path is derived from `id`; source credentials never enter it.
+    pub origin: String,
+}
+#[derive(Clone)]
+pub struct IngestRegistration {
+    config: IngestConfig,
+    removed: bool,
+    profile: VerifiedProfile,
+    placement: Placement,
+    retention: DurationMs,
+    keys: Vec<TrustedKey>,
+}
+impl IngestRegistration {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: IngestConfig,
+        profile: VerifiedProfile,
+        placement: Placement,
+        host_confidential: bool,
+        right: core::result::Result<(), Outcome>,
+        deployment_retention: DurationMs,
+        keys: Vec<TrustedKey>,
+    ) -> Result<Self> {
+        right.map_err(|o| Error::new(o, "webhook:register:ingest"))?;
+        let destination = crate::registration::https(&config.origin)?;
+        if config.origin.trim_end_matches('/') != destination.origin().as_str() {
+            return Err(Error::policy(
+                "ingest callback must be a credential-free origin",
+            ));
+        }
+        match placement {
+            Placement::Host if host_confidential => return Err(Error::prohibited("PC-75")),
+            Placement::Member {
+                member_controlled_domain,
+                tls_passthrough,
+                host_holds_secret,
+            } if !member_controlled_domain || !tls_passthrough || host_holds_secret => {
+                return Err(Error::policy(
+                    "I-1 requires member domain and TLS passthrough",
+                ));
+            }
+            _ => {}
+        }
+        if keys.is_empty() || keys.len() > 16 {
+            return Err(Error::malformed("ingest trusted keys"));
+        }
+        let symmetric = profile.0.secret_holder == SecretHolder::SourceAndMemberCustodian;
+        if keys
+            .iter()
+            .any(|k| matches!(k, TrustedKey::CompatHmac(_)) != symmetric)
+        {
+            return Err(Error::policy("profile key scheme mismatch"));
+        }
+        let required = profile
+            .0
+            .retry_and_redrive_horizon
+            .unwrap_or_default()
+            .checked_add(defaults::SIGNATURE_FRESHNESS)
+            .ok_or_else(|| Error::bound(Param::DedupRetention))?;
+        let retention = deployment_retention
+            .max(defaults::DEDUP_RETENTION)
+            .max(required);
+        defaults::check_dedup_retention(
+            retention,
+            profile.0.retry_and_redrive_horizon.unwrap_or_default(),
+            defaults::SIGNATURE_FRESHNESS,
+        )
+        .map_err(|o| Error::new(o, "ingest retention"))?;
+        Ok(Self {
+            config,
+            removed: false,
+            profile,
+            placement,
+            retention,
+            keys,
+        })
+    }
+    pub fn config(&self) -> &IngestConfig {
+        &self.config
+    }
+    pub fn url(&self) -> String {
+        format!(
+            "{}/ratatoskr-ingest/{}",
+            self.config.origin.trim_end_matches('/'),
+            self.config.id
+        )
+    }
+    /// Display the authenticated provider contract before registration is accepted.
+    pub fn declaration_text(&self) -> String {
+        let p = &self.profile.0;
+        format!(
+            "source: {}; signature: {:?}; secret holder: {:?}; event ID: {:?}; freshness: {:?}; retry/redrive horizon: {}; max body: {} bytes; {}; {}",
+            p.source,
+            p.scheme,
+            p.secret_holder,
+            p.event_id,
+            p.freshness,
+            p.retry_and_redrive_horizon.map_or_else(
+                || "retry horizon unknown".into(),
+                |h| format!("{} ms", h.as_millis())
+            ),
+            p.max_body,
+            self.disclosure(),
+            match self.forgeability() {
+                Forgeability::SourceKeyHolder => "forgeable only by the source's key holder",
+                Forgeability::SourceAndMember => "forgeable by the source and the member",
+                Forgeability::Host => "forgeable by the host",
+            }
+        )
+    }
+    pub async fn remove(
+        &mut self,
+        journal: &impl crate::registration::RegistrationJournal,
+    ) -> Result<()> {
+        let event = rtk_proto::AuthorityEvent::RegistrationRemoved {
+            space: self.config.space,
+            registration: self.config.id,
+            kind: rtk_proto::RegistrationKind::Webhook,
+        };
+        journal.remove(&event).await?;
+        self.removed = true;
+        Ok(())
+    }
+    pub fn apply_authority(&mut self, event: &rtk_proto::AuthorityEvent) {
+        self.removed |= crate::registration::removes_registration(
+            event,
+            self.config.id,
+            self.config.space,
+            self.config.registrant,
+            self.config.device,
+        );
+    }
+    pub fn retention(&self) -> DurationMs {
+        self.retention
+    }
+    pub fn horizon_label(&self) -> Option<&'static str> {
+        self.profile
+            .0
+            .retry_and_redrive_horizon
+            .is_none()
+            .then_some("retry horizon unknown")
+    }
+    pub fn provenance(&self) -> Provenance {
+        if self.placement == Placement::Host {
+            Provenance::HostAsserted
+        } else {
+            Provenance::MemberVerified
+        }
+    }
+    pub fn forgeability(&self) -> Forgeability {
+        if self.placement == Placement::Host {
+            Forgeability::Host
+        } else if self.profile.0.secret_holder == SecretHolder::SourceAndMemberCustodian {
+            Forgeability::SourceAndMember
+        } else {
+            Forgeability::SourceKeyHolder
+        }
+    }
+    pub fn disclosure(&self) -> &'static str {
+        match self.placement {
+            Placement::Host => {
+                "verified by the host, not by a member; the host sees every inbound payload"
+            }
+            _ => "the host sees the SNI, IP addresses, and sizes",
+        }
+    }
+    pub async fn verify(
+        &self,
+        headers: &http::HeaderMap,
+        body: Zeroizing<Vec<u8>>,
+        now: Timestamp,
+        mac: &impl MacAdapter,
+        compute: &rtk_crypto::ComputePool,
+    ) -> Result<VerifiedIngest> {
+        if self.removed {
+            return Err(Error::policy("ingest registration removed"));
+        }
+        let p = &self.profile.0;
+        if body.len() as u64 > p.max_body {
+            return Err(Error::bound(Param::IngestBodyMaxSize));
+        }
+        let signed_id = match p.scheme {
+            Scheme::Standard { headers: names, .. } => {
+                let [id, ts, sig] = names.names();
+                Some(
+                    signing::verify(
+                        signing::header(headers, id)?,
+                        signing::header(headers, ts)?,
+                        signing::header(headers, sig)?,
+                        &body,
+                        &self.keys,
+                        now,
+                        mac,
+                        compute,
+                    )
+                    .await?
+                    .webhook_id,
+                )
+            }
+            Scheme::Github => {
+                let signature = signing::header(headers, "x-hub-signature-256")?
+                    .strip_prefix("sha256=")
+                    .ok_or_else(|| Error::signature("GitHub signature prefix"))?;
+                if signature.len() != 64 {
+                    return Err(Error::signature("GitHub signature length"));
+                }
+                let bytes = data_encoding::HEXLOWER
+                    .decode(signature.as_bytes())
+                    .map_err(|_| Error::signature("GitHub signature encoding"))?;
+                let mut valid = false;
+                for key in &self.keys {
+                    if let TrustedKey::CompatHmac(handle) = key {
+                        valid |= mac
+                            .verify(*handle, MacInput::Github { body: &body }, &bytes)
+                            .await?;
+                    }
+                }
+                if !valid {
+                    return Err(Error::signature("GitHub signature"));
+                }
+                None
+            }
+            Scheme::Telnyx => {
+                let timestamp = signing::header(headers, "telnyx-timestamp")?;
+                if !signing::fresh(signing::parse_timestamp(timestamp)?, now) {
+                    return Err(Error::signature("Telnyx freshness"));
+                }
+                let bytes = data_encoding::BASE64
+                    .decode(signing::header(headers, "telnyx-signature-ed25519")?.as_bytes())
+                    .map_err(|_| Error::signature("Telnyx signature encoding"))?;
+                let signature = ed25519_dalek::Signature::from_slice(&bytes)
+                    .map_err(|_| Error::signature("Telnyx signature length"))?;
+                let mut content = Zeroizing::new(format!("{timestamp}|").into_bytes());
+                content.extend_from_slice(&body);
+                let keys = self.keys.clone();
+                if !compute
+                    .submit(move || {
+                        keys.iter().any(|key| match key {
+                            TrustedKey::Ed25519(k) => {
+                                k.0.verify_strict(&content, &signature).is_ok()
+                            }
+                            _ => false,
+                        })
+                    })
+                    .map_err(Error::from)?
+                    .await
+                    .map_err(Error::from)?
+                {
+                    return Err(Error::signature("Telnyx signature"));
+                }
+                None
+            }
+        };
+        let registration = self.clone();
+        compute
+            .submit(move || registration.finish(body, signed_id, now))
+            .map_err(Error::from)?
+            .await
+            .map_err(Error::from)?
+    }
+    fn finish(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        signed_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<VerifiedIngest> {
+        let p = &self.profile.0;
+        // Only parse JSON after authentication. Recursion remains bounded by serde_json.
+        let json = match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(json) => json,
+            Err(_)
+                if p.creation_time.is_none()
+                    && !matches!(p.event_id, EventIdentity::BodyPointer(_)) =>
+            {
+                serde_json::Value::Null
+            }
+            Err(_) => return Err(Error::malformed("ingest JSON")),
+        };
+        let creation = p
+            .creation_time
+            .as_ref()
+            .map(|field| creation(&json, field))
+            .transpose()?;
+        if let Some(created) = creation
+            && (created > now.saturating_add(defaults::SIGNATURE_FRESHNESS)
+                || now >= created.saturating_add(self.retention))
+        {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "signed creation time outside retention",
+            ));
+        }
+        let id = match &p.event_id {
+            EventIdentity::SignedWebhookId => {
+                signed_id.ok_or_else(|| Error::policy("unsigned event id"))?
+            }
+            EventIdentity::BodyPointer(pointer) => json
+                .pointer(pointer)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+                .ok_or_else(|| Error::malformed("signed event id"))?
+                .to_owned(),
+            EventIdentity::SignedBodyHash => {
+                data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&body))
+            }
+        };
+        let dedup_key = DedupKey(
+            rtk_proto::tagged_digest("ratatoskr.ingest", &(&p.source, &id))
+                .map_err(|_| Error::malformed("dedup identity"))?,
+        );
+        let expires = creation
+            .map(|t| {
+                t.checked_add(self.retention)
+                    .ok_or_else(|| Error::bound(Param::DedupRetention))
+            })
+            .transpose()?;
+        Ok(VerifiedIngest {
+            payload: ExternalPayload {
+                source: p.source.clone(),
+                event_id: id,
+                content: body.to_vec(),
+                received_at: now,
+            },
+            provenance: self.provenance(),
+            forgeability: self.forgeability(),
+            dedup_key,
+            expires,
+        })
+    }
+}
+fn creation(json: &serde_json::Value, field: &CreationTime) -> Result<Timestamp> {
+    let value = json
+        .pointer(&field.pointer)
+        .ok_or_else(|| Error::malformed("signed creation time missing"))?;
+    match field.format {
+        TimeFormat::Rfc3339 => crate::cloudevents::parse_timestamp(
+            value
+                .as_str()
+                .ok_or_else(|| Error::malformed("signed creation time"))?,
+        ),
+        TimeFormat::UnixSeconds | TimeFormat::UnixMilliseconds => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| Error::malformed("signed creation time"))?;
+            let n = if field.format == TimeFormat::UnixSeconds {
+                n.checked_mul(1000)
+                    .ok_or_else(|| Error::malformed("creation time overflow"))?
+            } else {
+                n
+            };
+            Ok(Timestamp::from_millis(n))
+        }
+    }
+}
+/// Private construction ensures durable accept sees only authenticated, replay-checked bytes.
+/// The final member-sealed content includes provenance and forgeability alongside the body.
+pub struct VerifiedIngest {
+    payload: ExternalPayload,
+    provenance: Provenance,
+    forgeability: Forgeability,
+    dedup_key: DedupKey,
+    expires: Option<Timestamp>,
+}
+impl VerifiedIngest {
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+    pub fn forgeability(&self) -> Forgeability {
+        self.forgeability
+    }
+    pub fn dedup_key(&self) -> DedupKey {
+        self.dedup_key
+    }
+    /// None means a non-expiring hash tombstone: no authenticated creation time exists to
+    /// distinguish an old event after the ordinary retention window.
+    pub fn dedup_expires(&self) -> Option<Timestamp> {
+        self.expires
+    }
+    pub fn payload(&self) -> &ExternalPayload {
+        &self.payload
+    }
+    pub fn kind(&self) -> Kind {
+        Kind::External
+    }
+    pub fn granted_wake(
+        &self,
+        requested: WakeLevel,
+        ingest_member_ceiling: WakeLevel,
+    ) -> WakeLevel {
+        requested.min(ingest_member_ceiling)
+    }
+    pub fn into_payload(mut self) -> Result<Payload> {
+        #[derive(Serialize)]
+        struct ProvenanceBody<'a> {
+            provenance: Provenance,
+            forgeability: Forgeability,
+            trust: &'static str,
+            #[serde(with = "serde_bytes")]
+            body: &'a [u8],
+        }
+        let wrapped = rtk_codec::to_vec(&ProvenanceBody {
+            provenance: self.provenance,
+            forgeability: self.forgeability,
+            trust: "untrusted",
+            body: &self.payload.content,
+        })
+        .map_err(|_| Error::malformed("ingest provenance encoding"))?;
+        self.payload.content = wrapped;
+        Ok(Payload::External(self.payload))
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Acceptance {
+    pub key: DedupKey,
+    pub duplicate: bool,
+}
+/// The member assembler seals kind `external`, atomically stores it with this dedup key and
+/// queues further processing. The return is a durable acceptance, never just a queued write.
+pub trait DurableAccept: Send + Sync {
+    fn accept(&self, event: VerifiedIngest) -> impl Future<Output = Result<Acceptance>> + Send;
+}
+/// The whole signature/accept path has a three-second HTTP budget. Expensive processing is
+/// downstream of the durable inbox. On cancellation/timeout no success is acknowledged; a
+/// retry uses the same key even if a commit raced the timeout.
+pub async fn receive(
+    registration: &IngestRegistration,
+    headers: &http::HeaderMap,
+    body: Zeroizing<Vec<u8>>,
+    now: Timestamp,
+    mac: &impl MacAdapter,
+    store: &impl DurableAccept,
+    compute: &rtk_crypto::ComputePool,
+) -> Result<Acceptance> {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(defaults::INGEST_ACK_DEADLINE.as_millis()),
+        async {
+            let event = registration
+                .verify(headers, body, now, mac, compute)
+                .await?;
+            store.accept(event).await
+        },
+    )
+    .await
+    .map_err(|_| Error::new(Outcome::TimedOut, "ingest durable acceptance deadline"))?
+}
