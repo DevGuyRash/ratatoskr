@@ -1062,21 +1062,53 @@ fn guarantee_evidence_uses_registered_capabilities() {
             Some(&verified),
         )
         .unwrap();
-        if definition.assurance == guarantees::AssuranceLevel::NotProvided {
-            assert!(
-                view.assurance.is_none(),
-                "{} must remain unavailable",
-                definition.id
-            );
-        } else {
-            assert_eq!(
-                view.assurance,
-                Some(definition.assurance),
-                "{}",
-                definition.id
-            );
-        }
+        assert_eq!(
+            view.assurance,
+            Some(definition.assurance),
+            "{}",
+            definition.id
+        );
     }
+}
+
+#[test]
+fn pass_through_opacity_is_not_provided_in_ux18() {
+    let view = guarantees::evaluate(
+        "secrets-opacity-pass-through",
+        &Bounds::ok(),
+        &BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        view.assurance,
+        Some(guarantees::AssuranceLevel::NotProvided)
+    );
+    assert!(!view.is_unavailable());
+    assert_eq!(view.evidence_label, "not-provided");
+    assert_eq!(
+        view.record.statement,
+        "Reveal-equivalent, acknowledged by the creator, and labeled."
+    );
+    let answer = rtk_labels::SecurityAnswer::guarantee(&view);
+    let rtk_labels::TypedAnswer::Guarantee(answer) = answer.answer() else {
+        panic!("UX-18 answer kind")
+    };
+    assert!(answer.available);
+    assert_eq!(answer.assurance.as_deref(), Some("not-provided"));
+    assert_eq!(answer.reason, None);
+
+    let unmet = BTreeSet::from([guarantees::ConditionId::named(
+        "creator acknowledged reveal-equivalence",
+    )]);
+    let view =
+        guarantees::evaluate("secrets-opacity-pass-through", &Bounds::ok(), &unmet, None).unwrap();
+    assert!(view.is_unavailable());
+    assert_eq!(view.assurance, None);
+    assert_eq!(
+        view.unavailable.unwrap().reason,
+        "condition unmet: creator acknowledged reveal-equivalence"
+    );
 }
 
 #[test]

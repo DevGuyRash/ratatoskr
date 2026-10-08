@@ -937,19 +937,12 @@ pub fn evaluate(
             evidence_label: "unavailable".into(),
         });
     }
-    if matches!(
-        def.assurance,
-        AssuranceLevel::Unavailable | AssuranceLevel::NotProvided
-    ) {
+    if def.assurance == AssuranceLevel::Unavailable {
         return Ok(GuaranteeView {
             record,
             assurance: None,
             unavailable: Some(UnavailableReason {
-                reason: if def.assurance == AssuranceLevel::NotProvided {
-                    "opacity is not provided; this use is reveal-equivalent".into()
-                } else {
-                    "capability is unavailable in this configuration".into()
-                },
+                reason: "capability is unavailable in this configuration".into(),
                 outcome: Some(Outcome::CapabilityAbsent),
             }),
             evidence,
