@@ -240,6 +240,7 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
+    pre_send(ctx, &record)?;
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -345,6 +346,42 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     )?;
     rtk_env::failpoint!("outbox.after_enqueue")?;
     Ok(id)
+}
+
+/// The pre-send rule (§4.3 rules 49–50): when membership grew since this device last
+/// acknowledged it, a space under `expansion: hold` pauses outbound sends until the growth is
+/// confirmed; elsewhere the growth is shown and the send proceeds.
+fn pre_send(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let policy = if record.policy.policy.expansion_hold {
+        rtk_identity::ExpansionPolicy::Hold
+    } else {
+        rtk_identity::ExpansionPolicy::Review
+    };
+    let decision = rtk_identity::pre_send_check(
+        rtk_identity::SendSnapshot {
+            membership_generation: record.acknowledged_generation,
+            destination_generation: 0,
+        },
+        rtk_identity::SendSnapshot {
+            membership_generation: record.membership_generation,
+            destination_generation: 0,
+        },
+        policy,
+    );
+    if decision == rtk_identity::PreSendDecision::Paused {
+        let principal = ctx.principal()?;
+        let decision_bytes = rtk_codec::to_vec(&(record.space, record.membership_generation))?;
+        let proposal = rtk_proto::Proposal {
+            id: rtk_policy::proposal_id(&decision_bytes),
+            class: rtk_proto::CeremonyClass::DestinationGrowth,
+            principal,
+            decision: decision_bytes,
+            created_at: ctx.now,
+            expiry: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+        };
+        rtk_identity::confirm_expansion(decision, &proposal, "", None, None)?;
+    }
+    Ok(())
 }
 
 /// The op class a non-request message carries in its header.
