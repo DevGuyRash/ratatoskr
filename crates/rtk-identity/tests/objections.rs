@@ -276,22 +276,8 @@ fn one_key_authority_veto_is_bound_to_root_digest_and_sequence_time() {
             (&certificate, &root, &veto, 150, END + 1, Ok(true)), // Cert expires after the timely veto.
             (&certificate, &root, &veto, END, END + 1, Ok(false)),
             (&certificate, &root, &wrong, 150, 200, Ok(false)),
-            (
-                &expired,
-                &root,
-                &veto,
-                150,
-                200,
-                Err(IdentityError::NotAdmitted),
-            ),
-            (
-                &certificate,
-                &unpinned,
-                &veto,
-                150,
-                200,
-                Err(IdentityError::SignatureInvalid),
-            ),
+            (&expired, &root, &veto, 150, 200, Ok(false)),
+            (&certificate, &unpinned, &veto, 150, 200, Ok(false)),
         ] {
             let evidence = Some((signed, cert, pinned, at(veto_at)));
             let result = if matches!(

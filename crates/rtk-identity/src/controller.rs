@@ -480,11 +480,10 @@ fn has_authority_veto(
     {
         return Ok(false);
     }
-    certificate.verify(root, veto_at)?;
-    signed
-        .verify(&certificate.key)
-        .map(|_| true)
-        .map_err(|_| IdentityError::SignatureInvalid)
+    if certificate.verify(root, veto_at).is_err() {
+        return Ok(false);
+    }
+    Ok(signed.verify(&certificate.key).is_ok())
 }
 
 pub(crate) fn has_device_veto(
