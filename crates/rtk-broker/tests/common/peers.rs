@@ -257,6 +257,7 @@ pub struct FakePeer {
     pub id: BrokerId,
     key: SigningKey,
     ws: WebSocketStream<Tls>,
+    pending: std::collections::VecDeque<PeerMessage>,
 }
 
 impl FakePeer {
@@ -295,6 +296,28 @@ impl FakePeer {
         key: SigningKey,
         receive_buffer: Option<u32>,
     ) -> Option<Self> {
+        Self::handshake(site, ca, cert, key, receive_buffer, true).await
+    }
+
+    pub async fn connect_unsynced(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+    ) -> Self {
+        Self::handshake(site, ca, cert, key, None, false)
+            .await
+            .unwrap()
+    }
+
+    async fn handshake(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        receive_buffer: Option<u32>,
+        synced: bool,
+    ) -> Option<Self> {
         let tls = peer_tls(site, ca.root(), Some(cert), receive_buffer)
             .await
             .unwrap();
@@ -305,7 +328,12 @@ impl FakePeer {
             .unwrap();
         let ws = upgrades(site, tls).await.expect("the peer upgrade");
         let id = BrokerId::from_key(&key.verifying_key());
-        let mut peer = Self { id, key, ws };
+        let mut peer = Self {
+            id,
+            key,
+            ws,
+            pending: Default::default(),
+        };
         let hello = peer.hello(site.id(), exporter);
         peer.send(&hello).await;
         match peer.recv(WAIT).await? {
@@ -315,6 +343,27 @@ impl FakePeer {
                 assert_eq!(statement.exporter, exporter, "bound to this connection");
             }
             other => panic!("expected the broker's hello, got {other:?}"),
+        }
+        if !synced {
+            return Some(peer);
+        }
+        peer.send(&PeerMessage::AuthoritySynced).await;
+        loop {
+            let frame = tokio::time::timeout(WAIT, peer.ws.next())
+                .await
+                .unwrap()?
+                .ok()?;
+            let Message::Binary(bytes) = frame else {
+                continue;
+            };
+            match PeerMessage::decode(&bytes).unwrap() {
+                PeerMessage::AuthoritySynced => {
+                    peer.send(&PeerMessage::AuthorityReady).await;
+                    break;
+                }
+                PeerMessage::AuthorityReady | PeerMessage::Ping => {}
+                message => peer.pending.push_back(message),
+            }
         }
         Some(peer)
     }
@@ -345,6 +394,9 @@ impl FakePeer {
     /// The next message other than a heartbeat within `wait`; `None` when none came or the link
     /// ended.
     pub async fn recv(&mut self, wait: Duration) -> Option<PeerMessage> {
+        if let Some(message) = self.pending.pop_front() {
+            return Some(message);
+        }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -355,6 +407,10 @@ impl FakePeer {
             match message {
                 Message::Binary(bytes) => match PeerMessage::decode(&bytes).unwrap() {
                     PeerMessage::Ping => {}
+                    PeerMessage::AuthoritySynced => {
+                        self.send(&PeerMessage::AuthorityReady).await;
+                    }
+                    PeerMessage::AuthorityReady => {}
                     message => return Some(message),
                 },
                 Message::Close(_) => return None,

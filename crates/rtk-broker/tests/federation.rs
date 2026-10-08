@@ -39,6 +39,66 @@ on_both! {
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
+    a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
+}
+
+async fn replay_gate(env: Env) {
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let peer = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [foreign.id].into(),
+        kt: peer_kt([foreign.id]),
+        handle_domains: Default::default(),
+    };
+    let broker = site
+        .start(
+            &env,
+            vec![peer],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key.clone()).await;
+    // Finish receiving this broker's snapshot but withhold our own completion marker.
+    assert!(fake.recv(Duration::from_millis(50)).await.is_none());
+    assert!(!broker.running.peered(fake.id));
+    fake.send(&PeerMessage::Lookup {
+        id: 123,
+        identifier: rtk_kt::LookupIdentifier::Principal(foreign.identity().principal),
+    })
+    .await;
+    assert!(
+        fake.recv(WAIT).await.is_none(),
+        "ordinary traffic before catch-up resets the link"
+    );
+    drop(fake);
+    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
+    assert!(fake.recv(Duration::from_millis(50)).await.is_none());
+    fake.send(&PeerMessage::AuthoritySynced).await;
+    wait_peered(&broker, fake.id).await;
+    fake.send(&PeerMessage::Lookup {
+        id: 124,
+        identifier: rtk_kt::LookupIdentifier::Principal(foreign.identity().principal),
+    })
+    .await;
+    assert!(matches!(
+        fake.recv(WAIT).await,
+        Some(PeerMessage::Found {
+            id: 124,
+            response: None
+        })
+    ));
+    drop(fake);
+    broker.stop().await;
 }
 
 async fn witnessed_trust(env: Env) {

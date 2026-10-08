@@ -295,61 +295,64 @@ where
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
 /// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
 /// with the principal's credential: what a peer whose link just came up is sent again.
-pub(crate) async fn revocations_except<P, J>(
+pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
-) -> Vec<(
-    rtk_proto::Signed<rtk_proto::PrincipalCredential>,
-    AuthorityEvent,
-)>
+    lane: &tokio::sync::mpsc::Sender<crate::federation::PeerMessage>,
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut events = Vec::new();
-    let Ok(scopes) = shared.journals.authority.scopes().await else {
-        return events;
-    };
-    for scope in scopes {
-        let Scope::Principal(_) = scope else { continue };
-        let Ok(Some(bytes)) = shared
-            .journals
-            .authority_state(scope, credential_key())
-            .await
-        else {
-            continue;
-        };
-        let Ok(credential) = decode::<rtk_proto::Signed<rtk_proto::PrincipalCredential>>(&bytes)
-        else {
-            continue;
-        };
-        if excluded.contains(&credential.statement.org) {
-            continue;
-        }
+    for scope in shared.journals.authority.scopes().await? {
         let mut position = 1;
         loop {
-            let Ok(entries) = shared
+            let entries = shared
                 .journals
                 .authority
                 .read_from(scope, position, shared.limits.catch_up_page)
-                .await
-            else {
-                break;
-            };
+                .await?;
             let Some(last) = entries.last().map(|entry| entry.position()) else {
                 break;
             };
             for entry in entries {
-                if let Ok((event @ AuthorityEvent::Revocation { .. }, data)) =
-                    crate::journal::authority_record(entry.body())
-                {
-                    events.push((data.credential.unwrap_or_else(|| credential.clone()), event));
+                // Certified status records are a different journal payload, not revocations.
+                if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+                    continue;
                 }
+                let (event, data) = crate::journal::authority_record(entry.body())?;
+                if !matches!(event, AuthorityEvent::Revocation { .. }) {
+                    continue;
+                }
+                let credential = match data.credential {
+                    Some(credential) => credential,
+                    None => {
+                        let bytes = shared
+                            .journals
+                            .authority_state(scope, credential_key())
+                            .await?
+                            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+                        decode(&bytes)?
+                    }
+                };
+                if excluded.contains(&credential.statement.org) {
+                    continue;
+                }
+                let message = crate::federation::PeerMessage::Authority {
+                    route: crate::federation::Route::new(shared.broker_id(), event.dedup_key()?.0),
+                    credential: Box::new(credential),
+                    event: Box::new(event),
+                };
+                lane.send(message)
+                    .await
+                    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             }
-            position = last + 1;
+            position = last
+                .checked_add(1)
+                .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
         }
     }
-    events
+    Ok(())
 }
 
 /// Publish (or replace) the caller's broker-enforced consent filter: the opted-in coarse rules

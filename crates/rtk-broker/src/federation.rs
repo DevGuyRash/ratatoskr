@@ -172,7 +172,7 @@ pub struct Route {
 }
 
 impl Route {
-    fn new(from: BrokerId, message: [u8; 32]) -> Self {
+    pub(crate) fn new(from: BrokerId, message: [u8; 32]) -> Self {
         Self {
             message,
             path: vec![from],
@@ -196,6 +196,10 @@ pub struct Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PeerMessage {
+    /// Every revocation in the sender's startup snapshot has preceded this marker.
+    AuthoritySynced,
+    /// The receiver durably applied that snapshot; ordinary traffic may follow.
+    AuthorityReady,
     /// Adopted Raft RPC for an explicitly configured cluster member, over this mutual-TLS link.
     #[cfg(feature = "raft")]
     RaftRequest {
@@ -325,6 +329,7 @@ fn message_id(label: &str, parts: &[&[u8]]) -> [u8; 32] {
 /// A connected link's two lanes.
 #[derive(Clone)]
 struct Link {
+    ready: Arc<LinkReady>,
     priority: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
     epoch: u64,
@@ -333,6 +338,18 @@ struct Link {
     /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
     /// the link stays up.
     reset: tokio_util::sync::CancellationToken,
+}
+
+#[derive(Default)]
+struct LinkReady {
+    incoming: std::sync::atomic::AtomicBool,
+    outgoing: std::sync::atomic::AtomicBool,
+}
+
+impl LinkReady {
+    fn complete(&self) -> bool {
+        self.incoming.load(Ordering::Acquire) && self.outgoing.load(Ordering::Acquire)
+    }
 }
 
 /// A proxied session here and the device's home session it serves.
@@ -569,6 +586,7 @@ impl Federation {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&peer)
+            .filter(|link| link.ready.complete())
             .cloned()
     }
 
@@ -997,19 +1015,6 @@ async fn send_or_reset(
     }
 }
 
-/// Whether an authority event's refusal may pass (an unavailable journal, backpressure, a lease
-/// moving), so the event can apply later; any other refusal is final.
-fn passing(error: &BrokerError) -> bool {
-    matches!(
-        error,
-        BrokerError::Overloaded { .. }
-            | BrokerError::Failed(_)
-            | BrokerError::Refused(
-                Outcome::JournalUnavailable | Outcome::TargetUnavailable | Outcome::Fenced
-            )
-    )
-}
-
 /// Check a route header of a message `from` a peer: it names the peer last, has hops left,
 /// never already passed through this broker, and is not over-long.
 fn route_ok(route: &Route, from: BrokerId, here: BrokerId) -> bool {
@@ -1377,7 +1382,10 @@ where
 }
 
 /// A peer's authority event and its route, waiting for this broker to apply it.
-type ForeignEvent = (Box<Signed<PrincipalCredential>>, AuthorityEvent, Route);
+enum ForeignEvent {
+    Change(Box<Signed<PrincipalCredential>>, AuthorityEvent, Route),
+    Synced,
+}
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary
 /// traffic, incoming messages handled without blocking the link.
@@ -1393,6 +1401,7 @@ where
     let (normal, mut normal_rx) = mpsc::channel(LANE);
     let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
     let reset = shared.cancel.child_token();
+    let ready = Arc::new(LinkReady::default());
     federation
         .links
         .lock()
@@ -1400,6 +1409,7 @@ where
         .insert(
             peer,
             Link {
+                ready: ready.clone(),
                 priority: priority.clone(),
                 normal,
                 epoch,
@@ -1415,17 +1425,15 @@ where
         .get(&peer)
         .map(|pinned| pinned.orgs.clone())
         .unwrap_or_default();
+    let replay_reset = reset.clone();
+    let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
-        for (credential, event) in crate::authority::revocations_except(&replay, &excluded).await {
-            let Ok(key) = event.dedup_key() else { continue };
-            let message = PeerMessage::Authority {
-                route: Route::new(replay.broker_id(), key.0),
-                credential: Box::new(credential),
-                event: Box::new(event),
-            };
-            if priority.send(message).await.is_err() {
-                return;
-            }
+        let replayed = tokio::select! {
+            result = crate::authority::replay_revocations(&replay, &excluded, &priority) => result,
+            () = replay_reset.cancelled() => return,
+        };
+        if replayed.is_err() || priority.send(PeerMessage::AuthoritySynced).await.is_err() {
+            replay_reset.cancel();
         }
     });
     // The peer's authority events are applied in order, one at a time, and each one applied is
@@ -1435,14 +1443,28 @@ where
     let worker_federation = federation.clone();
     let sessions = federation.sessions.clone();
     let worker_reset = reset.clone();
+    let worker_ready = ready.clone();
     shared.tracker.spawn(async move {
         loop {
             let next = tokio::select! {
                 next = authority_rx.recv() => next,
                 () = worker_reset.cancelled() => None,
             };
-            let Some((credential, event, route)) = next else {
-                break;
+            let (credential, event, route) = match next {
+                Some(ForeignEvent::Change(credential, event, route)) => (credential, event, route),
+                Some(ForeignEvent::Synced) => {
+                    worker_ready.incoming.store(true, Ordering::Release);
+                    if worker_priority
+                        .send(PeerMessage::AuthorityReady)
+                        .await
+                        .is_err()
+                    {
+                        worker_reset.cancel();
+                        break;
+                    }
+                    continue;
+                }
+                None => break,
             };
             let relayed = (credential.clone(), event.clone());
             let applied =
@@ -1463,18 +1485,9 @@ where
                 }
             }
             if let Err(error) = applied {
-                if passing(&error)
-                    && worker.journals.mode() == crate::journal::ServingMode::Serving
-                {
-                    // It may apply later: reset the link, and the peer sends it again (with
-                    // every other revocation) when the link comes back up.
-                    tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
-                    worker_reset.cancel();
-                    break;
-                }
-                // It can never apply (or this broker takes no authority event until its
-                // journals are reconciled, and links come up afresh after that).
-                tracing::warn!(%error, ?peer, "a peer's authority event was refused");
+                tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
+                worker_reset.cancel();
+                break;
             }
         }
     });
@@ -1495,7 +1508,7 @@ where
                 let Some(message) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
-                if !handle(&shared, &federation, peer, message, &budget, &authority) {
+                if !handle(&shared, &federation, peer, message, &budget, &authority, &ready) {
                     // The peer's revocations outran this broker: drop the link; the peer
                     // sends every one again when it comes back.
                     tracing::warn!(?peer, "peer authority events backed up; link reset");
@@ -1586,12 +1599,29 @@ fn handle<P, J>(
     message: PeerMessage,
     budget: &Arc<Semaphore>,
     authority: &mpsc::Sender<ForeignEvent>,
+    ready: &Arc<LinkReady>,
 ) -> bool
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if !ready.incoming.load(Ordering::Acquire)
+        && !matches!(
+            message,
+            PeerMessage::Hello(_)
+                | PeerMessage::Ping
+                | PeerMessage::Authority { .. }
+                | PeerMessage::AuthoritySynced
+                | PeerMessage::AuthorityReady
+        )
+    {
+        return false;
+    }
     match message {
+        PeerMessage::AuthoritySynced => return authority.try_send(ForeignEvent::Synced).is_ok(),
+        PeerMessage::AuthorityReady => {
+            ready.outgoing.store(true, Ordering::Release);
+        }
         #[cfg(feature = "raft")]
         PeerMessage::RaftAnswer { id, .. } => federation.answer(peer, id, message),
         #[cfg(feature = "raft")]
@@ -1832,7 +1862,9 @@ where
                 );
                 return true;
             }
-            return authority.try_send((credential, *event, route)).is_ok();
+            return authority
+                .try_send(ForeignEvent::Change(credential, *event, route))
+                .is_ok();
         }
         PeerMessage::Lookup { id, identifier } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
