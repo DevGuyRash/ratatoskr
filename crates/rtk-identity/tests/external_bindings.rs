@@ -113,12 +113,13 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             BindingRole::Controller,
             attestation,
             &set,
+            &[],
             &authorization,
             certificate,
             at(2),
             at(2),
-            at(2),
             DurationMs::from_hours(1),
+            None,
             None,
         )
         .unwrap();
@@ -131,7 +132,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(2),
                 DurationMs::from_hours(1)
             ),
-            Ok(BindingState::Live)
+            Ok(BindingState::ExternalStatusStale)
         );
         let mut renewed = binding.clone();
         renewed
@@ -140,11 +141,13 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(1000),
                 renewed.attestation().clone(),
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),
                 at(2),
                 DurationMs::from_hours(1),
+                None,
                 None,
             )
             .unwrap();
@@ -165,11 +168,13 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(1000),
                 forged.clone(),
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),
                 at(2),
                 DurationMs::from_hours(1),
+                None,
                 None,
             ),
             Err(IdentityError::SignatureInvalid)
@@ -181,13 +186,14 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 BindingRole::Controller,
                 forged,
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),
                 at(2),
-                at(2),
                 DurationMs::from_hours(1),
-                None
+                None,
+                None,
             )
             .unwrap_err(),
             IdentityError::SignatureInvalid
@@ -215,6 +221,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                     at(seq),
                     at(head),
                     DurationMs::from_millis(10),
+                    None,
                 )
             };
             assert_eq!(count(&[], 500, 500, 500), Ok(0));
@@ -228,9 +235,49 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 Err(IdentityError::PolicyInputStale)
             );
             let mut revoked = binding;
-            revoked.revoke(at(400), None);
+            let revocation = revoked.revocation_statement(None).unwrap();
+            revoked
+                .revoke_by_controllers(
+                    &revocation,
+                    &[(
+                        KeyMaterial::Ed25519(controller.verifying_key())
+                            .id()
+                            .unwrap(),
+                        ControllerSignature::Ed25519(
+                            controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                        ),
+                    )],
+                    &set,
+                    &[],
+                    at(400),
+                    at(400),
+                    at(400),
+                    DurationMs::from_hours(1),
+                    None,
+                )
+                .unwrap();
             assert_eq!(count(std::slice::from_ref(&revoked), 500, 500, 500), Ok(0));
-            revoked.revoke(at(600), None);
+            let revocation = revoked.revocation_statement(None).unwrap();
+            revoked
+                .revoke_by_controllers(
+                    &revocation,
+                    &[(
+                        KeyMaterial::Ed25519(controller.verifying_key())
+                            .id()
+                            .unwrap(),
+                        ControllerSignature::Ed25519(
+                            controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                        ),
+                    )],
+                    &set,
+                    &[],
+                    at(600),
+                    at(600),
+                    at(600),
+                    DurationMs::from_hours(1),
+                    None,
+                )
+                .unwrap();
             assert_eq!(count(&[revoked], 500, 500, 500), Ok(0));
         }
     }

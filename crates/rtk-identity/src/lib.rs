@@ -32,18 +32,24 @@ mod controller;
 mod core;
 mod enrollment;
 mod error;
+mod external;
+mod fido_recovery;
 mod handles;
 mod join;
+mod markings;
 mod org;
 mod pairing;
 mod recovery;
 mod rotation;
+mod successor;
 mod workspace;
 
 pub use admission::{
-    AdmissionAccepted, AdmissionRequest, AdmissionRight, CommitterAdmission, ExpansionPolicy,
-    KtAdmissionEvidence, MembershipLock, PreSendDecision, SendSnapshot, SpaceLabel,
-    confirm_expansion, pre_send_check, validate_add_commit,
+    AdmissionAccepted, AdmissionRequest, AdmissionRight, AgentExpansionApproval,
+    AuthorizedCustodianKey, CommitterAdmission, EndpointAdmissionPolicy, ExpansionPolicy,
+    KtAdmissionEvidence, KtCustodianEvidence, MembershipLock, PreSendDecision, SendSnapshot,
+    SpaceLabel, authorize_custodian_sealing, confirm_expansion, confirm_expansion_by_policy,
+    custodian_certificate_digest, pre_send_check, validate_add_commit,
 };
 pub use controller::{
     ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,
@@ -54,9 +60,10 @@ pub use controller::{
     valid_controller_signature_count,
 };
 pub use core::{
-    DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device, DeviceSet, DeviceSetEntry,
-    DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval, Principal, RecoveryKeyRotation,
-    verify_custodian_key_certificate, verify_principal_credential,
+    DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
+    DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
+    Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation, verify_custodian_key_certificate,
+    verify_principal_credential,
 };
 pub use enrollment::{
     DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
@@ -64,15 +71,18 @@ pub use enrollment::{
     prepare_human_enrollment, validate_device_link,
 };
 pub use error::{AdmissionCheck, IdentityError};
+pub use external::*;
+pub use fido_recovery::*;
 pub use handles::{
     AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
     Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use markings::*;
 pub use org::{
-    IdentityAuthorityKeyCertificate, OrgRoot, RootCompromiseStatement, SignedOrgRootRotation,
-    check_external_binding_lifetime,
+    IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
+    SignedOrgRootRotation, check_external_binding_lifetime,
 };
 pub use pairing::pairing;
 pub use recovery::{
@@ -87,6 +97,7 @@ pub use rotation::{
     RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
     require_role, revocation_effects, role_allowed, verify_openpgp_binding_evidence,
 };
+pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 
 // Re-export the canonical wire records downstream identity consumers need.  The identity crate
@@ -113,7 +124,13 @@ mod invariants {
             crate::core::DEVICE_SET_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
+            crate::external::BINDING_REVOCATION,
+            crate::external::DEVICE_BINDING_REVOCATION,
+            crate::external::RECOVERY_BINDING_REVOCATION,
+            crate::external::REIDENTIFIED_BINDING_REVOCATION,
+            crate::external::BINDING_STATUS,
             crate::handles::IDENTITY_ATTESTATION,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
@@ -122,6 +139,9 @@ mod invariants {
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,
             crate::rotation::DEVICE_KEY_ROTATION,
+            crate::org::ORG_NAMESPACE,
+            crate::successor::SUCCESSOR_FROM,
+            crate::successor::SUCCESSOR_TO,
         ];
         let tags = classes
             .into_iter()

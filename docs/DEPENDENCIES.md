@@ -254,7 +254,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `pgp`
 
 - **Version · license:** 0.21.0 · `MIT OR Apache-2.0`
-- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification).
+- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification). `rtk-identity` uses `rtk-crypto`’s OpenPGP wrapper for bounded parsing, key/subkey revocation verification and monotone certificate metadata (§4.11); packet handling stays behind `rtk-crypto`’s `openpgp` feature.
 - **Alternatives considered:** Sequoia (LGPL-2.0+, excluded by §22.1 for static linking); talking to GnuPG as a separate program (kept as the only way GnuPG is ever used).
 - **Attack surface:** privileged position — parses OpenPGP packets from email (fully untrusted) and holds signing keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — the packet parser and every supported algorithm; publishers — 150 crates beneath it; maintenance — active, with independent audits in its history; ownership — rPGP project (Delta Chat/chatmail maintainers).
 - **Features:** none: `default-features = false` drops `bzip2` (see the policy notes).

@@ -37,18 +37,42 @@ fn recovery_code_refuses_device_and_controller_statement_classes() {
     assert!(signed.verify(&code.verifying_key()).is_ok());
 }
 
+fn signed_rotation(
+    principal: PrincipalId,
+    next: &RecoveryCode,
+    time: u64,
+    old: &RecoveryCode,
+    device: &SigningKey,
+) -> (Signed<RecoveryKeyRotation>, Signature) {
+    let statement = RecoveryKeyRotation {
+        principal,
+        new_key: next.verifying_key(),
+        rotated_at: Timestamp::from_millis(time),
+    };
+    let approval = device
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &statement)
+        .unwrap();
+    (
+        Signed {
+            signature: old.sign(&statement).unwrap(),
+            statement,
+        },
+        approval,
+    )
+}
+
 #[test]
-fn recovery_rotation_rejects_replay_regression_reuse_and_unadmitted_signers() {
+fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse() {
+    use rtk_types::HasOutcome;
     let mut rng = SeededRng::from_u64(705);
     let principal = PrincipalId::from_bytes([42; 16]);
     let device = DeviceId::from_bytes([43; 16]);
     let key = SigningKey::generate(&mut rng, KeyClass::Device);
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
     let old = RecoveryCode::generate(&mut rng);
-    let first = RecoveryCode::generate(&mut rng);
-    let second = RecoveryCode::generate(&mut rng);
-    let third = RecoveryCode::generate(&mut rng);
-    let initial = Signed::sign(
+    let next = RecoveryCode::generate(&mut rng);
+    let later = RecoveryCode::generate(&mut rng);
+    let certificate = Signed::sign(
         DeviceCertificate {
             principal,
             device,
@@ -62,66 +86,199 @@ fn recovery_rotation_rejects_replay_regression_reuse_and_unadmitted_signers() {
     )
     .unwrap();
     let mut set =
-        DeviceSet::from_initial(initial, &key.verifying_key(), Some(old.verifying_key())).unwrap();
-    let rotate = |code: &RecoveryCode, time, signer: &SigningKey| {
-        Signed::sign(
-            RecoveryKeyRotation {
-                principal,
-                new_key: code.verifying_key(),
-                rotated_at: Timestamp::from_millis(time),
-            },
-            signer,
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        set.rotate_recovery_key(rotate(&first, 10, &outsider), &outsider.verifying_key())
-            .unwrap_err(),
-        IdentityError::NotAdmitted
-    );
-    set.rotate_recovery_key(rotate(&first, 10, &key), &key.verifying_key())
-        .unwrap();
-    set.rotate_recovery_key(rotate(&second, 20, &key), &key.verifying_key())
-        .unwrap();
-    for rotation in [
-        rotate(&first, 10, &key),
-        rotate(&third, 20, &key),
-        rotate(&third, 19, &key),
-        rotate(&first, 30, &key),
-        rotate(&old, 30, &key),
-        rotate(&second, 30, &key),
+        DeviceSet::from_initial(certificate, &key.verifying_key(), Some(old.verifying_key()))
+            .unwrap();
+    let (signed, approval) = signed_rotation(principal, &next, 10, &old, &key);
+    for (recovery_sig, device_sig) in [
+        (Signature::from_bytes(&[0; 64]), approval),
+        (signed.signature, Signature::from_bytes(&[0; 64])),
     ] {
         let before = set.clone();
+        let invalid = Signed {
+            statement: signed.statement.clone(),
+            signature: recovery_sig,
+        };
         assert_eq!(
-            set.rotate_recovery_key(rotation, &key.verifying_key())
-                .unwrap_err(),
-            IdentityError::DeviceSetConflict
+            set.rotate_recovery_key(invalid, device_sig, &key.verifying_key())
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            "signature-invalid"
         );
         assert_eq!(set, before);
     }
+    let before = set.clone();
+    let (_, foreign_approval) = signed_rotation(principal, &next, 10, &old, &outsider);
+    assert_eq!(
+        set.rotate_recovery_key(signed.clone(), foreign_approval, &outsider.verifying_key())
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "not-admitted"
+    );
+    assert_eq!(set, before);
+    // Device-key continuity must use the current key, never a retired device signer.
+    set.apply_device_key_rotation(
+        DeviceKeyRotation::sign(
+            device,
+            &key,
+            outsider.verifying_key(),
+            Timestamp::from_millis(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let before = set.clone();
+    assert_eq!(
+        set.rotate_recovery_key(signed.clone(), approval, &key.verifying_key())
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "not-admitted"
+    );
+    assert_eq!(set, before);
+    set.rotate_recovery_key(signed.clone(), foreign_approval, &outsider.verifying_key())
+        .unwrap();
+    assert_eq!(set.recovery_key(), Some(next.verifying_key()));
+    for (target, time, signing_code, outcome) in [
+        (&next, 10, &old, "not-admitted"), // replay
+        (&later, 10, &next, "not-admitted"),
+        (&later, 9, &next, "not-admitted"),
+        (&old, 20, &next, "not-admitted"), // retired verifier cannot return
+        (&later, 20, &old, "signature-invalid"), // retired signer cannot authorize
+    ] {
+        let (signed, approval) = signed_rotation(principal, target, time, signing_code, &outsider);
+        let before = set.clone();
+        assert_eq!(
+            set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
+                .unwrap_err()
+                .outcome()
+                .to_string(),
+            outcome
+        );
+        assert_eq!(set, before);
+    }
+    let (signed, approval) = signed_rotation(principal, &later, 20, &next, &outsider);
+    set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
+        .unwrap();
+    assert_eq!(set.recovery_key(), Some(later.verifying_key()));
+    set.remove(
+        Signed::sign(
+            DeviceSetRemoval {
+                principal,
+                device,
+                removed_at: Timestamp::from_millis(21),
+            },
+            &outsider,
+        )
+        .unwrap(),
+        &outsider.verifying_key(),
+    )
+    .unwrap();
+    let fresh = RecoveryCode::generate(&mut rng);
+    let (signed, approval) = signed_rotation(principal, &fresh, 30, &later, &outsider);
+    let before = set.clone();
+    assert_eq!(
+        set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "not-admitted"
+    );
+    assert_eq!(set, before);
+}
+
+#[test]
+fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
+    use rtk_types::HasOutcome;
+    let mut rng = SeededRng::from_u64(906);
+    let principal = PrincipalId::from_bytes([42; 16]);
+    let lost_device = DeviceId::from_bytes([43; 16]);
+    let lost = SigningKey::generate(&mut rng, KeyClass::Device);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let old = RecoveryCode::generate(&mut rng);
+    let mut codes = RecoveryCodeStore::default();
+    codes.enroll(&old);
+    let initial = Signed::sign(
+        DeviceCertificate {
+            principal,
+            device: lost_device,
+            device_key: lost.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(lost_device),
+            issued_at: Timestamp::from_millis(1),
+        },
+        &lost,
+    )
+    .unwrap();
+    let mut set =
+        DeviceSet::from_initial(initial, &lost.verifying_key(), Some(old.verifying_key())).unwrap();
+    let removal = DeviceSetRecoveryRemoval {
+        principal,
+        device: lost_device,
+        removed_at: Timestamp::from_millis(2),
+    };
+    set.remove_by_recovery(
+        Signed {
+            signature: old.sign(&removal).unwrap(),
+            statement: removal,
+        },
+        &old.verifying_key(),
+    )
+    .unwrap();
+    assert_eq!(set.active_devices().count(), 0);
     let candidate = DeviceCertificate {
         principal,
         device: DeviceId::from_bytes([44; 16]),
-        device_key: outsider.verifying_key(),
+        device_key: key.verifying_key(),
         client_class: ClientClass::Native,
         key_custody: KeyCustody::PrincipalHeld,
         admitted_by: Admitter::RecoverySigner(principal),
-        issued_at: Timestamp::from_millis(21),
+        issued_at: Timestamp::from_millis(3),
     };
-    let stale = Signed {
-        statement: candidate.clone(),
-        signature: first.sign(&candidate).unwrap(),
+    set.admit_certificate(
+        Signed {
+            signature: old.sign(&candidate).unwrap(),
+            statement: candidate.clone(),
+        },
+        &old.verifying_key(),
+        Timestamp::from_millis(3),
+    )
+    .unwrap();
+    let (signer, next) = codes.consume(&old, &mut rng).unwrap();
+    let (rotation, approval) = signed_rotation(principal, &next, 4, &old, &key);
+    set.rotate_recovery_key(rotation, approval, &key.verifying_key())
+        .unwrap();
+    assert_eq!(set.recovery_key(), Some(signer.key));
+    assert_eq!(
+        codes
+            .consume(&old, &mut rng)
+            .err()
+            .unwrap()
+            .outcome()
+            .to_string(),
+        "not-admitted"
+    );
+    let before = set.clone();
+    let candidate = DeviceCertificate {
+        device: DeviceId::from_bytes([45; 16]),
+        issued_at: Timestamp::from_millis(5),
+        ..candidate
     };
     assert_eq!(
-        set.admit_certificate(stale, &first.verifying_key(), Timestamp::from_millis(21))
-            .unwrap_err(),
-        IdentityError::NotAdmitted
+        set.admit_certificate(
+            Signed {
+                signature: old.sign(&candidate).unwrap(),
+                statement: candidate
+            },
+            &old.verifying_key(),
+            Timestamp::from_millis(5)
+        )
+        .unwrap_err()
+        .outcome()
+        .to_string(),
+        "not-admitted"
     );
-    let current = Signed {
-        statement: candidate.clone(),
-        signature: second.sign(&candidate).unwrap(),
-    };
-    set.admit_certificate(current, &second.verifying_key(), Timestamp::from_millis(21))
-        .unwrap();
-    assert_eq!(set.recovery_key(), Some(second.verifying_key()));
+    assert_eq!(set, before);
 }
