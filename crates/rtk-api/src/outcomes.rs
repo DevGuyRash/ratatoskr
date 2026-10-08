@@ -467,10 +467,10 @@ pub fn schema(families: &[OutcomeFamily]) -> Schema {
     for family in families {
         let pattern = match family {
             OutcomeFamily::UnsupportedRequirement => Some(
-                "^unsupported-requirement:[a-z]([a-z0-9_/-]|\\.[a-z0-9_/-])*[a-z0-9]$|^unsupported-requirement:[a-z]$",
+                "^unsupported-requirement:[a-z](?:[a-z0-9_/-]|\\.(?!\\.))*[a-z0-9]$|^unsupported-requirement:[a-z]$",
             ),
             OutcomeFamily::CapabilityWithdrawn => Some(
-                "^capability-withdrawn:[a-z]([a-z0-9_/-]|\\.[a-z0-9_/-])*[a-z0-9]$|^capability-withdrawn:[a-z]$",
+                "^capability-withdrawn:[a-z](?:[a-z0-9_/-]|\\.(?!\\.))*[a-z0-9]$|^capability-withdrawn:[a-z]$",
             ),
             OutcomeFamily::ProhibitedCombination => {
                 Some("^prohibited-combination:[A-Za-z0-9._-]{1,64}$")

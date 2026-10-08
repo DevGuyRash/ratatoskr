@@ -225,6 +225,7 @@ async fn malformed_and_partial_responses_never_claim_definite_failure() {
         wire(500, "application/json", b"private server internals"),
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{}"
             .to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{".to_vec(),
         Vec::new(),
         wire(200, "application/json", &vec![b' '; MAX_JSON_BYTES + 1]),
     ];
@@ -466,4 +467,134 @@ async fn stream_errors_close_and_do_not_hide_as_success() {
         assert!(stream.next(DEADLINE).await.unwrap().is_none());
         server.finish().await;
     }
+}
+
+#[tokio::test]
+async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
+    use rtk_types::{
+        HeaderDigest, MessageRef, PrincipalId, RequestId, Seq, ThreadId, Timestamp, WakeLevel,
+    };
+    let (mut server, listener) = Server::new();
+    let message = MessageRef {
+        space: SpaceId::from_bytes([1; 16]),
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([2; 32]),
+    };
+    let thread = ThreadId::from_bytes([3; 16]);
+    let stored = Arc::new(Mutex::new(None));
+    server.tasks.spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let stored = stored.clone();
+            let service = service_fn(move |request: hyper::Request<Incoming>| {
+                let stored = stored.clone();
+                async move {
+                    let spec = rtk_api::operation(
+                        request.uri().path().trim_start_matches("/v1/operations/"),
+                    )
+                    .unwrap();
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    let output = match spec.decode_request(&bytes).unwrap() {
+                        Request::MessageSend(args) => {
+                            *stored.lock().unwrap() = Some(MessageView {
+                                message,
+                                author: PrincipalId::from_bytes([4; 16]),
+                                thread,
+                                kind: rtk_types::Kind::Text,
+                                text: Some(args.text),
+                                secret: None,
+                                reply_to: args.reply_to,
+                                refs: args.refs,
+                                attachments: vec![],
+                                at: Timestamp::from_millis(100),
+                            });
+                            json!(
+                                ops::MessageSend::response(Reply::Reported {
+                                    outcome: Outcome::WakeDowngraded {
+                                        reason: Some(rtk_types::WakeReason::RateLimit)
+                                    },
+                                    result: Some(SendResult {
+                                        message,
+                                        requested: args.wake,
+                                        granted: WakeLevel::None,
+                                        wake_outcome: Some(Outcome::WakeDowngraded {
+                                            reason: Some(rtk_types::WakeReason::RateLimit)
+                                        })
+                                    }),
+                                    proposal_id: None,
+                                    retry_after: None
+                                })
+                                .unwrap()
+                            )
+                        }
+                        Request::MessageRead(args) => {
+                            assert_eq!(args.message, message);
+                            json!(
+                                ops::MessageRead::response(Reply::Completed {
+                                    result: stored.lock().unwrap().clone().unwrap()
+                                })
+                                .unwrap()
+                            )
+                        }
+                        _ => panic!("unexpected request"),
+                    };
+                    spec.validate_response(&serde_json::to_vec(&output).unwrap())
+                        .unwrap();
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&output).unwrap())))
+                            .unwrap(),
+                    )
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+                .unwrap();
+        }
+    });
+    let client = server.client();
+    let send = MessageSendRequest {
+        space: message.space,
+        thread: Some(thread),
+        text: "surface parity".into(),
+        idempotency_key: RequestId::from_bytes([5; 16]),
+        reply_to: None,
+        quote: None,
+        mentions: vec![],
+        refs: vec![],
+        attachments: vec![],
+        wake: WakeLevel::Normal,
+        wake_targets: vec![],
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    let sent = client
+        .call::<ops::MessageSend>(&send, DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(sent.reply.exit_code(), 9);
+    assert_eq!(
+        sent.reply.outcome(),
+        Some(&Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RateLimit)
+        })
+    );
+    let read = client
+        .execute(&Request::MessageRead(MessageRequest { message }), DEADLINE)
+        .await
+        .unwrap();
+    let typed: Response<MessageView> = serde_json::from_value(read.clone()).unwrap();
+    let Reply::Completed { result } = typed.reply else {
+        panic!("read refused")
+    };
+    assert_eq!(result.text.as_deref(), Some("surface parity"));
+    assert!(
+        jsonschema::validator_for(&ops::MessageRead::spec().response_schema())
+            .unwrap()
+            .is_valid(&read)
+    );
+    server.finish().await;
 }

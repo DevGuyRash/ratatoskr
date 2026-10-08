@@ -32,6 +32,8 @@ pub struct ExplainResult {
     pub registration: Option<RegistrationTrace>,
     pub secret: Option<SecretTrace>,
     pub controller: Option<ControllerTrace>,
+    pub revocation: Option<RevocationTrace>,
+    pub key: Option<KeyView>,
     pub bounds: Vec<UnavailableGuarantee>,
     pub mermaid: Option<String>,
 }
@@ -119,7 +121,8 @@ pub struct SecretTrace {
 pub struct SecretUseTrace {
     #[schemars(with = "Via<AttemptId>")]
     pub attempt: AttemptId,
-    pub use_class: String,
+    #[schemars(with = "Via<UseClass>")]
+    pub use_class: UseClass,
     #[schemars(with = "Via<Timestamp>")]
     pub at: Timestamp,
     #[schemars(with = "Option<Via<Outcome>>")]
@@ -192,6 +195,8 @@ pub struct PreflightResult {
     pub approval_required: bool,
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
+    /// Full resulting template policy, previewed without creating a space.
+    pub template_policy: Option<Rce<rtk_policy::TemplatePolicy>>,
 }
 
 /// An earned label at a known sequenced point.
@@ -242,10 +247,39 @@ pub struct SecretPrediction {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub mode: String,
-    pub use_class: String,
+    #[schemars(with = "Via<UseClass>")]
+    pub use_class: UseClass,
     pub reveal_equivalent: bool,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+}
+
+/// The three distinct revocation consequences required by §4.7 and §21.1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationTrace {
+    pub stopped_immediately: Vec<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub outstanding_tokens_until: Option<Timestamp>,
+    /// Authority still usable during the outstanding-token window.
+    pub stops_at_expiry: Vec<String>,
+    /// Approvals, reveals and effects already acted on in a compromised-since range.
+    pub suspect_range_actions: Vec<String>,
+    pub readable_epochs: Vec<EpochExposure>,
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub custodian_held_secrets: Vec<SecretHandleId>,
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub contained_use_secrets: Vec<SecretHandleId>,
+    pub disclosures: Vec<Rce<rtk_proto::LedgerId>>,
+    pub advice: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EpochExposure {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub epochs: Vec<u64>,
 }
 
 /// Digest of the authenticated policy snapshot used by an evaluator, not a timestamp.

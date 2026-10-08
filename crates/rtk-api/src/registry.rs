@@ -64,6 +64,8 @@ impl Profile {
             F::Overloaded,
             F::TargetUnavailable,
             F::NotFound,
+            F::TimedOut,
+            F::OutcomeUnknown,
         ];
         if !matches!(self, Self::Read | Self::Gated) {
             result.extend([
@@ -205,6 +207,10 @@ pub struct OperationSpec {
     check_response: fn(&[u8]) -> Result<(), ApiError>,
 }
 impl OperationSpec {
+    /// The MCP name is also the dispatch key; surfaces must not guess its inverse.
+    pub fn mcp_name(&self) -> String {
+        self.id.as_str().replace(['.', '-'], "_")
+    }
     /// The existing inbox ID is retained exactly. Other schema semantics are owned
     /// by this operation catalogue, using the same tier-0 CapabilityId grammar.
     pub fn schema_id(&self) -> CapabilityId {
@@ -373,6 +379,14 @@ pub fn operations() -> &'static [OperationSpec] {
 }
 pub fn operation(id: &str) -> Result<&'static OperationSpec, ApiError> {
     Ok(id.parse::<OperationId>()?.spec())
+}
+
+/// Resolve exactly the name emitted by `mcp_tools`, including IDs containing hyphens.
+pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError> {
+    operations()
+        .iter()
+        .find(|spec| spec.mcp_name() == name)
+        .ok_or_else(|| ApiError::new(ErrorKind::UnknownOperation))
 }
 
 // Each line is one user-facing operation, including commands that remain build-gated.

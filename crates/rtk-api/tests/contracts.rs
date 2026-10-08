@@ -145,6 +145,83 @@ fn page_bounds_and_view_once_unknown_are_part_of_the_contract() {
     assert!(ops::MessageRead::spec().allows(&Outcome::ViewConsumedUnconfirmed));
 }
 
+#[test]
+fn read_operations_can_report_transport_uncertainty_without_rewriting_it() {
+    for spec in operations().iter().filter(|s| s.read_only) {
+        for outcome in [Outcome::TimedOut, Outcome::OutcomeUnknown { reason: None }] {
+            assert!(spec.allows(&outcome), "{} must preserve {outcome}", spec.id);
+        }
+    }
+}
+
+#[test]
+fn parameterized_outcome_schemas_accept_every_registered_capability_and_short_segments() {
+    let schema = serde_json::to_value(outcomes::schema(&outcomes::OutcomeFamily::ALL)).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut ids: Vec<_> = rtk_types::capabilities::all()
+        .map(|c| c.capability_id())
+        .collect();
+    ids.extend(
+        ["a", "a.b", "a./b", &format!("a{}z", ".b".repeat(63))]
+            .into_iter()
+            .map(|s| s.parse::<rtk_types::CapabilityId>().unwrap()),
+    );
+    for id in ids {
+        for outcome in [
+            Outcome::UnsupportedRequirement { id: id.clone() },
+            Outcome::CapabilityWithdrawn { id },
+        ] {
+            assert!(validator.is_valid(&json!(outcome)), "{outcome}");
+        }
+    }
+}
+
+#[test]
+fn template_preview_carries_the_full_existing_signed_policy_document() {
+    let document = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
+    let value = json!({
+        "id":"template.team", "description":"Team", "confidentiality":"sealed", "discoverability":"private", "required_capabilities":[],
+        "document":Rce::new(&document).unwrap()
+    });
+    let dto: TemplateView = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(dto).unwrap(), value);
+}
+
+#[test]
+fn inapplicable_outcomes_are_rejected_by_constructor_decoder_and_schema() {
+    let reply = Reply::<InboxPage>::refused(Outcome::SecretBudgetExhausted).unwrap();
+    assert!(ops::Inbox::response(reply.clone()).is_err());
+    let response = Response {
+        operation: OperationId::Inbox,
+        schema: ops::Inbox::spec().schema_id(),
+        reply,
+    };
+    let bytes = serde_json::to_vec(&response).unwrap();
+    assert!(ops::Inbox::spec().validate_response(&bytes).is_err());
+    assert!(
+        !jsonschema::validator_for(&ops::Inbox::spec().response_schema())
+            .unwrap()
+            .is_valid(&json!(response))
+    );
+    assert_eq!(
+        ops::Inbox::spec().schema_id(),
+        rtk_types::capabilities::lookup("cli.json.inbox")
+            .unwrap()
+            .capability_id()
+    );
+}
+
+#[test]
+fn revocation_report_lists_pending_and_irreversible_suspect_actions() {
+    let value = json!({
+        "stopped_immediately":["new grants"], "outstanding_tokens_until":5000,
+        "stops_at_expiry":["existing read grant"], "suspect_range_actions":["approved deployment before revocation"],
+        "readable_epochs":[], "custodian_held_secrets":[], "contained_use_secrets":[], "disclosures":[], "advice":["Rotate at source"]
+    });
+    let report: RevocationTrace = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(report).unwrap(), value);
+}
+
 proptest::proptest! {
     #[test]
     fn untrusted_request_parser_is_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {

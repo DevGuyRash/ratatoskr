@@ -78,6 +78,8 @@ pub struct TemplateRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateView {
+    /// The complete existing policy document, including publisher/signature and floors.
+    pub document: Rce<rtk_policy::TemplateDocument>,
     #[schemars(with = "Via<CapabilityId>")]
     pub id: CapabilityId,
     pub description: String,
@@ -266,6 +268,8 @@ pub struct KeyView {
     pub material: Rce<rtk_proto::KeyMaterial>,
     pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
     pub revoked: bool,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub external_status_checked_at: Option<Timestamp>,
 }
 
 /// Read one role document.

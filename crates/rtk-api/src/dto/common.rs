@@ -7,7 +7,7 @@ use std::{borrow::Cow, marker::PhantomData};
 /// Local HTTP envelope limit, including JSON expansion of binary wire records.
 /// Bulk bundles and attachments use local file references, never inline unbounded JSON.
 pub const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
-/// A page or individual stream event contains at most this many objects.
+/// Maximum page size requested with `PageRequest`.
 pub const MAX_PAGE_ITEMS: u32 = 256;
 
 /// A canonical, non-secret protocol document transported as a JSON byte array.

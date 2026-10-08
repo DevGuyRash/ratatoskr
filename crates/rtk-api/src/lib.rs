@@ -29,5 +29,6 @@ mod schema;
 pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi};
 pub use error::{ApiError, ErrorKind};
 pub use registry::{
-    Operation, OperationId, OperationSpec, Request, StreamOperation, operation, operations, ops,
+    Operation, OperationId, OperationSpec, Request, StreamOperation, operation, operation_for_tool,
+    operations, ops,
 };

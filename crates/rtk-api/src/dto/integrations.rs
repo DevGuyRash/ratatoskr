@@ -135,7 +135,8 @@ pub struct SecretUseResult {
     #[schemars(with = "Via<SecretHandleId>")]
     pub handle: SecretHandleId,
     pub output: serde_json::Value,
-    pub use_class: String,
+    #[schemars(with = "Via<UseClass>")]
+    pub use_class: UseClass,
     #[schemars(with = "Option<Via<AttemptId>>")]
     pub attempt: Option<AttemptId>,
     pub reveal_equivalent: bool,

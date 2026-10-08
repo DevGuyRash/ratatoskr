@@ -29,7 +29,7 @@ pub fn mcp_tools() -> Vec<McpTool> {
     operations()
         .iter()
         .map(|spec| McpTool {
-            name: spec.id.as_str().replace(['.', '-'], "_"),
+            name: spec.mcp_name(),
             description: spec.description.to_owned(),
             input_schema: spec.request_schema(),
             output_schema: spec.response_schema(),

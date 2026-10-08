@@ -37,6 +37,7 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
     assert_eq!(tools.len(), operations().len());
     let mut names = BTreeSet::new();
     for (spec, tool) in operations().iter().zip(tools) {
+        assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
         assert!(names.insert(tool.name));
         assert_eq!(tool.input_schema, spec.request_schema());
         assert_eq!(tool.output_schema, spec.response_schema());

@@ -18,6 +18,8 @@ pub struct SpaceCreateRequest {
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
     pub retention: Option<Rce<RetentionClass>>,
+    /// Full edited template policy; evaluated together with the explicit constraints above.
+    pub policy: Option<Rce<rtk_policy::TemplatePolicy>>,
 }
 
 /// Current visible space and its earned label.
@@ -54,6 +56,7 @@ pub struct SpaceUpdateRequest {
     pub retention: Option<Rce<RetentionClass>>,
     #[schemars(with = "Option<Vec<Via<CapabilityId>>>")]
     pub required_capabilities: Option<Vec<CapabilityId>>,
+    pub policy: Option<Rce<rtk_policy::TemplatePolicy>>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -96,13 +99,31 @@ pub struct DmRequest {
     pub from_bridged: Option<SpaceId>,
 }
 
-/// Plaintext attachment for endpoint encryption; bounded by the JSON envelope limit.
+/// Plaintext attachment for endpoint encryption. Large attachments reference local files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentInput {
     pub name: String,
     pub media_type: String,
-    pub data: Vec<u8>,
+    pub source: AttachmentSource,
+}
+
+/// Exactly one attachment source. The daemon authorizes and opens local paths; the
+/// contract layer does no file I/O. Remote callers use staged attachments or inline bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AttachmentSource {
+    Inline {
+        data: Vec<u8>,
+    },
+    LocalFile {
+        path: String,
+    },
+    Stored {
+        #[schemars(with = "Via<MessageRef>")]
+        message: MessageRef,
+        index: u32,
+    },
 }
 
 /// Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.

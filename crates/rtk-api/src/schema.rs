@@ -93,6 +93,17 @@ impl WireSchema for Outcome {
         crate::outcomes::schema(&crate::outcomes::OutcomeFamily::ALL)
     }
 }
+impl WireSchema for UseClass {
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        let values: Vec<_> = MraClass::ALL
+            .iter()
+            .copied()
+            .map(UseClass::Mediated)
+            .chain(std::iter::once(UseClass::Veiled))
+            .collect();
+        json_schema!({"type":"string", "enum": values})
+    }
+}
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct MessageReference {
@@ -121,6 +132,8 @@ impl WireSchema for Kind {
 macro_rules! serde_enums {
     ($ty:ty; $($variant:path),+ $(,)?) => { impl WireSchema for $ty {
         fn schema(_: &mut SchemaGenerator) -> Schema {
+            // Adding a foreign unit variant must update this schema at compile time.
+            const _: fn($ty) = |value| match value { $($variant => (),)+ };
             json_schema!({"enum": [$($variant),+]})
         }
     } };
