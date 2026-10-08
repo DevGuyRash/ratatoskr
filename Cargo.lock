@@ -5326,6 +5326,46 @@ dependencies = [
 [[package]]
 name = "rtk-links"
 version = "0.1.0"
+dependencies = [
+ "age",
+ "bech32",
+ "bytes",
+ "data-encoding",
+ "deadpool-postgres",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "rcgen",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-kt",
+ "rtk-labels",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-mcp"

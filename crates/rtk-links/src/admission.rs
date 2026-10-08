@@ -1,0 +1,344 @@
+//! Sealed airlock requests and admission ceremonies. Identity owns checks (a)–(f) and
+//! verified join-consent; this module binds those decisions to the pending request.
+use crate::{Error, Result, discovery::RateDecision};
+use rtk_crypto::{HpkeEnvelope, Rng, X25519Public, X25519Secret};
+use rtk_identity::{AdmissionRequest, DeviceSet, VerifiedJoinConsent};
+use rtk_proto::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, KeyPackageRef,
+    Proposal, Signed,
+};
+use rtk_types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use zeroize::{Zeroize, Zeroizing};
+
+const INFO: &[u8] = b"ratatoskr.join-request/1";
+const MAX_REQUEST: usize = 64 * 1024;
+
+/// The secret is held only by the authenticated admit/invite holder endpoints. The SDK
+/// distributes it via its sealed key-control path; changing that set always generates a
+/// fresh key before publishing the next card/L0 page.
+pub struct AdmissionKey {
+    secret: X25519Secret,
+    holders: BTreeSet<PrincipalId>,
+}
+impl AdmissionKey {
+    pub fn new(secret: X25519Secret, holders: BTreeSet<PrincipalId>) -> Result<Self> {
+        if holders.is_empty() {
+            return Err(Error::denied());
+        }
+        Ok(Self { secret, holders })
+    }
+    pub fn public_key(&self) -> X25519Public {
+        self.secret.public_key()
+    }
+    /// Persist the current key through `KeyStore::put_agreement_key` after creation or
+    /// rotation. The opaque key cannot be logged or serialized as plaintext.
+    pub fn key_for_store(&self) -> &X25519Secret {
+        &self.secret
+    }
+    pub fn rotate(&mut self, holders: BTreeSet<PrincipalId>, rng: &mut dyn Rng) -> Result<bool> {
+        if holders.is_empty() {
+            return Err(Error::denied());
+        }
+        if holders == self.holders {
+            return Ok(false);
+        }
+        self.secret = X25519Secret::generate(rng);
+        self.holders = holders;
+        Ok(true)
+    }
+    pub fn open(
+        &self,
+        holder: PrincipalId,
+        request: &SealedJoinRequest,
+    ) -> Result<UntrustedJoinRequest> {
+        if !self.holders.contains(&holder) || request.envelope.ciphertext.len() > MAX_REQUEST {
+            return Err(not_admitted());
+        }
+        let aad = rtk_codec::to_vec(&(request.id, request.space, request.requester, request.at))?;
+        let plain = rtk_crypto::hpke_open(&self.secret, INFO, &aad, &request.envelope)
+            .map_err(|_| not_admitted())?;
+        let mut payload: RequestPayload = rtk_codec::from_slice_with_limits(
+            &plain,
+            rtk_codec::Limits {
+                max_size: MAX_REQUEST,
+                max_depth: 8,
+                max_seq_len: MAX_REQUEST,
+            },
+        )
+        .map_err(|_| not_admitted())?;
+        Ok(UntrustedJoinRequest {
+            request: request.clone(),
+            note: Zeroizing::new(std::mem::take(&mut payload.note)),
+            key_package: payload.key_package,
+            client_class: payload.client_class,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedJoinRequest {
+    pub id: RequestId,
+    pub requester: PrincipalId,
+    pub space: SpaceId,
+    pub at: Timestamp,
+    pub envelope: HpkeEnvelope,
+}
+#[derive(Serialize, Deserialize)]
+struct RequestPayload {
+    note: String,
+    key_package: KeyPackageRef,
+    client_class: ClientClass,
+}
+impl Drop for RequestPayload {
+    fn drop(&mut self) {
+        self.note.zeroize();
+    }
+}
+pub struct UntrustedJoinRequest {
+    pub request: SealedJoinRequest,
+    pub note: Zeroizing<String>,
+    pub key_package: KeyPackageRef,
+    pub client_class: ClientClass,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seal_request(
+    id: RequestId,
+    space: SpaceId,
+    requester: PrincipalId,
+    note: Zeroizing<String>,
+    key_package: KeyPackageRef,
+    client_class: ClientClass,
+    key: &X25519Public,
+    now: Timestamp,
+) -> Result<SealedJoinRequest> {
+    if note.len() > MAX_REQUEST - 1024 {
+        return Err(Error::malformed());
+    }
+    let aad = rtk_codec::to_vec(&(id, space, requester, now))?;
+    let payload = RequestPayload {
+        note: note.to_string(),
+        key_package,
+        client_class,
+    };
+    let plain = Zeroizing::new(rtk_codec::to_vec(&payload)?);
+    Ok(SealedJoinRequest {
+        id,
+        space,
+        requester,
+        at: now,
+        envelope: rtk_crypto::hpke_seal(key, INFO, &aad, &plain)?,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AirlockState {
+    Pending,
+    Admitted,
+    Ended,
+    Contradicted,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Airlock {
+    request: SealedJoinRequest,
+    until: Timestamp,
+    state: AirlockState,
+}
+impl Airlock {
+    /// Broker admission uses authenticated visibility, join-policy and rate decisions.
+    pub fn submit(
+        request: SealedJoinRequest,
+        visibility: Discoverability,
+        policy: &rtk_policy::JoinPolicy,
+        rates: RateDecision,
+        probation_allows: bool,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if !rates.allowed()
+            || !probation_allows
+            || visibility == Discoverability::Private
+            || request.at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
+            || request.envelope.ciphertext.len() > MAX_REQUEST
+            || rtk_policy::evaluate_join_policy(policy, true).0
+                == rtk_policy::JoinDecision::NotAdmitted
+        {
+            return Err(not_admitted());
+        }
+        let until = now
+            .checked_add(rtk_types::defaults::AIRLOCK_WINDOW)
+            .ok_or_else(not_admitted)?;
+        if now >= until {
+            return Err(not_admitted());
+        }
+        Ok(Self {
+            request,
+            until,
+            state: AirlockState::Pending,
+        })
+    }
+    pub fn state(&self, now: Timestamp) -> AirlockState {
+        if self.state == AirlockState::Pending && now >= self.until {
+            AirlockState::Ended
+        } else {
+            self.state
+        }
+    }
+    pub fn decline(&mut self) {
+        if self.state == AirlockState::Pending {
+            self.state = AirlockState::Ended;
+        }
+    }
+    pub fn pending(&self, now: Timestamp) -> Result<()> {
+        if self.state(now) != AirlockState::Pending {
+            return Err(not_admitted());
+        }
+        Ok(())
+    }
+    /// Checks the same admission validator every MLS endpoint uses. The returned consent
+    /// goes to Group::add_member; the caller persists this state with that MLS transaction.
+    pub fn approve(
+        &mut self,
+        opened: &UntrustedJoinRequest,
+        request: &AdmissionRequest,
+        ceremony: Option<&VerifiedCeremony>,
+        now: Timestamp,
+    ) -> Result<VerifiedJoinConsent> {
+        self.pending(now)?;
+        if opened.request != self.request
+            || request.space != self.request.space
+            || request.certificate.statement.principal != self.request.requester
+            || request.key_package_ref != opened.key_package
+            || request.certificate.statement.client_class != opened.client_class
+        {
+            return Err(not_admitted());
+        }
+        let context = AdmissionContext::Request {
+            request: self.request.id,
+            space: self.request.space,
+            requester: self.request.requester,
+            key: request.certificate.statement.device_key.to_bytes(),
+            key_package: request.key_package_ref,
+        };
+        if request.label == ConfidentialityLabel::HostConfidential {
+            require_ceremony(
+                ceremony,
+                &context,
+                CeremonyClass::HostConfidentialJoin,
+                request.committer.statement.committer_principal,
+                now,
+            )?;
+        }
+        rtk_identity::validate_add_commit(request, now)?;
+        let consent = request.join_consent.clone().ok_or_else(not_admitted)?;
+        self.state = AirlockState::Admitted;
+        Ok(consent)
+    }
+    /// A received Add failing endpoint admission contradicts the space, even if an earlier
+    /// local approval succeeded. No epoch/Welcome may be applied on this path.
+    pub fn validate_commit(&mut self, request: &AdmissionRequest, now: Timestamp) -> Result<()> {
+        if request.space != self.request.space
+            || request.certificate.statement.principal != self.request.requester
+            || rtk_identity::validate_add_commit(request, now).is_err()
+        {
+            self.state = AirlockState::Contradicted;
+            return Err(Error::new(
+                Outcome::NotAdmitted,
+                "admission commit rejected",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionContext {
+    Request {
+        request: RequestId,
+        space: SpaceId,
+        requester: PrincipalId,
+        key: [u8; 32],
+        key_package: KeyPackageRef,
+    },
+    Ticket {
+        link: LinkId,
+        space: SpaceId,
+        key: [u8; 32],
+        key_package: Option<KeyPackageRef>,
+    },
+}
+pub struct VerifiedCeremony {
+    context: AdmissionContext,
+    class: CeremonyClass,
+    approver: PrincipalId,
+    expiry: Timestamp,
+}
+pub fn render_ceremony(context: &AdmissionContext) -> Result<String> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.link.admission-code/1", context)?;
+    let code = data_encoding::BASE32_NOPAD.encode(&digest[..7]);
+    Ok(format!(
+        "Approve this specific device only after comparing code {code} over a channel the host does not control. Device binding: {}",
+        data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(context)?)
+    ))
+}
+pub fn verify_ceremony(
+    proposal: &Proposal,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    devices: &DeviceSet,
+    context: &AdmissionContext,
+    now: Timestamp,
+) -> Result<VerifiedCeremony> {
+    let signed = confirmation.ok_or_else(|| Error::ceremony(proposal.id))?;
+    let certificate = devices
+        .device(signed.statement.device)
+        .filter(|d| d.is_active())
+        .ok_or_else(not_admitted)?;
+    let c = signed
+        .verify(&certificate.current_key())
+        .map_err(|_| not_admitted())?;
+    let rendered = render_ceremony(context)?;
+    if !matches!(
+        proposal.class,
+        CeremonyClass::ApproveOnRedeem | CeremonyClass::HostConfidentialJoin
+    ) || proposal.principal != devices.principal()
+        || proposal.decision != rtk_codec::to_vec(context)?
+        || c.proposal != proposal.id
+        || c.class != proposal.class
+        || c.decision != CeremonyDecision::Confirm
+        || now < proposal.created_at
+        || now >= proposal.expiry
+        || c.confirmed_at < proposal.created_at
+        || c.confirmed_at >= proposal.expiry
+        || c.confirmed_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
+        || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
+        || !matches!(
+            c.channel,
+            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+        )
+    {
+        return Err(not_admitted());
+    }
+    Ok(VerifiedCeremony {
+        context: context.clone(),
+        class: proposal.class,
+        approver: proposal.principal,
+        expiry: proposal.expiry,
+    })
+}
+pub(crate) fn require_ceremony(
+    c: Option<&VerifiedCeremony>,
+    context: &AdmissionContext,
+    class: CeremonyClass,
+    approver: PrincipalId,
+    now: Timestamp,
+) -> Result<()> {
+    if c.is_none_or(|c| {
+        &c.context != context || c.class != class || c.approver != approver || now >= c.expiry
+    }) {
+        return Err(not_admitted());
+    }
+    Ok(())
+}
+pub(crate) fn not_admitted() -> Error {
+    Error::new(Outcome::NotAdmitted, "not admitted")
+}
