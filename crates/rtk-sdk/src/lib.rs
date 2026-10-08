@@ -59,7 +59,7 @@ pub use effect::{
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
-pub use facts::{AuthorityFeeds, ChainEntry, PrincipalFacts};
+pub use facts::{AuthorityFeeds, BurnFeedEntry, ChainEntry, PrincipalFacts};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,

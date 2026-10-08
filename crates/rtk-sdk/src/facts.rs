@@ -323,23 +323,36 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     Ok(())
 }
 
-/// Verify a broker-signed tombstone's authorization against the held target (§8.6): the
-/// target's annotation and signed header, the space's envelope, and the authorized burners
-/// (the author, and holders of `burn` in the space). A tombstone for a message this endpoint
-/// never held is recorded once its broker signature verifies, so a reply quoting it renders
-/// `target-burned`.
-fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+/// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
+/// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
+/// annotation the feed carried. The target's author, and holders of `burn` in the space, may
+/// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
+fn verify_tombstone_with(
+    ctx: &Ctx<'_>,
+    tombstone: &Signed<Tombstone>,
+    annotation: Option<&rtk_proto::SignedAnnotation>,
+) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
     let statement = tombstone.verify(&ctx.inner.trust.broker)?;
     let space = statement.signed_header.statement.space;
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
     };
-    let Some(held) = crate::receive::message(ctx.tx, space, statement.seq)? else {
-        return Ok(Some(statement.notice()?));
+    let held = crate::receive::message(ctx.tx, space, statement.seq)?
+        .filter(|held| held.header == statement.signed_header);
+    let annotation = match (&held, annotation) {
+        (Some(held), _) => held.annotation.clone(),
+        (None, Some(annotation)) => annotation.clone(),
+        (None, None) => {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+    };
+    let author = match &held {
+        Some(held) => Some(held.sender),
+        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
     };
     let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
     let envelope = record.policy.envelope()?;
-    let mut burners: BTreeSet<PrincipalId> = BTreeSet::from([held.sender]);
+    let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     burners.extend(
         record
             .policy
@@ -351,9 +364,9 @@ fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Opti
     let context = rtk_retention::integrity::BurnVerification {
         broker_key: &ctx.inner.trust.broker,
         devices: &roster,
-        annotation: &held.annotation,
+        annotation: &annotation,
         envelope: &envelope,
-        effective_burn: &held.header.statement.burn_class,
+        effective_burn: &statement.signed_header.statement.burn_class,
         recipient_endpoints: &BTreeSet::new(),
         receipts: &[],
         authorized_burners: &burners,
@@ -363,11 +376,94 @@ fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Opti
         state_messages: &[],
         authorized_space_close: None,
     };
-    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    Ok(Some(rtk_retention::integrity::verify_tombstone(
+        tombstone, &context,
+    )?))
+}
+
+fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+    let statement = &tombstone.statement;
+    let held = crate::receive::message(
+        ctx.tx,
+        statement.signed_header.statement.space,
+        statement.seq,
+    )?;
+    if held.is_none() {
+        // A burn of a message never held here is recorded once its broker signature verifies,
+        // so a reply quoting it renders `target-burned`.
+        tombstone.verify(&ctx.inner.trust.broker)?;
+        if crate::space::find(ctx.tx, statement.signed_header.statement.space)?.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(statement.notice()?));
+    }
+    let Some(verified) = verify_tombstone_with(ctx, tombstone, None)? else {
+        return Ok(None);
+    };
     if verified.scope() != rtk_retention::policy::BurnScope::Global {
         return Ok(None);
     }
     Ok(Some(verified.notice()?))
+}
+
+/// One entry of a space's burn feed as the broker serves it (§8.5): the authority-journal
+/// entry, and for a global burn its broker-signed tombstone with the target's broker
+/// annotation (an endpoint that never held the target learns of the burn from these).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnFeedEntry {
+    /// The space-scope authority-journal entry.
+    pub entry: rtk_proto::JournalEntry,
+    /// The tombstone of a burn entry.
+    pub tombstone: Option<Signed<Tombstone>>,
+    /// The burned message's broker annotation.
+    pub annotation: Option<rtk_proto::SignedAnnotation>,
+}
+
+/// Apply a space's burn feed from this endpoint's cursor, in order, then the broker-signed head
+/// that confirms it complete (§8.5): every global burn deletes the local copy, its plaintext,
+/// keys, flags and excerpts; only a confirmed, fresh head lets quoted excerpts render (§6.7).
+/// A gap or fork in the feed is a contradiction (§7.7).
+pub(crate) fn apply_burn_feed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    entries: &[BurnFeedEntry],
+    head: &Signed<rtk_retention::feed::BurnFeedHead>,
+) -> Result<()> {
+    crate::space::load(ctx.tx, space)?;
+    let mut feed: rtk_retention::feed::BurnFeed = ctx
+        .tx
+        .get(kind::BURN_FEED, space.as_bytes())?
+        .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
+    for item in entries {
+        let verified = match &item.tombstone {
+            Some(tombstone) => verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?,
+            None => None,
+        };
+        if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
+            let target = effects.target;
+            if let Some(notice) = verified.as_ref().map(|v| v.notice()).transpose()? {
+                crate::receive::apply_burn_notice(ctx, &notice)?;
+                ctx.tx
+                    .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
+            }
+        }
+    }
+    feed.finish_sync(head, &ctx.inner.trust.broker, ctx.now)?;
+    ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)
+}
+
+/// After a restart every space's burn feed needs a newly verified head before it gates
+/// anything again (rtk-retention's resume rule).
+pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
+    let feeds: Vec<(Vec<u8>, rtk_retention::feed::BurnFeed)> = tx.scan(kind::BURN_FEED, &[])?;
+    for (key, feed) in feeds {
+        tx.put(
+            kind::BURN_FEED,
+            &key,
+            &rtk_retention::feed::BurnFeed::resume(feed)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// The global burn notice for a message, if the burn feed carried one.

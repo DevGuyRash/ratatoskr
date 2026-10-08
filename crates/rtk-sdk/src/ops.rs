@@ -489,11 +489,13 @@ impl Endpoint {
                     .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
                 let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
                     .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+                // The chain's depth at the target: its claimed depth, and where every ancestor
+                // is held the derived one (the chain of held messages less the root).
                 let claimed = u64::from(SealedBody::from_plaintext(&plaintext)?.reply_depth);
                 let derived = derived_depth(ctx.tx, target)?;
                 rtk_wake::check_auto_reply_depth(
-                    claimed.saturating_add(1),
-                    derived.map(|d| d.saturating_add(1)),
+                    claimed,
+                    derived.map(|d| d.saturating_sub(1)),
                     rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
                 )?;
                 if derived.is_none() {
@@ -1358,8 +1360,6 @@ fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
     let feed: rtk_retention::feed::BurnFeed = ctx
         .tx
         .get(kind::BURN_FEED, reply.space.as_bytes())?
-        .map(rtk_retention::feed::BurnFeed::resume)
-        .transpose()?
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(reply.space));
     let managed: rtk_retention::derivatives::ManagedQuotes = ctx
         .tx

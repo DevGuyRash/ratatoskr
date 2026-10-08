@@ -90,6 +90,7 @@ pub(crate) fn startup(
     match decision {
         SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
             crate::dispatch::recover_claims(tx)?;
+            facts::resume_burn_feeds(tx)?;
             Ok(StartupState::Normal)
         }
         SafeRejoinDecision::Restored | SafeRejoinDecision::ReadmissionRequired => {
@@ -122,6 +123,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.discard_mls_state()?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
+    facts::resume_burn_feeds(tx)?;
     for mut record in space::all(tx)? {
         if matches!(record.state, SpaceState::Active | SpaceState::Contradicted) {
             record.state = SpaceState::Rejoining;

@@ -128,7 +128,8 @@ impl SpacePolicy {
     }
 }
 
-/// Rights every member holds.
+/// Rights every member holds. Authors burn their own messages by authorship, not by a right:
+/// `burn` (any message in the space) is granted separately, never to every member.
 pub(crate) const MEMBER_RIGHTS: &[&str] = &[
     "send",
     "read",
@@ -138,7 +139,6 @@ pub(crate) const MEMBER_RIGHTS: &[&str] = &[
     "approval:sign",
     "approval:verify",
     "notice:post",
-    "burn:own",
 ];
 
 /// Rights the creator of a general space holds in addition.

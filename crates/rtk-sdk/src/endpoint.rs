@@ -479,6 +479,25 @@ impl Endpoint {
             .await
     }
 
+    /// Apply a space's burn feed from this endpoint's cursor and the broker-signed head that
+    /// confirms it (§8.5). A gap or fork moves the space to `contradicted` (§7.7).
+    pub async fn apply_burn_feed(
+        &self,
+        space: rtk_types::SpaceId,
+        entries: Vec<facts::BurnFeedEntry>,
+        head: Signed<rtk_retention::feed::BurnFeedHead>,
+    ) -> Result<()> {
+        let applied = self
+            .run_changed(move |ctx| facts::apply_burn_feed(ctx, space, &entries, &head))
+            .await;
+        if let Err(SdkError::Retention(rtk_retention::Error::Contradicted(reason))) = &applied {
+            tracing::warn!(target: "rtk_sdk", reason, "burn feed contradicted");
+            self.run_changed(move |ctx| crate::space::contradict(ctx, space))
+                .await?;
+        }
+        applied
+    }
+
     /// The D1 pairing gate: pairing codes are unavailable in this build (§22.3), with the
     /// exact typed refusal naming the missing review record; the capability is never offered.
     pub fn pair(&self) -> Result<()> {
