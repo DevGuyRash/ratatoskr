@@ -32,6 +32,12 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
     for finish in ["valid", "invalid", "stalled", "reused", "mixed", "revoked"] {
         let ca = Ca::new();
         let listener = listener().await;
+        // A peer can disappear before TLS completes; the next ACME connection must work.
+        drop(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+        );
         let directory = destination(&listener, "https", "/directory");
         let origin = directory.origin().as_str().to_owned();
         let net = network(&ca, &[directory.origin().clone()], FakeDns::loopback());
@@ -49,8 +55,15 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
             let mut issued_pem = String::new();
             let mut order_polls = 0;
             loop {
-                let accepted = tokio::select! { _ = &mut stop_rx => break, accepted = listener.accept() => accepted.unwrap() };
-                let mut stream = acceptor.accept(accepted.0).await.unwrap();
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => accepted.unwrap(),
+                };
+                let Ok(mut stream) = acceptor.accept(accepted.0).await else {
+                    // Renewal's deadline can abandon a request during its TLS handshake.
+                    continue;
+                };
                 let (headers, body) = read_http(&mut stream).await;
                 let path = headers.split_whitespace().nth(1).unwrap();
                 if headers.starts_with("POST ") {
