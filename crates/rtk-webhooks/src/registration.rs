@@ -1,0 +1,497 @@
+//! Registrations and origin challenge lifecycle. Auth facts are supplied by the owning
+//! broker/endpoint's authenticated policy projection, never deserialized from a registrant.
+use crate::{Error, Result, signing::SigningMode};
+use rtk_crypto::{KeyClass, Rng, SigningKey, StatementClass};
+use rtk_net::{Destination, HttpRequest, Limits, Network, Protocol, SendProgress};
+use rtk_proto::{AuthorityEvent, Signed, Statement};
+use rtk_types::{
+    DeviceId, DurationMs, Generation, Outcome, PrincipalId, RegistrationId, SpaceId, Timestamp,
+    defaults,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, future::Future};
+use zeroize::Zeroizing;
+
+pub const LOSS_OF_CONTROL: &str =
+    "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
+pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    MemberDelivery,
+    Ping,
+    Egress,
+    Ingest,
+}
+impl Kind {
+    pub const fn right(self) -> &'static str {
+        match self {
+            Self::MemberDelivery => "own-device",
+            Self::Ping => "webhook:register:ping",
+            Self::Egress => "webhook:register:egress",
+            Self::Ingest => "webhook:register:ingest",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectScope {
+    Notify,
+    Page,
+    Deploy,
+    Billing,
+    #[default]
+    Unknown,
+}
+impl EffectScope {
+    pub const fn required_right(self) -> Option<&'static str> {
+        match self {
+            Self::Page | Self::Deploy => Some("act"),
+            Self::Billing => Some("spend"),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stance {
+    #[default]
+    AtMostOnce,
+    DuplicateTolerant,
+    E2 {
+        lookup_url: String,
+        idempotency_window: DurationMs,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub id: RegistrationId,
+    pub kind: Kind,
+    pub registrant: PrincipalId,
+    pub device: DeviceId,
+    pub space: SpaceId,
+    pub space_handle: String,
+    pub sink_url: String,
+    pub sink_generation: Generation,
+    /// Capability lineage recorded by the assembler, re-evaluated on every send.
+    pub capability: rtk_proto::CapabilityRef,
+    pub scope: EffectScope,
+    pub stance: Stance,
+    pub selector: String,
+    pub expires: Timestamp,
+    pub signing_mode: SigningMode,
+}
+/// All decisions include the kind-specific right and the bearer/link ceiling check.
+pub struct RegistrationChecks {
+    pub right: core::result::Result<(), Outcome>,
+    pub space_allows: core::result::Result<(), Outcome>,
+    pub standing_approval: core::result::Result<(), Outcome>,
+    pub scope_right_and_approval: core::result::Result<(), Outcome>,
+    pub own_device: bool,
+}
+/// Assembly seam: seal and durably publish the declaration/inventory, and commit removals
+/// through the independent authority journal before returning. No egress URL is cleartext in
+/// a broker evidence or authority append.
+pub trait RegistrationJournal: Send + Sync {
+    fn declare(
+        &self,
+        config: &Config,
+        approval_text: &str,
+        internal_exception: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn remove(&self, event: &AuthorityEvent) -> impl Future<Output = Result<()>> + Send;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Proposed,
+    PendingChallenge,
+    Verified,
+    Lapsed,
+    Removed,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Registration {
+    config: Config,
+    declared: bool,
+    verified_at: Option<Timestamp>,
+    pending: Option<Challenge>,
+    removed: bool,
+    rotation_due: bool,
+    internal_exception: Option<String>,
+}
+impl Registration {
+    pub async fn propose(
+        config: Config,
+        checks: RegistrationChecks,
+        network: &Network,
+        now: Timestamp,
+    ) -> Result<Self> {
+        for check in [checks.right, checks.space_allows] {
+            check.map_err(|o| Error::new(o, "registration authorization"))?;
+        }
+        if config.expires <= now
+            || config.space_handle.is_empty()
+            || config.space_handle.len() > 512
+            || config.selector.len() > 2048
+        {
+            return Err(Error::policy("registration expired or invalid"));
+        }
+        if config.kind == Kind::MemberDelivery && !checks.own_device {
+            return Err(Error::policy("member delivery must name own device"));
+        }
+        if config.kind == Kind::Ingest {
+            return Err(Error::policy(
+                "use ingest registration with verified sender profile",
+            ));
+        }
+        if config.kind == Kind::Egress {
+            checks
+                .standing_approval
+                .map_err(|o| Error::new(o, "standing approval"))?;
+            if config.scope.required_right().is_some() {
+                checks
+                    .scope_right_and_approval
+                    .map_err(|o| Error::new(o, "effect scope authority"))?;
+            }
+            if config.scope == EffectScope::Unknown && config.stance != Stance::AtMostOnce {
+                return Err(Error::policy("unknown scope is at-most-once"));
+            }
+        }
+        if let Stance::E2 {
+            lookup_url,
+            idempotency_window,
+        } = &config.stance
+        {
+            let horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
+            if *idempotency_window <= horizon {
+                return Err(Error::policy("E2 retention too short"));
+            }
+            defaults::check_dedup_retention(
+                *idempotency_window,
+                horizon,
+                defaults::SIGNATURE_FRESHNESS,
+            )
+            .map_err(|o| Error::new(o, "E2 retention"))?;
+            network
+                .validate(https(lookup_url)?, Limits::webhook())
+                .await?;
+        }
+        let checked = network
+            .validate(https(&config.sink_url)?, Limits::webhook())
+            .await?;
+        let internal_exception = checked.internal_exception().map(|o| o.as_str().to_owned());
+        Ok(Self {
+            config,
+            declared: false,
+            verified_at: None,
+            pending: None,
+            removed: false,
+            rotation_due: false,
+            internal_exception,
+        })
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn internal_exception(&self) -> Option<&str> {
+        self.internal_exception.as_deref()
+    }
+    pub fn state(&self, now: Timestamp) -> State {
+        if self.removed || now >= self.config.expires {
+            State::Removed
+        } else if !self.declared {
+            State::Proposed
+        } else if let Some(verified) = self.verified_at {
+            if now >= verified
+                && now < verified.saturating_add(defaults::CHALLENGE_REVERIFY_INTERVAL)
+            {
+                State::Verified
+            } else {
+                State::Lapsed
+            }
+        } else {
+            State::PendingChallenge
+        }
+    }
+    pub fn may_deliver(&self, now: Timestamp) -> Result<()> {
+        match self.state(now) {
+            State::Verified => Ok(()),
+            State::PendingChallenge | State::Lapsed => Err(Error::new(
+                Outcome::PolicyInputStale,
+                "origin verification lapsed",
+            )),
+            _ => Err(Error::policy("registration not live")),
+        }
+    }
+    /// Insert this destination into the member's signed `EgressDeclaration`. Scope and the
+    /// registration identity remain visible in the plaintext inventory; the full URL stays in
+    /// the sealed declaration/local registration, not a broker-visible effect record.
+    pub fn inventory_destination(
+        &self,
+        placement: rtk_labels::inventory::Placement,
+    ) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
+        if self.config.kind != Kind::Egress {
+            return Err(Error::policy("only egress is a plaintext recipient"));
+        }
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "webhook {} effect scope {:?}",
+                self.config.id, self.config.scope
+            ),
+            kind: DestinationKind::EgressWebhook,
+            placement,
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|_| Error::malformed("inventory destination"))?;
+        Ok(destination)
+    }
+    pub fn approval_text(&self) -> String {
+        format!(
+            "approves future deliveries matching {} until {}. Sink: {}. Declared external effect scope: {:?}. {} {}{}{}",
+            self.config.selector,
+            self.config.expires.as_millis(),
+            self.config.sink_url,
+            self.config.scope,
+            LOSS_OF_CONTROL,
+            RETENTION_NOTICE,
+            if self.config.scope == EffectScope::Unknown {
+                " this sink may treat deliveries as authority"
+            } else {
+                ""
+            },
+            if self.config.stance == Stance::DuplicateTolerant {
+                " duplicates possible"
+            } else {
+                ""
+            }
+        )
+    }
+    pub async fn publish(
+        &mut self,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self.state(now) != State::Proposed {
+            return Err(Error::policy("registration publication state"));
+        }
+        journal
+            .declare(
+                &self.config,
+                &self.approval_text(),
+                self.internal_exception(),
+            )
+            .await?;
+        self.declared = true;
+        Ok(())
+    }
+    pub fn challenge_due(&self, now: Timestamp) -> bool {
+        self.state(now) != State::Removed
+            && self.declared
+            && (self.rotation_due
+                || self.verified_at.is_none_or(|v| {
+                    now >= v.saturating_add(
+                        defaults::CHALLENGE_REVERIFY_INTERVAL
+                            .saturating_sub(defaults::CHALLENGE_REVERIFY_LEAD),
+                    )
+                }))
+    }
+    pub fn signing_key_rotated(&mut self) {
+        self.rotation_due = true;
+        self.pending = None;
+    }
+    /// Returns a signed, nonce-bound token for the origin administrator to serve. An echo at a
+    /// caller-controlled path cannot satisfy this challenge; GET never sends the token.
+    pub fn challenge(
+        &mut self,
+        signer: &SigningKey,
+        rng: &mut dyn Rng,
+        now: Timestamp,
+    ) -> Result<&Challenge> {
+        if !self.declared || self.state(now) == State::Removed {
+            return Err(Error::policy("registration not challengeable"));
+        }
+        let mut nonce = [0; 32];
+        rng.fill_bytes(&mut nonce);
+        let origin = https(&self.config.sink_url)?.origin().as_str().to_owned();
+        let statement = ChallengeStatement {
+            registration: self.config.id,
+            registrant: self.config.registrant,
+            space_handle: self.config.space_handle.clone(),
+            origin,
+            issued: now,
+            nonce,
+            broker: self.config.kind != Kind::Egress,
+        };
+        let signed =
+            Signed::sign(statement, signer).map_err(|_| Error::policy("challenge signer class"))?;
+        let token = data_encoding::BASE64URL_NOPAD.encode(
+            &rtk_codec::to_vec(&signed).map_err(|_| Error::malformed("challenge encoding"))?,
+        );
+        self.pending = Some(Challenge { signed, token });
+        self.pending
+            .as_ref()
+            .ok_or_else(|| Error::malformed("challenge state"))
+    }
+    pub async fn verify_challenge(&mut self, network: &Network, now: Timestamp) -> Result<()> {
+        if self.state(now) == State::Removed {
+            return Err(Error::policy("removed registration"));
+        }
+        let challenge = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Error::policy("no pending challenge"))?;
+        if now < challenge.signed.statement.issued
+            || now.saturating_since(challenge.signed.statement.issued)
+                >= defaults::CHALLENGE_REVERIFY_LEAD
+        {
+            return Err(Error::signature("challenge expired"));
+        }
+        let response = network
+            .send(
+                HttpRequest::new(
+                    http::Method::GET,
+                    https(&challenge.url())?,
+                    Zeroizing::new(Vec::new()),
+                ),
+                Limits::webhook(),
+                SendProgress::default(),
+            )
+            .await?;
+        if !response.status.is_success() || response.body.as_slice() != challenge.token.as_bytes() {
+            return Err(Error::signature("origin challenge failed"));
+        }
+        self.verified_at = Some(now);
+        self.pending = None;
+        self.rotation_due = false;
+        Ok(())
+    }
+    pub async fn remove(&mut self, journal: &impl RegistrationJournal) -> Result<()> {
+        let event = AuthorityEvent::RegistrationRemoved {
+            space: self.config.space,
+            registration: self.config.id,
+            kind: rtk_proto::RegistrationKind::Webhook,
+        };
+        journal.remove(&event).await?;
+        self.removed = true;
+        self.pending = None;
+        Ok(())
+    }
+    /// Apply an authenticated authority-feed removal/revocation, including after restore.
+    pub fn apply_authority(&mut self, event: &AuthorityEvent) {
+        let revoke = match event {
+            AuthorityEvent::RegistrationRemoved { registration, .. } => {
+                *registration == self.config.id
+            }
+            AuthorityEvent::DeviceRemoval { principal, device } => {
+                *principal == self.config.registrant && *device == self.config.device
+            }
+            AuthorityEvent::Revocation { target, .. } => match target {
+                rtk_proto::RevocationTarget::Principal(p) => *p == self.config.registrant,
+                rtk_proto::RevocationTarget::Device { principal, device } => {
+                    *principal == self.config.registrant && *device == self.config.device
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if revoke {
+            self.removed = true;
+            self.pending = None;
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Challenge {
+    pub signed: Signed<ChallengeStatement>,
+    token: String,
+}
+impl Challenge {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn url(&self) -> String {
+        format!(
+            "{}/.well-known/ratatoskr-sink/{}",
+            self.signed.statement.origin, self.signed.statement.registration
+        )
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChallengeStatement {
+    pub registration: RegistrationId,
+    pub registrant: PrincipalId,
+    pub space_handle: String,
+    pub origin: String,
+    pub issued: Timestamp,
+    pub nonce: [u8; 32],
+    pub broker: bool,
+}
+impl Statement for ChallengeStatement {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            if self.broker {
+                "ratatoskr.webhook.challenge.broker"
+            } else {
+                "ratatoskr.webhook.challenge.endpoint"
+            },
+            if self.broker {
+                KeyClass::Broker
+            } else {
+                KeyClass::Device
+            },
+        )
+    }
+}
+pub(crate) fn https(url: &str) -> Result<Destination> {
+    let d = Destination::parse(url)?;
+    if d.protocol() != Protocol::Https {
+        return Err(Error::policy("HTTPS required"));
+    }
+    Ok(d)
+}
+/// Admission quota remains bounded even while registrations wait for a challenge.
+pub struct Registry {
+    entries: BTreeMap<RegistrationId, Registration>,
+    total: usize,
+    per_registrant: usize,
+}
+impl Registry {
+    pub fn new(total: usize, per_registrant: usize) -> Result<Self> {
+        if total == 0 || per_registrant == 0 {
+            return Err(Error::malformed("registration quota"));
+        }
+        Ok(Self {
+            entries: BTreeMap::new(),
+            total,
+            per_registrant,
+        })
+    }
+    pub fn insert(&mut self, registration: Registration) -> Result<()> {
+        let config = registration.config();
+        if self.entries.contains_key(&config.id) {
+            return Err(Error::policy("registration id reused"));
+        }
+        if self.entries.len() >= self.total
+            || self
+                .entries
+                .values()
+                .filter(|r| r.config.registrant == config.registrant)
+                .count()
+                >= self.per_registrant
+        {
+            return Err(Error::overloaded("registration quota"));
+        }
+        self.entries.insert(config.id, registration);
+        Ok(())
+    }
+    pub fn get_mut(&mut self, id: RegistrationId) -> Option<&mut Registration> {
+        self.entries.get_mut(&id)
+    }
+    pub fn apply_authority(&mut self, event: &AuthorityEvent) {
+        for registration in self.entries.values_mut() {
+            registration.apply_authority(event);
+        }
+    }
+}

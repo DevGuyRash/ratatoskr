@@ -13,6 +13,7 @@ rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-delivery.workspace = true
+rtk-labels.workspace = true
 rtk-net.workspace = true
 rtk-proto.workspace = true
 rtk-env.workspace = true
