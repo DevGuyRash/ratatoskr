@@ -172,3 +172,57 @@ both_backends!(
         }
     }
 );
+
+both_backends!(
+    concurrent_identical_gateway_posts_redeem_once,
+    |store, broker, clock| {
+        let (claim, certificate, deposit, declaration) = gateway_post(&store, 180, 3).await;
+        let screened = screened_deposit(&declaration, &deposit);
+        let both_screening = tokio::sync::Barrier::new(2);
+        let screen = |_, _| async {
+            // Both requests have passed admission before either may commit a redemption.
+            both_screening.wait().await;
+            Ok(screened.clone())
+        };
+        let post = || {
+            store.deposit_gateway(
+                claim.clone(),
+                certificate.clone(),
+                &deposit,
+                &screen,
+                ready_facts(&facts()),
+                &broker,
+            )
+        };
+        let (first, second) = tokio::join!(post(), post());
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        for result in [first, second] {
+            match result {
+                Ok(permit) => {
+                    permit.verify(&broker.key.verifying_key()).unwrap();
+                    assert_eq!(permit.statement.request, claim.statement);
+                    assert_eq!(permit.statement.redemption, 1);
+                }
+                Err(error) => assert_eq!(error.outcome(), Outcome::NotFound),
+            }
+        }
+        assert_eq!(
+            store.inspect(declaration.link).await.unwrap().redemptions(),
+            1
+        );
+        assert!(
+            store
+                .deposit_outbox(declaration.link, 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .deposit_outbox(declaration.link, 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+);
