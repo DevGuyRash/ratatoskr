@@ -21,15 +21,13 @@ pub enum ErrorKind {
     HttpStatus,
     #[error("local API authentication rejected")]
     Authentication,
-    #[error("local API Unix socket unavailable on this platform")]
-    Platform,
 }
 
 impl HasOutcome for ErrorKind {
     fn outcome(&self) -> Outcome {
         match self {
             Self::InvalidInput | Self::SizeLimit => Outcome::Malformed,
-            Self::UnknownOperation | Self::Platform => Outcome::CapabilityAbsent,
+            Self::UnknownOperation => Outcome::CapabilityAbsent,
             Self::Connect => Outcome::TargetUnavailable,
             Self::Authentication => Outcome::PolicyDenied,
             Self::Timeout => Outcome::TimedOut,
@@ -46,12 +44,11 @@ impl HasOutcome for ErrorKind {
 #[error("{kind}")]
 pub struct ApiError {
     pub kind: ErrorKind,
-    pub status: Option<u16>,
 }
 
 impl ApiError {
     pub(crate) const fn new(kind: ErrorKind) -> Self {
-        Self { kind, status: None }
+        Self { kind }
     }
 }
 impl HasOutcome for ApiError {

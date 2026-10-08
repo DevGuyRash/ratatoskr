@@ -221,15 +221,12 @@ impl LocalClient {
         };
         let status = response.status();
         if status != http::StatusCode::OK {
-            let kind = if matches!(status.as_u16(), 401 | 403) {
-                ErrorKind::Authentication
-            } else {
-                ErrorKind::HttpStatus
+            let kind = match status.as_u16() {
+                400 | 413 => ErrorKind::InvalidInput,
+                401 | 403 => ErrorKind::Authentication,
+                _ => ErrorKind::HttpStatus,
             };
-            return Err(ApiError {
-                kind,
-                status: Some(status.as_u16()),
-            });
+            return Err(ApiError::new(kind));
         }
         Ok((response, if finished { None } else { Some(driver) }))
     }

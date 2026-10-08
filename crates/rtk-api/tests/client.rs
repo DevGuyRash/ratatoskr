@@ -258,7 +258,6 @@ async fn credentials_and_peer_identity_fail_closed() {
         .await
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::PolicyDenied);
-    assert_eq!(error.status, Some(401));
     server.finish().await;
     let (mut server, listener) = Server::new();
     server.tasks.spawn(async move {
@@ -597,4 +596,18 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
             .is_valid(&read)
     );
     server.finish().await;
+}
+
+#[tokio::test]
+async fn rejected_http_arguments_are_definitely_not_submitted() {
+    for status in [400, 413] {
+        let server = Server::raw(wire(status, "application/json", b"{}"));
+        let error = server
+            .client()
+            .call::<ops::Inbox>(&inbox(), DEADLINE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Malformed);
+        server.finish().await;
+    }
 }
