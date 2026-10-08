@@ -180,6 +180,83 @@ async fn scenario(env: Env) {
     broker.stop().await;
 }
 
+/// Closing an HTTPS session while its authority append is durable must not expose the old
+/// policy. The observable journal row is the barrier; application is still paused there.
+async fn cancelled_authority(env: Env) {
+    use rtk_proto::Frame;
+    use std::sync::Arc;
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    owner.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&owner_id).await.unwrap();
+    let https = Arc::new(https);
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap());
+    let sql = "SELECT count(*) FROM journal_entries WHERE scope = $1";
+    let before = env
+        .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
+        .await;
+    failpoints::set("journal.after_append", Action::Sleep(2_000));
+    let client = https.clone();
+    let change = PolicyChange {
+        space,
+        policy: without_send(&owner_id, &member_id, 2),
+    };
+    let pending =
+        tokio::spawn(async move { client.frames(vec![Frame::wrap(1, &change).unwrap()]).await });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while env
+        .query_count(Db::Authority, sql, std::slice::from_ref(&scope))
+        .await
+        == before
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "authority append becomes durable"
+        );
+        tokio::task::yield_now().await;
+    }
+    https
+        .frames(vec![
+            Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
+        ])
+        .await;
+    pending.await.unwrap();
+    failpoints::remove("journal.after_append");
+    let response = member
+        .call(&message(
+            &member_id,
+            space,
+            1,
+            &Spec::text(),
+            b"must obey the committed downgrade",
+        ))
+        .await;
+    assert_eq!(refused(&response), Outcome::PolicyInputStale);
+    let mut current = Spec::text();
+    current.policy_generation = Generation(2);
+    assert_eq!(
+        refused(
+            &member
+                .call(&message(
+                    &member_id,
+                    space,
+                    1,
+                    &current,
+                    b"denied under current policy"
+                ))
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    member.close().await;
+    broker.stop().await;
+}
+
 /// A revocation committed through an apply failure still reaches a peer after restoring an
 /// older primary (§18.6, §19). The credential required for federation comes from the journal.
 async fn revocation_through_a_failed_apply(env: Env) {
@@ -348,6 +425,9 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
+        if let Some(env) = Env::new(backend).await {
+            cancelled_authority(env).await;
+        }
         if let Some(env) = Env::new(backend).await {
             scenario(env).await;
         }

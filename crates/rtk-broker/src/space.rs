@@ -62,6 +62,11 @@ use crate::wire::{
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
+    /// A session owns this request even while it waits in the actor mailbox.
+    Session {
+        session: Arc<crate::session::Session>,
+        command: Box<Command>,
+    },
     Create {
         caller: Caller,
         create: SpaceCreate,
@@ -273,8 +278,30 @@ where
         };
         let Some(command) = command else { break };
         let stop = matches!(command, Command::LeaseLost);
-        actor.handle(command).await;
-        if stop || actor.deposed {
+        let interrupted = match command {
+            Command::Session { session, command } => {
+                if let Some(reason) = session.ended(shared.now()) {
+                    refuse(*command, BrokerError::refused(reason));
+                    continue;
+                }
+                let remaining = std::time::Duration::from_millis(
+                    session.expires.saturating_since(shared.now()).as_millis(),
+                );
+                tokio::select! {
+                    biased;
+                    () = session.closer.closed() => true,
+                    () = tokio::time::sleep(remaining) => { session.closer.close(Outcome::TimedOut); true }
+                    () = actor.handle(*command) => false,
+                }
+            }
+            command => {
+                actor.handle(command).await;
+                false
+            }
+        };
+        // An interrupted operation may have updated derived in-memory state. Reload the
+        // next actor from committed storage before any remaining request executes.
+        if interrupted || stop || actor.deposed {
             break;
         }
     }
@@ -300,6 +327,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::Session { command, .. } => refuse(*command, error),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Feed { reply } => drop(reply.send(Err(error))),
@@ -608,6 +636,9 @@ where
             return;
         }
         match command {
+            Command::Session { command, .. } => {
+                refuse(*command, BrokerError::refused(Outcome::Malformed))
+            }
             Command::Create {
                 caller,
                 create,

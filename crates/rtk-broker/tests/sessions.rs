@@ -31,8 +31,127 @@ on_both! {
     retained_https_sessions_have_bounded_admission => session_bound;
     stalled_and_slow_http_ends_within_its_deadlines_and_at_shutdown => stalls;
     nothing_runs_on_a_session_after_it_ends => ended_sessions;
+    closing_a_session_cancels_commands_waiting_for_the_space_fence => waiting_session;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
+}
+
+async fn waiting_session(env: Env) {
+    use rtk_store::PrimaryStore;
+    async fn exercise<P: PrimaryStore>(env: &Env, primary: P) {
+        let broker = env.start(Start::default()).await;
+        let id = env.org.identity();
+        let mut https = Https::new(broker.addr, &env.ca);
+        https.establish(&id).await.unwrap();
+        let space = rtk_types::SpaceId::from_bytes(random16());
+        let made = https
+            .frames(vec![
+                Frame::wrap(
+                    1,
+                    &rtk_broker::wire::SpaceCreate {
+                        space,
+                        epoch: 0,
+                        policy: rtk_broker::SpacePolicy::new_private(id.principal),
+                    },
+                )
+                .unwrap(),
+            ])
+            .await;
+        let made: rtk_broker::wire::SpaceCreated = open_or_refusal(&made[0]).unwrap();
+        let held = primary
+            .sequenced(
+                space,
+                rtk_store::SequencerLease {
+                    generation: made.generation,
+                    holder: broker.id,
+                },
+            )
+            .await
+            .unwrap();
+        let https = std::sync::Arc::new(https);
+        let mut requests = Vec::new();
+        for corr in 2..=3 {
+            let request = Frame::wrap(
+                corr,
+                &message(&id, space, 0, &Spec::text(), b"must not commit"),
+            )
+            .unwrap();
+            let client = https.clone();
+            requests.push(tokio::spawn(
+                async move { client.frames(vec![request]).await },
+            ));
+        }
+        // The fence prevents either request from committing while the close is processed.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        https
+            .frames(vec![
+                Frame::wrap(4, &rtk_proto::SessionClose { reason: None }).unwrap(),
+            ])
+            .await;
+        for request in requests {
+            let answer = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+            assert!(
+                answer
+                    .iter()
+                    .all(|frame| frame.open::<SendAccepted>().is_err())
+            );
+        }
+        drop(held);
+        let mut reconnected = Https::new(broker.addr, &env.ca);
+        reconnected.establish(&id).await.unwrap();
+        let records = reconnected
+            .frames(vec![
+                Frame::wrap(
+                    5,
+                    &rtk_proto::CursorRead {
+                        space,
+                        after: rtk_types::Seq(0),
+                        max: 32,
+                    },
+                )
+                .unwrap(),
+            ])
+            .await;
+        assert!(
+            records
+                .iter()
+                .all(|frame| frame.open::<rtk_proto::Deliver>().is_err()),
+            "closed requests never enter the log"
+        );
+        let accepted = reconnected
+            .frames(vec![
+                Frame::wrap(
+                    5,
+                    &message(&id, space, 0, &Spec::text(), b"first committed send"),
+                )
+                .unwrap(),
+            ])
+            .await;
+        let accepted: SendAccepted = open_or_refusal(&accepted[0]).unwrap();
+        assert!(!accepted.deduplicated);
+        broker.stop().await;
+    }
+    match env.backend {
+        Backend::Sqlite => {
+            exercise(
+                &env,
+                rtk_store::SqlitePrimaryStore::open(env.path(&Stores::main(&env).primary)).unwrap(),
+            )
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            exercise(
+                &env,
+                rtk_store_pg::PostgresPrimaryStore::from_pool(
+                    pg.pool(&Stores::main(&env).primary, 4),
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+        }
+    }
 }
 
 async fn session_bound(env: Env) {

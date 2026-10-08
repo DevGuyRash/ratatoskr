@@ -354,6 +354,13 @@ where
             .applied_head(JournalKind::Authority, scope)
             .await?
             .position;
+        // Keep the scope blocked from before the first possibly durable write until its
+        // application is known complete. Dropping this future at any await must not leave a
+        // committed suffix invisible to the next operation.
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope);
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
             &self.authority,
@@ -365,7 +372,13 @@ where
         )
         .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                self.unrepaired
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&scope);
+                outcome
+            }
             Err(error) => {
                 self.repair(scope).await?;
                 match self.appended(scope, before, key).await? {
@@ -399,6 +412,10 @@ where
     /// Apply every authority-journal entry of `scope` past the primary's `applied_through`
     /// (§19). The scope stays blocked while this fails.
     pub(crate) async fn repair(&self, scope: Scope) -> BrokerResult<()> {
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope);
         let replayed = replay_journal(
             &self.primary,
             &self.authority,

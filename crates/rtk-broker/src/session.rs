@@ -1262,7 +1262,19 @@ where
         // forwarded, registered or handed to a service.
         Err(BrokerError::refused(Outcome::JournalUnavailable))
     } else {
-        dispatch_inner(shared, sessions, router, session, frame).await
+        let remaining = std::time::Duration::from_millis(
+            session.expires.saturating_since(shared.now()).as_millis(),
+        );
+        tokio::select! {
+            // Give a completed self-revocation its acknowledgment before reporting closure.
+            biased;
+            result = dispatch_inner(shared, sessions, router, session, frame) => result,
+            () = session.closer.closed() => Err(BrokerError::refused(session.closer.reason().unwrap_or(Outcome::Failed))),
+            () = tokio::time::sleep(remaining) => {
+                session.closer.close(Outcome::TimedOut);
+                Err(BrokerError::refused(Outcome::TimedOut))
+            }
+        }
     };
     if matches!(result, Err(BrokerError::Refused(Outcome::NotFound))) {
         // The uniform not-found also takes uniform time (§13.9): an identifier that does not
@@ -1315,6 +1327,19 @@ async fn ask<T>(
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+async fn ask_session<T>(
+    session: &Arc<Session>,
+    retry: DurationMs,
+    space: crate::space::SpaceHandle,
+    build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
+) -> BrokerResult<T> {
+    ask(retry, space, |reply| Command::Session {
+        session: session.clone(),
+        command: Box::new(build(reply)),
+    })
+    .await
+}
+
 async fn dispatch_inner<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
@@ -1360,7 +1385,7 @@ where
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             let space = handle(shared, message.header.statement.space);
-            let accepted = ask(retry, space, |reply| Command::Send {
+            let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
                 content: crate::space::Content::Sealed(envelope),
@@ -1382,7 +1407,7 @@ where
             }
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
-            let accepted = ask(retry, space, |reply| Command::Send {
+            let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
                 content: crate::space::Content::Sealed(envelope),
@@ -1423,7 +1448,7 @@ where
                 mls: Vec::new(),
                 device_generation: 0,
             };
-            let accepted = ask(retry, space, |reply| Command::Send {
+            let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
                 content: crate::space::Content::Post {
@@ -1440,7 +1465,7 @@ where
             let commit: wire::MembershipCommit = frame.open()?;
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             let space = handle(shared, commit.header.statement.space);
-            let accepted = ask(retry, space, |reply| Command::Commit {
+            let accepted = ask_session(session, retry, space, |reply| Command::Commit {
                 caller,
                 commit,
                 envelope,
@@ -1452,7 +1477,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_CREATE) => {
             let create: wire::SpaceCreate = frame.open()?;
             let space = handle(shared, create.space);
-            let created = ask(retry, space, |reply| Command::Create {
+            let created = ask_session(session, retry, space, |reply| Command::Create {
                 caller,
                 create,
                 reply,
@@ -1482,7 +1507,7 @@ where
                 }
                 let handle = handle(shared, space);
                 let caller = caller.clone();
-                ask(retry, handle, |reply| Command::Receipts {
+                ask_session(session, retry, handle, |reply| Command::Receipts {
                     caller,
                     receipts,
                     reply,
@@ -1548,7 +1573,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::POLICY) => {
             let change: wire::PolicyChange = frame.open()?;
             let space = handle(shared, change.space);
-            let ack = ask(retry, space, |reply| Command::Policy {
+            let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
                 change,
                 reply,
@@ -1562,7 +1587,7 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             let space = handle(shared, request.space);
-            let accepted = ask(retry, space, |reply| Command::JoinRequest {
+            let accepted = ask_session(session, retry, space, |reply| Command::JoinRequest {
                 caller,
                 sealed: request.sealed,
                 reply,
@@ -1626,7 +1651,7 @@ where
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             let append: AttemptAppend = frame.open()?;
             let space = handle(shared, append.space);
-            let ack = ask(retry, space, |reply| Command::Evidence {
+            let ack = ask_session(session, retry, space, |reply| Command::Evidence {
                 caller,
                 event: append.event,
                 reply,
@@ -1637,7 +1662,7 @@ where
         (AUTHORITY_CAP, wire::ops::BURN) => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
-            let ack = ask(retry, space, |reply| Command::Burn {
+            let ack = ask_session(session, retry, space, |reply| Command::Burn {
                 caller,
                 request: burn.request,
                 reply,
