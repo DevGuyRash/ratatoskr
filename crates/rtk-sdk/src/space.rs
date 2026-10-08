@@ -978,11 +978,17 @@ fn admission_consent(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<rtk_proto
     };
     let kind = identity.credential.statement.kind;
     // Without a manifest the §12.9 defaults apply; an agent's allowances also need its
-    // operator's policy (F3). Opening a direct space is contact from the inviter (§6.11);
+    // operator's policy (F3). Opening a direct space with a principal this one shares no space
+    // with is contact (§6.11, §12.9: contact covers only principals with no shared space);
     // anything else is admission to a space.
+    let shares_a_space = all(ctx.tx)?.iter().any(|record| {
+        record.space != invitation.space
+            && matches!(record.state, SpaceState::Active)
+            && record.policy.rights.contains_key(&invitation.inviter)
+    });
     let action = match invitation.policy.kind {
-        SpaceKind::Direct { .. } => ConsentAction::Contact,
-        SpaceKind::Group | SpaceKind::Solo => ConsentAction::Admission,
+        SpaceKind::Direct { .. } if !shares_a_space => ConsentAction::Contact,
+        _ => ConsentAction::Admission,
     };
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let result = rtk_policy::evaluate_private_consent(

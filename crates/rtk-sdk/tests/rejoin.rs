@@ -15,7 +15,7 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 121, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(&pki, 122, PrincipalKind::Agent).await;
+    let mut bob = Member::enroll(&pki, 122, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());

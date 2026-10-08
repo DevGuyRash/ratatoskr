@@ -214,7 +214,7 @@ async fn burning_pair(
     let pki = Pki::new(clock);
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 21, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 22, PrincipalKind::Agent).await;
+    let bob = Member::enroll(&pki, 22, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());

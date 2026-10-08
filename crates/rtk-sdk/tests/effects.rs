@@ -138,7 +138,7 @@ where
     let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let target = e2_target(&fake);
     let alice = Member::enroll(pki, 41, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(pki, 42, PrincipalKind::Agent).await;
+    let mut bob = Member::enroll(pki, 42, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), connect());
     let mut b = BrokerClient::start(bob.endpoint.clone(), connect());
@@ -233,7 +233,7 @@ async fn an_e3_at_most_once_effect_is_never_retried_silently_after_a_crash() {
     let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let target = e3_target(&fake);
     let alice = Member::enroll(&pki, 51, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(&pki, 52, PrincipalKind::Agent).await;
+    let mut bob = Member::enroll(&pki, 52, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let mut b = BrokerClient::start(bob.endpoint.clone(), broker.connector());

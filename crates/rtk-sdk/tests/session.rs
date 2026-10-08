@@ -34,7 +34,17 @@ async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agen
     let b = BrokerClient::start(bob.endpoint.clone(), connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = direct_space(&pki, &alice, &a, &bob).await;
+    // An agent is admitted into its human's team space (F3: admission from an own-org invite
+    // holder into a sealed space).
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
 
     let receipts = broker.receipts();
