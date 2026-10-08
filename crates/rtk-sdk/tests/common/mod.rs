@@ -273,6 +273,16 @@ impl Member {
     /// proves possession for a single-use ticket, self-signs its first-device certificate, and
     /// installs the credential the identity authority issued.
     pub async fn enroll(pki: &Pki, seed: u64, kind: PrincipalKind) -> Member {
+        Self::enroll_with_feeds(pki, seed, kind, pki.feeds(1)).await
+    }
+
+    /// As [`Member::enroll`], with the authority feeds this endpoint starts from.
+    pub async fn enroll_with_feeds(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: AuthorityFeeds,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let store = EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
@@ -371,7 +381,7 @@ impl Member {
             )
             .await
             .unwrap();
-        endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+        endpoint.apply_feeds(feeds).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
