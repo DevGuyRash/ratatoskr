@@ -21,6 +21,7 @@ async fn journal_retry_and_gap_selection_use_the_locked_state() {
             .await
             .unwrap();
     races::retry(&primary, &journal).await;
+    races::retry_skips_stale_validator(&primary, &journal).await;
     races::rejected_after_replay(&primary, &journal).await;
     races::gap(
         &primary,

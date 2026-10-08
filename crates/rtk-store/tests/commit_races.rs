@@ -12,6 +12,14 @@ async fn dedup_after_the_head_read_is_applied_before_return() {
     .await;
 }
 #[tokio::test]
+async fn retry_after_unknown_does_not_revalidate_committed_state() {
+    races::retry_skips_stale_validator(
+        &rtk_store::SqlitePrimaryStore::in_memory().unwrap(),
+        &rtk_store::SqliteJournalStore::in_memory().unwrap(),
+    )
+    .await;
+}
+#[tokio::test]
 async fn gap_selection_re_reads_claims_under_the_write_lock() {
     let dir = tempfile::tempdir().unwrap();
     let primary = rtk_store::SqlitePrimaryStore::open(dir.path().join("primary")).unwrap();
