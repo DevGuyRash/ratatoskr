@@ -452,7 +452,7 @@ pub struct KeyReport {
     roles: Vec<rtk_proto::BindingRole>,
     binding_expiry: Option<Timestamp>,
     external_status_at: Option<Timestamp>,
-    /// None for native keys or inactive bindings, whose status is not asserted fresh.
+    /// None for native keys, inactive bindings or stale inputs; freshness is not asserted.
     external_status_fresh: Option<bool>,
     revoked_at: Option<Timestamp>,
 }
@@ -480,14 +480,13 @@ impl KeyReport {
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<Self, Error> {
-        let state = binding
-            .state(now, polling_bound, now, kt_head_at, kt_max_staleness)
-            .map_err(|e| Error(e.outcome()))?;
-        let external_status_fresh = match state {
-            rtk_identity::BindingState::Live => Some(true),
-            rtk_identity::BindingState::ExternalStatusStale => Some(false),
-            _ => None,
-        };
+        let external_status_fresh =
+            match binding.state(now, polling_bound, now, kt_head_at, kt_max_staleness) {
+                Ok(rtk_identity::BindingState::Live) => Some(true),
+                Ok(rtk_identity::BindingState::ExternalStatusStale) => Some(false),
+                Ok(_) | Err(rtk_identity::IdentityError::PolicyInputStale) => None,
+                Err(error) => return Err(Error(error.outcome())),
+            };
         Ok(Self {
             id: binding.key().id().map_err(|e| Error(e.outcome()))?,
             roles: vec![binding.role()],

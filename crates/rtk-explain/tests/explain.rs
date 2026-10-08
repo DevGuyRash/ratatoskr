@@ -672,18 +672,46 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
             serde_json::to_value(now()).unwrap()
         );
     }
-    assert_eq!(
-        KeyReport::from_binding(
+    // Unusable freshness evidence still leaves the diagnostic key panel available.
+    for (at, kt_head_at) in [
+        (now().saturating_add(DurationMs::from_hours(2)), now()),
+        (now(), now().saturating_add(DurationMs::from_hours(1))),
+        (Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH),
+    ] {
+        let report = KeyReport::from_binding(
             &binding,
-            Timestamp::UNIX_EPOCH,
+            at,
             DurationMs::from_hours(1),
-            Timestamp::UNIX_EPOCH,
-            DurationMs::from_hours(1)
+            kt_head_at,
+            DurationMs::from_hours(1),
         )
-        .unwrap_err()
-        .outcome(),
-        Outcome::PolicyInputStale
-    );
+        .unwrap();
+        let report = assemble(
+            SnapshotId([1; 32]),
+            at,
+            Visibility::Object,
+            &Item::Key(report),
+            &Trace::default(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        let key = &json["detail"]["key"];
+        assert!(key["external_status_fresh"].is_null());
+        assert_eq!(
+            key["external_status_at"],
+            serde_json::to_value(now()).unwrap()
+        );
+        assert_eq!(key["binding_expiry"], serde_json::to_value(expiry).unwrap());
+        assert_eq!(
+            key["roles"],
+            serde_json::to_value([BindingRole::Controller]).unwrap()
+        );
+        assert!(
+            rtk_explain::diagram::mermaid(&report)
+                .unwrap()
+                .contains("external_status_fresh#58; null")
+        );
+    }
     assert_eq!(
         KeyReport::from_binding(
             &binding,
