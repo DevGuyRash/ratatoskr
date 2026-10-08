@@ -30,6 +30,15 @@ fn minted_tokens_are_distinct_and_bind_secret_to_id() {
     let (registry, first, second) = tokens();
     assert_ne!(first.id(), second.id());
     assert!(registry.verify(first.id(), first.as_bytes()).is_ok());
+    let header = first.authorization_header();
+    assert_eq!(
+        registry.verify_authorization(header.as_str()).unwrap(),
+        first.id()
+    );
+    assert_eq!(
+        registry.verify_bearer(&header.as_str()[7..]).unwrap(),
+        first.id()
+    );
     assert!(matches!(
         registry.verify(second.id(), first.as_bytes()),
         Err(IpcError::TokenRejected)
