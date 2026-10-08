@@ -101,17 +101,6 @@ pub struct UntrustedJoinRequest {
     pub key_package: KeyPackageRef,
     pub client_class: ClientClass,
 }
-impl UntrustedJoinRequest {
-    pub fn trust_floor(&self) -> rtk_delivery::TrustFloor {
-        rtk_delivery::TrustFloor::External
-    }
-    pub fn is_untrusted_data(&self) -> bool {
-        true
-    }
-    pub fn may_activate_model(&self) -> bool {
-        false
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn seal_request(
@@ -176,8 +165,7 @@ impl Airlock {
         {
             return Err(not_admitted());
         }
-        let until = request
-            .at
+        let until = now
             .checked_add(rtk_types::defaults::AIRLOCK_WINDOW)
             .ok_or_else(not_admitted)?;
         if now >= until {
