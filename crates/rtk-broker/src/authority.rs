@@ -298,15 +298,20 @@ where
         // Each change is a new version; an identical retry is answered by the journal's dedup.
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
-    let outcome = shared
+    let committed = shared
         .journals
         .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
-        .await?;
-    shared
-        .consent
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(caller.principal, Some(Arc::new(submit.projection)));
+        .await;
+    let mut consent = shared.consent.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = match committed {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The journal decides what is in force; the next read derives it again.
+            consent.remove(&caller.principal);
+            return Err(error);
+        }
+    };
+    consent.insert(caller.principal, Some(Arc::new(submit.projection)));
     Ok(ack(&outcome))
 }
 

@@ -457,6 +457,50 @@ where
         self.state.policy_generation != Generation(0)
     }
 
+    /// Repair the space's authority scope and reload what derives from it: the policy, the
+    /// space state and roster, the notices of what was applied, and the directory entry.
+    async fn refresh(&mut self) -> BrokerResult<()> {
+        let shared = self.shared.clone();
+        let scope = Scope::Space(self.space);
+        shared.journals.repair(scope).await?;
+        if let Some(policy) = shared
+            .journals
+            .authority_state(scope, policy_key())
+            .await?
+            .map(|bytes| decode::<SpacePolicy>(&bytes))
+            .transpose()?
+        {
+            self.policy = policy;
+        }
+        let mut tx = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        if let Some(bytes) =
+            rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers, space_state_key())
+                .await?
+        {
+            self.state = decode(&bytes)?;
+        }
+        if let Some(bytes) =
+            rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers, roster_key()).await?
+        {
+            self.roster = decode(&bytes)?;
+        }
+        drop(tx);
+        shared.directory.set(
+            rtk_proto::CardSubject::Space(self.space),
+            (self.policy.visibility == Discoverability::Listed)
+                .then(|| self.policy.card.clone())
+                .flatten(),
+        );
+        if self.exists() {
+            self.publish_notices().await?;
+        }
+        Ok(())
+    }
+
     fn idle(&self) -> bool {
         self.subscribers == 0
     }
@@ -505,6 +549,25 @@ where
     }
 
     async fn handle(&mut self, command: Command) {
+        // A failed authority commit may have left this space's view behind its journal: settle
+        // it before deciding anything from it, and refuse while it cannot be (§19: nothing acts
+        // on primary state between the commit point and its application). Reads of the stored
+        // log and the roster do not depend on it.
+        let reads = matches!(
+            command,
+            Command::Member { .. }
+                | Command::Subscribe { .. }
+                | Command::Unsubscribe { .. }
+                | Command::Exists { .. }
+                | Command::LeaseLost
+        );
+        if !reads
+            && self.shared.journals.needs_repair(Scope::Space(self.space))
+            && let Err(error) = self.refresh().await
+        {
+            refuse(command, error);
+            return;
+        }
         match command {
             Command::Create {
                 caller,

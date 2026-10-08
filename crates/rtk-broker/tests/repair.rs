@@ -1,0 +1,170 @@
+//! The journal is the commit point (§19): an authority event whose durable append landed is in
+//! force even when applying it to the primary failed, and nothing acts on the primary's stale
+//! view in between. The test sets failpoints in this process, so this binary holds this one
+//! test, which runs SQLite and then PostgreSQL, and nothing else hits the failpoints.
+
+mod common;
+
+use common::*;
+use rtk_broker::SpacePolicy;
+use rtk_broker::wire::{AuthorityAck, PolicyChange, RevokeSubmit};
+use rtk_env::failpoints::{self, Action};
+use rtk_proto::{CursorEnd, CursorRead, RevocationId, RevocationTarget, SendAccepted};
+use rtk_types::{Generation, Outcome, Seq};
+
+/// The next policy generation, in which `member` holds a role without `send`.
+fn without_send(owner: &Identity, member: &Identity, generation: u64) -> SpacePolicy {
+    let mut policy = SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(generation);
+    policy.roles.insert(
+        "reader".into(),
+        [rtk_policy::Right::new("read").unwrap()]
+            .into_iter()
+            .collect(),
+    );
+    policy
+        .assignments
+        .insert(member.principal, ["reader".to_owned()].into());
+    policy
+}
+
+async fn scenario(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, added) = space_with(&mut owner, &mut [&mut member]).await;
+    let text = |generation| Spec {
+        policy_generation: Generation(generation),
+        ..Spec::text()
+    };
+
+    // The append lands and its application fails: the event is committed (the append is the
+    // commit point), so it is answered as committed and in force at once.
+    failpoints::set("journal.after_append", Action::Error);
+    let reply = owner
+        .call(&PolicyChange {
+            space,
+            policy: without_send(&owner_id, &member_id, 2),
+        })
+        .await;
+    failpoints::remove("journal.after_append");
+    let ack: AuthorityAck = open_or_refusal(&reply).expect("committed at its append");
+    assert!(!ack.deduplicated);
+    let reply = member
+        .call(&message(&member_id, space, 1, &text(1), b"old view"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::PolicyInputStale,
+        "the old policy generation is gone"
+    );
+    let reply = member
+        .call(&message(&member_id, space, 1, &text(2), b"no send"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::PolicyDenied,
+        "the downgrade is in force"
+    );
+
+    // The append lands and nothing can apply it: the space refuses everything that depends on
+    // its policy until the journal is applied, then the new generation is in force.
+    failpoints::set("journal.after_domain_write", Action::Error);
+    let mut generation_three = without_send(&owner_id, &member_id, 3);
+    generation_three.max_hops = 3;
+    let reply = owner
+        .call(&PolicyChange {
+            space,
+            policy: generation_three,
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+    let reply = owner
+        .call(&message(&owner_id, space, 1, &text(2), b"stale view"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::JournalUnavailable,
+        "nothing is decided from the stale view"
+    );
+    let read = member
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 8,
+        })
+        .await;
+    assert!(
+        read.open::<CursorEnd>().is_ok() || Item::from_frame(&read).is_some(),
+        "cursor reads are served"
+    );
+    failpoints::remove("journal.after_domain_write");
+    let reply = owner
+        .call(&message(&owner_id, space, 1, &text(2), b"stale view"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::PolicyInputStale,
+        "once applied, the third generation is in force"
+    );
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message(&owner_id, space, 1, &text(3), b"current"))
+            .await,
+    )
+    .unwrap();
+    assert!(!accepted.deduplicated);
+
+    // A revocation whose append lands but cannot be applied: the principal's sessions cannot be
+    // judged (fail closed) until it is applied, then the device is revoked.
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    failpoints::set("journal.after_domain_write", Action::Error);
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    assert_eq!(
+        refused(&laptop.call(&revoke).await),
+        Outcome::JournalUnavailable
+    );
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::JournalUnavailable),
+        "the device's standing cannot be judged"
+    );
+    failpoints::remove("journal.after_domain_write");
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied),
+        "the committed revocation is in force"
+    );
+    let ack: AuthorityAck = open_or_refusal(&laptop.call(&revoke).await).unwrap();
+    assert!(ack.deduplicated, "the retry gets the committed event");
+
+    laptop.close().await;
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        if let Some(env) = Env::new(backend).await {
+            scenario(env).await;
+        }
+    }
+}

@@ -79,6 +79,10 @@ pub(crate) struct Journals<P, J> {
     compute: Arc<ComputePool>,
     registered: std::sync::Mutex<BTreeSet<(u8, Scope)>>,
     mode: RwLock<ServingMode>,
+    /// Authority scopes whose primary view may be behind their journal (a commit failed after
+    /// its append might have landed, and replay could not settle it): nothing reads their
+    /// derived state until a replay succeeds.
+    unrepaired: std::sync::Mutex<BTreeSet<Scope>>,
 }
 
 impl<P, J> Journals<P, J> {
@@ -112,6 +116,7 @@ where
             compute,
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
+            unrepaired: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -198,6 +203,12 @@ where
     /// Commit an authority event journal-first and apply it. `validate` runs under the scope's
     /// fence after any catch-up and before the append; nothing is acknowledged before this
     /// returns.
+    ///
+    /// The durable append is the commit point (§19), so a failure after it (the apply, or the
+    /// primary commit) does not mean the event did not happen: the scope is settled from its
+    /// journal before answering, and an event the journal holds is answered as committed. When
+    /// the scope cannot be settled, it stays blocked (every read of its derived state refuses
+    /// `journal-unavailable`) until a replay succeeds, so nothing acts on the stale view.
     pub(crate) async fn commit_authority<V>(
         &self,
         lease: SequencerLease,
@@ -208,9 +219,16 @@ where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
         self.require_serving()?;
-        self.ensure_registered(JournalKind::Authority, event.scope())
+        let scope = event.scope();
+        self.settle(scope).await?;
+        self.ensure_registered(JournalKind::Authority, scope)
             .await?;
-        let outcome = rtk_store::commit_authority_event(
+        let before = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?
+            .position;
+        let outcome = match rtk_store::commit_authority_event(
             &self.primary,
             &self.authority,
             lease,
@@ -219,10 +237,86 @@ where
             &apply_authority::<P::ApplyTxn>,
         )
         .await
-        .map_err(journal_error)?;
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.repair(scope).await?;
+                let key = event.dedup_key()?;
+                match self.appended(scope, before, key).await? {
+                    // Durable in the journal and now applied: committed.
+                    Some(entry) => AppendOutcome::Committed(entry.head()),
+                    None => return Err(journal_error(error)),
+                }
+            }
+        };
         rtk_env::failpoint!("broker.after_authority_commit")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         Ok(outcome)
+    }
+
+    /// Whether `scope`'s derived state may be behind its authority journal.
+    pub(crate) fn needs_repair(&self, scope: Scope) -> bool {
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&scope)
+    }
+
+    /// Repair `scope` if it needs it; `journal-unavailable` while it cannot be.
+    pub(crate) async fn settle(&self, scope: Scope) -> BrokerResult<()> {
+        if self.needs_repair(scope) {
+            self.repair(scope).await?;
+        }
+        Ok(())
+    }
+
+    /// Apply every authority-journal entry of `scope` past the primary's `applied_through`
+    /// (§19). The scope stays blocked while this fails.
+    pub(crate) async fn repair(&self, scope: Scope) -> BrokerResult<()> {
+        let replayed = replay_journal(
+            &self.primary,
+            &self.authority,
+            JournalKind::Authority,
+            scope,
+            &apply_authority::<P::ApplyTxn>,
+        )
+        .await;
+        let mut unrepaired = self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
+        if replayed.is_ok() {
+            unrepaired.remove(&scope);
+            Ok(())
+        } else {
+            unrepaired.insert(scope);
+            tracing::warn!(
+                ?scope,
+                "the authority journal could not be applied; scope blocked"
+            );
+            Err(BrokerError::refused(Outcome::JournalUnavailable))
+        }
+    }
+
+    /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.
+    async fn appended(
+        &self,
+        scope: Scope,
+        after: u64,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<Option<JournalEntry>> {
+        let mut from = after.saturating_add(1);
+        loop {
+            let entries = self
+                .authority
+                .read_from(scope, from, 128)
+                .await
+                .map_err(journal_error)?;
+            let Some(last) = entries.last().map(JournalEntry::position) else {
+                return Ok(None);
+            };
+            if let Some(entry) = entries.into_iter().find(|entry| entry.dedup_key() == key) {
+                return Ok(Some(entry));
+            }
+            from = last.saturating_add(1);
+        }
     }
 
     /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
@@ -297,12 +391,14 @@ where
         Ok(())
     }
 
-    /// Read an authority-derived state record.
+    /// Read an authority-derived state record (`journal-unavailable` while its scope cannot be
+    /// repaired).
     pub(crate) async fn authority_state(
         &self,
         scope: Scope,
         key: rtk_proto::DedupKey,
     ) -> BrokerResult<Option<Vec<u8>>> {
+        self.settle(scope).await?;
         Ok(self
             .primary
             .state(JournalKind::Authority, scope, key)
