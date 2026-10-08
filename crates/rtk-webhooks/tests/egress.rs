@@ -944,3 +944,49 @@ async fn five_second_tls_miss_is_a_retryable_presend_failure() {
         Some(rtk_proto::DisclosureState::Rejected)
     );
 }
+
+#[tokio::test]
+async fn approved_duplicate_tolerant_egress_retries_and_counts_duplicate_count() {
+    let f = Fixture::new().await;
+    let mut config = config(&f.origin.url, registration::Kind::Egress, 1);
+    config.stance = registration::Stance::DuplicateTolerant;
+    let reg = f.with_config(config).await;
+    assert!(reg.approval_text().contains("duplicates possible"));
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(3);
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Queued);
+    assert_eq!(job.machine().effect().duplicate_count(), 1);
+    f.clock.set(job.machine().next_attempt_at().unwrap());
+    f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    let sent = f.origin.sink.deliveries();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
+    assert_eq!(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"]);
+}
