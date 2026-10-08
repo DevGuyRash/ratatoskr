@@ -128,6 +128,47 @@ fn space_approval_requirement_is_not_ignored_by_an_ordinary_operation() {
     assert_eq!(report.effect.required_approvers, 1);
 }
 
+#[test]
+fn outbound_pending_and_placeholder_routes_retain_their_meaning() {
+    let s = snapshot();
+    let mut a = action();
+    a.kind = ActionKind::Webhook(EgressAuthorization {
+        registration: Ok(()),
+        approval: Ok(()),
+        per_principal_burn: false,
+        author_consent: Err(Outcome::PolicyStaleSyncRequired),
+        authority: Ok(()),
+        budget: Ok(()),
+        burn: Ok(()),
+        network: Ok(()),
+    });
+    let report = evaluate(&s, &a);
+    assert_eq!(
+        serde_json::to_value(&report.decision).unwrap(),
+        serde_json::json!({"deferred": "policy-stale: sync required"})
+    );
+    a.kind = ActionKind::Bridge {
+        authorization: BridgeAuthorization {
+            attachment: Ok(()),
+            approval: Ok(()),
+            operator_declared: true,
+            direct_space: false,
+            secret: true,
+            per_principal_burn: false,
+            consent: Ok(()),
+            burn: Ok(()),
+            authority: Ok(()),
+            network: Ok(()),
+            relay_header_protection: true,
+        },
+        relay_sealed: false,
+    };
+    assert_eq!(
+        serde_json::to_value(evaluate(&s, &a).decision).unwrap(),
+        serde_json::json!({"placeholder": "policy-denied"})
+    );
+}
+
 proptest! {
     #[test]
     fn link_rule_parity(flags in any::<[bool; 9]>()) {
@@ -159,7 +200,7 @@ proptest! {
                 let result = authorize_egress(&input);
                 a.kind = ActionKind::Webhook(input);
                 match result { AuthorizationDecision::Authorized => Decision::Allowed,
-                    AuthorizationDecision::Deferred(o) | AuthorizationDecision::Rejected(o) => Decision::Refused(o) }
+                    AuthorizationDecision::Deferred(o) => Decision::Deferred(o), AuthorizationDecision::Rejected(o) => Decision::Refused(o) }
             },
             1 => {
                 let input = BridgeAuthorization { attachment: check(0), approval: check(1), operator_declared: failed != 2,
@@ -167,7 +208,7 @@ proptest! {
                     burn: check(7), authority: check(8), network: Ok(()), relay_header_protection: failed != 9 };
                 let result = bridge_route(&input, true);
                 a.kind = ActionKind::Bridge { authorization: input, relay_sealed: true };
-                match result { BridgeRoute::Content => Decision::Allowed, BridgeRoute::NotBridged(o) | BridgeRoute::Placeholder(o) => Decision::Refused(o) }
+                match result { BridgeRoute::Content => Decision::Allowed, BridgeRoute::NotBridged(o) => Decision::Refused(o), BridgeRoute::Placeholder(o) => Decision::Placeholder(o) }
             },
             _ => {
                 let input = NotifyAuthorization { registration: check(0), space_policy: check(1), event_opted_in: failed != 2, burn: check(3) };

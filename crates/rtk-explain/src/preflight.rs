@@ -41,6 +41,10 @@ pub enum NotEvaluatedReason {
 #[serde(rename_all = "kebab-case")]
 pub enum Decision {
     Allowed,
+    /// Execution waits for fresh inputs before attempting this action.
+    Deferred(Outcome),
+    /// The bridge emits a placeholder while withholding content.
+    Placeholder(Outcome),
     Refused(Outcome),
     Unknown(NotEvaluatedReason),
 }
@@ -48,7 +52,7 @@ impl Decision {
     pub fn outcome(&self) -> Option<Outcome> {
         match self {
             Self::Allowed => None,
-            Self::Refused(o) => Some(o.clone()),
+            Self::Refused(o) | Self::Deferred(o) | Self::Placeholder(o) => Some(o.clone()),
             Self::Unknown(_) => Some(Outcome::Unknown),
         }
     }
@@ -66,9 +70,14 @@ impl Decision {
         }
     }
     fn include(&mut self, other: &Self) {
-        if matches!(self, Self::Allowed)
-            || (matches!(self, Self::Unknown(_)) && matches!(other, Self::Refused(_)))
-        {
+        let priority = |decision: &Self| match decision {
+            Self::Allowed => 0,
+            Self::Placeholder(_) => 1,
+            Self::Deferred(_) => 2,
+            Self::Unknown(_) => 3,
+            Self::Refused(_) => 4,
+        };
+        if priority(other) > priority(self) {
             *self = other.clone();
         }
     }
@@ -785,16 +794,16 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
         }
         ActionKind::Webhook(a) => match rtk_delivery::authorize_egress(a) {
             rtk_delivery::AuthorizationDecision::Authorized => Decision::Allowed,
-            rtk_delivery::AuthorizationDecision::Deferred(o)
-            | rtk_delivery::AuthorizationDecision::Rejected(o) => Decision::Refused(o),
+            rtk_delivery::AuthorizationDecision::Deferred(o) => Decision::Deferred(o),
+            rtk_delivery::AuthorizationDecision::Rejected(o) => Decision::Refused(o),
         },
         ActionKind::Bridge {
             authorization,
             relay_sealed,
         } => match rtk_delivery::bridge_route(authorization, *relay_sealed) {
             rtk_delivery::BridgeRoute::Content => Decision::Allowed,
-            rtk_delivery::BridgeRoute::NotBridged(o)
-            | rtk_delivery::BridgeRoute::Placeholder(o) => Decision::Refused(o),
+            rtk_delivery::BridgeRoute::NotBridged(o) => Decision::Refused(o),
+            rtk_delivery::BridgeRoute::Placeholder(o) => Decision::Placeholder(o),
         },
         ActionKind::Notify(a) => Decision::result(rtk_delivery::authorize_notify(a)),
         ActionKind::Secret(input) => {
