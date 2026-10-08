@@ -16,9 +16,9 @@ fn unpublished_consent_is_unknown_and_not_a_rule_or_cause() {
         &ConsentWorld::default(),
         PrincipalKind::Human,
     );
-    assert_eq!(view.outcome, Some(Outcome::Unknown));
+    assert_eq!(view.outcome().cloned(), Some(Outcome::Unknown));
     assert!(view.published().is_none());
-    assert!(view.revealed_rule.is_none());
+    assert!(view.revealed_rule().is_none());
     assert_eq!(
         evaluate(
             now(),
@@ -57,9 +57,36 @@ fn published_denials_only_reveal_when_the_rule_permits_it() {
                 &ConsentWorld::default(),
                 PrincipalKind::Human,
             );
-            assert_eq!(view.outcome, result.sender_outcome(action));
-            assert_eq!(view.revealed_rule.is_some(), reveal);
+            assert_eq!(view.outcome().cloned(), result.sender_outcome(action));
+            assert_eq!(view.revealed_rule().is_some(), reveal);
             assert_eq!(view.published().unwrap().manifest(), rules.manifest());
         }
     }
+}
+
+#[test]
+fn published_ask_is_a_ceremony_hold_and_private_consent_stays_unknown() {
+    let rules = publication(ConsentDecision::Ask, false);
+    let view = ConsentView::evaluate(
+        principal(2),
+        Some(&rules),
+        now(),
+        ConsentAction::Contact,
+        &ConsentWorld::default(),
+        PrincipalKind::Human,
+    );
+    assert_eq!(view.decision(), Some(ConsentDecision::Ask));
+    assert_eq!(view.outcome(), Some(&Outcome::DeclinedByRecipientPolicy));
+    assert!(view.revealed_rule().is_none());
+    let mut s = snapshot();
+    s.recipients.get_mut(&principal(2)).unwrap().published = Some(rules);
+    let report = rtk_explain::preflight::evaluate(&s, &action());
+    assert_eq!(
+        report.recipients[0].consent_decision,
+        Some(ConsentDecision::Ask)
+    );
+    s.recipients.get_mut(&principal(2)).unwrap().published = None;
+    let report = rtk_explain::preflight::evaluate(&s, &action());
+    assert!(report.recipients[0].consent_decision.is_none());
+    assert_eq!(report.recipients[0].consent_outcome, Some(Outcome::Unknown));
 }

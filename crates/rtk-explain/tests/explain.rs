@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use rtk_explain::explain::Denial;
 use rtk_explain::{SnapshotId, consent::ConsentView, explain::*};
 use rtk_proto::*;
 use rtk_types::*;
@@ -124,7 +125,7 @@ fn secret() -> SecretReport {
                 id: [2; 16],
                 ordinal: 2,
             },
-            outcome: Outcome::OutcomeUnknown { reason: None },
+            outcome: UseOutcome::Reported(Outcome::OutcomeUnknown { reason: None }),
             reveal_equivalent: true,
             attempt: Some(attempt().record.attempt_id),
         }],
@@ -139,7 +140,6 @@ fn secret() -> SecretReport {
         echoes: vec![EchoRecord {
             at: now(),
             attempt: None,
-            outcome: Outcome::SecretUseDenied { reason: None },
         }],
         containment: guarantee("secrets-containment"),
         opacity: guarantee("secrets-opacity-pass-through"),
@@ -240,7 +240,7 @@ fn all_items() -> Vec<Item> {
         }),
         Item::Wake(WakeReport {
             message: message(),
-            recipients: vec![],
+            recipients: trace().wake,
         }),
         Item::Revocation(revocation()),
         Item::Device(DeviceReport {
@@ -264,7 +264,6 @@ fn all_items() -> Vec<Item> {
             retrieval: rtk_policy::RetrievalMode::Once,
             registration: registration(),
             fetches: [(CoarseIpClass::Public, 4)].into(),
-            successful_decryption_observable: true,
         }),
         Item::Webhook(WebhookReport {
             id: RegistrationId::from_bytes([1; 16]),
@@ -280,9 +279,9 @@ fn all_items() -> Vec<Item> {
             id: RegistrationId::from_bytes([3; 16]),
             registration: registration(),
         }),
-        Item::Secret(secret()),
+        Item::Secret(Box::new(secret())),
         Item::Locator(LocatorReport {
-            id: LocatorId([1; 32]),
+            id: LocatorId::from_bytes([1; 32]),
             target: Some(message()),
             resolution: None,
         }),
@@ -373,6 +372,8 @@ fn all_seventeen_kinds_have_typed_traces() {
         .unwrap();
         assert_eq!(report.target(), &item.target());
         assert_eq!(report.trace().lifecycle.len(), 7);
+        let diagram = rtk_explain::diagram::mermaid(&report).unwrap();
+        assert_eq!(diagram, rtk_explain::diagram::mermaid(&report).unwrap());
         let bytes = rtk_codec::to_vec(&report).unwrap();
         assert!(!bytes.is_empty());
         let value = serde_json::to_value(&report).unwrap();
@@ -457,7 +458,7 @@ fn registrations_show_state_recipients_ledger_and_last_attempt() {
             );
         }
         if let Some(Item::Link(link)) = report.detail() {
-            assert!(!link.successful_decryption_observable);
+            assert!(!link.successful_decryption_observable());
         }
     }
 }
@@ -497,7 +498,7 @@ fn visibility_and_opaque_failures_are_uniform() {
         }
     }
     let item = Item::Locator(LocatorReport {
-        id: LocatorId([3; 32]),
+        id: LocatorId::from_bytes([3; 32]),
         target: Some(message()),
         resolution: Some(Outcome::NotVisible),
     });
@@ -542,18 +543,42 @@ fn secret_and_private_authority_bytes_never_enter_reports() {
         Generation(3),
         now(),
     ));
-    let s = secret();
+    let raw = UseResult::Done {
+        output: canary.as_bytes().to_vec(),
+        echo_detected: true,
+        ledger_ordinal: 2,
+    };
+    let mut s = secret();
+    s.uses[0].outcome = UseOutcome::from_result(&raw);
+    s.echoes = EchoRecord::from_result(&raw, now(), None)
+        .into_iter()
+        .collect();
     let report = assemble(
         SnapshotId([1; 32]),
         now(),
         Visibility::Object,
-        &Item::Secret(s),
+        &Item::Secret(Box::new(s)),
         &t,
     )
     .unwrap();
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains(canary));
+    assert!(
+        !rtk_explain::diagram::mermaid(&report)
+            .unwrap()
+            .contains(canary)
+    );
     assert!(!format!("{report:?}").contains(canary));
+    assert!(
+        !rtk_codec::to_vec(&report)
+            .unwrap()
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes())
+    );
+    assert_eq!(
+        UseOutcome::from_result(&UseResult::Refused(Outcome::SecretBudgetExhausted)),
+        UseOutcome::Reported(Outcome::SecretBudgetExhausted)
+    );
     assert!(json.contains("reveal-equivalent if your agent tries."));
     for field in [
         "containment",
@@ -585,4 +610,91 @@ fn bound_explanation_names_unavailable_guarantee_without_a_weaker_label() {
             })
         );
     }
+}
+
+#[test]
+fn join_denial_preserves_observed_progress_without_exposing_its_cause() {
+    let item = Item::JoinRequest(JoinRequestReport {
+        id: RequestId::from_bytes([1; 16]),
+        requester: principal(1),
+        status: JoinRequestStatus::NotAdmitted,
+    });
+    let trace = Trace {
+        lifecycle: vec![
+            LifecycleEvent {
+                stage: Stage::Accepted,
+                at: now(),
+                outcome: Some(Outcome::DurablyQueued),
+            },
+            LifecycleEvent {
+                stage: Stage::Sequenced,
+                at: now(),
+                outcome: None,
+            },
+        ],
+        denials: vec![Denial::Outcome(Outcome::SignatureInvalid)],
+        ..Default::default()
+    };
+    let report = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &item,
+        &trace,
+    )
+    .unwrap();
+    assert_eq!(
+        report.trace().lifecycle[0].outcome,
+        Some(Outcome::DurablyQueued)
+    );
+    assert_eq!(report.trace().lifecycle[1].stage, Stage::Sequenced);
+    assert_eq!(
+        report.trace().denials,
+        vec![Denial::Outcome(Outcome::NotAdmitted)]
+    );
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("signature-invalid")
+    );
+}
+
+#[test]
+fn disclosure_inspection_never_grants_other_object_or_consent_access() {
+    for item in all_items()
+        .into_iter()
+        .filter(|i| !matches!(i, Item::Disclosure(_)))
+    {
+        assert_eq!(
+            assemble(
+                SnapshotId([1; 32]),
+                now(),
+                Visibility::DisclosureInspector,
+                &item,
+                &trace()
+            )
+            .unwrap_err(),
+            unavailable(item.target().kind())
+        );
+    }
+    let item = Item::Consent(ConsentView::evaluate(
+        principal(2),
+        Some(&publication(ConsentDecision::Allow, false)),
+        now(),
+        ConsentAction::Contact,
+        &Default::default(),
+        PrincipalKind::Human,
+    ));
+    assert_eq!(
+        assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Metadata,
+            &item,
+            &trace()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::NotFound
+    );
 }

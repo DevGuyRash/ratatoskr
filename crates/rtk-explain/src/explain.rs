@@ -36,7 +36,15 @@ pub enum ExplainKind {
 
 /// No locator ciphertext or bearer capability is used as a diagnostic identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct LocatorId(pub [u8; 32]);
+pub struct LocatorId([u8; 32]);
+impl LocatorId {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Target {
@@ -109,7 +117,7 @@ pub struct WakeTrace {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Denial {
     Outcome(Outcome),
-    Consent(ConsentView),
+    Consent(Box<ConsentView>),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AttemptTrace {
@@ -132,6 +140,7 @@ pub struct AuthorityTrace {
     #[serde(serialize_with = "serialize_category")]
     pub category: rtk_proto::AuthorityCategory,
 }
+// Exhaustive by design: a new authority category must receive an explicit metadata-only name.
 fn serialize_category<S: serde::Serializer>(
     v: &rtk_proto::AuthorityCategory,
     s: S,
@@ -397,7 +406,7 @@ pub struct RegistrationReport {
     pub revoked_at: Option<Timestamp>,
     pub expiry: Option<Timestamp>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct LinkReport {
     pub id: LinkId,
     pub level: LinkLevel,
@@ -405,8 +414,29 @@ pub struct LinkReport {
     pub retrieval: rtk_policy::RetrievalMode,
     pub registration: RegistrationReport,
     pub fetches: BTreeMap<CoarseIpClass, u64>,
-    /// Fetch/redemption counts never establish successful decryption.
-    pub successful_decryption_observable: bool,
+}
+impl LinkReport {
+    /// The broker's fetch/redemption records cannot observe whether decryption succeeded.
+    pub const fn successful_decryption_observable(&self) -> bool {
+        false
+    }
+}
+impl Serialize for LinkReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut record = serializer.serialize_struct("LinkReport", 7)?;
+        record.serialize_field("id", &self.id)?;
+        record.serialize_field("level", &self.level)?;
+        record.serialize_field("verb", &self.verb)?;
+        record.serialize_field("retrieval", &self.retrieval)?;
+        record.serialize_field("registration", &self.registration)?;
+        record.serialize_field("fetches", &self.fetches)?;
+        record.serialize_field(
+            "successful_decryption_observable",
+            &self.successful_decryption_observable(),
+        )?;
+        record.end()
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct WebhookReport {
@@ -435,11 +465,7 @@ pub enum SecretBudgetMode {
     Partitioned,
     Sequenced,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct UseRate {
-    pub uses: u64,
-    pub per: DurationMs,
-}
+pub use crate::UseRate;
 #[derive(Clone, Debug, Serialize)]
 pub struct CustodianRate {
     pub custodian: DeviceId,
@@ -477,13 +503,38 @@ pub enum UseCharge {
     Slice { id: [u8; 16], ordinal: u64 },
     Register { slot: Seq },
 }
+/// Use output is deliberately projected away, even if an adapter accidentally echoed a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UseOutcome {
+    Done {
+        ledger_ordinal: u64,
+        echo_detected: bool,
+    },
+    Reported(Outcome),
+}
+impl UseOutcome {
+    pub fn from_result(result: &rtk_proto::UseResult) -> Self {
+        match result {
+            rtk_proto::UseResult::Done {
+                ledger_ordinal,
+                echo_detected,
+                ..
+            } => Self::Done {
+                ledger_ordinal: *ledger_ordinal,
+                echo_detected: *echo_detected,
+            },
+            rtk_proto::UseResult::Refused(outcome) => Self::Reported(outcome.clone()),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct SecretUse {
     pub at: Timestamp,
     pub class: UseClass,
     pub destination: rtk_labels::inventory::DestinationId,
     pub charge: UseCharge,
-    pub outcome: Outcome,
+    pub outcome: UseOutcome,
     pub reveal_equivalent: bool,
     pub attempt: Option<AttemptId>,
 }
@@ -499,7 +550,22 @@ pub use rtk_proto::IngestOrigin as CreationPath;
 pub struct EchoRecord {
     pub at: Timestamp,
     pub attempt: Option<AttemptId>,
-    pub outcome: Outcome,
+}
+impl EchoRecord {
+    /// Records `secret-echo-detected` without storing the reflected bytes or their encoding.
+    pub fn from_result(
+        result: &rtk_proto::UseResult,
+        at: Timestamp,
+        attempt: Option<AttemptId>,
+    ) -> Option<Self> {
+        match result {
+            rtk_proto::UseResult::Done {
+                echo_detected: true,
+                ..
+            } => Some(Self { at, attempt }),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SecretReport {
@@ -590,7 +656,7 @@ pub enum Item {
     Webhook(WebhookReport),
     Bridge(BridgeReport),
     Notify(NotifyReport),
-    Secret(SecretReport),
+    Secret(Box<SecretReport>),
     Locator(LocatorReport),
     JoinRequest(JoinRequestReport),
     Consent(ConsentView),
@@ -614,7 +680,7 @@ impl Item {
             Self::Secret(r) => Target::Secret(r.handle.id()),
             Self::Locator(r) => Target::Locator(r.id),
             Self::JoinRequest(r) => Target::JoinRequest(r.id),
-            Self::Consent(r) => Target::Consent(r.principal),
+            Self::Consent(r) => Target::Consent(r.principal()),
             Self::Disclosure(r) => Target::Disclosure(r.intent.ledger_id),
             Self::Bound(r) => Target::Bound(r.parameter),
         }
@@ -671,6 +737,9 @@ pub fn assemble(
     trace: &Trace,
 ) -> Result<ExplainReport, Error> {
     let target = item.target();
+    // A consent publication may be a sealed space projection (§12.9); header-only
+    // metadata access does not grant access to that projection. Gathering uses Object
+    // access only after checking the caller may see its published scope.
     let metadata_allowed = matches!(
         target,
         Target::Request(_) | Target::Message(_) | Target::Wake(_)
@@ -694,10 +763,7 @@ pub fn assemble(
             None,
         )
     } else {
-        let mut item = item.clone();
-        if let Item::Link(link) = &mut item {
-            link.successful_decryption_observable = false;
-        }
+        let item = item.clone();
         let mut trace = trace.clone();
         // A join request denial never distinguishes the cause, including for its requester.
         if matches!(item, Item::JoinRequest(_)) {
@@ -707,8 +773,10 @@ pub fn assemble(
                 .map(|_| Denial::Outcome(Outcome::NotAdmitted))
                 .collect();
             for event in &mut trace.lifecycle {
-                if event.outcome.is_some() {
-                    event.outcome = Some(Outcome::NotAdmitted);
+                // Preserve the observed stages/times and successful queue receipt. Denial
+                // causes belong only in the uniform denial list, never in progress fields.
+                if event.outcome != Some(Outcome::DurablyQueued) {
+                    event.outcome = None;
                 }
             }
         }

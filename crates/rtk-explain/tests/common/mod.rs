@@ -13,6 +13,13 @@ pub fn now() -> Timestamp {
     Timestamp::from_millis(1_000)
 }
 pub fn publication(decision: ConsentDecision, reveal: bool) -> PublishedRules {
+    publication_with_ceiling(decision, reveal, WakeLevel::Interrupt)
+}
+pub fn publication_with_ceiling(
+    decision: ConsentDecision,
+    reveal: bool,
+    ceiling: WakeLevel,
+) -> PublishedRules {
     let rules = [
         ConsentAction::Contact,
         ConsentAction::Dispatch,
@@ -27,7 +34,7 @@ pub fn publication(decision: ConsentDecision, reveal: bool) -> PublishedRules {
             ConsentSubject::Anyone,
             action,
             decision,
-            Some(WakeLevel::Interrupt),
+            Some(ceiling),
             ConsentScope::Global,
             Some(Timestamp::from_millis(100_000)),
             reveal,
@@ -138,6 +145,8 @@ pub fn snapshot() -> PolicySnapshot {
         unmet_conditions: BTreeMap::new(),
         approvals: rtk_delivery::ApprovalBook::default(),
         projections: ProjectionStore::default(),
+        claims: BTreeMap::new(),
+        budgets: BTreeMap::new(),
     }
 }
 pub fn action() -> Action {

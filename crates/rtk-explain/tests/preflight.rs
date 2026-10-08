@@ -52,12 +52,13 @@ proptest! {
     }
 
     #[test]
-    fn wake_parity_and_nonconsumption(capacity in 0u32..8, quiet in 0usize..4, ceiling in 0usize..4, requested in 1usize..4) {
+    fn wake_parity_and_nonconsumption(capacity in 0u32..8, quiet in 0usize..4, ceiling in 0usize..4, requested in 1usize..4, consent_ceiling in 0usize..4) {
         let levels = [WakeLevel::None, WakeLevel::Normal, WakeLevel::Urgent, WakeLevel::Interrupt];
         let mut s = snapshot();
         let mut a = action();
         s.wake.budgets = rtk_wake::WakeBudgetLedger::new(rtk_wake::WakeBudget::new(capacity, DurationMs::from_secs(60)), rtk_wake::WakeBudget::new(capacity, DurationMs::from_secs(60)));
         s.wake.rights.ceiling = levels[ceiling];
+        s.recipients.get_mut(&principal(2)).unwrap().published = Some(publication_with_ceiling(ConsentDecision::Allow, false, levels[consent_ceiling]));
         s.recipients.get_mut(&principal(2)).unwrap().quiet_hours_ceiling = levels[quiet];
         let request = rtk_wake::WakeRequest::new(levels[requested], [principal(2)]).unwrap();
         a.kind = ActionKind::Send(request.clone());
@@ -65,7 +66,7 @@ proptest! {
         let mut budgets = s.wake.budgets.clone();
         let mut coalescer = s.wake.coalescer.clone();
         let execution = rtk_wake::grant_wake(rtk_wake::WakeGrantInput { now: s.now, sender: s.authority.principal,
-            recipient: principal(2), request: &request, rights: &s.wake.rights, consent_ceiling: WakeLevel::Interrupt,
+            recipient: principal(2), request: &request, rights: &s.wake.rights, consent_ceiling: levels[consent_ceiling],
             quiet_hours_ceiling: levels[quiet], budgets: &mut budgets, coalescer: &mut coalescer,
             group: s.wake.group, role: s.wake.role.as_ref(), message_seq: s.wake.message_seq, cycles: &s.wake.cycles }).unwrap();
         let r = evaluate(&s, &a);

@@ -4,6 +4,13 @@
 //! clock reads, randomness, storage, or execution. Published consent is an explicit trust
 //! boundary: never pass a private manifest to [`consent::PublishedRules::new`].
 //! Reports contain metadata only, never message bodies, credential values, tokens or keys.
+//!
+//! Downstream entry points are [`preflight::evaluate`] on an immutable [`preflight::PolicySnapshot`],
+//! [`consent::ConsentView::evaluate`] for publication-safe consent views, [`explain::assemble`]
+//! for all seventeen [`explain::Item`] kinds, and [`diagram::mermaid`] for local diagram source.
+//! [`explain::AuthorityTrace::from_event`] drops private authority documents;
+//! [`explain::UseOutcome::from_result`] drops adapter output, including accidental echoes.
+//! Data gathering must authorize each supplied object, field and publication scope first.
 #![forbid(unsafe_code)]
 
 pub mod consent;
@@ -33,3 +40,11 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+/// A public use-rate observation. Different custodians can contribute to an aggregate; a
+/// missing observation is represented by `Option`, not an unlimited rate or a zero count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct UseRate {
+    pub uses: u64,
+    pub per: rtk_types::DurationMs,
+}

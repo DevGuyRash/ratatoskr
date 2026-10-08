@@ -52,15 +52,46 @@ pub fn evaluate(
 /// No constructor accepts a private evaluator result or arbitrary denial text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsentView {
-    pub principal: PrincipalId,
-    pub action: ConsentAction,
-    pub outcome: Option<Outcome>,
-    pub ceiling: Option<WakeLevel>,
-    pub revealed_rule: Option<RuleRef>,
+    principal: PrincipalId,
+    action: ConsentAction,
+    outcome: Option<Outcome>,
+    ceiling: Option<WakeLevel>,
+    revealed_rule: Option<RuleRef>,
+    decision: Option<rtk_proto::ConsentDecision>,
     published: Option<PublishedRules>,
 }
 
+pub(crate) fn published_decision(result: &ConsentResult) -> Option<rtk_proto::ConsentDecision> {
+    match result {
+        ConsentResult::Allow { .. } => Some(rtk_proto::ConsentDecision::Allow),
+        ConsentResult::Ask => Some(rtk_proto::ConsentDecision::Ask),
+        ConsentResult::Deny { .. } => Some(rtk_proto::ConsentDecision::Deny),
+        ConsentResult::Unknown => None,
+    }
+}
+
 impl ConsentView {
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+    pub fn action(&self) -> ConsentAction {
+        self.action
+    }
+    pub fn outcome(&self) -> Option<&Outcome> {
+        self.outcome.as_ref()
+    }
+    pub fn ceiling(&self) -> Option<WakeLevel> {
+        self.ceiling
+    }
+    pub fn revealed_rule(&self) -> Option<&RuleRef> {
+        self.revealed_rule.as_ref()
+    }
+    /// A published `ask` means the controller ceremony/airlock is needed; an unpublished
+    /// manifest has no decision, never an inferred allow or cause of denial.
+    pub fn decision(&self) -> Option<rtk_proto::ConsentDecision> {
+        self.decision
+    }
+
     pub fn evaluate(
         principal: PrincipalId,
         published: Option<&PublishedRules>,
@@ -71,6 +102,7 @@ impl ConsentView {
     ) -> Self {
         let result = evaluate(now, published, action, world, kind);
         let outcome = result.sender_outcome(action);
+        let decision = published_decision(&result);
         let (ceiling, revealed_rule) = match result {
             ConsentResult::Allow { ceiling } => (ceiling, None),
             ConsentResult::Deny { revealed_rule } => (None, revealed_rule),
@@ -83,6 +115,7 @@ impl ConsentView {
             ceiling,
             revealed_rule,
             published: published.cloned(),
+            decision,
         }
     }
     pub fn published(&self) -> Option<&PublishedRules> {

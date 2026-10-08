@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum SnapshotSource {
     ReadOnlyRefresh,
     CacheOnly,
@@ -25,12 +26,18 @@ pub enum SnapshotSource {
 /// Missing observations remain distinct from permission denial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum NotEvaluatedReason {
     UnpublishedConsent,
     SecretEvaluatorNotWired,
+    MissingClaimSnapshot,
+    MissingBudgetSnapshot,
+    EvaluatorUnknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "kebab-case")]
 pub enum Decision {
     Allowed,
     Refused(Outcome),
@@ -52,7 +59,10 @@ impl Decision {
         }
     }
     fn result<E: HasOutcome>(result: Result<(), E>) -> Self {
-        Self::from_outcome(result.err().map(|e| e.outcome()))
+        match result.err().map(|e| e.outcome()) {
+            Some(Outcome::Unknown) => Self::Unknown(NotEvaluatedReason::EvaluatorUnknown),
+            other => Self::from_outcome(other),
+        }
     }
     fn include(&mut self, other: &Self) {
         if matches!(self, Self::Allowed)
@@ -121,6 +131,8 @@ pub struct PolicySnapshot {
     pub unmet_conditions: BTreeMap<String, BTreeSet<rtk_labels::ConditionId>>,
     pub approvals: ApprovalBook,
     pub projections: rtk_policy::ProjectionStore,
+    pub claims: BTreeMap<rtk_types::RequestId, rtk_delivery::ClaimCoordinator>,
+    pub budgets: BTreeMap<rtk_delivery::BudgetId, rtk_delivery::BudgetLedger>,
 }
 
 #[derive(Clone, Debug)]
@@ -215,7 +227,21 @@ pub enum SecretMode {
 
 #[derive(Clone, Debug)]
 pub enum ActionKind {
+    /// Authority-only diagnostic for a registry operation. Specialized decisions require
+    /// the corresponding variant; this does not simulate unspecified service-side checks.
     Operation,
+    Claim {
+        request: rtk_types::RequestId,
+        holder: rtk_types::DeviceId,
+        lease: rtk_types::DurationMs,
+    },
+    ReserveBudget {
+        ledger: rtk_delivery::BudgetId,
+        attempt: rtk_types::AttemptId,
+        effect: rtk_types::EffectId,
+        maximum: rtk_delivery::DefensibleCost,
+    },
+    Pairing,
     Send(rtk_wake::WakeRequest),
     Link(rtk_policy::LinkRequest),
     Webhook(rtk_delivery::EgressAuthorization),
@@ -254,6 +280,7 @@ pub struct RecipientReport {
     pub principal: PrincipalId,
     pub decision: Decision,
     pub consent_outcome: Option<Outcome>,
+    pub consent_decision: Option<rtk_proto::ConsentDecision>,
     pub revealed_rule: Option<rtk_policy::RuleRef>,
     pub wake: Option<rtk_wake::WakeGrant>,
     pub notification: Option<rtk_wake::NotificationLevel>,
@@ -269,13 +296,16 @@ pub struct SecretReport {
     pub recipients: BTreeMap<PrincipalId, Decision>,
     pub reveal_equivalence: Decision,
     /// `None` means not evaluated, never zero or unlimited.
-    pub aggregate_rate: Option<rtk_types::DurationMs>,
+    pub aggregate_rate: Option<crate::UseRate>,
     pub decision: Decision,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EffectReport {
     pub classification: Result<EffectClassification, Outcome>,
+    /// Registry floor. The effective space threshold is `required_approvers`.
     pub approval_requirement: rtk_policy::ApprovalRequirement,
+    pub required_approvers: usize,
+    pub ceremony_required: bool,
     pub approval: Decision,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -295,7 +325,7 @@ pub struct PreflightReport {
     pub burn_conflicts: Vec<Outcome>,
     pub effect: EffectReport,
     pub action: Decision,
-    pub link: Option<Result<rtk_policy::LinkDecision, Outcome>>,
+    pub link: Option<LinkReport>,
     pub registration: Option<RegistrationPreview>,
     pub authors: Vec<AuthorReport>,
     pub secret: Option<SecretReport>,
@@ -406,7 +436,11 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         &snapshot.labels.inventory,
         &snapshot.labels.exported_objects,
     );
-    let unavailable_guarantees = evaluate_bounds(&snapshot.bounds, &snapshot.unmet_conditions);
+    let mut bounds = snapshot.bounds.clone();
+    bounds
+        .violated
+        .extend(label.unavailable_bounds.iter().copied());
+    let unavailable_guarantees = evaluate_bounds(&bounds, &snapshot.unmet_conditions);
     let mut decision = authority.clone();
     for recipient in &recipients {
         decision.include(&recipient.decision);
@@ -442,6 +476,20 @@ pub fn evaluate(snapshot: &PolicySnapshot, action: &Action) -> PreflightReport {
         effect: EffectReport {
             classification,
             approval_requirement: requirement,
+            required_approvers: action.approval.as_ref().map_or(
+                usize::from(requirement.threshold),
+                |a| {
+                    a.context
+                        .threshold
+                        .max(usize::from(requirement.threshold))
+                        .max(1)
+                },
+            ),
+            ceremony_required: requirement.human_required
+                || action
+                    .approval
+                    .as_ref()
+                    .is_some_and(|a| a.context.human_required),
             approval,
         },
         action: action_decision,
@@ -490,6 +538,7 @@ fn evaluate_recipients(snapshot: &PolicySnapshot, action: &Action) -> Vec<Recipi
         .map(|(id, r)| {
             let consent = recipient_consent(snapshot, *id, r);
             let consent_outcome = consent.sender_outcome(r.action);
+            let consent_decision = consent::published_decision(&consent);
             let revealed_rule = match &consent {
                 ConsentResult::Deny { revealed_rule } => revealed_rule.clone(),
                 _ => None,
@@ -573,6 +622,7 @@ fn evaluate_recipients(snapshot: &PolicySnapshot, action: &Action) -> Vec<Recipi
                 principal: *id,
                 decision,
                 consent_outcome,
+                consent_decision,
                 revealed_rule,
                 wake,
                 notification,
@@ -586,7 +636,7 @@ fn evaluate_approval(
     action: &Action,
     requirement: rtk_policy::ApprovalRequirement,
 ) -> Decision {
-    if requirement.threshold == 0 && !requirement.human_required {
+    if requirement.threshold == 0 && !requirement.human_required && action.approval.is_none() {
         return Decision::Allowed;
     }
     let Some(input) = &action.approval else {
@@ -634,9 +684,17 @@ fn evaluate_approval(
     }
 }
 
+/// Retains the evaluator's verdict and its published refusal rule, including non-executable
+/// verdicts returned as `Ok` by rtk-policy. Translation to a coarse outcome adds no rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkReport {
+    pub result: Result<rtk_policy::LinkDecision, Outcome>,
+    pub forbidden_reason: Option<rtk_policy::LinkForbiddenReason>,
+}
+
 type KindResult = (
     Decision,
-    Option<Result<rtk_policy::LinkDecision, Outcome>>,
+    Option<LinkReport>,
     Option<SecretReport>,
     Option<rtk_policy::TemplatePreview>,
 );
@@ -646,16 +704,62 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
     let mut template = None;
     let decision = match &action.kind {
         ActionKind::Operation | ActionKind::Send(_) => Decision::Allowed,
+        ActionKind::Claim {
+            request,
+            holder,
+            lease,
+        } => match snapshot.claims.get(request) {
+            Some(coordinator) => Decision::result(
+                coordinator
+                    .clone()
+                    .acquire(*holder, snapshot.now, *lease)
+                    .map(|_| ()),
+            ),
+            None => Decision::Unknown(NotEvaluatedReason::MissingClaimSnapshot),
+        },
+        ActionKind::ReserveBudget {
+            ledger,
+            attempt,
+            effect,
+            maximum,
+        } => match snapshot.budgets.get(ledger) {
+            Some(budget) => Decision::result(
+                budget
+                    .clone()
+                    .reserve(*attempt, *effect, *maximum, Ok(()), snapshot.now)
+                    .map(|_| ()),
+            ),
+            None => Decision::Unknown(NotEvaluatedReason::MissingBudgetSnapshot),
+        },
+        ActionKind::Pairing => Decision::result(rtk_identity::pairing()),
         ActionKind::Link(request) => {
             let mut request = request.clone();
             request.now = snapshot.now;
-            let verdict =
-                rtk_policy::evaluate_link(&snapshot.registry, &request).map_err(|e| e.outcome());
-            let decision = match &verdict {
-                Ok(_) => Decision::Allowed,
+            let evaluated = rtk_policy::evaluate_link(&snapshot.registry, &request);
+            let forbidden_reason = match &evaluated {
+                Err(rtk_policy::PolicyError::LinkForbidden(reason)) => Some(*reason),
+                _ => None,
+            };
+            let result = evaluated.map_err(|e| e.outcome());
+            let decision = match &result {
+                Ok(v) => match &v.verdict {
+                    rtk_policy::LinkVerdict::NotAvailable => {
+                        Decision::Refused(Outcome::UnsupportedForReachClass)
+                    }
+                    rtk_policy::LinkVerdict::NotHostProof
+                    | rtk_policy::LinkVerdict::NotProvided
+                    | rtk_policy::LinkVerdict::Impossible
+                    | rtk_policy::LinkVerdict::Forbidden(_) => {
+                        Decision::Refused(Outcome::PolicyDenied)
+                    }
+                    _ => Decision::Allowed,
+                },
                 Err(o) => Decision::Refused(o.clone()),
             };
-            link = Some(verdict);
+            link = Some(LinkReport {
+                result,
+                forbidden_reason,
+            });
             decision
         }
         ActionKind::Webhook(a) => match rtk_delivery::authorize_egress(a) {
