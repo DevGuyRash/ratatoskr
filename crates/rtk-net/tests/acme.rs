@@ -275,16 +275,22 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
             Zeroizing::new(key.serialize_der()),
             DurationMs::from_secs(5),
         ));
+        let mut paused_at = None;
         if finish == "stalled" {
             tokio::select! {
                 _ = pending_rx => {},
                 _ = &mut renewal => panic!("renewal ended before the CA returned a pending order"),
             }
             tokio::time::pause();
+            paused_at = Some(tokio::time::Instant::now());
             // Tokio rounds timer deadlines up to the next millisecond.
             tokio::time::advance(std::time::Duration::from_millis(5002)).await;
         }
         let renewed = renewal.await;
+        if let Some(paused_at) = paused_at {
+            // The renewal budget, not per-request limits or retry backoff, must end a stalled renewal.
+            assert!(paused_at.elapsed() < std::time::Duration::from_secs(6));
+        }
         if finish == "stalled" {
             tokio::time::resume();
         }
