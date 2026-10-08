@@ -4,12 +4,17 @@ use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
 use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, StoreError};
 use rtk_types::{Generation, SpaceId};
 
+// These scenarios exercise process-global storage failpoints. Do not let one scenario
+// inject its crash window into another scenario's independent HTTP fixture.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[path = "common/object_server.rs"]
 mod server;
 use server::{fake_s3, sign};
 
 #[tokio::test]
 async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
+    let _serial = SERIAL.lock().await;
     let (endpoint, _state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(client.clone(), &endpoint, sign)
         .await
@@ -146,6 +151,7 @@ mod journals;
 
 #[tokio::test]
 async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
+    let _serial = SERIAL.lock().await;
     use rtk_store::{IndependentKind, Qualification};
     let (endpoint, state, task, client) = fake_s3().await;
     for condition in 0..7 {
@@ -209,6 +215,7 @@ mod qualified;
 
 #[tokio::test]
 async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+    let _serial = SERIAL.lock().await;
     use rtk_types::HasOutcome;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(client, &endpoint, sign)
@@ -259,6 +266,7 @@ proptest::proptest! {
     fn malformed_retention_headers_never_qualify(value in "[a-z]{0,40}") {
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
+            let _serial=SERIAL.lock().await;
             let (endpoint,state,task,client)=fake_s3().await;
             *state.retention_override.lock().unwrap()=Some(value);
             let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment()).await;
