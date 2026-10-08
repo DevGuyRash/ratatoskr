@@ -32,6 +32,7 @@ type Step = Result<(), String>;
 const ALL_FEATURES_PACKAGES: &[&str] = &[
     "rtk-calls",
     "rtk-crypto",
+    "rtk-custodian",
     "rtk-net",
     "rtk-store",
     "rtk-wasm",

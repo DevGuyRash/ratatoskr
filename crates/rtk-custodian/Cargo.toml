@@ -21,7 +21,7 @@ adapter-reference = ["adapter-http"]
 # signing and verification (the ingest `verify-mac` operation).
 adapter-crypto = ["dep:ssh-key"]
 # Decryption adapters over CCA-secure formats only: age, HPKE and integrity-protected OpenPGP.
-adapter-decrypt = ["dep:age", "dep:pgp"]
+adapter-decrypt = ["dep:age", "dep:pgp", "dep:hpke-rs", "dep:hpke-rs-crypto", "dep:hpke-rs-rust-crypto"]
 # The custodian state store on PostgreSQL (the default store is SQLite).
 postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # An in-process stand-in for the T-CELL veiled-use cell that enforces the cell's channel
@@ -51,9 +51,9 @@ rusqlite.workspace = true
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-hpke-rs.workspace = true
-hpke-rs-crypto.workspace = true
-hpke-rs-rust-crypto.workspace = true
+hpke-rs = { workspace = true, optional = true }
+hpke-rs-crypto = { workspace = true, optional = true }
+hpke-rs-rust-crypto = { workspace = true, optional = true }
 ssh-key = { workspace = true, optional = true }
 age = { workspace = true, optional = true }
 pgp = { workspace = true, optional = true }

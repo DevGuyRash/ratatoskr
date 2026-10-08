@@ -64,7 +64,7 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_bytes = { version = "0.11", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = { version = "2", default-features = false, features = ["std"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 # MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.6).
 openmls = { version = "0.9", default-features = false }
@@ -88,7 +88,7 @@ subtle = { version = "2", default-features = false }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 rand_chacha = { version = "0.3", default-features = false }
 biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
-age = "0.11"
+age = { version = "0.11", default-features = false }
 pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
 opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf"] }

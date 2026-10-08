@@ -64,6 +64,10 @@ skip = [
     { crate = "thiserror-impl@1.0.69", reason = "proc-macro companion of signed_note's frozen thiserror 1 dependency" },
     { crate = "base64@0.22.1", reason = "tokio-postgres's postgres-protocol 0.6 uses base64 0.22; rcgen's PEM output (pem 4) uses 0.23" },
     { crate = "winnow@0.7.15", reason = "toml 0.9 parses with winnow 0.7 and its own toml_parser 1.1 uses winnow 1.0; toml 1.1 uses only winnow 1.0" },
+    # rtk-custodian's decryption adapter adopts age 0.11, whose localization stack (always built)
+    # fixes two older versions.
+    { crate = "toml@0.5.11", reason = "build-time only: find-crate under age 0.11's i18n-embed-fl proc macro reads Cargo.toml with toml 0.5; the workspace uses toml 0.9" },
+    { crate = "rustc-hash@1.1.0", reason = "fluent-bundle 0.15 in age 0.11's localization stack uses rustc-hash 1; cranelift and sctp-proto use rustc-hash 2" },
     # rtk-crypto joins two RustCrypto generations that the adopted crates fix. The older one: opaque-ke 3,
     # pgp 0.21, and the curve crates under ssh-key 0.6, ed25519-dalek 2 and x25519-dalek 2 (digest 0.10,
     # rand_core 0.6). The newer one: hkdf 0.13, hmac 0.13 and sha2 0.11 (digest 0.11), hpke-rs-crypto and
