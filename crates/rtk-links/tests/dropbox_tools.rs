@@ -132,7 +132,7 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
                 let (deposit, screened, cert) = broker
                     .compute
                     .submit(move || {
-                        let deposit = Deposit::from_age(&d, creator(), body).unwrap();
+                        let deposit = Deposit::from_age(&d, None, body).unwrap();
                         let (screened, cert) = screened_deposit(&d, &deposit);
                         (deposit, screened, cert)
                     })

@@ -655,9 +655,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
                     age::encrypt(&drop_identity().to_public(), b"custodian input").unwrap();
                 Deposit::from_custodian(&d, creator(), ciphertext).unwrap()
             } else {
-                opened
-                    .seal_external(creator(), b"untrusted deposit data")
-                    .unwrap()
+                opened.seal_external(b"untrusted deposit data").unwrap()
             };
             let bogus = DepositCredential::generate(&mut SeededRng::from_u64(101));
             for factor in [None, Some(&bogus)] {
@@ -692,7 +690,7 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
             continue;
         };
         store.create(new, vec![1]).await.unwrap();
-        let deposit = Deposit::seal_external(&d, creator(), b"gateway deposit").unwrap();
+        let deposit = Deposit::seal_external(&d, b"gateway deposit").unwrap();
         deposit_checks(
             store,
             broker,

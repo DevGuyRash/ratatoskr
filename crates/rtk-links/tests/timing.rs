@@ -92,7 +92,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     assert_floor(start);
     let (live, _) = activate(spec(90, LinkLevel::L1, LinkVerb::Post));
     let d = live.declaration();
-    let deposit = dropbox::Deposit::seal_external(d, creator(), b"data").unwrap();
+    let deposit = dropbox::Deposit::seal_external(d, b"data").unwrap();
     let (screen, receiver) = screened_deposit(d, &deposit);
     let start = tokio::time::Instant::now();
     assert!(

@@ -459,7 +459,8 @@ fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
         let d = plan.declaration();
         let ciphertext =
             age::encrypt(&drop_identity().to_public(), b"{\"operation\":\"act\"}").unwrap();
-        let deposit = Deposit::from_age(d, creator(), ciphertext).unwrap();
+        assert!(Deposit::from_age(d, (!secret).then_some(creator()), ciphertext.clone()).is_err());
+        let deposit = Deposit::from_age(d, secret.then_some(creator()), ciphertext).unwrap();
         let (screened, receiver) = screened_deposit(d, &deposit);
         screened.verify(d, &deposit, &receiver).unwrap();
         assert_eq!(screened.header.statement.wake_requested, WakeLevel::None);

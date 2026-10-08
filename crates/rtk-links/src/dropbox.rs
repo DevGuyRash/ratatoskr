@@ -100,7 +100,7 @@ impl OpenedDropBox {
     }
 }
 impl OpenedDropBox {
-    pub fn seal_external(&self, depositor: PrincipalId, content: &[u8]) -> Result<Deposit> {
+    pub fn seal_external(&self, content: &[u8]) -> Result<Deposit> {
         if content.len() > MAX_DEPOSIT - 4096 {
             return Err(Error::malformed());
         }
@@ -116,7 +116,7 @@ impl OpenedDropBox {
         Ok(Deposit {
             link: self.provenance.statement.link,
             receiver: self.receiver.principal,
-            depositor,
+            depositor: None,
             secret: false,
             ciphertext,
         })
@@ -126,14 +126,19 @@ impl OpenedDropBox {
 pub struct Deposit {
     pub link: LinkId,
     pub receiver: PrincipalId,
-    pub depositor: PrincipalId,
+    /// Present only for a secret importer, authenticated by its signed authorization.
+    pub depositor: Option<PrincipalId>,
     pub secret: bool,
     pub ciphertext: Vec<u8>,
 }
 impl Deposit {
     /// The public HTTP POST body is a binary or armored age file. The public URL identifies
     /// the link; its bearer is in Authorization. No RCE encoder is needed by an R2 poster.
-    pub fn from_age(d: &Declaration, depositor: PrincipalId, ciphertext: Vec<u8>) -> Result<Self> {
+    pub fn from_age(
+        d: &Declaration,
+        depositor: Option<PrincipalId>,
+        ciphertext: Vec<u8>,
+    ) -> Result<Self> {
         let receiver = d
             .receiver
             .as_ref()
@@ -149,7 +154,7 @@ impl Deposit {
         deposit.check(d)?;
         Ok(deposit)
     }
-    pub fn seal_external(d: &Declaration, depositor: PrincipalId, content: &[u8]) -> Result<Self> {
+    pub fn seal_external(d: &Declaration, content: &[u8]) -> Result<Self> {
         let receiver = d
             .receiver
             .as_ref()
@@ -164,7 +169,7 @@ impl Deposit {
             .map_err(|_| Error::malformed())?;
         Self::from_age(
             d,
-            depositor,
+            None,
             age::encrypt(&key, content).map_err(|_| Error::malformed())?,
         )
     }
@@ -176,7 +181,7 @@ impl Deposit {
         if d.receiver.as_ref().is_none_or(|r| !r.secret) {
             return Err(Error::denied());
         }
-        Self::from_age(d, depositor, ciphertext)
+        Self::from_age(d, Some(depositor), ciphertext)
     }
     pub fn check(&self, d: &Declaration) -> Result<()> {
         let receiver = d
@@ -187,6 +192,7 @@ impl Deposit {
         if self.link != d.link
             || self.receiver != receiver.principal
             || self.secret != receiver.secret
+            || self.secret != self.depositor.is_some()
             || self.ciphertext.len() > MAX_DEPOSIT
         {
             return Err(Error::denied());
@@ -220,7 +226,7 @@ impl Deposit {
         certificate: &DeviceCertificate,
         signer: &SigningKey,
     ) -> Result<Signed<DepositorAuthorization>> {
-        if certificate.principal != self.depositor
+        if Some(certificate.principal) != self.depositor
             || certificate.device_key != signer.verifying_key()
         {
             return Err(Error::denied());
@@ -228,7 +234,7 @@ impl Deposit {
         Ok(Signed::sign(
             DepositorAuthorization {
                 link: self.link,
-                depositor: self.depositor,
+                depositor: certificate.principal,
                 device: certificate.device,
                 digest: self.digest()?,
             },
@@ -300,8 +306,8 @@ impl PreparedDeposit {
         let digest = deposit.digest()?;
         if !deposit.secret
             || a.link != d.link
-            || a.depositor != deposit.depositor
-            || certificate.principal != deposit.depositor
+            || Some(a.depositor) != deposit.depositor
+            || Some(certificate.principal) != deposit.depositor
             || a.device != certificate.device
             || a.digest != digest
         {
@@ -313,7 +319,7 @@ impl PreparedDeposit {
             digest,
             receiver: deposit.receiver,
             body: rtk_proto::SealedBody::new(rtk_proto::Payload::Secret(payload), franking_key),
-            importer: Some(deposit.depositor),
+            importer: deposit.depositor,
         })
     }
     /// Run in the receiving endpoint's MLS transaction on its blocking/crypto worker.
@@ -423,7 +429,7 @@ impl ScreenedDeposit {
             || s.deposit_digest != deposit.digest()?
             || s.poster != poster(d.link)
             || s.trust_floor != "external"
-            || s.importer != deposit.secret.then_some(deposit.depositor)
+            || s.importer != deposit.depositor
             || s.origin != deposit.secret.then_some(IngestOrigin::Import)
             || h.kind
                 != if deposit.secret {

@@ -292,7 +292,7 @@ pub fn prepared_deposit(
     let franking = rtk_crypto::FrankingKey::from_bytes([19; 32]);
     if deposit.secret {
         let cert = rtk_proto::DeviceCertificate {
-            principal: deposit.depositor,
+            principal: deposit.depositor.unwrap(),
             ..certificate()
         };
         let auth = deposit.authorize(&cert, &signer()).unwrap();

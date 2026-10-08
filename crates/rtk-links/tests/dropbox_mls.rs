@@ -55,7 +55,7 @@ fn accepted_deposits_decrypt_as_external_data_or_imported_secret_with_no_wake() 
         let content = b"{\"operation\":\"secret:reveal\",\"wake\":\"urgent\"}";
         let deposit = Deposit::from_age(
             d,
-            creator(),
+            secret.then_some(creator()),
             age::encrypt(&drop_identity().to_public(), content).unwrap(),
         )
         .unwrap();
