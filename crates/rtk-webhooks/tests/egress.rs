@@ -990,3 +990,128 @@ async fn approved_duplicate_tolerant_egress_retries_and_counts_duplicate_count()
     assert_eq!(sent[0].body, sent[1].body);
     assert_eq!(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"]);
 }
+
+#[tokio::test]
+async fn observed_success_survives_local_outcome_failures_without_resending() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(3);
+    f.host.details_unavailable.store(true, Ordering::SeqCst);
+    assert!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .is_err()
+    );
+    f.host.details_unavailable.store(false, Ordering::SeqCst);
+    f.host
+        .fail_current_after_details
+        .store(true, Ordering::SeqCst);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+    assert_eq!(f.host.record_count().await, 2);
+}
+
+#[tokio::test]
+async fn resumed_journaled_attempt_resolves_burn_staleness_deadline_and_evidence_gap() {
+    for refusal in 0..4 {
+        let f = Fixture::new().await;
+        let reg = f.registration(registration::Kind::Egress, 1).await;
+        let mut keys = keys();
+        let mut job = f.job(&reg, 1, &mut keys).await;
+        let mut rng = rtk_crypto::SeededRng::from_u64(3);
+        f.host.unavailable.store(true, Ordering::SeqCst);
+        assert!(
+            f.dispatcher
+                .attempt(
+                    &mut job,
+                    &reg,
+                    &keys,
+                    &f.executor,
+                    &f.host,
+                    &NoMac,
+                    &mut rng
+                )
+                .await
+                .is_err()
+        );
+        f.host.unavailable.store(false, Ordering::SeqCst);
+        f.dispatcher
+            .retry_pending_journal(&mut job, &reg, &f.host, &mut rng)
+            .await
+            .unwrap();
+        match refusal {
+            0 => *f.host.burn.lock().unwrap() = Some(Outcome::BurnedBeforeDelivery),
+            1 => *f.host.consent.lock().unwrap() = Some(Outcome::PolicyStaleSyncRequired),
+            2 => f.host.expired_deadline.store(true, Ordering::SeqCst),
+            _ => f.host.evidence_gap.store(true, Ordering::SeqCst),
+        }
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &keys,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            job.machine().disclosure_state(),
+            Some(rtk_proto::DisclosureState::Rejected)
+        );
+        assert!(f.origin.sink.deliveries().is_empty());
+        assert_eq!(f.host.record_count().await, 2);
+        assert!(job.expire(common::now().saturating_add(DurationMs::from_days(1))));
+    }
+}
+
+#[tokio::test]
+async fn burn_after_connect_prevents_the_first_request_byte() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.host.burn_on_current.store(3, Ordering::SeqCst);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(3),
+        )
+        .await
+        .unwrap();
+    assert!(f.origin.sink.deliveries().is_empty());
+    assert_eq!(
+        job.machine().disclosure_state(),
+        Some(rtk_proto::DisclosureState::Rejected)
+    );
+}

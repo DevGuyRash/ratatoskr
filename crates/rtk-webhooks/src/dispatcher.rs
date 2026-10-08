@@ -46,6 +46,7 @@ pub struct Authorization {
 pub struct Observation {
     pub status: Option<u16>,
     pub first_byte_written: bool,
+    pub refusal: Option<Outcome>,
 }
 /// Real substitution boundary: the broker and endpoint have different stores and policy
 /// projections. Implement `journal` using rtk-store's single commit/apply protocol; return
@@ -89,6 +90,14 @@ impl Executor {
     }
 }
 
+struct PendingOutcome {
+    observation: Observation,
+    withheld: bool,
+    at: Timestamp,
+    checks: EffectChecks,
+    record: Option<rtk_proto::OutcomeRecord>,
+}
+
 pub struct DeliveryJob {
     registration: RegistrationId,
     generation: Generation,
@@ -97,6 +106,7 @@ pub struct DeliveryJob {
     event: FrozenEvent,
     machine: OutboundMachine,
     queued: Timestamp,
+    pending_outcome: Option<PendingOutcome>,
 }
 impl DeliveryJob {
     pub fn new(
@@ -150,6 +160,7 @@ impl DeliveryJob {
             event,
             machine,
             queued: now,
+            pending_outcome: None,
         })
     }
     pub fn event(&self) -> &FrozenEvent {
@@ -305,6 +316,11 @@ impl Dispatcher {
     ) -> Result<Dispatch> {
         let now = self.clock.now();
         self.bind(job, registration)?;
+        if job.pending_outcome.is_some() {
+            return self
+                .finish_outcome(job, registration, executor, host, rng)
+                .await;
+        }
         if job.expire(now) {
             host.save(job).await?;
             return Ok(Dispatch::DeadLettered);
@@ -342,10 +358,20 @@ impl Dispatcher {
             if let AuthorizationDecision::Deferred(outcome)
             | AuthorizationDecision::Rejected(outcome) = &decision
             {
-                return Err(Error::new(
-                    outcome.clone(),
-                    "journaled attempt authorization changed",
-                ));
+                job.pending_outcome = Some(PendingOutcome {
+                    observation: Observation {
+                        status: None,
+                        first_byte_written: false,
+                        refusal: Some(outcome.clone()),
+                    },
+                    withheld: true,
+                    at: now,
+                    checks: auth.checks.clone(),
+                    record: None,
+                });
+                return self
+                    .finish_outcome(job, registration, executor, host, rng)
+                    .await;
             }
         } else {
             prepared.authorize(decision.clone(), now)?;
@@ -406,28 +432,33 @@ impl Dispatcher {
         let mut current = fresh;
         self.registration_checks(registration, job, &mut current, started);
         let permit_to_call = match self.authorize(&current.egress, started)? {
-            AuthorizationDecision::Authorized => {
-                job.machine
-                    .start(&executor.effect_key, &current.checks, started)
-            }
+            AuthorizationDecision::Authorized => job
+                .machine
+                .start(&executor.effect_key, &current.checks, started)
+                .map_err(Error::from),
             AuthorizationDecision::Deferred(outcome) | AuthorizationDecision::Rejected(outcome) => {
-                let details = host
-                    .seal_details(
-                        &job.event,
-                        &Observation {
-                            status: None,
-                            first_byte_written: false,
-                        },
-                    )
-                    .await?;
-                let record = job.machine.withhold(outcome, details, started)?;
-                self.commit_outcome(job, registration, executor, host, record, &current.checks)
-                    .await?;
-                host.save(job).await?;
-                return Ok(Dispatch::Finished(job.machine.state()));
+                Err(Error::new(outcome, "authorization changed before send"))
             }
         };
-        let call_permit = permit_to_call?;
+        let call_permit = match permit_to_call {
+            Ok(permit) => permit,
+            Err(error) => {
+                job.pending_outcome = Some(PendingOutcome {
+                    observation: Observation {
+                        status: None,
+                        first_byte_written: false,
+                        refusal: Some(error.outcome()),
+                    },
+                    withheld: true,
+                    at: started,
+                    checks: current.checks.clone(),
+                    record: None,
+                });
+                return self
+                    .finish_outcome(job, registration, executor, host, rng)
+                    .await;
+            }
+        };
         let progress = SendProgress::default();
         let limits = if job.event.kind() == PayloadKind::Ping {
             Limits::ping()
@@ -540,8 +571,14 @@ impl Dispatcher {
         .await
         .unwrap_or_else(|_| Err(Error::unknown("attempt deadline")));
         let observation = Observation {
-            status: result.ok().flatten().or_else(|| progress.response_status()),
+            status: result
+                .as_ref()
+                .ok()
+                .copied()
+                .flatten()
+                .or_else(|| progress.response_status()),
             first_byte_written: progress.first_byte_written(),
+            refusal: result.as_ref().err().map(Error::outcome),
         };
         let now = self.clock.now();
         if observation.first_byte_written {
@@ -551,21 +588,70 @@ impl Dispatcher {
             observation.status.is_some_and(|s| (200..300).contains(&s)),
             now,
         );
-        let details = Some(host.seal_details(&job.event, &observation).await?);
-        let outcome = job.machine.response(observation.status, details, now)?;
-        self.trace.record(rtk_env::TraceRecord::new(
-            "webhook.outbound.response",
-            rtk_codec::to_vec(&(observation, details))
-                .map_err(|_| Error::malformed("response trace"))?,
-            rtk_codec::to_vec(&outcome).map_err(|_| Error::malformed("response trace"))?,
-            now,
-        ));
-        // Policy may have changed since bytes left. Fence checks alone govern recording the fact.
-        let current = host
-            .current(registration, &job.event, self.clock.now())
+        job.pending_outcome = Some(PendingOutcome {
+            observation,
+            withheld: false,
+            at: now,
+            checks: current.checks,
+            record: None,
+        });
+        self.finish_outcome(job, registration, executor, host, rng)
+            .await
+    }
+
+    async fn finish_outcome(
+        &self,
+        job: &mut DeliveryJob,
+        registration: &Registration,
+        executor: &Executor,
+        host: &impl Host,
+        rng: &mut dyn Rng,
+    ) -> Result<Dispatch> {
+        // Preserve the observed fact before any fallible sealing, signing or append. A retry
+        // enters here, never the HTTP path, even if policy became unavailable after the send.
+        host.save(job).await?;
+        if job.machine.effect().pending_event().is_some() {
+            self.retry_pending_journal(job, registration, host, rng)
+                .await?;
+            return Ok(Dispatch::Finished(job.machine.state()));
+        }
+        let pending = job
+            .pending_outcome
+            .as_mut()
+            .ok_or_else(|| Error::policy("no observed outcome"))?;
+        if pending.record.is_none() {
+            let details = host.seal_details(&job.event, &pending.observation).await?;
+            let record = if pending.withheld {
+                job.machine.withhold(
+                    pending
+                        .observation
+                        .refusal
+                        .clone()
+                        .ok_or_else(|| Error::malformed("withheld reason"))?,
+                    details,
+                    pending.at,
+                )?
+            } else {
+                job.machine
+                    .response(pending.observation.status, Some(details), pending.at)?
+            };
+            self.trace.record(rtk_env::TraceRecord::new(
+                "webhook.outbound.response",
+                rtk_codec::to_vec(&(&pending.observation, Some(details)))
+                    .map_err(|_| Error::malformed("response trace"))?,
+                rtk_codec::to_vec(&record).map_err(|_| Error::malformed("response trace"))?,
+                pending.at,
+            ));
+            pending.record = Some(record);
+        }
+        let record = pending
+            .record
+            .clone()
+            .ok_or_else(|| Error::malformed("missing outcome"))?;
+        let checks = pending.checks.clone();
+        self.commit_outcome(job, registration, executor, host, record, &checks)
             .await?;
-        self.commit_outcome(job, registration, executor, host, outcome, &current.checks)
-            .await?;
+        job.pending_outcome = None;
         if job.machine.state() == OutboundState::Queued {
             job.machine.schedule_retry(
                 RetryPolicy::webhook(u32::MAX, u32::MAX)?,
@@ -573,6 +659,7 @@ impl Dispatcher {
                 rng,
             )?;
         }
+        job.expire(self.clock.now());
         host.save(job).await?;
         Ok(Dispatch::Finished(job.machine.state()))
     }
@@ -757,6 +844,9 @@ impl Dispatcher {
             .journal(&event, context, registration.internal_exception())
             .await;
         job.machine.journal_result(key, result)?;
+        if matches!(event, EvidenceEvent::Outcome(_)) {
+            job.pending_outcome = None;
+        }
         if job.machine.state() == OutboundState::Queued {
             job.machine.schedule_retry(
                 RetryPolicy::webhook(u32::MAX, u32::MAX)?,
@@ -868,6 +958,7 @@ impl Dispatcher {
                 &Observation {
                     status: response.as_ref().ok().map(|r| r.status.as_u16()),
                     first_byte_written: response.as_ref().is_ok_and(|r| r.first_byte_written),
+                    refusal: response.as_ref().err().map(rtk_types::HasOutcome::outcome),
                 },
             )
             .await?;

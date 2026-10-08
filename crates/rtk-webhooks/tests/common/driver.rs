@@ -6,7 +6,7 @@ use rtk_types::*;
 use rtk_webhooks::{dispatcher::*, event::*, registration::*, workers::*, *};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 pub fn space() -> SpaceId {
@@ -213,6 +213,13 @@ pub struct TestHost {
     pub burn: Mutex<Option<Outcome>>,
     pub consent: Mutex<Option<Outcome>>,
     pub deny_after_journal: AtomicBool,
+    pub details_unavailable: AtomicBool,
+    pub current_unavailable: AtomicBool,
+    pub fail_current_after_details: AtomicBool,
+    pub burn_on_current: AtomicUsize,
+    pub current_calls: AtomicUsize,
+    pub expired_deadline: AtomicBool,
+    pub evidence_gap: AtomicBool,
     _dir: tempfile::TempDir,
 }
 impl TestHost {
@@ -245,6 +252,13 @@ impl TestHost {
             burn: Mutex::new(None),
             consent: Mutex::new(None),
             deny_after_journal: AtomicBool::new(false),
+            details_unavailable: AtomicBool::new(false),
+            current_unavailable: AtomicBool::new(false),
+            fail_current_after_details: AtomicBool::new(false),
+            burn_on_current: AtomicUsize::new(0),
+            current_calls: AtomicUsize::new(0),
+            expired_deadline: AtomicBool::new(false),
+            evidence_gap: AtomicBool::new(false),
             _dir: dir,
         }
     }
@@ -334,6 +348,13 @@ impl Host for TestHost {
         _: &FrozenEvent,
         _: Timestamp,
     ) -> Result<Authorization> {
+        if self.current_unavailable.load(Ordering::SeqCst) {
+            return Err(Error::new(Outcome::Overloaded, "test policy unavailable"));
+        }
+        let call = self.current_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.burn_on_current.load(Ordering::SeqCst) == call {
+            *self.burn.lock().unwrap() = Some(Outcome::BurnedBeforeDelivery);
+        }
         let burn = self.burn.lock().unwrap().clone().map_or(Ok(()), Err);
         let consent = self.consent.lock().unwrap().clone().map_or(Ok(()), Err);
         Ok(Authorization {
@@ -355,8 +376,12 @@ impl Host for TestHost {
                 current_holder: device(),
                 claim_generation: Generation(1),
                 lease_expires: Timestamp::from_millis(u64::MAX),
-                deadline: Timestamp::from_millis(u64::MAX),
-                evidence_complete: true,
+                deadline: if self.expired_deadline.load(Ordering::SeqCst) {
+                    Timestamp::UNIX_EPOCH
+                } else {
+                    Timestamp::from_millis(u64::MAX)
+                },
+                evidence_complete: !self.evidence_gap.load(Ordering::SeqCst),
                 broker_regressed: false,
             },
             approvals: Default::default(),
@@ -408,6 +433,15 @@ impl Host for TestHost {
         }
     }
     async fn seal_details(&self, _: &FrozenEvent, observation: &Observation) -> Result<Seq> {
+        if self.details_unavailable.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                Outcome::JournalUnavailable,
+                "test details unavailable",
+            ));
+        }
+        if self.fail_current_after_details.load(Ordering::SeqCst) {
+            self.current_unavailable.store(true, Ordering::SeqCst);
+        }
         assert!(
             self.record_count().await > 0,
             "journal must precede HTTP observation"
