@@ -167,6 +167,7 @@ impl Statement for CommitRequest {
 pub struct CommitReceipt {
     pub authorization: CommitAuthorization,
     pub anchor: u64,
+    pub bootstrap: bool,
 }
 impl Statement for CommitReceipt {
     fn statement_class(&self) -> StatementClass {
@@ -192,7 +193,7 @@ pub fn verify_commit_quorum(
     config: &VerifierConfiguration,
     expected: &CommitAuthorization,
     signatures: &[Signed<CommitAuthorization>],
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     config.validate()?;
     if expected.epoch.config != config.id()? || signatures.len() > 32 {
         return Err(denied());
@@ -209,7 +210,7 @@ pub fn verify_commit_quorum(
     if count < usize::from(config.quorum) {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
-    Ok(())
+    Ok(config.bootstrap.then_some(VERIFIER_BOOTSTRAP_LABEL))
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -444,13 +445,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(release).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
-        let ak = key("verifier-authorization", &(a.epoch, a.release))?;
+        let ak = key("verifier-authorization", &a.release)?;
         if let Some(old) = self.db.read::<Signed<CommitAuthorization>>(ak).await? {
-            return if old.statement == a {
-                Ok(old)
-            } else {
-                Err(Error::Refused(Outcome::CasConflict))
-            };
+            if old.statement == a {
+                return Ok(old);
+            }
+            if old.statement.commitment != a.commitment
+                || old.statement.cell != a.cell
+                || old.statement.predecessor != a.predecessor
+            {
+                return Err(Error::Refused(Outcome::CasConflict));
+            }
         }
         let signed = self.verifier_sign(a).await?;
         tx.changes.push(self.db.change(ak, &signed).await?);
@@ -479,7 +484,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut cell = self.check_commit(&request, &state).await?;
         let granted: Signed<CommitAuthorization> = self
             .db
-            .read(key("verifier-authorization", &(a.epoch, a.release))?)
+            .read(key("verifier-authorization", &a.release)?)
             .await?
             .ok_or_else(missing)?;
         if granted.statement != *a {
@@ -490,6 +495,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .verifier_sign(CommitReceipt {
                 authorization: a.clone(),
                 anchor: state.anchor.checked_add(1).ok_or_else(denied)?,
+                bootstrap: state.configuration.bootstrap,
             })
             .await?;
         tx.changes.push(

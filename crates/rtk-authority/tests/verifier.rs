@@ -79,6 +79,10 @@ async fn verifier<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     .unwrap();
     let authorization = a.authorize_commit(request.clone()).await.unwrap();
     assert_eq!(
+        verify_commit_quorum(&config, &auth, std::slice::from_ref(&authorization)).unwrap(),
+        Some(VERIFIER_BOOTSTRAP_LABEL)
+    );
+    assert_eq!(
         a.authorize_commit(request.clone()).await.unwrap(),
         authorization
     );
@@ -103,6 +107,7 @@ async fn verifier<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .redeem_commit(request.clone(), vec![authorization.clone()])
         .await
         .unwrap();
+    assert!(receipt.statement.bootstrap);
     let head = a.journal_head().await.unwrap();
     assert_eq!(
         a.redeem_commit(request.clone(), vec![authorization.clone()])
@@ -143,6 +148,20 @@ async fn verifier<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     )
     .unwrap();
     let grant = a.authorize_commit(pending.clone()).await.unwrap();
+    let next = a
+        .advance_verifier_epoch(f.command(next.statement.epoch))
+        .await
+        .unwrap();
+    let mut conflict = pending.statement.clone();
+    conflict.authorization.epoch = next.statement.epoch;
+    conflict.authorization.commitment = [99; 32];
+    assert_eq!(
+        a.authorize_commit(Signed::sign(conflict, &device).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
     drop(a);
     let a = f.open(p, j).await;
     assert_eq!(
