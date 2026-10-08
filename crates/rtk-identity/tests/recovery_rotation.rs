@@ -162,6 +162,30 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
     set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
         .unwrap();
     assert_eq!(set.recovery_key(), Some(later.verifying_key()));
+    set.remove(
+        Signed::sign(
+            DeviceSetRemoval {
+                principal,
+                device,
+                removed_at: Timestamp::from_millis(21),
+            },
+            &outsider,
+        )
+        .unwrap(),
+        &outsider.verifying_key(),
+    )
+    .unwrap();
+    let fresh = RecoveryCode::generate(&mut rng);
+    let (signed, approval) = signed_rotation(principal, &fresh, 30, &later, &outsider);
+    let before = set.clone();
+    assert_eq!(
+        set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "not-admitted"
+    );
+    assert_eq!(set, before);
 }
 
 #[test]
