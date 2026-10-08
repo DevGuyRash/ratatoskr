@@ -210,3 +210,90 @@ async fn restored_observation_reuses_its_record_with_a_non_idempotent_sealer() {
     );
     assert_eq!(f.host.details_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn checkpoint_replays_a_newer_committed_reconciliation_before_retry() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    f.origin.sink.set_reply(rtk_testkit::Reply::Fail(503));
+    assert_eq!(
+        attempt(&f, &mut job, &reg, &keys).await.unwrap(),
+        Dispatch::Finished(OutboundState::OutcomeUnknown)
+    );
+    let snapshot = job.snapshot().unwrap();
+    let old_key = job.machine().effect().external_key(&f.executor.effect_key);
+    let binding = SignerBinding {
+        device: device(),
+        key: f.executor.signer.verifying_key(),
+    };
+    let a = &job.machine().effect().record().unwrap().statement;
+    let resolution = Signed::sign(
+        rtk_proto::ReconciliationRecord {
+            attempt_id: a.attempt_id,
+            effect_id: a.effect_id,
+            request_id: a.request_id,
+            resolution: Resolution::ConfirmedNotDone,
+            reconciler: device(),
+            time: f.clock.now(),
+            next_attempt_epoch: Some(1),
+        },
+        &f.executor.signer,
+    )
+    .unwrap();
+    f.dispatcher
+        .reconcile(
+            &mut job,
+            resolution,
+            &binding,
+            rtk_delivery::ReconcilerDecision::Authorized,
+            &f.host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.host.record_count().await, 3);
+    let entries = f
+        .host
+        .evidence
+        .read_from(rtk_proto::Scope::Space(space()), 0, 10)
+        .await
+        .unwrap();
+    let EvidenceEvent::Reconciliation(resolution) =
+        EvidenceEvent::from_body(entries[2].body()).unwrap()
+    else {
+        panic!("reconciliation")
+    };
+    let mut restored = DeliveryJob::restore(&reg, &snapshot, job.event().digest()).unwrap();
+    f.dispatcher
+        .reconcile(
+            &mut restored,
+            resolution,
+            &binding,
+            rtk_delivery::ReconcilerDecision::Authorized,
+            &f.host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.host.record_count().await,
+        3,
+        "replayed append deduplicates"
+    );
+    assert_eq!(restored.machine().effect().attempt_epoch(), 1);
+    assert_ne!(
+        restored
+            .machine()
+            .effect()
+            .external_key(&f.executor.effect_key),
+        old_key
+    );
+    f.origin.sink.set_reply(rtk_testkit::Reply::Ok);
+    assert_eq!(
+        attempt(&f, &mut restored, &reg, &keys).await.unwrap(),
+        Dispatch::Finished(OutboundState::Acknowledged)
+    );
+    let sent = f.origin.sink.deliveries();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].headers["webhook-id"], sent[1].headers["webhook-id"]);
+}
