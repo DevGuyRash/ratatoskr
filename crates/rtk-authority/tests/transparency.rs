@@ -240,3 +240,70 @@ async fn lookup_after_thirty_and_one_hundred_twenty_updates() {
     )
     .unwrap();
 }
+
+#[tokio::test]
+async fn backwards_clock_does_not_block_revocations() {
+    let mut f = Fixture::new();
+    let p = Arc::new(SqlitePrimaryStore::in_memory().unwrap());
+    let j = Arc::new(SqliteJournalStore::in_memory().unwrap());
+    let a = f.open(p.clone(), j.clone()).await;
+    let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let start = f.clock.now();
+    // Clock briefly runs one day ahead; a routine KT write happens meanwhile.
+    f.clock.advance(DurationMs::from_days(1));
+    let certificate = Signed::sign(
+        CustodianKeyCertificate {
+            device: human.certificate.statement.device,
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            custodian_class: CustodianClass::Sc2,
+            issued_at: f.clock.now(),
+        },
+        &device,
+    )
+    .unwrap();
+    a.publish_custodian(certificate).await.unwrap();
+    // NTP corrects the clock back by the day; an operator revokes the compromised device.
+    f.clock.set(start.saturating_add(DurationMs::from_hours(1)));
+    let r = a
+        .revoke(f.command(rtk_authority::Revoke {
+            id: RevocationId::from_bytes([5; 16]),
+            target: RevocationTarget::Device {
+                principal: human.credential.statement.principal_id,
+                device: human.certificate.statement.device,
+            },
+            compromised_since: None,
+        }))
+        .await;
+    let event = r.unwrap();
+    assert!(matches!(event, AuthorityEvent::Revocation { at, .. } if at == f.clock.now()));
+    drop(a);
+    let a = f.open(p, j).await;
+    let principal = human.credential.statement.principal_id;
+    let rtk_kt::LookupResult::Found(found) = a
+        .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("missing principal")
+    };
+    assert!(
+        rtk_kt::verify_lookup(&found, a.kt_verification_keys().0)
+            .unwrap()
+            .devices
+            .is_empty()
+    );
+    assert_eq!(
+        a.authenticate_device(
+            human.certificate.statement.device,
+            b"test",
+            &device
+                .sign(rtk_authority::DEVICE_AUTHENTICATION, &b"test".as_slice())
+                .unwrap()
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::NotAdmitted
+    );
+    f.enroll(&a, 3, PrincipalKind::Human).await;
+}

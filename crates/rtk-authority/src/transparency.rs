@@ -218,15 +218,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let (head, leaves) = self.kt_snapshot().await?;
         let count = head.size;
         let now = self.clock.now();
-        if count > 0
-            && self
-                .db
-                .read::<rtk_types::Timestamp>(key("kt-at", &count)?)
-                .await?
-                .is_none_or(|last| now < last)
-        {
-            return Err(Error::Refused(rtk_types::Outcome::PolicyInputStale));
-        }
+        // KT positions need a sorted time index, not a refusal during clock correction.
+        // Domain events retain their actual timestamp; the log's ordering time never falls.
+        let now = if count > 0 {
+            now.max(
+                self.db
+                    .read::<rtk_types::Timestamp>(key("kt-at", &count)?)
+                    .await?
+                    .ok_or_else(missing)?,
+            )
+        } else {
+            now
+        };
         let cache = self.kt_cache.clone();
         let (vrf, log_seed) = self.kt_seeds.clone();
         let (new_leaves, checkpoint) = self
