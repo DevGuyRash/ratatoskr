@@ -292,6 +292,10 @@ impl SqlitePrimaryStore {
     /// The destination must not already own this space. Retirement deletes mutable source
     /// state; only its routing tombstone and immutable label records remain. Activation waits
     /// for source WAL cleanup. A retired move can be resumed without its original lease.
+    /// An interrupted move MUST be resumed, not abandoned: an incoming copy can still contain
+    /// ciphertext burned later on the active source. It remains a retention obligation until
+    /// resumption re-copies current source state and completes cutover. There is no abort API;
+    /// do not report burn cleanup complete while such an incoming copy remains outstanding.
     pub async fn move_space_to(
         &self,
         destination: &Self,
