@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revoke {
+    /// Caller-assigned IDs must have their high bit clear; the high-bit range is
+    /// reserved for system revocations. IDs in the feed are globally unambiguous.
     pub id: RevocationId,
     pub target: RevocationTarget,
     pub compromised_since: Option<Timestamp>,
@@ -293,14 +295,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.commit_kt(tx).await?;
         Ok(event)
     }
-    // The origin is selected by the authenticated handler, never by a caller. System
-    // revocations must remain possible even if an operator consumes their public ID.
+    // The origin is selected by the authenticated handler. The high-bit range is
+    // reserved for domain-separated system IDs, so every feed ID is unambiguous
+    // and an operator/controller cannot pre-consume a revocation needed for a veto.
     pub(crate) async fn stage_revocation(
         &self,
         origin: &str,
-        action: Revoke,
+        mut action: Revoke,
         tx: &mut Transaction,
     ) -> Result<AuthorityEvent> {
+        if origin == "revocation" {
+            if action.id.as_bytes()[0] & 0x80 != 0 {
+                return Err(denied());
+            }
+        } else {
+            let digest = rtk_proto::tagged_digest(
+                "ratatoskr.authority.system-revocation-id",
+                &(origin, action.id),
+            )?;
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            id[0] |= 0x80;
+            action.id = RevocationId::from_bytes(id);
+        }
         let now = self.clock.now();
         if action.compromised_since.is_some_and(|t| t > now) {
             return Err(denied());
@@ -363,12 +380,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             compromised_since: action.compromised_since,
             at: now,
         };
-        if self.db.raw(key(origin, &action.id)?).await?.is_some() {
+        if self.db.raw(key("revocation", &action.id)?).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
         tx.changes.push(self.db.change(pk, &record).await?);
-        tx.changes
-            .push(self.db.change(key(origin, &action.id)?, &event).await?);
+        tx.changes.push(
+            self.db
+                .change(key("revocation", &action.id)?, &event)
+                .await?,
+        );
         tx.events.push(event.clone());
         self.stage_kt(tx, ids.into_iter().map(|i| (i, entry.clone())).collect())
             .await?;

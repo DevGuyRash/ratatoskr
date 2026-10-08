@@ -54,7 +54,11 @@ async fn collision<P: JournalApplier, J: JournalStore>(
     } else {
         RevocationId::from_bytes(*notice.new.as_bytes())
     };
-    // Pre-consume the veto's revocation ID with an unrelated operator revocation.
+    // Consume the old predictable source ID in the caller-assignable range. The
+    // system now emits a distinct reserved ID, keeping explain-by-ID unambiguous.
+    let mut source_id = *blocked_id.as_bytes();
+    source_id[0] &= 0x7f;
+    let blocked_id = RevocationId::from_bytes(source_id);
     a.revoke(f.command(Revoke {
         id: blocked_id,
         target: RevocationTarget::Device {
@@ -73,6 +77,7 @@ async fn collision<P: JournalApplier, J: JournalStore>(
         assert_eq!(head, a.journal_head().await.unwrap());
         assert!(a.principal(op).await.unwrap().revoked);
         assert!(!a.principal(notice.new).await.unwrap().revoked);
+        assert_unique_feed_ids(&a, &f).await;
         return;
     }
     if recovery {
@@ -141,6 +146,7 @@ async fn collision<P: JournalApplier, J: JournalStore>(
         a.veto_reissue(veto).await.unwrap();
         assert_eq!(head, a.journal_head().await.unwrap());
     }
+    assert_unique_feed_ids(&a, &f).await;
     drop(a);
     let a = f.open(p, j).await;
     assert!(a.reissue_notice(notice.new).await.unwrap().unwrap().vetoed);
@@ -375,8 +381,10 @@ async fn operator_cannot_consume_self_authenticating_openpgp_revocation_id() {
         &(principal, id, &revocation),
     )
     .unwrap();
+    let mut legacy_id: [u8; 16] = digest[..16].try_into().unwrap();
+    legacy_id[0] &= 0x7f;
     a.revoke(f.command(Revoke {
-        id: RevocationId::from_bytes(digest[..16].try_into().unwrap()),
+        id: RevocationId::from_bytes(legacy_id),
         target: RevocationTarget::Device {
             principal: unrelated.credential.statement.principal_id,
             device: unrelated.certificate.statement.device,
@@ -397,4 +405,49 @@ async fn operator_cannot_consume_self_authenticating_openpgp_revocation_id() {
     };
     let entry = rtk_kt::verify_lookup(&found, a.kt_verification_keys().0).unwrap();
     assert!(entry.attributes.iter().any(|attr| matches!(attr, rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.key_fingerprint == id.0 && binding.revoked_at.is_some())));
+}
+
+#[tokio::test]
+async fn operator_cannot_allocate_system_revocation_ids() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, _) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    for prefix in [0x80, 0xff] {
+        let error = a
+            .revoke(f.command(Revoke {
+                id: RevocationId::from_bytes([prefix; 16]),
+                target: RevocationTarget::Principal(human.credential.statement.principal_id),
+                compromised_since: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::PolicyDenied);
+        assert!(
+            !a.principal(human.credential.statement.principal_id)
+                .await
+                .unwrap()
+                .revoked
+        );
+    }
+}
+
+async fn assert_unique_feed_ids<P: JournalApplier, J: JournalStore>(
+    a: &Authority<P, J, MemoryKeyStore>,
+    f: &Fixture,
+) {
+    let feed = a.authority_feed(f.feed_request(1, 128)).await.unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut system_count = 0;
+    for (_, event) in feed.events {
+        if let AuthorityEvent::Revocation { id, .. } = event {
+            assert!(ids.insert(*id.as_bytes()), "ambiguous revocation ID");
+            system_count += usize::from(id.as_bytes()[0] & 0x80 != 0);
+        }
+    }
+    assert!(system_count > 0);
 }

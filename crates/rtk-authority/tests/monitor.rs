@@ -287,6 +287,24 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .outcome(),
         Outcome::PolicyDenied
     );
+    let mut reserved = request.clone();
+    reserved.revoke.id = RevocationId::from_bytes([0x80; 16]);
+    let reserved_signatures = [&controller, &recovery_controller]
+        .iter()
+        .map(|key| {
+            (
+                key.verifying_key(),
+                key.sign(reserved.statement_class(), &reserved).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        a.revoke_binding_by_controllers(reserved, reserved_signatures)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     a.revoke_binding_by_controllers(request.clone(), signatures)
         .await
         .unwrap();
