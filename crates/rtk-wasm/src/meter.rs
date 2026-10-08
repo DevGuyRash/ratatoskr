@@ -41,12 +41,15 @@ impl Default for Budget {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Budgets {
+    /// Maximum retained scoped grants, including unconsumed invocation grants.
+    pub grants: u32,
     pub invocation: Budget,
     pub instance: Budget,
 }
 impl Default for Budgets {
     fn default() -> Self {
         Self {
+            grants: 4096,
             invocation: Budget::default(),
             instance: Budget {
                 fuel: 1_000_000_000,
@@ -59,6 +62,7 @@ impl Default for Budgets {
 }
 impl Budgets {
     pub fn validate(&self) -> Result<()> {
+        if self.grants > 65536 { return Err(Error::Invalid(Invalid::Limits)); }
         for b in [self.invocation, self.instance] {
             if b.wall_clock == DurationMs::ZERO
                 || b.wall_clock.as_millis() > 86_400_000

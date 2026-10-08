@@ -126,7 +126,8 @@ impl HostContext {
         }
         let now = self.inner.services.clock.now();
         let c = self.inner.control.lock().map_err(|_| Error::Host)?;
-        if !c.grants.iter().chain(&self.invocation_grants).any(|g| {
+        let key = (self.scope.space, self.scope.principal, self.scope.operation.clone(), cap.clone(), None);
+        if !c.grants.get(&key).into_iter().chain(&self.invocation_grants).any(|g| {
             g.instance == self.inner.id
                 && g.generation == self.generation
                 && g.space == self.scope.space

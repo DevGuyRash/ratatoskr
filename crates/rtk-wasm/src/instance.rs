@@ -124,7 +124,7 @@ pub struct SwapReport {
 pub(crate) struct Control {
     pub module: CompiledExtension,
     pub generation: Generation,
-    pub grants: Vec<Grant>,
+    pub grants: BTreeMap<crate::manifest::GrantKey, Grant>,
     pub declaration: Option<Declaration>,
     pub quiescing: bool,
     pub state: Zeroizing<Vec<u8>>,
@@ -169,7 +169,7 @@ impl ExtensionInstance {
                 control: Mutex::new(Control {
                     module,
                     generation: Generation(1),
-                    grants: Vec::new(),
+                    grants: BTreeMap::new(),
                     declaration: None,
                     quiescing: false,
                     state: Zeroizing::new(Vec::new()),
@@ -220,7 +220,8 @@ impl ExtensionInstance {
         Ok(())
     }
     pub fn grant(&self, authority: &GrantAuthority, grant: Grant) -> Result<()> {
-        authority.authorize(&grant, self.inner.services.clock.now())?;
+        let now = self.inner.services.clock.now();
+        authority.authorize(&grant, now)?;
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
         if c.quiescing {
             return Err(Error::Quiescing);
@@ -232,12 +233,11 @@ impl ExtensionInstance {
         if !c.module.manifest().capabilities.contains(&grant.capability) {
             return Err(Error::Refused(Outcome::CapabilityAbsent));
         }
-        if c.grants.len() >= 256 {
+        c.grants.retain(|_, g| now < g.expires_at);
+        if c.grants.len() >= self.inner.budgets.grants as usize && !c.grants.contains_key(&grant.key()) {
             return Err(Error::Refused(Outcome::Overloaded));
         }
-        if !c.grants.contains(&grant) {
-            c.grants.push(grant);
-        }
+        c.grants.insert(grant.key(), grant);
         Ok(())
     }
     /// Conservatively cancels ALL active calls, including blocked host calls, even
@@ -245,7 +245,7 @@ impl ExtensionInstance {
     /// opened under this capability cannot be used after a later regrant.
     pub fn revoke(&self, capability: &Capability) -> Result<()> {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
-        c.grants.retain(|g| &g.capability != capability);
+        c.grants.retain(|_, g| &g.capability != capability);
         for token in c.active.values() {
             token.cancel();
         }
@@ -335,6 +335,8 @@ impl ExtensionInstance {
         if header.is_some_and(|h| h.space != scope.space) {
             return Err(Error::Refused(Outcome::TargetMismatch));
         }
+        let now = self.inner.services.clock.now();
+        c.grants.retain(|_, g| now < g.expires_at);
         let op = c.module.manifest().operation(&scope.operation)?.clone();
         match (&input, c.module.manifest().side) {
             (InvocationInput::Broker(_), Side::Endpoint)
@@ -368,7 +370,7 @@ impl ExtensionInstance {
         let state = c.state.clone();
         let state_version = c.state_version;
         let mut invocation_grants = Vec::new();
-        c.grants.retain(|g| {
+        c.grants.retain(|_, g| {
             if g.invocation == Some(scope.request)
                 && g.space == scope.space
                 && g.principal == scope.principal
@@ -420,7 +422,7 @@ impl ExtensionInstance {
         quiesce: DurationMs,
     ) -> Result<SwapReport> {
         self.inner.placement.check(new.manifest())?;
-        if grants.len() > 256 {
+        if grants.len() > self.inner.budgets.grants as usize {
             return Err(Error::Refused(Outcome::Overloaded));
         }
         let deadline = Instant::now()
@@ -556,7 +558,7 @@ impl ExtensionInstance {
                 swap_meter.release_retained(c.state.len() as u64)?;
                 c.module = new;
                 c.state = state;
-                c.grants = grants.into_iter().map(|(_, g)| g).collect();
+                c.grants = grants.into_iter().map(|(_, g)| (g.key(), g)).collect();
                 c.declaration = committed_declaration;
                 SwapStatus::Activated
             }
