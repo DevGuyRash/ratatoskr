@@ -375,6 +375,94 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
     );
 }
 #[test]
+fn contradicted_effect_can_be_deliberately_retried_after_durable_reconciliation() {
+    let (original, key, ek) = start_machine(EffectClass::E3, E3Stance::AtMostOnce);
+    let mut restored = EffectMachine::new(effect(1), r(1), original.classification()).unwrap();
+    assert_eq!(
+        restored
+            .recover(
+                original.record().unwrap().clone(),
+                None,
+                &binding(&key, d(1)),
+                "op",
+                &[2u8],
+                &r(1),
+                true,
+                &ek
+            )
+            .unwrap(),
+        RecoveryAction::Contradicted
+    );
+    let record = Signed::sign(
+        ReconciliationRecord {
+            attempt_id: a(1),
+            effect_id: effect(1),
+            request_id: r(1),
+            resolution: Resolution::ConfirmedNotDone,
+            reconciler: d(1),
+            time: t(3),
+            next_attempt_epoch: Some(1),
+        },
+        &key,
+    )
+    .unwrap();
+    let event = restored
+        .reconcile(
+            record,
+            &binding(&key, d(1)),
+            ReconcilerDecision::Authorized,
+            t(3),
+        )
+        .unwrap();
+    let mut record = attempt(&key, a(2), EffectClass::E3, false, BTreeSet::new())
+        .record()
+        .statement
+        .clone();
+    record.args_commitment =
+        ArgsCommitment(args_commitment(&ek, "op", &[2u8], &r(1), &effect(1)).unwrap());
+    let retry =
+        AttemptEvent::new(Signed::sign(record, &key).unwrap(), None, BTreeSet::new()).unwrap();
+    assert!(
+        restored
+            .prepare(
+                retry.clone(),
+                &binding(&key, d(1)),
+                &ek,
+                "op",
+                &[2u8],
+                &r(1),
+                &checks(),
+                t(4)
+            )
+            .is_err()
+    );
+    restored
+        .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    let event = restored
+        .prepare(
+            retry,
+            &binding(&key, d(1)),
+            &ek,
+            "op",
+            &[2u8],
+            &r(1),
+            &checks(),
+            t(4),
+        )
+        .unwrap();
+    restored
+        .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+        .unwrap();
+    let permit = restored.start_call(&ek, &checks(), t(4)).unwrap();
+    assert_eq!(
+        permit.ext_key,
+        rtk_proto::ExtKey(ext_key(&ek, &effect(1), 1))
+    );
+    assert_ne!(permit.ext_key, original.external_key(&ek));
+}
+
+#[test]
 fn pre_call_and_definite_failure_records_recover_the_same_live_state() {
     for result in [
         ExternalResult::PreCallFailure,

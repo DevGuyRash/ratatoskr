@@ -416,6 +416,7 @@ impl EffectMachine {
             },
             EvidenceEvent::Reconciliation(r) => {
                 self.evidence_gap = false;
+                self.contradicted = false;
                 match r.statement.resolution {
                     Resolution::ConfirmedDone => AttemptState::Done,
                     Resolution::Abandoned => AttemptState::Abandoned,
