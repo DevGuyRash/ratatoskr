@@ -134,10 +134,10 @@ pub fn network(ca: &Ca, origins: &[Origin], dns: Arc<dyn Dns>) -> Network {
 pub async fn read_http(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
     try_read_http(stream).await.unwrap()
 }
-pub async fn try_read_http(stream: &mut (impl AsyncRead + Unpin)) -> Option<(String, Vec<u8>)> {
+pub async fn try_read_http(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let end = loop {
-        let b = stream.read_u8().await.ok()?;
+        let b = stream.read_u8().await?;
         bytes.push(b);
         assert!(bytes.len() <= 32768);
         if bytes.ends_with(b"\r\n\r\n") {
@@ -154,8 +154,8 @@ pub async fn try_read_http(stream: &mut (impl AsyncRead + Unpin)) -> Option<(Str
         })
         .unwrap_or(0);
     let mut body = vec![0; size];
-    stream.read_exact(&mut body).await.ok()?;
-    Some((headers, body))
+    stream.read_exact(&mut body).await?;
+    Ok((headers, body))
 }
 pub async fn write_http(
     stream: &mut (impl AsyncWrite + Unpin),

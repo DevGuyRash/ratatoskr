@@ -66,7 +66,7 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
                     // Renewal's deadline can abandon a request during its TLS handshake.
                     continue;
                 };
-                let Some((headers, body)) = try_read_http(&mut stream).await else {
+                let Ok((headers, body)) = try_read_http(&mut stream).await else {
                     continue;
                 };
                 let path = headers.split_whitespace().nth(1).unwrap();
@@ -344,6 +344,14 @@ async fn acme_account_challenge_finalize_certificate_and_restore_use_policy_tran
         );
         joined(renewed).await;
     }
+}
+
+#[tokio::test]
+async fn acme_fixture_read_preserves_io_error() {
+    let (writer, mut reader) = tokio::io::duplex(64);
+    drop(writer);
+    let error = try_read_http(&mut reader).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[tokio::test]
