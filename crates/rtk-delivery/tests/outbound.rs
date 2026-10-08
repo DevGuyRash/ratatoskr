@@ -177,6 +177,191 @@ fn expiry_does_not_dead_letter_an_in_flight_call() {
 }
 
 #[test]
+fn authorized_expiry_waits_only_for_a_pending_attempt_append() {
+    for pending in [false, true] {
+        let key = signer(1);
+        let mut m = OutboundMachine::new(
+            OutboundKind::EgressWebhook,
+            effect(1),
+            r(1),
+            contract(EffectClass::E3, E3Stance::AtMostOnce),
+            t(1),
+        )
+        .unwrap();
+        m.authorize(AuthorizationDecision::Authorized, t(1))
+            .unwrap();
+        if pending {
+            m.prepare(
+                attempt(&key, a(1), EffectClass::E3, true, BTreeSet::new()),
+                &binding(&key, d(1)),
+                &EffectKey::from_bytes([1; 32]),
+                "op",
+                &[1u8],
+                &r(1),
+                &checks(),
+                t(1),
+            )
+            .unwrap();
+        }
+        let now = t(1).saturating_add(defaults::RETRY_HORIZON);
+        assert_eq!(m.expire(now), !pending);
+        assert_eq!(
+            m.state(),
+            if pending {
+                OutboundState::Authorized
+            } else {
+                OutboundState::DeadLettered
+            }
+        );
+        if !pending {
+            m.redrive(
+                RedriveMode::Manual { actor: d(1) },
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now,
+            )
+            .unwrap();
+            assert_eq!(m.state(), OutboundState::Queued);
+        }
+    }
+}
+
+#[test]
+fn retry_quarantine_cannot_renew_the_manual_redrive_window() {
+    let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+    let mut rng = SeededRng::from_u64(1);
+    let first_dlq = t(2);
+    let redrive = first_dlq.saturating_add(DurationMs::from_days(6));
+    for (id, now) in [(a(1), first_dlq), (a(2), redrive)] {
+        if id == a(2) {
+            m.redrive(
+                RedriveMode::Manual { actor: d(1) },
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now,
+            )
+            .unwrap();
+            m.authorize(AuthorizationDecision::Authorized, now).unwrap();
+            let event = m
+                .prepare(
+                    attempt(&key, id, EffectClass::E3, true, BTreeSet::new()),
+                    &binding(&key, d(1)),
+                    &ek,
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    &checks(),
+                    now,
+                )
+                .unwrap();
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap();
+        }
+        let record = m.withhold(Outcome::PolicyInputStale, now).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                now,
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        assert_eq!(
+            m.schedule_retry(RetryPolicy::webhook(1, 1).unwrap(), now, &mut rng)
+                .unwrap(),
+            RetryDecision::Quarantine
+        );
+        assert_eq!(m.state(), OutboundState::DeadLettered);
+    }
+    for now in [
+        first_dlq.saturating_add(defaults::REDRIVE_WINDOW),
+        first_dlq.saturating_add(DurationMs::from_days(12)),
+    ] {
+        assert_eq!(
+            m.redrive(
+                RedriveMode::Manual { actor: d(1) },
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now
+            )
+            .unwrap_err()
+            .outcome(),
+            Outcome::ExpiredUndelivered
+        );
+    }
+}
+
+#[test]
+fn dead_letter_reconciliation_exposes_terminal_results() {
+    for resolution in [
+        Resolution::ConfirmedDone,
+        Resolution::Abandoned,
+        Resolution::ConfirmedNotDone,
+    ] {
+        let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtMostOnce);
+        m.start(&ek, &checks(), t(1)).unwrap();
+        m.first_byte_written(t(2)).unwrap();
+        let record = m.response(None, Some(Seq(3)), t(3)).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        let now = t(1).saturating_add(defaults::RETRY_HORIZON);
+        assert!(m.expire(now));
+        let event = m
+            .reconcile(
+                Signed::sign(
+                    ReconciliationRecord {
+                        attempt_id: a(1),
+                        effect_id: effect(1),
+                        request_id: r(1),
+                        resolution,
+                        reconciler: d(1),
+                        time: now,
+                        next_attempt_epoch: (resolution == Resolution::ConfirmedNotDone)
+                            .then_some(1),
+                    },
+                    &key,
+                )
+                .unwrap(),
+                &binding(&key, d(1)),
+                ReconcilerDecision::Authorized,
+                now,
+            )
+            .unwrap();
+        assert_eq!(m.state(), OutboundState::DeadLettered);
+        let expected = match resolution {
+            Resolution::ConfirmedDone => OutboundState::Acknowledged,
+            Resolution::Abandoned => OutboundState::Abandoned,
+            Resolution::ConfirmedNotDone => OutboundState::DeadLettered,
+        };
+        assert_eq!(
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(m.state(), expected);
+        if resolution == Resolution::ConfirmedNotDone {
+            m.redrive(
+                RedriveMode::Manual { actor: d(1) },
+                AuthorizationDecision::Authorized,
+                m.effect().classification(),
+                now,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn outbound_retry_exposes_failures_and_next_attempt() {
     let (mut m, key, ek) = machine(EffectClass::E3, E3Stance::AtLeastOnce);
     m.start(&ek, &checks(), t(1)).unwrap();

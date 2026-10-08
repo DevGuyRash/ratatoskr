@@ -308,11 +308,15 @@ impl OutboundMachine {
         key: DedupKey,
         result: JournalResult,
     ) -> Result<OutboundState> {
-        if self.state == OutboundState::DeadLettered {
-            let _ = self.effect.journal_result(key, result)?;
+        let phase = self.effect.journal_result(key, result)?;
+        if self.state == OutboundState::DeadLettered
+            && !matches!(
+                phase,
+                AttemptState::Done | AttemptState::Abandoned | AttemptState::FailedDefinite
+            )
+        {
             return Ok(OutboundState::DeadLettered);
         }
-        let phase = self.effect.journal_result(key, result)?;
         self.state = match phase {
             AttemptState::Journaled => OutboundState::Journaled,
             AttemptState::Done => OutboundState::Acknowledged,
@@ -353,7 +357,7 @@ impl OutboundMachine {
             RetryDecision::Quarantine | RetryDecision::DeadLetter => {
                 self.unknown_before_dlq = false;
                 self.state = OutboundState::DeadLettered;
-                self.dead_lettered_at = Some(now);
+                self.dead_lettered_at.get_or_insert(now);
             }
         }
         Ok(decision)
@@ -517,11 +521,15 @@ impl OutboundMachine {
         Ok(())
     }
     pub fn expire(&mut self, now: Timestamp) -> bool {
-        if matches!(
+        let idle = matches!(
             self.state,
             OutboundState::Queued | OutboundState::Deferred | OutboundState::OutcomeUnknown
-        ) && self.check_horizon(now).is_err()
-        {
+        ) || (self.state == OutboundState::Authorized
+            && matches!(
+                self.effect.state(),
+                AttemptState::NoAttempt | AttemptState::RetryReady
+            ));
+        if idle && self.check_horizon(now).is_err() {
             self.unknown_before_dlq = !matches!(
                 self.effect.state(),
                 AttemptState::NoAttempt | AttemptState::RetryReady
