@@ -5,7 +5,7 @@ use crate::budget::{
     use_count_command,
 };
 use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
-use crate::ledger::{Charge, LeakageLedger};
+use crate::ledger::LeakageLedger;
 use crate::passport::VerifiedPassport;
 use crate::policy::{
     ContainedForm, ControllerGrantKind, Destination, Parameter, UseForm, UsePolicy,
@@ -88,7 +88,6 @@ pub struct UseContext<'a> {
     pub register: Option<&'a WonReservation>,
     pub leak_slice: SliceId,
     pub release: ReleaseId,
-    pub response_charge: Charge,
     pub gate_minted_lifetime: DurationMs,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -486,7 +485,7 @@ impl UseState {
                 context.release,
                 context.leak_slice,
                 context.custodian,
-                context.response_charge,
+                clause.response_alphabet,
             )?;
             if !created {
                 return Err(Error::denied(

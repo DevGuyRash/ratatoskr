@@ -112,6 +112,9 @@ pub struct UseClause {
     pub parameters: BTreeMap<String, ParameterRule>,
     pub effect: EffectClass,
     pub charged: bool,
+    /// Full adapter-declared projected alphabet, including error symbols and timing buckets.
+    /// Bound at policy creation; a request or relay cannot lower the charge.
+    pub response_alphabet: crate::ledger::Charge,
     pub rate: Option<Rate>,
     pub twin: Option<VersionId>,
 }
@@ -218,6 +221,11 @@ impl UsePolicy {
         let mut names = BTreeSet::new();
         let mut domains = BTreeSet::new();
         for u in &self.uses {
+            if u.response_alphabet.factor() < 2 {
+                return Err(Error::policy(
+                    "response alphabet must include sealed and error",
+                ));
+            }
             if u.name.is_empty()
                 || !names.insert(&u.name)
                 || matches!(u.name.as_str(), "sign" | "mac" | "decrypt")

@@ -722,8 +722,13 @@ fn a_charged_use_cannot_adopt_another_uses_consumed_release() {
     let a = adapter();
     let c = context(&d, &a);
     let mut l = ledger();
-    l.reserve(c.release, c.leak_slice, c.custodian, c.response_charge)
-        .unwrap();
+    l.reserve(
+        c.release,
+        c.leak_slice,
+        c.custodian,
+        p.uses[0].response_alphabet,
+    )
+    .unwrap();
     l.consume(c.release).unwrap();
     let mut state = UseState::new(&p, now()).unwrap();
     assert_eq!(
@@ -1068,5 +1073,34 @@ fn sampled_twin_comparison_downgrades_every_uncovered_use() {
         .unwrap()
         .class,
         UseClass::Mediated(MraClass::Mra3)
+    );
+}
+
+#[test]
+fn charged_projection_uses_the_signed_full_alphabet() {
+    let mut p = policy();
+    p.require_charged = true;
+    p.uses[0].response_alphabet = Charge::alphabet(3, 2).unwrap();
+    let d = destination();
+    let a = adapter();
+    let c = context(&d, &a);
+    let mut l = ledger();
+    run(
+        &p,
+        &mut UseState::new(&p, now()).unwrap(),
+        &mut l,
+        &c,
+        1,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(l.reserved_factor(), 6);
+    let mut narrowed = p.clone();
+    narrowed.uses[0].response_alphabet = Charge::bits(1).unwrap();
+    assert!(p.intersect(&narrowed, now()).is_err());
+    p.uses[0].response_alphabet = Charge::bits(0).unwrap();
+    assert_eq!(
+        p.validate(now()).unwrap_err().outcome(),
+        Outcome::PolicyDenied
     );
 }

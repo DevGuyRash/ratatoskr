@@ -47,6 +47,7 @@ pub fn policy() -> UsePolicy {
             parameters: BTreeMap::new(),
             effect: EffectClass::E1,
             charged: false,
+            response_alphabet: ledger::Charge::bits(1).unwrap(),
             rate: Some(Rate {
                 count: 10,
                 per: DurationMs::from_mins(1),
@@ -129,7 +130,6 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission) -> UseContext
         register: None,
         leak_slice: SliceId([1; 16]),
         release: ReleaseId([1; 16]),
-        response_charge: ledger::Charge::bits(1).unwrap(),
         gate_minted_lifetime: defaults::GATE_MINTED_AUTHORITY_LIFETIME,
     }
 }
