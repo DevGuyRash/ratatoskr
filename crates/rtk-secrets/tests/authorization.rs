@@ -414,3 +414,140 @@ fn reveal_uses_signed_attestation_and_custody_requirements() {
         .unwrap();
     assert!(state.rotate_at_source());
 }
+
+#[test]
+fn policy_creation_refusals_share_policy_denied_with_reasons() {
+    let mut mra4 = policy();
+    mra4.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    mra4.acknowledgments.reveal_equivalent = true;
+    mra4.validate(now()).unwrap();
+    for case in 0..6 {
+        let mut p = mra4.clone();
+        match case {
+            0 => p.high_value = true,
+            1 => p.evidence.policy_mints = true,
+            2 => p.uses[0].rate = None,
+            3 => p.acknowledgments.reveal_equivalent = false,
+            4 => {
+                p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+                p.uses[0].twin = None;
+            }
+            _ => {
+                p.uses[0].class = UseClass::Veiled;
+                p.uses[0].form = UseForm::Veiled {
+                    form: ContainedForm::Env,
+                };
+            }
+        }
+        let error = p.validate(now()).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::PolicyDenied, "case {case}");
+        assert!(!error.reason.is_empty());
+    }
+}
+
+#[test]
+fn policy_verification_enforces_its_own_stricter_feed_window() {
+    let mut p = policy();
+    p.revocation_freshness = DurationMs::from_mins(1);
+    let mut rng = SeededRng::from_u64(7);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.now = now().saturating_add(DurationMs::from_millis(60_000));
+    cred.verify(issuer.root().unwrap(), &check).unwrap();
+    check.now = now().saturating_add(DurationMs::from_millis(60_001));
+    assert_eq!(
+        cred.verify(issuer.root().unwrap(), &check)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+}
+
+#[test]
+fn verified_policy_caller_must_match_the_passport_caller() {
+    let mut p = policy();
+    p.recipients.push(Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([1; 32]),
+    });
+    let mut rng = SeededRng::from_u64(9);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.caller = principal(3);
+    let verified = cred.verify(issuer.root().unwrap(), &check).unwrap();
+    let req = request(&p, &key, 1);
+    let att = attestation(&key);
+    let mut book = PassportBook::default();
+    let passport = book
+        .redeem(&req, &att, principal(2), req.statement.request_id, now())
+        .unwrap();
+    let d = destination();
+    let a = adapter();
+    let c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert!(
+        state
+            .admit(&verified, &passport, &c, &mut ledger(), now())
+            .is_err()
+    );
+    assert_eq!(state.counts().remaining(c.custodian), Some(100));
+}
+
+#[test]
+fn reveal_policy_never_and_human_recipient_do_not_confer_agent_reveal() {
+    for reveal in [Reveal::Never, Reveal::HumanRecipient] {
+        let mut p = policy();
+        p.reveal = reveal;
+        let mut rng = SeededRng::from_u64(10);
+        let key = SigningKey::generate(&mut rng, KeyClass::Session);
+        let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+        let cred = PolicyCredential::mint(
+            p.clone(),
+            &issuer,
+            key.verifying_key().to_bytes(),
+            now(),
+            p.expires,
+            &mut rng,
+        )
+        .unwrap();
+        let verified = cred
+            .verify(issuer.root().unwrap(), &verification(&key))
+            .unwrap();
+        let mut state = UseState::new(&p, now()).unwrap();
+        assert!(
+            state
+                .reveal(
+                    &verified,
+                    principal(2),
+                    recipient_path(),
+                    &p.evidence,
+                    None,
+                    now()
+                )
+                .is_err()
+        );
+        assert!(!state.rotate_at_source());
+    }
+}

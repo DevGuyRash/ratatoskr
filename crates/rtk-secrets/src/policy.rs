@@ -194,12 +194,15 @@ pub struct UsePolicy {
 }
 impl UsePolicy {
     pub fn validate(&self, now: Timestamp) -> Result<()> {
-        self.evidence.validate_kind()?;
+        self.evidence
+            .validate_kind()
+            .map_err(|e| Error::policy(e.reason))?;
         if self.expires <= now || self.uses.is_empty() || self.recipients.is_empty() {
             return Err(Error::policy("expiry, uses and recipients required"));
         }
         Param::RevocationFeedFreshness
-            .check(defaults::Value::Duration(self.revocation_freshness))?;
+            .check(defaults::Value::Duration(self.revocation_freshness))
+            .map_err(|_| Error::policy("revocation-feed-freshness"))?;
         let principals: BTreeSet<_> = self.recipients.iter().map(|r| r.principal).collect();
         if principals.len() != self.recipients.len() {
             return Err(Error::policy("duplicate recipient"));
@@ -223,7 +226,8 @@ impl UsePolicy {
                 return Err(Error::policy("invalid use or raw crypto operation"));
             }
             if let Some(rate) = u.rate {
-                rate.validate()?;
+                rate.validate()
+                    .map_err(|_| Error::policy("invalid-secret-use-rate"))?;
             }
             match &u.destination {
                 Destination::Origin { origin, .. } if origin.is_empty() => {
@@ -253,10 +257,10 @@ impl UsePolicy {
                 }
                 (UseForm::Contained { form, position, .. }, UseClass::Mediated(MraClass::Mra4)) => {
                     if position.is_empty() || u.rate.is_none() {
-                        return Err(Error::bound(Param::SecretUseRate));
+                        return Err(Error::policy("contained-use-without-rate-or-position"));
                     }
                     if self.high_value || self.evidence.hard_floor() {
-                        return Err(Error::denied("pass-through forbidden for this capability"));
+                        return Err(Error::policy("pass-through forbidden for this capability"));
                     }
                     if agent && !self.acknowledgments.reveal_equivalent {
                         return Err(Error::policy("reveal-equivalent acknowledgment required"));
@@ -280,17 +284,17 @@ impl UsePolicy {
                     if self.evidence.hard_floor()
                         || !matches!(u.destination, Destination::Executable { .. })
                     {
-                        return Err(Error::denied("invalid veiled capability or destination"));
+                        return Err(Error::policy("invalid veiled capability or destination"));
                     }
                 }
                 _ => return Err(Error::policy("use form and admission class disagree")),
             }
             if u.class == UseClass::Mediated(MraClass::Mra4) {
                 if self.high_value || self.evidence.hard_floor() {
-                    return Err(Error::denied("pass-through forbidden for this capability"));
+                    return Err(Error::policy("pass-through forbidden for this capability"));
                 }
                 if u.rate.is_none() {
-                    return Err(Error::bound(Param::SecretUseRate));
+                    return Err(Error::policy("contained-use-without-rate-or-position"));
                 }
                 if agent && !self.acknowledgments.reveal_equivalent {
                     return Err(Error::policy("reveal-equivalent acknowledgment required"));
@@ -303,7 +307,7 @@ impl UsePolicy {
                 return Err(Error::policy("reviewed-not-tested acknowledgment required"));
             }
             if u.class == UseClass::Mediated(MraClass::Mra2) && u.twin.is_none() {
-                return Err(Outcome::TwinNotIndependent.into());
+                return Err(Error::policy("MRA-2 requires an independent twin"));
             }
         }
         if matches!(
