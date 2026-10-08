@@ -45,6 +45,7 @@
 
 mod approval;
 mod bundle;
+mod burn;
 mod ceremony;
 mod chain;
 mod client;

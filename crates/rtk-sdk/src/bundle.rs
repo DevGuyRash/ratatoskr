@@ -104,7 +104,10 @@ fn export(
         // Refused items travel too (the importer validates every item itself). A burned
         // message, or one this endpoint held only as a header, travels as its authenticated
         // header alone: no content, but the importer's cursor and sender chains move past it.
-        let mls = if message.status == MessageStatus::Burned {
+        // A trigger that elapsed burns the copy here first: an export is a content boundary.
+        let burned_now = message.has_content()
+            && dispatch::retention_gate(ctx, message.reference())? == Err(Outcome::TargetBurned);
+        let mls = if message.status == MessageStatus::Burned || burned_now {
             Vec::new()
         } else {
             message.mls

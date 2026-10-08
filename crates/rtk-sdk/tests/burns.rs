@@ -1,0 +1,403 @@
+//! What a burn removes (§8.5, §8.10, §6.7, §6.13): every copy derived from a burned message's
+//! content goes with it, a register falls back to its previous valid write, a quoting reply
+//! loses its excerpt when its target burns (also where the target was never held), erasure is
+//! reported only once nothing is left, and a time trigger that elapsed burns the copy at every
+//! boundary that shows or acts on content.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::{CHARGE_E2, Member, Pki, WAIT, direct_space, eventually, introduce, join};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, RegisterWrite, TextPayload};
+use rtk_sdk::{
+    BrokerClient, Compose, EffectRunner, Erasure, HistoryStatus, Quoted, ReplyState, RequestSpec,
+    SpaceKind,
+};
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, MessageRef, Outcome, Seq, SpaceId,
+    ThreadId, WakeLevel,
+};
+
+struct Pair {
+    pki: Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    space: SpaceId,
+    thread: ThreadId,
+}
+
+impl Pair {
+    async fn new(clock: Arc<dyn Clock>, seed: u64) -> Pair {
+        let pki = Pki::new(clock);
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = direct_space(&pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        Pair {
+            pki,
+            broker,
+            alice,
+            bob,
+            a,
+            b,
+            space,
+            thread,
+        }
+    }
+
+    /// Alice sends `compose`; return it once Bob holds it.
+    async fn alice_sends(&self, compose: Compose) -> MessageRef {
+        let id = self.alice.endpoint.send(compose).await.unwrap();
+        self.a.wait_accepted(id, WAIT).await.unwrap();
+        let message = self.alice.endpoint.sent_ref(id).await.unwrap();
+        held(&self.bob, message).await;
+        message
+    }
+
+    async fn close(self) {
+        self.a.close().await;
+        self.b.close().await;
+    }
+}
+
+async fn held(member: &Member, message: MessageRef) {
+    eventually(&member.endpoint, || async {
+        member
+            .endpoint
+            .history(message.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message == message)
+    })
+    .await;
+}
+
+async fn status(member: &Member, message: MessageRef) -> HistoryStatus {
+    member
+        .endpoint
+        .history(message.space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message == message)
+        .unwrap()
+        .status
+}
+
+async fn erased(member: &Member, message: MessageRef) {
+    eventually(&member.endpoint, || async {
+        member.endpoint.erasure(message).await.unwrap() == Erasure::Erased
+    })
+    .await;
+}
+
+fn text(space: SpaceId, thread: ThreadId, text: &str) -> Compose {
+    Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+    )
+}
+
+fn write(space: SpaceId, thread: ThreadId, value: &[u8]) -> Compose {
+    Compose::new(
+        space,
+        thread,
+        Payload::State(RegisterWrite {
+            register: "status".into(),
+            value: value.to_vec(),
+            if_seq: None,
+        }),
+    )
+}
+
+fn within_a_minute(mut compose: Compose) -> Compose {
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterDuration {
+            after: DurationMs::from_mins(1),
+        }]),
+        hide_until_floor: false,
+    });
+    compose
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burned_register_write_falls_back_and_no_copy_of_it_is_left() {
+    let p = Pair::new(Arc::new(SystemClock), 501).await;
+    let green = p.alice_sends(write(p.space, p.thread, b"green")).await;
+    let red = p.alice_sends(write(p.space, p.thread, b"red")).await;
+    let value = p.bob.endpoint.register(p.space, "status".into()).await;
+    assert_eq!(value.unwrap().unwrap().value, b"red");
+
+    // The author's burn, as the burn feed carries it, applied at each endpoint in turn.
+    let feeds = p.pki.global_burn(&p.broker, &p.alice, red, 2).await;
+    for member in [&p.bob, &p.alice] {
+        member.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+        let value = member
+            .endpoint
+            .register(p.space, "status".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (value.seq, value.value.as_slice()),
+            (green.seq, &b"green"[..])
+        );
+        assert_eq!(status(member, red).await, HistoryStatus::Burned);
+        // Erased only once nothing derived from it is left here (the author's outbox copy
+        // included) and the epoch it was sealed under is gone.
+        erased(member, red).await;
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burned_request_loses_its_arguments_and_effect_key() {
+    let p = Pair::new(Arc::new(SystemClock), 511).await;
+    let capability = p
+        .alice
+        .endpoint
+        .grant_capability(
+            p.space,
+            p.alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, request) = p
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: p.space,
+            thread: p.thread,
+            op: CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&7u32).unwrap(),
+            capability,
+            deadline: p
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([p.bob.principal]),
+        })
+        .await
+        .unwrap();
+    p.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = p.alice.endpoint.sent_ref(id).await.unwrap();
+    held(&p.bob, message).await;
+    let shown = p
+        .bob
+        .endpoint
+        .approval_request(p.space, request)
+        .await
+        .unwrap();
+    assert_eq!(shown.op, CHARGE_E2);
+    assert_eq!(shown.args, rtk_codec::to_vec(&7u32).unwrap());
+
+    p.bob.endpoint.burn_local(message).await.unwrap();
+    let refused = p
+        .bob
+        .endpoint
+        .approval_request(p.space, request)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::TargetBurned);
+    // Nothing runs from a burned request.
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    let claim = runner.claim(&p.b, p.space, request, Generation(1)).await;
+    assert_eq!(claim.unwrap_err().outcome(), Outcome::TargetBurned);
+    erased(&p.bob, message).await;
+    // The requester's own copy is untouched by Bob's local burn.
+    assert_eq!(
+        p.alice
+            .endpoint
+            .approval_request(p.space, request)
+            .await
+            .unwrap()
+            .args,
+        rtk_codec::to_vec(&7u32).unwrap()
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quoting_reply_loses_its_excerpt_when_its_target_burns_even_where_never_held() {
+    let pki = Pki::new(Arc::new(SystemClock));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 521, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 522, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 523, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+
+    // Bob's message reaches Alice before Carol joins: Carol never holds it.
+    let id = bob
+        .endpoint
+        .send(text(space, thread, "the quick brown fox"))
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let target = bob.endpoint.sent_ref(id).await.unwrap();
+    held(&alice, target).await;
+    join(&pki, &alice, &a, &carol, space).await;
+    let id = alice
+        .endpoint
+        .reply(target, thread, "indeed".into(), Some("quick brown".into()))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(id).await.unwrap();
+    held(&carol, reply).await;
+    carol
+        .endpoint
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, reply.seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        carol.endpoint.reply_state(reply).await.unwrap(),
+        ReplyState::TargetUnavailable(Some(Quoted::Unverified("quick brown".into())))
+    );
+
+    // The author burns the target; the feed carries it to Carol, who never held it.
+    let feeds = pki.global_burn(&broker, &bob, target, 2).await;
+    carol.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+    assert_eq!(
+        carol.endpoint.reply_state(reply).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    // The excerpt is gone from what Carol's endpoint holds, not only from its rendering.
+    let dispatched = carol.endpoint.dispatch(reply).await.unwrap();
+    assert!(dispatched.message_value.message().body().quote.is_none());
+    assert_eq!(dispatched.reply, Some(ReplyState::TargetBurned));
+
+    // Where the target was held, it burns and the reply's excerpt goes with it.
+    alice.endpoint.apply_feeds(feeds).await.unwrap();
+    assert_eq!(status(&alice, target).await, HistoryStatus::Burned);
+    assert_eq!(
+        alice.endpoint.reply_state(reply).await.unwrap(),
+        ReplyState::TargetBurned
+    );
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
+    let clock = ManualClock::new(SystemClock.now());
+    let p = Pair::new(Arc::new(clock.clone()), 531).await;
+    let read = p
+        .alice_sends(within_a_minute(text(p.space, p.thread, "read me soon")))
+        .await;
+    let located = p
+        .alice_sends(within_a_minute(text(p.space, p.thread, "find me soon")))
+        .await;
+    let quoted = p
+        .alice_sends(within_a_minute(text(p.space, p.thread, "quote me soon")))
+        .await;
+    let green = p.alice_sends(write(p.space, p.thread, b"green")).await;
+    let red = p
+        .alice_sends(within_a_minute(write(p.space, p.thread, b"red")))
+        .await;
+    let exported = p
+        .alice_sends(within_a_minute(text(p.space, p.thread, "export me soon")))
+        .await;
+    let locator = p.bob.endpoint.create_locator(located).await.unwrap();
+    assert!(p.bob.endpoint.body(read).await.is_ok());
+    assert_eq!(
+        p.bob
+            .endpoint
+            .register(p.space, "status".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"red"
+    );
+
+    clock.advance(DurationMs::from_mins(2));
+    // Reading the body: refused, and the copy is burned for good.
+    assert_eq!(
+        p.bob.endpoint.body(read).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(status(&p.bob, read).await, HistoryStatus::Burned);
+    // Resolving a locator to it.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(status(&p.bob, located).await, HistoryStatus::Burned);
+    // Quoting it.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .reply(quoted, p.thread, "so?".into(), Some("quote me".into()))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(status(&p.bob, quoted).await, HistoryStatus::Burned);
+    // Reading the register: the expired write burns and the previous value is current.
+    let value = p
+        .bob
+        .endpoint
+        .register(p.space, "status".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (value.seq, value.value.as_slice()),
+        (green.seq, &b"green"[..])
+    );
+    assert_eq!(status(&p.bob, red).await, HistoryStatus::Burned);
+    // Exporting it: the copy burns first and travels as its header alone.
+    p.bob
+        .endpoint
+        .export_bundle(p.space, Seq(0), 1 << 24, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(status(&p.bob, exported).await, HistoryStatus::Burned);
+    p.close().await;
+}

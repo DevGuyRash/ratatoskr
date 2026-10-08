@@ -220,6 +220,23 @@ pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<
     tx.get_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))
 }
 
+/// Drop the body an outbox entry kept for sending: once the message is sequenced its only
+/// plaintext copy is the history's, so a burn there is the burn of every copy.
+pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<()> {
+    if let Some(entry) = load(tx, OutboxId(key.0))? {
+        tx.clear_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))?;
+    }
+    Ok(())
+}
+
+/// Whether an outbox entry still holds its body.
+pub(crate) fn holds_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<bool> {
+    Ok(match load(tx, OutboxId(key.0))? {
+        Some(entry) => body(tx, &entry)?.is_some(),
+        None => false,
+    })
+}
+
 /// Every outbox entry of `space` in FIFO order.
 pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
     Ok(tx

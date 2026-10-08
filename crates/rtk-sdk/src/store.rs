@@ -62,7 +62,6 @@ pub(crate) mod kind {
     pub const DENIAL: &str = "denial";
     pub const BURN: &str = "burn";
     pub const BURN_FEED: &str = "burn-feed";
-    pub const MANAGED_QUOTES: &str = "managed-quotes";
     pub const REQUEST: &str = "request";
     pub const EFFECT_KEY: &str = "effect-key";
     pub const ATTEMPT: &str = "attempt";
@@ -71,7 +70,6 @@ pub(crate) mod kind {
     pub const REGISTER: &str = "register";
     pub const APPROVAL: &str = "approval";
     pub const REACTION: &str = "reaction";
-    pub const PROGRESS: &str = "progress";
     pub const LOCATOR_KEY: &str = "locator-key";
     pub const LOCATOR_CURRENT: &str = "locator-current";
     pub const AUTO_REPLY: &str = "auto-reply";
@@ -95,6 +93,8 @@ pub(crate) mod kind {
     pub const CO_DEVICES: &str = "co-devices";
     pub const MENTION_RESULT: &str = "mention-result";
     pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";
+    pub const QUOTE: &str = "quote";
+    pub const REDACTION: &str = "redaction";
 }
 
 /// `space ‖ seq` as an order-preserving key.

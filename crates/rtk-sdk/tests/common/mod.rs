@@ -230,6 +230,38 @@ impl Pki {
         .unwrap()
     }
 
+    /// A global burn of `message` authorized by its author's signed burn request, as the burn
+    /// feed carries it: the broker-signed tombstone in authority feeds at `position`.
+    pub async fn global_burn(
+        &self,
+        broker: &SqliteBroker,
+        author: &Member,
+        message: rtk_types::MessageRef,
+        position: u64,
+    ) -> AuthorityFeeds {
+        let request = author.endpoint.request_burn(message).await.unwrap();
+        let header = broker
+            .log(message.space)
+            .await
+            .into_iter()
+            .find(|deliver| deliver.annotation.statement.seq == message.seq)
+            .expect("sequenced")
+            .header;
+        let tombstone = Signed::sign(
+            rtk_proto::Tombstone {
+                seq: message.seq,
+                signed_header: header,
+                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+                time: self.now(),
+            },
+            &self.broker,
+        )
+        .unwrap();
+        let mut feeds = self.feeds(position);
+        feeds.tombstones = vec![tombstone];
+        feeds
+    }
+
     pub fn sqlite_broker(&self) -> SqliteBroker {
         TestBroker::new(
             self.broker.clone(),

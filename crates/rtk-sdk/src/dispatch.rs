@@ -971,30 +971,37 @@ impl Endpoint {
     }
 
     /// The body of a held message for local reading by this principal's own surfaces: the
-    /// sealed reference structure (reply, quote, mentions), never authority.
+    /// sealed reference structure (reply, quote, mentions), never authority. The retention
+    /// decision in force now is applied first: a trigger that elapsed burns the copy here, and
+    /// that burn is committed before the refusal.
     pub async fn body(&self, message: MessageRef) -> Result<SealedBodyView> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = retention_gate(ctx, message)? {
+                return Ok(Err(outcome));
+            }
             let held = receive::message(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             if matches!(
                 held.status,
                 MessageStatus::Burned | MessageStatus::Denied(_)
             ) {
-                return Err(SdkError::Outcome(Outcome::NotVisible));
+                return Ok(Err(Outcome::NotVisible));
             }
-            let plaintext = receive::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let Some(plaintext) = receive::message_body(ctx.tx, message.space, message.seq)? else {
+                return Ok(Err(Outcome::NotVisible));
+            };
             let body = SealedBody::from_plaintext(&plaintext)?;
             if held.header.statement.burn_class.is_per_principal() {
-                return Err(SdkError::Outcome(Outcome::NotVisible));
+                return Ok(Err(Outcome::NotVisible));
             }
             let reply = match body.reply_to {
                 Some(_) => Some(crate::ops::reply_state(ctx, message)?),
                 None => None,
             };
-            Ok(SealedBodyView::of(&body, reply))
+            Ok(Ok(SealedBodyView::of(&body, reply)))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 }
 

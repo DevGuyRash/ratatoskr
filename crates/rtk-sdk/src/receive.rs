@@ -87,6 +87,14 @@ impl MessageRecord {
     pub fn reference(&self) -> MessageRef {
         self.annotation.statement.message_ref()
     }
+
+    /// Whether this endpoint held the message's content (sent, validated, or history).
+    pub fn has_content(&self) -> bool {
+        matches!(
+            self.status,
+            MessageStatus::Validated | MessageStatus::Own | MessageStatus::HistoryOnly
+        )
+    }
 }
 
 pub(crate) fn message(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<MessageRecord>> {
@@ -957,6 +965,8 @@ pub(crate) fn accept_entry(
                 },
                 body.as_deref().map(|b| b.as_slice()),
             )?;
+            // From here the history holds the only plaintext copy.
+            outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = SealedBody::from_plaintext(&body)?;
                 let record = space::load(ctx.tx, entry.space)?;
@@ -1203,16 +1213,24 @@ fn foreign_delivery(
     }))
 }
 
-/// Burn a held copy: its plaintext and every flag go; the metadata row stays for references
-/// (§8.5, §8.10).
+/// Burn a held copy: its plaintext, its ciphertext, every flag and everything derived from its
+/// content go, and quoting replies held here lose their excerpt of it; the metadata row stays
+/// for references (§8.5, §8.10, §6.7).
 pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
     if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && record.status != MessageStatus::Burned
     {
+        let body = ctx
+            .tx
+            .get_secret(kind::MESSAGE, &key)?
+            .and_then(|plaintext| SealedBody::from_plaintext(&plaintext).ok());
+        crate::burn::derived(ctx.tx, &record, body.as_ref())?;
         record.status = MessageStatus::Burned;
+        record.mls.clear();
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
         ctx.next_generation()?;
         // The epoch keys it was sealed under go only when the epoch advances (§8.1).
@@ -1239,14 +1257,22 @@ pub enum Erasure {
     Erased,
 }
 
-/// A verified global burn of a message applies to every local copy.
+/// A verified global burn of a message applies to every local copy, and to the excerpts that
+/// quoting replies held here carry of it, whether or not this endpoint held the target.
 pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     if let Some(record) = message(ctx.tx, notice.space, notice.seq)?
         && record.reference().header_digest == notice.header_digest
     {
         burn_copy(ctx, notice.space, notice.seq)?;
     }
-    Ok(())
+    crate::burn::redact_quotes_of(
+        ctx.tx,
+        MessageRef {
+            space: notice.space,
+            seq: notice.seq,
+            header_digest: notice.header_digest,
+        },
+    )
 }
 
 /// How a held message stands in this endpoint's history.
@@ -1344,6 +1370,10 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if held.status != MessageStatus::Burned {
                 return Ok(Erasure::Held);
+            }
+            // Erased only when nothing derived from it is left here either.
+            if crate::burn::remaining(ctx.tx, &held)? {
+                return Ok(Erasure::Burned);
             }
             let sealed_in = held.annotation.statement.epoch;
             let current = with_mls(ctx, |p, v| {

@@ -227,6 +227,22 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+/// A register write's message burned: the write is marked burned and its value cleared, so the
+/// register falls back to its previous valid write, or unset (§6.13).
+pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
+    let key = register_key(space, name);
+    let Some(mut log) = tx.get::<RegisterLog>(kind::REGISTER, &key)? else {
+        return Ok(());
+    };
+    for (at, write, burned) in &mut log.writes {
+        if *at == seq {
+            *burned = true;
+            write.value.clear();
+        }
+    }
+    tx.put(kind::REGISTER, &key, &log)
+}
+
 /// Replay a register's writes into `rtk-delivery`'s register machine: the current value is the
 /// latest valid write in sequence order, and a conditional write against a stale sequence is
 /// void (§6.13).
@@ -261,6 +277,7 @@ pub(crate) fn apply_sequenced(
     history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
+    crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;
     }
@@ -437,22 +454,13 @@ pub(crate) fn apply_sequenced(
                 None => {}
             }
         }
-        Payload::Progress(progress) => {
-            if !history_only {
-                crate::request::apply_claim(
-                    ctx.tx,
-                    &header.statement,
-                    sender,
-                    annotation.statement.delivered_at,
-                )?;
-            }
-            let mut key = crate::request::key(record.space, progress.request);
-            key.extend_from_slice(&message.seq.0.to_be_bytes());
-            ctx.tx.put_with_secret(
-                kind::PROGRESS,
-                &key,
-                &message,
-                Some(progress.note.as_bytes()),
+        // Progress renews its sender's claim; its note stays in the message alone.
+        Payload::Progress(_) if !history_only => {
+            crate::request::apply_claim(
+                ctx.tx,
+                &header.statement,
+                sender,
+                annotation.statement.delivered_at,
             )?;
         }
         _ => {}
@@ -659,7 +667,13 @@ impl Endpoint {
                 .filter(|held| held.reference() == target)
                 .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
             if held.status == MessageStatus::Burned {
-                return Err(SdkError::Outcome(Outcome::TargetBurned));
+                return Ok(Err(Outcome::TargetBurned));
+            }
+            // The target's retention decision now: an elapsed trigger burns it here first.
+            if held.has_content()
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, target)?
+            {
+                return Ok(Err(outcome));
             }
             let depth = derived_depth(ctx.tx, target)?.unwrap_or(1);
             let mut compose = Compose::new(
@@ -692,9 +706,10 @@ impl Endpoint {
                 });
                 compose.burn = Some(held.header.statement.burn_class.clone());
             }
-            outbox::queue(ctx, compose)
+            outbox::queue(ctx, compose).map(Ok)
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// An automatic reply by an agent endpoint (§6.7 rule 6, C1): refused at the reply-depth
@@ -745,7 +760,14 @@ impl Endpoint {
     /// Resolve a held reply against its target (§6.7): resolved, target-unavailable,
     /// target-burned or target-mismatch, with the quote's rendering decided by `rtk-retention`.
     pub async fn reply_state(&self, reply: MessageRef) -> Result<ReplyState> {
-        self.run(move |ctx| reply_state(ctx, reply)).await
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, reply)? {
+                return Ok(Err(outcome));
+            }
+            reply_state(ctx, reply).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Edit a text message by superseding it (§6.5): only the author, only text. A typed
@@ -763,6 +785,9 @@ impl Endpoint {
             if held.sender != ctx.principal()? || held.header.statement.kind != Kind::Text {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
+                return Ok(Err(outcome));
+            }
             outbox::queue(
                 ctx,
                 Compose::new(
@@ -774,8 +799,10 @@ impl Endpoint {
                     }),
                 ),
             )
+            .map(Ok)
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// The later message that superseded `message`, if any.
@@ -894,11 +921,14 @@ impl Endpoint {
         &self,
         message: MessageRef,
     ) -> Result<Vec<(PrincipalId, MentionResult)>> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let me = ctx.principal()?;
             receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.sender == me)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                return Ok(Err(outcome));
+            }
             let body = receive::message_body(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
             let body = SealedBody::from_plaintext(&body)?;
@@ -914,9 +944,10 @@ impl Endpoint {
                     results.push((target, result));
                 }
             }
-            Ok(results)
+            Ok(Ok(results))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Whether a reply's verified target is this one of this principal's own messages: the
@@ -1131,19 +1162,35 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run(move |ctx| {
-            let log: RegisterLog = ctx
-                .tx
-                .get(kind::REGISTER, &register_key(space, &register))?
-                .unwrap_or_default();
-            Ok(register_state(&log, &register)
-                .current()
-                .map(|version| RegisterValue {
-                    seq: version.seq,
-                    value: version.value.clone(),
-                }))
+        self.run_changed(move |ctx| {
+            let key = register_key(space, &register);
+            // The current write's retention decision now: a write whose trigger elapsed burns
+            // here, and the register falls back to the write before it.
+            loop {
+                let log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+                let Some(current) = register_state(&log, &register).current().cloned() else {
+                    return Ok(Ok(None));
+                };
+                let Some(held) = receive::message(ctx.tx, space, current.seq)? else {
+                    return Ok(Ok(Some(RegisterValue {
+                        seq: current.seq,
+                        value: current.value,
+                    })));
+                };
+                match crate::dispatch::retention_gate(ctx, held.reference())? {
+                    Ok(()) => {
+                        return Ok(Ok(Some(RegisterValue {
+                            seq: current.seq,
+                            value: current.value,
+                        })));
+                    }
+                    Err(Outcome::TargetBurned) => continue,
+                    Err(outcome) => return Ok(Err(outcome)),
+                }
+            }
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
@@ -1170,11 +1217,14 @@ impl Endpoint {
         space: SpaceId,
         request: RequestId,
     ) -> Result<ApprovalRequest> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
             let args = crate::request::args(ctx.tx, space, request)?
                 .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            Ok(ApprovalRequest {
+            Ok(Ok(ApprovalRequest {
                 space,
                 thread: held.header.statement.thread,
                 request,
@@ -1182,9 +1232,10 @@ impl Endpoint {
                 op: held.op.clone(),
                 args: args.to_vec(),
                 scope: crate::ceremony::request_scope(held.message()),
-            })
+            }))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Approve (or reject) a typed operation (§6.9): the normative signed statement, bound to
@@ -1346,6 +1397,13 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
+            // A claim is the first step toward executing: never on a request whose content
+            // is burned, or whose trigger elapsed (it burns here first).
+            if change == StateChange::Claim
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())?
+            {
+                return Ok(Err(outcome));
+            }
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -1360,9 +1418,10 @@ impl Endpoint {
                 capability: None,
                 effect_key: None,
             });
-            outbox::queue(ctx, compose)
+            outbox::queue(ctx, compose).map(Ok)
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
@@ -1377,6 +1436,14 @@ impl Endpoint {
     /// `ratatoskr:loc/<key-id>.<sealed>`. It carries no content and no authority.
     pub async fn create_locator(&self, message: MessageRef) -> Result<String> {
         self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.has_content()
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, message)?
+            {
+                return Ok(Err(outcome));
+            }
             let record = space::load(ctx.tx, message.space)?;
             let (id, key) = match current_locator_key(ctx.tx, message.space)? {
                 Some(found) => found,
@@ -1404,16 +1471,23 @@ impl Endpoint {
                 key_id: id,
                 sealed: bytes,
             };
-            Ok(format!("ratatoskr:loc/{}", encode_locator(&locator)?))
+            Ok(Ok(format!("ratatoskr:loc/{}", encode_locator(&locator)?)))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Resolve a locator locally (§6.12): `resolved`, `superseded` (open the latest version,
     /// marked edited), or the refusals `target-burned`, `target-mismatch` and the uniform
     /// `not-visible`. It never wakes, fetches, consumes or authorizes anything.
     pub async fn resolve_locator(&self, locator: String) -> Result<LocatorResolution> {
-        self.run(move |ctx| resolve_locator(ctx, &locator)).await
+        self.run_changed(move |ctx| match resolve_locator(ctx, &locator) {
+            // A burn the gate decided is committed before the refusal.
+            Err(SdkError::Outcome(outcome)) => Ok(Err(outcome)),
+            other => other.map(Ok),
+        })
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Rotate a space's locator key (§6.12): requires `space:admin`. New locators use the new
@@ -1494,24 +1568,27 @@ impl Endpoint {
 
     /// The notices in force in a space: not expired, not cancelled, not burned.
     pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
             let mut active = Vec::new();
             for (key, notice) in all {
-                let burned = receive::message(ctx.tx, space, notice.message.seq)?
-                    .is_none_or(|held| held.status == MessageStatus::Burned);
+                if notice.cancelled || notice.expiry <= ctx.now {
+                    continue;
+                }
+                // Each notice message's retention decision now; a burn removes the notice.
+                if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
+                    continue;
+                }
                 let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
                     continue;
                 };
-                if !notice.cancelled && notice.expiry > ctx.now && !burned {
-                    active.push(NoticeView {
-                        message: notice.message,
-                        author: notice.author,
-                        text: String::from_utf8_lossy(&text).into_owned(),
-                        scope: notice.scope,
-                        expiry: notice.expiry,
-                    });
-                }
+                active.push(NoticeView {
+                    message: notice.message,
+                    author: notice.author,
+                    text: String::from_utf8_lossy(&text).into_owned(),
+                    scope: notice.scope,
+                    expiry: notice.expiry,
+                });
             }
             Ok(active)
         })
@@ -1794,6 +1871,9 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     if held.reference().header_digest != target.header_digest {
         return Err(SdkError::Outcome(Outcome::TargetMismatch));
     }
+    if held.has_content() {
+        crate::dispatch::retention_gate(ctx, held.reference())?.map_err(SdkError::Outcome)?;
+    }
     Ok(match held.superseded_by {
         Some(latest) => LocatorResolution::Superseded {
             original: held.reference(),
@@ -1813,15 +1893,18 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     if target.space != reply.space {
         return Ok(ReplyState::TargetMismatch);
     }
+    // The excerpt was dropped when its target burned; the marker is checked before anything
+    // else, so nothing re-materializes it (spec 04 rules 16–17).
+    if crate::burn::redacted(ctx.tx, reply)? {
+        return Ok(ReplyState::TargetBurned);
+    }
     let record = space::load(ctx.tx, reply.space)?;
     let feed: rtk_retention::feed::BurnFeed = ctx
         .tx
         .get(kind::BURN_FEED, reply.space.as_bytes())?
         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(reply.space));
-    let managed: rtk_retention::derivatives::ManagedQuotes = ctx
-        .tx
-        .get(kind::MANAGED_QUOTES, reply.space.as_bytes())?
-        .unwrap_or_default();
+    // Redaction markers live in this endpoint's store and were checked above.
+    let managed = rtk_retention::derivatives::ManagedQuotes::default();
     let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
     let target_held = receive::message(ctx.tx, target.space, target.seq)?;
     if let Some(held_target) = &target_held {
@@ -1830,6 +1913,15 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }
         if held_target.status == MessageStatus::Burned {
             return Ok(ReplyState::TargetBurned);
+        }
+        // The target's own retention decision now: an elapsed trigger burns it here (and with
+        // it this reply's excerpt); a hidden target lends no excerpt.
+        if held_target.has_content() {
+            match crate::dispatch::retention_gate(ctx, target)? {
+                Ok(()) => {}
+                Err(Outcome::TargetBurned) => return Ok(ReplyState::TargetBurned),
+                Err(_) => return Ok(ReplyState::TargetUnavailable(None)),
+            }
         }
     }
     let target_body = match &target_held {
