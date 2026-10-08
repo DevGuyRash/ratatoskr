@@ -1270,6 +1270,69 @@ async fn observed_success_survives_local_outcome_failures_without_resending() {
 }
 
 #[tokio::test]
+async fn observed_success_can_be_recorded_after_the_same_claim_lease_is_renewed() {
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut signing = keys();
+    let mut job = f.job(&reg, 1, &mut signing).await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(3);
+    *f.host.lease_expires.lock().unwrap() = f.clock.now().saturating_add(DurationMs::from_mins(1));
+    f.host.details_unavailable.store(true, Ordering::SeqCst);
+    assert!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &signing,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .is_err()
+    );
+    f.clock.advance(DurationMs::from_mins(2));
+    f.host.details_unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.dispatcher
+            .attempt(
+                &mut job,
+                &reg,
+                &signing,
+                &f.executor,
+                &f.host,
+                &NoMac,
+                &mut rng
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(f.host.record_count().await, 1);
+    *f.host.lease_expires.lock().unwrap() = f.clock.now().saturating_add(DurationMs::from_mins(1));
+    // Current authority may have been revoked; the already-observed result still belongs in
+    // the ledger when the original executor's claim fence is valid again.
+    *f.host.consent.lock().unwrap() = Some(Outcome::PolicyDenied);
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &signing,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    assert_eq!(f.host.record_count().await, 2);
+    assert_eq!(f.origin.sink.deliveries().len(), 1);
+}
+
+#[tokio::test]
 async fn resumed_journaled_attempt_resolves_burn_staleness_deadline_and_evidence_gap() {
     for refusal in 0..4 {
         let f = Fixture::new().await;

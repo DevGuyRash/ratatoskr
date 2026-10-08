@@ -706,6 +706,20 @@ impl Dispatcher {
             .record
             .clone()
             .ok_or_else(|| Error::malformed("missing outcome"))?;
+        let now = self.clock.now();
+        if pending
+            .checks
+            .check_fence(executor.device, record.claim_generation, now)
+            .is_err()
+        {
+            // A local outage may outlast the cached lease. Refresh only the claim fence;
+            // changed policy cannot erase a result already observed at the sink.
+            let fresh = host.current(registration, &job.event, now).await?;
+            fresh
+                .checks
+                .check_fence(executor.device, record.claim_generation, now)?;
+            pending.checks = fresh.checks;
+        }
         let checks = pending.checks.clone();
         self.commit_outcome(job, registration, executor, host, record, &checks)
             .await?;

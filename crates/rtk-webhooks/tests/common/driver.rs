@@ -224,6 +224,7 @@ pub struct TestHost {
     pub burn_on_current: AtomicUsize,
     pub current_calls: AtomicUsize,
     pub expired_deadline: AtomicBool,
+    pub lease_expires: Mutex<Timestamp>,
     pub evidence_gap: AtomicBool,
     pub selector_matches: AtomicBool,
     _dir: tempfile::TempDir,
@@ -276,6 +277,7 @@ impl TestHost {
             burn_on_current: AtomicUsize::new(0),
             current_calls: AtomicUsize::new(0),
             expired_deadline: AtomicBool::new(false),
+            lease_expires: Mutex::new(Timestamp::from_millis(u64::MAX)),
             evidence_gap: AtomicBool::new(false),
             selector_matches: AtomicBool::new(true),
             _dir: dir,
@@ -413,7 +415,7 @@ impl Host for TestHost {
                 consent,
                 current_holder: device(),
                 claim_generation: Generation(1),
-                lease_expires: Timestamp::from_millis(u64::MAX),
+                lease_expires: *self.lease_expires.lock().unwrap(),
                 deadline: if self.expired_deadline.load(Ordering::SeqCst) {
                     Timestamp::UNIX_EPOCH
                 } else {
