@@ -9,3 +9,9 @@ Source review: `.git/verify-final-w1-rtk-labels.md` (final verification of wave1
 - **D8** (`rtk-labels`, `ledger.rs` replay): replaying an authorized, never-started attempt that was recorded `Rejected` restores a "possibly delivered" exposure mark that the live path never made; document the conservative divergence in the `replay` doc comment and pin it with one assertion in the live-versus-replayed test.
 - **D9** (`rtk-labels`, `labels.rs` render with `ledger.rs` reconciliation): a reconciled delivery is dated with the reconciliation time instead of the delivery time, so the history line is wrong when reconciliation happens a day or more later; keep the first mark's time per ledger and take only the `possible` flag from the latest, and add a test that reconciles on a later day.
 - **D10** (`rtk-labels`, `tests/public.rs`): no test replays a `host_operated = false` attempt, outcome and reconciliation and asserts `history.exposures().is_empty()`, so the claim that independent destinations gain no replay mark is untested.
+
+## rtk-identity
+
+Source review: `.git/verify-final-w1-rtk-identity.md` (final verification of wave1/rtk-identity, merged as a minor carry-over).
+
+- **N24** (`rtk-identity`, `handles.rs` `ExternalRoleBinding::renew`, `tests/bindings.rs`): four renewal guards survive mutation because no test exercises them (`attestation.principal != self.principal`, `attestation.key != self.key`, `validity_start != attestation.validity_start`, `validity_start >= self.expiry`); extend `renewal_requires_exact_signed_interval_and_a_still_live_binding` with one renewal per guard (another principal, another external key expecting `PolicyDenied` with the binding unchanged, a `validity_start` equal to the old `expiry`, a `validity_start` that differs from the attestation's).
