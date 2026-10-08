@@ -18,6 +18,63 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn queued_delivery_after_rotation_verifies_with_both_pinned_generations() {
+    let f = Fixture::new().await;
+    let mut reg = f.registration(registration::Kind::Egress, 1).await;
+    let mut keys = keys();
+    let mut job = f.job(&reg, 1, &mut keys).await;
+    let old_pin = common::key().verifying_key();
+    let new_key = Ed25519SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(19));
+    let new_pin = new_key.verifying_key();
+    keys.rotate(
+        Generation(2),
+        WebhookSigner::Ed25519(new_key),
+        &mut reg,
+        f.clock.now(),
+    )
+    .unwrap();
+    assert!(reg.challenge_due(f.clock.now()));
+    keys.sink_pinned(Generation(2)).unwrap();
+    f.challenge(&mut reg).await;
+    assert!(!reg.challenge_due(f.clock.now()));
+    f.dispatcher
+        .attempt(
+            &mut job,
+            &reg,
+            &keys,
+            &f.executor,
+            &f.host,
+            &NoMac,
+            &mut rtk_crypto::SeededRng::from_u64(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.machine().state(), OutboundState::Acknowledged);
+    let deliveries = f.origin.sink.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.body.as_ref(), job.event().bytes());
+    for pin in [old_pin, new_pin] {
+        signing::verify(
+            delivery.headers["webhook-id"].to_str().unwrap(),
+            delivery.headers["webhook-timestamp"].to_str().unwrap(),
+            delivery.headers["webhook-signature"].to_str().unwrap(),
+            &delivery.body,
+            &[TrustedKey::Ed25519(pin)],
+            f.clock.now(),
+            &NoMac,
+            &f.dispatcher.compute,
+        )
+        .await
+        .unwrap();
+    }
+    let later = f.clock.now().saturating_add(defaults::RETRY_HORIZON);
+    assert!(keys.retire_ready(later).is_empty());
+    keys.finalized(job.event().id());
+    assert_eq!(keys.retire_ready(later), vec![Generation(1)]);
+}
+
+#[tokio::test]
 async fn signing_preflight_failure_leaves_the_unjournaled_job_retryable() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::Egress, 1).await;
