@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use rtk_calls::{BuildGate, Error, keys::*, machine::*};
-use rtk_mls::{Group, GroupPolicy, Provider};
+use rtk_mls::{ExporterPurpose, Group, GroupPolicy, Provider};
 use rtk_types::{DeviceId, HasOutcome, Outcome};
 
 fn authority(device: DeviceId) -> Authority {
@@ -202,6 +202,18 @@ fn real_mls_exporter_rotation_removal_replay_and_handoff() {
         d.certificate.device,
     ];
     let mut c = call(&w, group, &mut a, &members);
+    let call_id = c.id();
+    let export = |device: &mut Device| {
+        group.export_secret(
+            &Provider::new(&w.crypto, &mut device.rng, &device.store),
+            ExporterPurpose::SFrame,
+            &call_id.0,
+            &w.validation(),
+        )
+    };
+    let before_a = export(&mut a).unwrap();
+    let before_d = export(&mut d).unwrap();
+    assert!(before_a.as_bytes() == before_d.as_bytes());
     let mut ac = MediaCrypto::new(keys(&w, group, &mut a, &c)).unwrap();
     let bk = keys(&w, group, &mut b, &c);
     let handoff = bk.encode_handoff().unwrap();
@@ -241,24 +253,32 @@ fn real_mls_exporter_rotation_removal_replay_and_handoff() {
     tx.commit();
     d.process_commit(&w, group, &commit, &header, &[]);
     b.process_commit(&w, group, &commit, &header, &[]);
+    assert!(matches!(export(&mut b), Err(rtk_mls::Error::Inactive)));
+    let after_a = export(&mut a).unwrap();
+    let after_d = export(&mut d).unwrap();
+    assert!(after_a.as_bytes() == after_d.as_bytes());
+    assert!(before_a.as_bytes() != after_a.as_bytes());
+    assert!(before_d.as_bytes() != after_d.as_bytes());
     c.update_roster(3, [members[0], members[2]].into()).unwrap();
     ac.install_epoch(keys(&w, group, &mut a, &c)).unwrap();
     dc.install_epoch(keys(&w, group, &mut d, &c)).unwrap();
-    assert!(dc.decrypt(&old).is_err());
+    assert!(matches!(dc.decrypt(&old), Err(Error::DecryptFailed)));
     let new = ac.encrypt(&plaintext).unwrap();
     assert_ne!(old, new);
     assert_eq!(&*dc.decrypt(&new).unwrap().1, &plaintext);
-    assert!(bc.decrypt(&new).is_err());
-    assert!(
+    assert!(matches!(bc.decrypt(&new), Err(Error::DecryptFailed)));
+    let from_d = dc.encrypt(&plaintext).unwrap();
+    assert_eq!(ac.decrypt(&from_d).unwrap().0, members[2]);
+    assert!(matches!(
         EpochKeys::derive(
             &c,
             &group,
             &Provider::new(&w.crypto, &mut b.rng, &b.store),
             &w.validation(),
             members[1]
-        )
-        .is_err()
-    );
+        ),
+        Err(Error::PolicyDenied)
+    ));
     assert!(matches!(
         ac.install_epoch(keys(&w, group, &mut a, &c)),
         Err(Error::EpochStale)
