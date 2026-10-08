@@ -613,7 +613,15 @@ where
         self.shared.journals.require_not_fail_closed()?;
         let shared = self.shared.clone();
         let now = self.now();
-        if self.exists() {
+        // A creation interrupted after its policy generation committed (and was applied, at
+        // the latest by the startup repair) but before the creator's roster entry was written
+        // leaves a space with that policy and no members: the creator's retry with the same
+        // policy completes it.
+        let interrupted = self.exists()
+            && self.roster.members.is_empty()
+            && self.policy == create.policy
+            && holds(&self.policy.rights_of(caller.principal), rights::ADMIN);
+        if self.exists() && !interrupted {
             if self.roster.members.contains_key(&caller.device) {
                 let lease = self.writable().await?;
                 return Ok(SpaceCreated {
@@ -622,6 +630,10 @@ where
                 });
             }
             return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if interrupted {
+            let lease = self.writable().await?;
+            return self.finish_create(caller, create, lease).await;
         }
         if !shared.limiter.allow_identity(
             "space-creation",
@@ -657,6 +669,20 @@ where
             .journals
             .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
             .await?;
+        self.finish_create(caller, SpaceCreate { policy, ..create }, lease)
+            .await
+    }
+
+    /// Write the creator's roster entry and the space state once the policy generation is
+    /// committed.
+    async fn finish_create(
+        &mut self,
+        caller: Caller,
+        create: SpaceCreate,
+        lease: SequencerLease,
+    ) -> BrokerResult<SpaceCreated> {
+        let shared = self.shared.clone();
+        let policy = create.policy;
         let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
         let stored: Option<SpaceState> = txn
             .get(StateTable::Registers, space_state_key())
