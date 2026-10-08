@@ -11,25 +11,27 @@ fn confirmed_e3_outcomes_survive_completion_and_recovery() {
         PersistenceBoundary::Pb4,
         PersistenceBoundary::Pb5,
     ] {
-        let case = run_case(
-            0,
-            FaultSchedule {
-                boundary,
-                stance: E3Stance::AtMostOnce,
-                restore: RestoreVariant::None,
-                ..FaultSchedule::for_seed(0)
-            },
-        )
-        .unwrap();
-        for name in [
-            "acknowledged done outcome has a done machine state",
-            "E3 confirmed outcome survives takeover",
-        ] {
-            assert_eq!(case.criteria.get(name), Some(&true), "{boundary:?}: {name}");
+        for restore in [RestoreVariant::None, RestoreVariant::JournalsIntact] {
+            let case = run_case(
+                0,
+                FaultSchedule {
+                    boundary,
+                    stance: E3Stance::AtMostOnce,
+                    restore,
+                    ..FaultSchedule::for_seed(0)
+                },
+            )
+            .unwrap();
+            for name in [
+                "acknowledged done outcome has a done machine state",
+                "E3 confirmed outcome survives takeover",
+            ] {
+                assert_eq!(case.criteria.get(name), Some(&true), "{boundary:?}: {name}");
+            }
+            assert_eq!(case.effects[1].outcome, "confirmed-done");
+            assert!(!case.effects[1].handed_to_reconciler);
+            assert!(case.passed(), "{:?}", case.criteria);
         }
-        assert_eq!(case.effects[1].outcome, "confirmed-done");
-        assert!(!case.effects[1].handed_to_reconciler);
-        assert!(case.passed(), "{:?}", case.criteria);
     }
 }
 

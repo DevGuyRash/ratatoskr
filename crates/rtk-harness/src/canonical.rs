@@ -1784,12 +1784,6 @@ impl World {
             "E3 ambiguity handed to reconciler",
             !ambiguous || (self.terminal[1] == unknown(false).to_string() && self.reconciler[1]),
         );
-        if self.schedule.stance == E3Stance::AtMostOnce && !ambiguous {
-            self.check(
-                "E3 confirmed outcome survives takeover",
-                self.terminal[1] == "confirmed-done" && !self.reconciler[1],
-            );
-        }
         self.check(
             "E3 at-most-once never silently retried",
             self.schedule.stance != E3Stance::AtMostOnce
@@ -1829,6 +1823,15 @@ impl World {
         self.revocation()?;
         self.fence_probes()?;
         self.broker_restore(&backup)?;
+        if self.schedule.stance == E3Stance::AtMostOnce
+            && !ambiguous
+            && self.schedule.restore != RestoreVariant::EvidenceJournalLost
+        {
+            self.check(
+                "E3 confirmed outcome survives takeover",
+                self.terminal[1] == "confirmed-done" && !self.reconciler[1],
+            );
+        }
         self.check("no message lost silently", self.messages_accounted()?);
         self.opacity()?;
         self.capture(
