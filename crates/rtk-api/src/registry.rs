@@ -223,6 +223,8 @@ impl OperationSpec {
     }
     pub fn read_only(&self) -> bool {
         matches!(self.profile, Profile::Read)
+            && !self.allows(&Outcome::ViewConsumedUnconfirmed)
+            && self.id != OperationId::Rehearse
     }
     pub fn outcomes(&self) -> Vec<F> {
         let mut result = self.profile.outcomes();

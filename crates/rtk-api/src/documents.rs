@@ -56,11 +56,18 @@ pub fn openapi() -> Value {
         } else {
             json!({"application/json": {"schema": response}})
         };
+        let mut families = spec
+            .outcomes()
+            .iter()
+            .map(crate::outcomes::family)
+            .collect::<Vec<_>>();
+        families.sort();
+        families.dedup();
         paths.insert(spec.path(), json!({"post": {
             "operationId": spec.id.as_str(),
             "summary": spec.description,
             "x-rtk-json-capability": spec.schema_id(),
-            "x-rtk-outcome-families": spec.outcomes().iter().map(crate::outcomes::family).collect::<Vec<_>>(),
+            "x-rtk-outcome-families": families,
             "x-rtk-build-refusal": spec.build_refusal(),
             "x-rtk-peer-credentials-required": true,
             "requestBody": {"required":true, "content":{"application/json":{"schema":request}}},

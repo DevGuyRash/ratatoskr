@@ -107,6 +107,57 @@ fn mcp_exposes_root_parameters_without_repeated_output_schemas() {
 }
 
 #[test]
+fn schema_names_artifacts_and_hints_are_meaningful() {
+    let api = openapi();
+    for name in api["components"]["schemas"].as_object().unwrap().keys() {
+        for prefix in ["Response", "Reply", "Page"] {
+            assert!(
+                !name.strip_prefix(prefix).is_some_and(
+                    |tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())
+                ),
+                "ordinal schema: {name}"
+            );
+        }
+    }
+    assert!(
+        api["components"]["schemas"]
+            .get("Page_BridgeView")
+            .is_some()
+    );
+    for spec in operations() {
+        let families = api["paths"][spec.path()]["post"]["x-rtk-outcome-families"]
+            .as_array()
+            .unwrap();
+        let unique: BTreeSet<_> = families.iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(unique.len(), families.len(), "{}", spec.id);
+    }
+    let confirm = ops::Confirm::spec().request_schema();
+    assert!(
+        confirm["properties"]["confirmation"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Signed<CeremonyConfirmation>")
+    );
+    let locate = ops::LocatorResolve::spec().request_schema();
+    assert!(
+        locate["properties"]["locator"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Locator")
+    );
+    for tool in mcp_tools() {
+        let spec = rtk_api::operation_for_tool(&tool.name).unwrap();
+        if spec.allows(&Outcome::ViewConsumedUnconfirmed)
+            || spec.id == rtk_api::OperationId::Rehearse
+        {
+            assert!(!tool.annotations.read_only_hint, "{}", spec.id);
+        }
+    }
+    assert!(ops::Preflight::spec().read_only());
+    assert!(ops::Evidence::spec().read_only());
+}
+
+#[test]
 fn openapi_is_valid_against_the_official_31_document_schema() {
     // OpenAPI Initiative schema, pinned by $id in the fixture; no network resolution.
     let schema: Value = serde_json::from_str(include_str!("golden/openapi-meta.json")).unwrap();

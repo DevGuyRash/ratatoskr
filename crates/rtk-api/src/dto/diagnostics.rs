@@ -23,8 +23,17 @@ pub struct ExplainResult {
     pub budgets: Vec<BudgetTrace>,
     #[serde(deserialize_with = "attempt_traces")]
     pub attempts: Vec<AttemptTrace>,
+    #[schemars(
+        description = "Canonical RCE artifact: OutcomeRecord. Signatures and authority are verified by the executor."
+    )]
     pub outcomes: Vec<Rce<rtk_proto::OutcomeRecord>>,
+    #[schemars(
+        description = "Canonical RCE artifact: JournalHead. Signatures and authority are verified by the executor."
+    )]
     pub authority: Vec<Rce<rtk_proto::JournalHead>>,
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<BurnNotice>. Signatures and authority are verified by the executor."
+    )]
     pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::BurnNotice>>>,
     pub delegations: Vec<DelegationTrace>,
     #[schemars(with = "Option<Via<Generation>>")]
@@ -98,6 +107,9 @@ pub struct RegistrationTrace {
 /// Secret explanation is metadata only, including uses, relays, creation and echo records.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretTrace {
+    #[schemars(
+        description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
+    )]
     pub handle: Rce<SecretHandle>,
     pub mode: SecretMode,
     pub budget_mode: SecretBudgetMode,
@@ -129,9 +141,15 @@ pub struct SecretUseTrace {
 /// Canonical public controller set plus pending changes, vetoes and suspect ranges.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerTrace {
+    #[schemars(
+        description = "Canonical RCE artifact: ControllerSet. Signatures and authority are verified by the executor."
+    )]
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
     pub pending: Vec<ProposalId>,
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+    )]
     pub vetoes: Vec<Rce<rtk_proto::SignedControllerStatement>>,
     pub suspect_ranges: Vec<SuspectRange>,
 }
@@ -311,6 +329,9 @@ pub enum ExplainTarget {
     Bridge(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
     Notify(#[schemars(with = "Via<RegistrationId>")] RegistrationId),
     Secret(#[schemars(with = "Via<SecretHandleId>")] SecretHandleId),
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     Locator(Rce<rtk_proto::Locator>),
     JoinRequest(#[schemars(with = "Via<RequestId>")] RequestId),
     Consent(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
@@ -346,6 +367,9 @@ pub enum PreflightAction {
 /// The stance actually chosen for this attempt, not inferred from its effect class.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AttemptTrace {
+    #[schemars(
+        description = "Canonical RCE artifact: AttemptRecord. Signatures and authority are verified by the executor."
+    )]
     pub record: Rce<rtk_proto::AttemptRecord>,
     #[schemars(with = "Option<Via<E3Stance>>")]
     pub stance: Option<E3Stance>,

@@ -75,6 +75,9 @@ pub struct TemplateRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateView {
     /// The complete existing policy document, including publisher/signature and floors.
+    #[schemars(
+        description = "Canonical RCE artifact: TemplateDocument. Signatures and authority are verified by the executor."
+    )]
     pub document: Rce<rtk_policy::TemplateDocument>,
     #[schemars(with = "Via<CapabilityId>")]
     pub id: CapabilityId,
@@ -154,12 +157,18 @@ pub struct EnrollmentResult {
     pub proposal: ProposalId,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<PrincipalCredential>. Signatures and authority are verified by the executor."
+    )]
     pub credential: Option<Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>>>,
 }
 
 /// Canonical signed device certificate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeviceView {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<DeviceCertificate>. Signatures and authority are verified by the executor."
+    )]
     pub certificate: Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
 }
 
@@ -184,6 +193,9 @@ pub struct ProposalRequest {
 /// Canonical proposal, rendered by the separated ceremony client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposalView {
+    #[schemars(
+        description = "Canonical RCE artifact: Proposal. Signatures and authority are verified by the executor."
+    )]
     pub proposal: Rce<rtk_proto::Proposal>,
 }
 
@@ -191,6 +203,9 @@ pub struct ProposalView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
+    )]
     pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
     #[schemars(with = "Via<ProposalId>")]
     pub proposal: ProposalId,
@@ -202,6 +217,9 @@ pub struct ConfirmRequest {
 pub struct ApproveRequest {
     #[schemars(with = "Via<ProposalId>")]
     pub proposal: ProposalId,
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<Approval>. Signatures and authority are verified by the executor."
+    )]
     pub approval: Option<Rce<rtk_proto::Signed<rtk_proto::Approval>>>,
 }
 
@@ -209,12 +227,18 @@ pub struct ApproveRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerStatementRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+    )]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
 }
 
 /// Canonical controller set and pending proposals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerView {
+    #[schemars(
+        description = "Canonical RCE artifact: ControllerSet. Signatures and authority are verified by the executor."
+    )]
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
     pub pending: Vec<ProposalId>,
@@ -223,6 +247,9 @@ pub struct ControllerView {
 /// Canonical signed consent manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsentView {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<ConsentManifest>. Signatures and authority are verified by the executor."
+    )]
     pub manifest: Rce<rtk_proto::Signed<rtk_proto::ConsentManifest>>,
 }
 
@@ -308,7 +335,13 @@ pub struct KeyRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
     pub key: ControllerKeyId,
+    #[schemars(
+        description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
+    )]
     pub material: Rce<rtk_proto::KeyMaterial>,
+    #[schemars(
+        description = "Canonical RCE artifact: RoleBinding. Signatures and authority are verified by the executor."
+    )]
     pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
@@ -378,6 +411,9 @@ pub struct GrantRequest {
 pub struct GrantRevokeRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
     pub capability_ref: Rce<rtk_proto::CapabilityRef>,
 }
 
@@ -390,6 +426,9 @@ pub struct GrantView {
     pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
     pub capability_ref: Rce<rtk_proto::CapabilityRef>,
 }
 
@@ -417,6 +456,9 @@ pub struct DirectorySearchRequest {
 /// Published card, using the canonical wire record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
+    #[schemars(
+        description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
+    )]
     pub card: Rce<rtk_proto::Card>,
 }
 
@@ -430,6 +472,9 @@ pub struct HandleRequest {
 /// A publicly resolvable principal or space card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HandleResult {
+    #[schemars(
+        description = "Canonical RCE artifact: Card. Signatures and authority are verified by the executor."
+    )]
     pub card: Rce<rtk_proto::Card>,
     pub canonical_handle: String,
 }

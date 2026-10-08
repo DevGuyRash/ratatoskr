@@ -46,6 +46,9 @@ pub enum EvidenceRef {
         #[schemars(schema_with = "hex32::schema")]
         [u8; 32],
     ),
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     Locator(Rce<rtk_proto::Locator>),
     TestOutput(#[schemars(with = "Via<MessageRef>")] MessageRef),
 }

@@ -121,6 +121,7 @@ pub struct Empty {}
 /// `Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "kebab-case")]
+#[schemars(rename = "Reply_{T}")]
 pub enum Reply<T> {
     Completed {
         result: T,
@@ -173,6 +174,7 @@ impl<T> Reply<T> {
 /// Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites
 /// the result or typed outcome; operation/schema mismatches are protocol errors.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[schemars(rename = "Response_{T}")]
 pub struct Response<T> {
     #[schemars(with = "String")]
     pub operation: crate::OperationId,
@@ -226,6 +228,7 @@ pub(crate) fn page_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, 
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Page_{T}")]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,

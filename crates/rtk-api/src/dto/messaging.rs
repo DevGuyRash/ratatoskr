@@ -168,6 +168,9 @@ pub struct MessageSendRequest {
     #[schemars(with = "Vec<Via<rtk_proto::Mention>>")]
     pub mentions: Vec<rtk_proto::Mention>,
     #[serde(default)]
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
@@ -210,9 +213,15 @@ pub struct MessageView {
     #[schemars(with = "Via<Kind>")]
     pub kind: Kind,
     pub text: Option<String>,
+    #[schemars(
+        description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
+    )]
     pub secret: Option<Rce<SecretHandle>>,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub reply_to: Option<MessageRef>,
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
     pub attachments: Vec<AttachmentInfo>,
     #[schemars(with = "Via<Timestamp>")]
@@ -323,6 +332,9 @@ pub struct RequestSubmitRequest {
     pub request: RequestId,
     pub operation: String,
     pub args: serde_json::Value,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
     pub capability_ref: Option<Rce<rtk_proto::CapabilityRef>>,
     #[schemars(with = "Option<Via<RequestId>>")]
     pub parent_request: Option<RequestId>,
@@ -509,6 +521,9 @@ pub struct CheckpointRequest {
 /// Canonical signed checkpoint for independent verification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckpointResult {
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<Checkpoint>. Signatures and authority are verified by the executor."
+    )]
     pub checkpoint: Rce<rtk_proto::Signed<rtk_proto::Checkpoint>>,
 }
 
@@ -562,6 +577,9 @@ pub struct LocateRequest {
 /// Non-authorizing opaque locator and optional home-broker URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LocateResult {
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     pub locator: Rce<rtk_proto::Locator>,
     pub url: Option<String>,
 }
@@ -570,6 +588,9 @@ pub struct LocateResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LocatorResolveRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
     pub locator: Rce<rtk_proto::Locator>,
 }
 

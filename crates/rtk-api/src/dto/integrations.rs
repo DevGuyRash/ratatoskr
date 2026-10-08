@@ -43,6 +43,9 @@ pub struct LinkRequest {
 pub struct LinkOpenRequest {
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
+    #[schemars(
+        description = "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+    )]
     pub capability_ref: Option<Rce<rtk_proto::CapabilityRef>>,
 }
 
@@ -110,6 +113,9 @@ pub struct SecretIngestPlan {
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretView {
+    #[schemars(
+        description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
+    )]
     pub handle: Rce<SecretHandle>,
 }
 
@@ -163,6 +169,9 @@ pub struct SecretReserveRequest {
 pub struct SecretPolicyRequest {
     #[schemars(with = "Via<SecretHandleId>")]
     pub handle: SecretHandleId,
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+    )]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
 }
 
@@ -244,6 +253,9 @@ pub struct WebhookRotateRequest {
     pub registration: RegistrationId,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub signing_handle: Option<SecretHandleId>,
+    #[schemars(
+        description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
+    )]
     pub key: Rce<rtk_proto::KeyMaterial>,
 }
 

@@ -4347,6 +4347,7 @@
             },
             "refs": {
               "default": [],
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -4545,6 +4546,7 @@
         },
         "refs": {
           "default": [],
+          "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
           "items": {
             "$ref": "#/$defs/Rce"
           },
@@ -4673,7 +4675,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -4982,7 +4984,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -5089,7 +5091,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -5191,7 +5193,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -5293,7 +5295,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -5398,7 +5400,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
             "deadline": {
               "$ref": "#/$defs/Timestamp"
@@ -5488,7 +5491,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
         "deadline": {
           "$ref": "#/$defs/Timestamp"
@@ -5729,6 +5733,7 @@
             },
             {
               "additionalProperties": false,
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "properties": {
                 "kind": {
                   "const": "locator",
@@ -5912,6 +5917,7 @@
             },
             {
               "additionalProperties": false,
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "properties": {
                 "kind": {
                   "const": "locator",
@@ -6692,6 +6698,7 @@
             },
             {
               "additionalProperties": false,
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "properties": {
                 "kind": {
                   "const": "locator",
@@ -6816,7 +6823,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: Signed<Approval>. Signatures and authority are verified by the executor."
             },
             "proposal": {
               "$ref": "#/$defs/ProposalId"
@@ -6852,7 +6860,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: Signed<Approval>. Signatures and authority are verified by the executor."
         },
         "proposal": {
           "$ref": "#/$defs/ProposalId"
@@ -6884,7 +6893,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
             },
             "proposal": {
               "$ref": "#/$defs/ProposalId"
@@ -6920,7 +6930,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
         },
         "proposal": {
           "$ref": "#/$defs/ProposalId"
@@ -7437,6 +7448,7 @@
               "type": "object"
             },
             {
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "properties": {
                 "id": {
                   "$ref": "#/$defs/Rce"
@@ -8511,6 +8523,7 @@
             },
             "refs": {
               "default": [],
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -8928,7 +8941,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
             "deadline": {
               "$ref": "#/$defs/Timestamp"
@@ -9981,7 +9995,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -10627,7 +10641,8 @@
           "description": "Revoke an identified grant reference, not an exposed bearer value.",
           "properties": {
             "capability_ref": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -10657,7 +10672,8 @@
       "description": "Revoke an identified grant reference, not an exposed bearer value.",
       "properties": {
         "capability_ref": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -11250,7 +11266,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11272,7 +11289,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11294,7 +11312,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11316,7 +11335,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11338,7 +11358,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11360,7 +11381,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11805,7 +11827,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11827,7 +11850,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11849,7 +11873,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11871,7 +11896,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11932,7 +11958,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11954,7 +11981,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -11976,7 +12004,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -11998,7 +12027,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -12020,7 +12050,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -12042,7 +12073,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -12459,7 +12491,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
             "link": {
               "$ref": "#/$defs/LinkId"
@@ -12491,7 +12524,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
         "link": {
           "$ref": "#/$defs/LinkId"
@@ -12527,7 +12561,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
             "link": {
               "$ref": "#/$defs/LinkId"
@@ -12559,7 +12594,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
         "link": {
           "$ref": "#/$defs/LinkId"
@@ -12987,7 +13023,8 @@
           "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
           "properties": {
             "locator": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -13009,7 +13046,8 @@
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
       "properties": {
         "locator": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -13018,7 +13056,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -14849,7 +14887,8 @@
               "$ref": "#/$defs/SecretHandleId"
             },
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -14868,7 +14907,8 @@
           "$ref": "#/$defs/SecretHandleId"
         },
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
@@ -15523,7 +15563,8 @@
           "description": "Rotate by existing secret handle or public key reference, never by secret value.",
           "properties": {
             "key": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
             },
             "registration": {
               "$ref": "#/$defs/RegistrationId"
@@ -15552,7 +15593,8 @@
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
       "properties": {
         "key": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
         },
         "registration": {
           "$ref": "#/$defs/RegistrationId"
@@ -16000,7 +16042,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
             },
             "proposal": {
               "$ref": "#/$defs/ProposalId"
@@ -16036,7 +16079,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
         },
         "proposal": {
           "$ref": "#/$defs/ProposalId"
@@ -17553,7 +17597,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": true
+      "readOnlyHint": false
     }
   },
   {
@@ -18219,7 +18263,8 @@
           "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce"
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
             }
           },
           "required": [
@@ -18241,7 +18286,8 @@
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce"
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
         }
       },
       "required": [
