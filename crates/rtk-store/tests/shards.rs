@@ -306,6 +306,70 @@ async fn missing_relocation_destination_is_never_recreated_as_empty_state() {
 }
 
 #[tokio::test]
+async fn initial_shards_keep_their_routes_when_the_directory_moves() {
+    let _serial = SERIAL.lock().await;
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::create_dir(&original).unwrap();
+        let paths = [original.join("a.db"), original.join("b.db")];
+        let shards = paths
+            .iter()
+            .map(|path| SqlitePrimaryStore::open(path).unwrap())
+            .collect::<Vec<_>>();
+        if legacy {
+            // Previous releases stored one hash of the absolute path list in every shard.
+            let names = paths
+                .iter()
+                .map(|path| path.to_str().unwrap())
+                .collect::<Vec<_>>();
+            let fingerprint = rtk_crypto::sha256(&rtk_codec::to_vec(&names).unwrap());
+            for path in &paths {
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute("INSERT INTO shard_layout VALUES(1,?1)", [fingerprint])
+                    .unwrap();
+            }
+        }
+        let router = SqliteShardRouter::new(shards).unwrap();
+        let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([44; 32]));
+        for id in 1..=8 {
+            let space = SpaceId::from_bytes([id; 16]);
+            router
+                .advance_generation(space, lease.generation, lease.holder)
+                .await
+                .unwrap();
+            let mut tx = router.sequenced(space, lease).await.unwrap();
+            tx.append_ciphertext(DedupKey([id; 32]), vec![id])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        drop(router);
+        let relocated = dir.path().join("relocated");
+        std::fs::rename(&original, &relocated).unwrap();
+        let router = SqliteShardRouter::new(vec![
+            SqlitePrimaryStore::open(relocated.join("./a.db")).unwrap(),
+            SqlitePrimaryStore::open(relocated.join("./b.db")).unwrap(),
+        ])
+        .unwrap();
+        for id in 1..=8 {
+            let space = SpaceId::from_bytes([id; 16]);
+            let items = router.read_space_from(space, Seq(0), 10).await.unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].ciphertext, [id]);
+            let mut tx = router.sequenced(space, lease).await.unwrap();
+            let retry = tx
+                .append_ciphertext(DedupKey([id; 32]), vec![id])
+                .await
+                .unwrap();
+            assert_eq!(retry.seq, Seq(1));
+            tx.commit().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn changed_initial_shard_layout_is_refused_after_restart() {
     let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();

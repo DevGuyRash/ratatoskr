@@ -4,6 +4,8 @@ use crate::{RestoreDecision, RestoreStore};
 
 /// Stable initial shard order is deployment configuration. Per-space moves are durable in
 /// the source database; route again after `fenced` instead of retaining a stale shard handle.
+/// Each initial shard records its index and the total count, independently of its path.
+/// Legacy path-based layouts must be opened once at their original paths before relocation.
 #[derive(Clone)]
 pub struct SqliteShardRouter {
     initial: Arc<Vec<SqlitePrimaryStore>>,
@@ -44,8 +46,12 @@ impl SqliteShardRouter {
                     .collect::<StoreResult<Vec<_>>>()?;
                 let encoded =
                     rtk_codec::to_vec(&paths).map_err(|e| StoreError::Invalid(e.to_string()))?;
-                let fingerprint = rtk_crypto::sha256(&encoded);
-                for shard in self.initial.iter() {
+                let legacy_fingerprint = rtk_crypto::sha256(&encoded);
+                let count = self.initial.len() as u64;
+                for (index, shard) in self.initial.iter().enumerate() {
+                    let encoded = rtk_codec::to_vec(&(index as u64, count))
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+                    let fingerprint = rtk_crypto::sha256(&encoded);
                     shard
                         .database
                         .write_isolated(Scope::Deployment, move |db| {
@@ -61,9 +67,12 @@ impl SqliteShardRouter {
                                     |r| r.get(0),
                                 )
                                 .map_err(sqlite_error)?;
-                            if recorded != fingerprint {
+                            if recorded == legacy_fingerprint {
+                                db.execute("UPDATE shard_layout SET fingerprint=?1 WHERE id=1", [fingerprint])
+                                    .map_err(sqlite_error)?;
+                            } else if recorded != fingerprint {
                                 return Err(StoreError::Invalid(
-                                    "configured SQLite shard count or order changed".into(),
+                                    "configured SQLite shard count or order changed (legacy layouts require their original paths for upgrade)".into(),
                                 ));
                             }
                             Ok(())
