@@ -199,9 +199,7 @@ fn external_binding_is_live(
     }) else {
         return Ok(false);
     };
-    if kt_head_at > now
-        || sequenced_at > kt_head_at
-        || now.saturating_since(kt_head_at) > kt_max_staleness
+    if kt_head_at > now || sequenced_at > now || now.saturating_since(kt_head_at) > kt_max_staleness
     {
         return Err(IdentityError::PolicyInputStale);
     }

@@ -113,6 +113,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             BindingRole::Controller,
             attestation,
             &set,
+            &[],
             &authorization,
             certificate,
             at(2),
@@ -131,7 +132,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(2),
                 DurationMs::from_hours(1)
             ),
-            Ok(BindingState::Live)
+            Ok(BindingState::ExternalStatusStale)
         );
         let mut renewed = binding.clone();
         renewed
@@ -140,6 +141,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(1000),
                 renewed.attestation().clone(),
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),
@@ -165,6 +167,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 at(1000),
                 forged.clone(),
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),
@@ -181,6 +184,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 BindingRole::Controller,
                 forged,
                 &set,
+                &[],
                 &authorization,
                 certificate,
                 at(2),

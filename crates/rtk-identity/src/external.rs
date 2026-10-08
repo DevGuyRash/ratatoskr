@@ -329,6 +329,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::PolicyDenied);
         }
         if status.polled_at < self.status_high_water()
+            || status.polled_at < self.validity_start()
             || status.polled_at > sequenced_at
             || sequenced_at > now
         {

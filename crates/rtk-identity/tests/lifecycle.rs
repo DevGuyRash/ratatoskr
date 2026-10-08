@@ -18,6 +18,7 @@ struct Fixture {
     device: SigningKey,
     recovery: SigningKey,
     issuer: SigningKey,
+    external: SigningKey,
     authority: IdentityAuthorityKeyCertificate,
     root: OrgRoot,
 }
@@ -116,6 +117,7 @@ fn fixture() -> Fixture {
         BindingRole::Controller,
         attestation,
         &controllers,
+        &[],
         &authorization,
         &external.verifying_key(),
         at(2),
@@ -133,6 +135,7 @@ fn fixture() -> Fixture {
         device,
         recovery,
         issuer,
+        external,
         authority,
         root,
     }
@@ -244,6 +247,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         ExternalRoleBinding::new_verified_passkey(
             attestation.clone(),
             &f.controllers,
+            &[],
             &authorization,
             &ExpectedChallenge([0; 32]),
             at(2),
@@ -255,6 +259,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     let mut binding = ExternalRoleBinding::new_verified_passkey(
         attestation,
         &f.controllers,
+        &[],
         &authorization,
         &verifier,
         at(2),
@@ -303,6 +308,81 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         signature: vec![6],
     };
     assert_eq!(count(&binding, &mutated), Ok(0));
+}
+
+#[test]
+fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
+    let mut f = fixture();
+    let mut rng = SeededRng::from_u64(811);
+    let new_external = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let material = KeyMaterial::Ed25519(new_external.verifying_key());
+    let set = ControllerSet::new(
+        1,
+        vec![KeyMaterial::Ed25519(f.external.verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let attestation = IdentityAttestation::sign_ed25519(
+        principal_id(),
+        material.clone(),
+        at(10),
+        at(1000),
+        &f.external,
+        &new_external,
+        None,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(10),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key: material,
+                role: BindingRole::Controller,
+                validity_start: at(10),
+                expiry: at(1000),
+                status_sources: vec![],
+            }),
+        },
+        &[&f.external],
+    )
+    .unwrap();
+    // A fresh head can precede a space statement's sequencing time.
+    let create = |binding: &ExternalRoleBinding, now| {
+        ExternalRoleBinding::new_verified_ed25519(
+            principal_id(),
+            BindingRole::Controller,
+            attestation.clone(),
+            &set,
+            std::slice::from_ref(binding),
+            &authorization,
+            &new_external.verifying_key(),
+            at(0),
+            at(now),
+            at(now - 1),
+            DurationMs::from_hours(1),
+            None,
+        )
+    };
+    assert!(create(&f.binding, 10).is_ok());
+    let statement = f.binding.revocation_statement(None).unwrap();
+    f.binding
+        .revoke_by_controllers(
+            &statement,
+            &proof(&f.controller, &statement),
+            &f.controllers,
+            &[],
+            at(11),
+            at(11),
+            at(11),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(
+        create(&f.binding, 12).unwrap_err(),
+        IdentityError::PolicyDenied
+    );
 }
 
 #[test]
@@ -405,6 +485,22 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
 #[test]
 fn signed_status_updates_are_bound_monotone_and_do_not_resurrect_a_role() {
     let mut f = fixture();
+    // Even a recent caller-supplied timestamp is not a signed successful poll.
+    assert_eq!(
+        f.binding.state(
+            at(2),
+            DurationMs::from_hours(24),
+            at(2),
+            at(2),
+            DurationMs::from_hours(1)
+        ),
+        Ok(BindingState::ExternalStatusStale)
+    );
+    assert_eq!(
+        BindingState::ExternalStatusStale.as_str(),
+        "external-status-stale"
+    );
+    assert_eq!(BindingState::Suspect.as_str(), "suspect");
     let now = 100_000_000;
     assert_eq!(
         f.binding.state(
@@ -530,7 +626,7 @@ proptest! {
     #[test]
     fn reordered_signed_status_never_rolls_back_the_high_water(polls in proptest::collection::vec(2u64..100_000, 1..25)) {
         let mut f = fixture();
-        let mut high = 2;
+        let mut high = 0;
         for poll in polls {
             let update = Signed::sign(BindingStatusUpdate { principal: principal_id(), binding: f.binding.binding_id().unwrap(), sources: f.binding.status_sources().to_vec(), polled_at: at(poll) }, &f.issuer).unwrap();
             let result = f.binding.update_status(&update, &f.principal, &f.authority, &f.root, at(100_000), at(100_000));
@@ -606,6 +702,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
         BindingRole::Controller,
         attestation,
         &f.controllers,
+        &[],
         &authorization,
         Some((&cert, &fingerprint)),
         start,
