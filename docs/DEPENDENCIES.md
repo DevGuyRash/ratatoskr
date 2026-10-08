@@ -341,6 +341,14 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** privileged position — routes and extracts untrusted requests; unsafe/native — no `unsafe` sites in its own source; reachable code — routing, extractors (JSON, form, query), WebSocket upgrade; body limits must be set per route; publishers — 82 crates beneath it; maintenance — very active; ownership — tokio-rs organization.
 - **Features:** `default-features = false`; none (`rtk-testkit` routes with it and serves through `hyper` directly). The default `form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tokio`, `tower-log` and `tracing` are unused; a member that needs one, or `ws`, adds it (`ws` brings `tokio-tungstenite` 0.29, a duplicate of the 0.30 entry that `deny.toml` refuses until they are aligned).
 
+### `h2`
+
+- **Version · license:** 0.4.20 · `MIT`
+- **Why:** HTTP/2 for APNs through `rtk-net`'s pinned TLS 1.3 connections, with an explicitly owned connection future and bounded headers, bodies and deadlines; already used transitively by hyper.
+- **Alternatives considered:** hyper's HTTP/2 executor interface (requires ownership of internally spawned tasks); a first-party HTTP/2 parser (rejected by P16).
+- **Attack surface:** parses untrusted HTTP/2 frames and HPACK headers from policy-approved servers; bounds are enforced by the client builder and bounded response reads. Maintained by hyperium.
+- **Features:** `default-features = false`; none. Server support is used by local protocol tests.
+
 ### `hyper`
 
 - **Version · license:** 1.12.0 · `MIT`

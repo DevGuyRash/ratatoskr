@@ -7,7 +7,7 @@ use rtk_types::{DurationMs, Param, defaults};
 use std::{
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     time::{Instant, Sleep, timeout_at},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -114,10 +114,57 @@ pub struct Network {
     pub(crate) policy: NetworkPolicy,
     pub(crate) dns: Arc<dyn Dns>,
     pub(crate) tls: ClientTls,
+    source_address: Option<IpAddr>,
 }
 impl Network {
     pub fn new(policy: NetworkPolicy, dns: Arc<dyn Dns>, tls: ClientTls) -> Self {
-        Self { policy, dns, tls }
+        Self {
+            policy,
+            dns,
+            tls,
+            source_address: None,
+        }
+    }
+
+    /// Select the operator's identified local egress address (NP-7) for every
+    /// outbound protocol. The OS chooses the ephemeral port. A bind failure or
+    /// address-family mismatch fails closed; there is no default-route fallback.
+    /// NAT/public-address identification remains the deployment owner's obligation.
+    pub fn with_source_address(mut self, address: IpAddr) -> Result<Self> {
+        if address.is_unspecified()
+            || address.is_multicast()
+            || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+        {
+            return Err(Error::new(ErrorKind::InvalidRequest));
+        }
+        self.source_address = Some(address);
+        Ok(self)
+    }
+
+    async fn connect_tcp(&self, address: SocketAddr) -> std::result::Result<TcpStream, ErrorKind> {
+        match self.source_address {
+            Some(source) => {
+                if source.is_ipv4() != address.is_ipv4() {
+                    return Err(ErrorKind::Connect);
+                }
+                let socket = if source.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(|_| ErrorKind::Connect)?;
+                socket
+                    .bind(SocketAddr::new(source, 0))
+                    .map_err(|_| ErrorKind::Connect)?;
+                socket
+                    .connect(address)
+                    .await
+                    .map_err(|_| ErrorKind::Connect)
+            }
+            None => TcpStream::connect(address)
+                .await
+                .map_err(|_| ErrorKind::Connect),
+        }
     }
 
     /// Registration/preflight check. A later send re-resolves and revalidates.
@@ -171,9 +218,7 @@ impl Network {
                     .unwrap_or(connect_deadline)
                     .min(connect_deadline);
                 let attempt = async {
-                    let tcp = TcpStream::connect(address)
-                        .await
-                        .map_err(|_| ErrorKind::Connect)?;
+                    let tcp = self.connect_tcp(*address).await?;
                     tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
                     connector
                         .connect(name.clone(), tcp)
@@ -268,6 +313,19 @@ pub struct Connection {
     failed: Option<ErrorKind>,
 }
 impl Connection {
+    /// The selected local interface address, for operator egress diagnostics.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.stream
+            .get_ref()
+            .0
+            .local_addr()
+            .map_err(|_| Error::new(ErrorKind::Transport).with_progress(self.first_byte_written()))
+    }
+
+    pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.stream.get_ref().1.alpn_protocol()
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
     }

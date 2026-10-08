@@ -9,6 +9,8 @@
 //! - [`Network::send`] and [`SendProgress`] for byte-oriented effect-bearing HTTP;
 //!   use a GET [`HttpRequest`] for read-only HTTPS. Use [`Limits::webhook`]
 //!   for C1's absolute 20 s / connect+TLS 5 s clocks. Requests never follow redirects.
+//!   [`Network::send_http2`] requires ALPN `h2` for peers such as APNs.
+//!   [`Network::with_source_address`] selects an operator-identified egress address.
 //! - [`Network::connect_websocket`], [`Network::connect_smtp`] and
 //!   [`Network::connect_imap`] use the same validated TLS path. Mail protocol handling
 //!   and authentication live in the custodian. All operation budgets are finite.
@@ -29,6 +31,7 @@ pub mod acme;
 mod destination;
 mod dns;
 mod error;
+mod http2;
 mod http_client;
 #[cfg(feature = "ohttp")]
 pub mod oblivious;

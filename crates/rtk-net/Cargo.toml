@@ -22,6 +22,7 @@ futures.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+h2.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 tokio-tungstenite.workspace = true

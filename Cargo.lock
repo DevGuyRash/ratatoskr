@@ -4962,6 +4962,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "futures",
+ "h2",
  "hickory-resolver",
  "http",
  "http-body-util",
