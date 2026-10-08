@@ -179,6 +179,9 @@ impl CancellationTree {
         Ok(work)
     }
     pub fn check_boundary(&self, id: RequestId) -> Result<()> {
+        if !self.parents.contains_key(&id) {
+            return Err(Outcome::NotFound.into());
+        }
         if self.cancellations.contains_key(&id) {
             Err(Outcome::PolicyDenied.into())
         } else {
@@ -187,6 +190,38 @@ impl CancellationTree {
     }
     pub fn cancellation_mut(&mut self, id: RequestId) -> Option<&mut Cancellation> {
         self.cancellations.get_mut(&id)
+    }
+
+    /// Retire a leaf from the active projection after dispute closure. The driver retains any
+    /// historical records in storage; active descendants and unfinished cleanup must remain here.
+    pub fn retire(&mut self, request: &crate::RequestLifecycle) -> Result<()> {
+        let id = request.id();
+        if !request.terminal()
+            || self
+                .children
+                .get(&id)
+                .is_some_and(|children| !children.is_empty())
+            || self.cancellations.get(&id).is_some_and(|c| {
+                !matches!(
+                    c.state(),
+                    CancellationState::CleanedUp | CancellationState::ForceClosed
+                )
+            })
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let parent = self.parents.remove(&id).ok_or(Outcome::NotFound)?;
+        if let Some(parent) = parent
+            && let Some(children) = self.children.get_mut(&parent)
+        {
+            children.remove(&id);
+            if children.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+        self.children.remove(&id);
+        self.cancellations.remove(&id);
+        Ok(())
     }
 
     pub fn add_cleanup(&mut self, id: RequestId, step: CleanupStep) -> Result<()> {
@@ -356,6 +391,7 @@ pub struct Notice {
 pub struct NoticeBoard {
     notices: BTreeMap<MessageRef, Notice>,
     inactive: BTreeSet<MessageRef>,
+    expiries: BTreeSet<(Timestamp, MessageRef)>,
 }
 impl NoticeBoard {
     pub fn add(
@@ -365,6 +401,16 @@ impl NoticeBoard {
         admin: bool,
         now: Timestamp,
     ) -> Result<()> {
+        while self
+            .expiries
+            .first()
+            .is_some_and(|(expiry, _)| now >= *expiry)
+        {
+            if let Some((_, id)) = self.expiries.pop_first() {
+                self.notices.remove(&id);
+                self.inactive.remove(&id);
+            }
+        }
         if self.notices.len() >= 65_536 {
             return Err(Outcome::Overloaded.into());
         }
@@ -387,6 +433,7 @@ impl NoticeBoard {
             }
             self.inactive.insert(previous);
         }
+        self.expiries.insert((notice.payload.expiry, notice.id));
         self.notices.insert(notice.id, notice);
         Ok(())
     }
@@ -400,7 +447,9 @@ impl NoticeBoard {
     }
     pub fn burn(&mut self, id: MessageRef) {
         self.inactive.remove(&id);
-        self.notices.remove(&id);
+        if let Some(notice) = self.notices.remove(&id) {
+            self.expiries.remove(&(notice.payload.expiry, id));
+        }
     }
     /// Drivers select the scopes applicable to a spawn/resume/join briefing; exactly that active set
     /// is returned, including non-waivable safety notices.

@@ -5,7 +5,8 @@ use rtk_crypto::VerifyingKey;
 use rtk_proto::{Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, AttemptEvent, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, Confidentiality, ControllerSeparation, DeviceId, Discoverability,
-    Generation, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
+    Timestamp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
@@ -38,6 +39,7 @@ pub struct ApprovalCandidate {
 #[derive(Clone, Debug)]
 pub struct ApprovalPlan {
     digests: BTreeSet<ApprovalDigest>,
+    expiries: BTreeSet<(Timestamp, ApprovalDigest)>,
     revisions: BTreeMap<ApprovalDigest, u64>,
     request: RequestId,
     scope: ApprovalScope,
@@ -53,14 +55,26 @@ pub struct ApprovalBook {
     revoked: BTreeSet<ApprovalDigest>,
     revisions: BTreeMap<ApprovalDigest, u64>,
     standing_used: BTreeMap<ApprovalDigest, u64>,
+    expiries: BTreeSet<(Timestamp, ApprovalDigest)>,
 }
 impl ApprovalBook {
-    /// Revocation after consumption cannot undo a committed operation.
-    pub fn revoke(&mut self, digest: ApprovalDigest) -> Result<()> {
+    /// Revocation after consumption cannot undo a committed operation. The driver supplies the
+    /// immutable expiry from the verified approval and its maximum tolerated clock skew.
+    pub fn revoke(
+        &mut self,
+        digest: ApprovalDigest,
+        expiry: Timestamp,
+        now: Timestamp,
+        max_clock_skew: DurationMs,
+    ) -> Result<()> {
+        self.expire(now, max_clock_skew);
+        if now >= expiry {
+            return Err(Outcome::PolicyDenied.into());
+        }
         if self.consumed.contains(&digest) {
             return Err(Outcome::PolicyDenied.into());
         }
-        if !self.revoked.contains(&digest) && self.revoked.len() >= 65_536 {
+        if !self.revisions.contains_key(&digest) && self.revisions.len() >= 65_536 {
             return Err(Outcome::Overloaded.into());
         }
         let next = self
@@ -71,8 +85,27 @@ impl ApprovalBook {
             .checked_add(1)
             .ok_or(Outcome::PolicyDenied)?;
         self.revoked.insert(digest);
+        if !self.revisions.contains_key(&digest) {
+            self.expiries.insert((expiry, digest));
+        }
         self.revisions.insert(digest, next);
         Ok(())
+    }
+    /// Expired approvals can never be used again. Retain their revocation/consumption state
+    /// through the tolerated clock skew, including reach counters and optimistic revisions.
+    pub fn expire(&mut self, now: Timestamp, max_clock_skew: DurationMs) {
+        while self.expiries.first().is_some_and(|(expiry, _)| {
+            expiry
+                .checked_add(max_clock_skew)
+                .is_some_and(|end| now >= end)
+        }) {
+            if let Some((_, digest)) = self.expiries.pop_first() {
+                self.consumed.remove(&digest);
+                self.revoked.remove(&digest);
+                self.revisions.remove(&digest);
+                self.standing_used.remove(&digest);
+            }
+        }
     }
     /// Preflight evaluates this same function; it never consumes an approval.
     pub fn evaluate(
@@ -93,6 +126,7 @@ impl ApprovalBook {
         let scope = c.scope.digest()?;
         let mut principals = BTreeSet::new();
         let mut digests = BTreeSet::new();
+        let mut expiries = BTreeSet::new();
         let mut human_refusal = None;
         if let ApprovalScope::Standing {
             expiry,
@@ -153,6 +187,7 @@ impl ApprovalBook {
             // Every verified device digest is consumed, even when two devices represent one
             // principal. Distinct principals still determine the threshold.
             digests.insert(digest);
+            expiries.insert((a.expiry, digest));
         }
         if principals.len() < c.threshold {
             return Err(human_refusal.unwrap_or(Outcome::PolicyDenied).into());
@@ -168,12 +203,24 @@ impl ApprovalBook {
             .collect();
         Ok(ApprovalPlan {
             digests,
+            expiries,
             revisions,
             request: c.request,
             scope: c.scope.clone(),
         })
     }
-    fn consume(&mut self, plan: ApprovalPlan) -> Result<()> {
+    fn consume(
+        &mut self,
+        plan: ApprovalPlan,
+        now: Timestamp,
+        max_clock_skew: DurationMs,
+    ) -> Result<()> {
+        self.expire(now, max_clock_skew);
+        if plan.expiries.iter().any(|(expiry, _)| now >= *expiry)
+            || matches!(plan.scope, ApprovalScope::Standing { expiry, .. } if now >= expiry)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
         if plan.revisions.iter().any(|(digest, revision)| {
             self.revisions.get(digest).copied().unwrap_or_default() != *revision
                 || self.revoked.contains(digest)
@@ -182,9 +229,12 @@ impl ApprovalBook {
         }) {
             return Err(Outcome::PolicyDenied.into());
         }
-        if matches!(plan.scope, ApprovalScope::Resolved(_))
-            && self.consumed.len().saturating_add(plan.digests.len()) > 65_536
-        {
+        let additional = plan
+            .digests
+            .iter()
+            .filter(|digest| !self.revisions.contains_key(digest))
+            .count();
+        if self.revisions.len().saturating_add(additional) > 65_536 {
             return Err(Outcome::Overloaded.into());
         }
         for digest in &plan.digests {
@@ -197,6 +247,7 @@ impl ApprovalBook {
                 .ok_or(Outcome::PolicyDenied)?;
             self.revisions.insert(*digest, next);
         }
+        self.expiries.extend(plan.expiries);
         match plan.scope {
             ApprovalScope::Resolved(_) => self.consumed.extend(plan.digests),
             ApprovalScope::Standing { .. } => {
@@ -213,9 +264,11 @@ impl ApprovalBook {
         &mut self,
         plan: ApprovalPlan,
         durable_commit: core::result::Result<(), Outcome>,
+        now: Timestamp,
+        max_clock_skew: DurationMs,
     ) -> Result<()> {
         durable_commit?;
-        self.consume(plan)
+        self.consume(plan, now, max_clock_skew)
     }
     /// These exact digests must be included in the attempt's single independent-journal append.
     pub fn consume_attempt(
@@ -223,6 +276,8 @@ impl ApprovalBook {
         plan: ApprovalPlan,
         event: &AttemptEvent,
         ack: JournalResult,
+        now: Timestamp,
+        max_clock_skew: DurationMs,
     ) -> Result<()> {
         match ack {
             JournalResult::Unavailable => return Err(Outcome::JournalUnavailable.into()),
@@ -233,7 +288,7 @@ impl ApprovalBook {
         {
             return Err(Outcome::HeaderMismatch.into());
         }
-        self.consume(plan)
+        self.consume(plan, now, max_clock_skew)
     }
     pub fn consumed(&self, digest: ApprovalDigest) -> bool {
         self.consumed.contains(&digest)

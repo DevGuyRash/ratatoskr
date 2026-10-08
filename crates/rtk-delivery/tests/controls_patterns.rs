@@ -42,6 +42,83 @@ fn cancellation_propagates_and_force_close_records_unknown_work() {
     assert!(record.unknown_attempts.contains(&a(1)));
 }
 #[test]
+fn cancellation_projection_retires_only_closed_leaves_and_reclaims_capacity() {
+    let mut tree = CancellationTree::default();
+    for n in 0u128..65_536 {
+        tree.add(RequestId::from_bytes(n.to_be_bytes()), None)
+            .unwrap();
+    }
+    assert_eq!(
+        tree.add(r(1), None).unwrap_err().outcome(),
+        Outcome::Overloaded
+    );
+    let id = RequestId::from_bytes(0u128.to_be_bytes());
+    let mut request = RequestLifecycle::submit(id, Generation(1), t(0), t(100)).unwrap();
+    assert_eq!(
+        tree.retire(&request).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    request
+        .apply(
+            LifecycleEvent::OperationalClose {
+                reason: CloseReason::Cancelled,
+                at: t(1),
+            },
+            Ok(()),
+        )
+        .unwrap();
+    request
+        .tick(t(1).saturating_add(DurationMs::from_days(45)))
+        .unwrap();
+    tree.retire(&request).unwrap();
+    assert_eq!(
+        tree.check_boundary(id).unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    tree.add(r(1), None).unwrap();
+
+    let mut tree = CancellationTree::default();
+    tree.add(id, None).unwrap();
+    tree.add(r(1), Some(id)).unwrap();
+    assert_eq!(
+        tree.retire(&request).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    tree.cancel(id, Ok(())).unwrap();
+    let mut child = RequestLifecycle::submit(r(1), Generation(1), t(0), t(100)).unwrap();
+    child
+        .apply(
+            LifecycleEvent::OperationalClose {
+                reason: CloseReason::Cancelled,
+                at: t(1),
+            },
+            Ok(()),
+        )
+        .unwrap();
+    child
+        .tick(t(1).saturating_add(DurationMs::from_days(45)))
+        .unwrap();
+    assert_eq!(
+        tree.retire(&child).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    tree.cancellation_mut(r(1))
+        .unwrap()
+        .force_close(Ok(()), t(2))
+        .unwrap();
+    tree.retire(&child).unwrap();
+    assert_eq!(
+        tree.check_boundary(id).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    tree.cancellation_mut(id)
+        .unwrap()
+        .force_close(Ok(()), t(2))
+        .unwrap();
+    tree.retire(&request).unwrap();
+}
+
+#[test]
 fn andon_pause_and_stop_are_mandatory_and_scoped() {
     let target = ExecutionScope {
         space: s(1),
@@ -123,6 +200,58 @@ fn notices_pins_supersession_burn_and_briefing_active_set() {
     board.burn(m(2));
     assert_eq!(board.active(t(3), s(1), &scopes).count(), 0);
 }
+#[test]
+fn expired_notices_release_capacity_without_reviving_superseded_notices() {
+    let mut board = NoticeBoard::default();
+    let notice = |id, expiry| Notice {
+        id: m(id),
+        payload: NoticePayload {
+            text: "notice".into(),
+            scope: "all".into(),
+            expiry: t(expiry),
+            supersedes: None,
+        },
+        author: p(1),
+        pin: false,
+        safety: false,
+        burn: BurnClass::none(),
+        retention: RetentionClass::default(),
+    };
+    for id in 1..=65_536 {
+        board.add(notice(id, 10), true, false, t(1)).unwrap();
+    }
+    assert_eq!(
+        board
+            .add(notice(65_537, 20), true, false, t(9))
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    board.add(notice(65_537, 20), true, false, t(10)).unwrap();
+    assert_eq!(
+        board
+            .active(t(10), s(1), &BTreeSet::from(["all".into()]))
+            .count(),
+        1
+    );
+    assert_eq!(
+        board.cancel(m(1), p(1), false).unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    board.add(notice(65_538, 100), true, false, t(10)).unwrap();
+    let mut newer = notice(65_539, 20);
+    newer.payload.supersedes = Some(m(65_538));
+    board.add(newer, true, false, t(10)).unwrap();
+    board.add(notice(65_540, 30), true, false, t(20)).unwrap();
+    assert_eq!(
+        board
+            .active(t(20), s(1), &BTreeSet::from(["all".into()]))
+            .map(|n| n.id)
+            .collect::<Vec<_>>(),
+        vec![m(65_540)]
+    );
+}
+
 #[test]
 fn taint_summary_and_fork_crosspost_keep_sources_and_strictest_classes() {
     let sources = vec![
