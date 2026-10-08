@@ -170,25 +170,34 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
     }
     pub(crate) async fn begin_kt(&self) -> Result<Transaction> {
+        let writer_guard = self.writer_guard.clone().lock_owned().await;
         let guard = self.kt_guard.clone().lock_owned().await;
         let mut tx = self.db.begin().await?;
         tx.kt_guard = Some(guard);
+        tx.writer_guard = Some(writer_guard);
         Ok(tx)
     }
     pub(crate) async fn commit_kt(&self, mut tx: Transaction) -> Result<()> {
-        // Retain the guard while restoring a rejected append, not only until db.commit.
-        let _guard = tx.kt_guard.take().ok_or_else(missing)?;
+        // Retain both guards while repairing a rejected append, not only until db.commit.
+        let _kt_guard = tx.kt_guard.take().ok_or_else(missing)?;
+        let _writer_guard = tx.writer_guard.take().ok_or_else(missing)?;
         let result = self.db.commit(tx).await;
-        let (head, leaves) = self.kt_snapshot().await?;
-        let cache = self.kt_cache.clone();
-        let vrf = self.kt_seeds.0.clone();
-        self.compute
-            .submit(move || -> Result<()> {
-                let mut slot = cache.lock().map_err(|_| missing())?;
-                cached(&mut slot, &head, leaves, &vrf)?;
-                Ok(())
-            })?
-            .await??;
+        if result.is_err() {
+            // Staging appends to the process-local cache before the journal CAS. If another
+            // authority instance wins that CAS, restore the committed prefix best-effort while
+            // the KT guard remains held. A durable failure must retain its original outcome.
+            if let Ok((head, leaves)) = self.kt_snapshot().await {
+                let cache = self.kt_cache.clone();
+                let vrf = self.kt_seeds.0.clone();
+                if let Ok(task) = self.compute.submit(move || -> Result<()> {
+                    let mut slot = cache.lock().map_err(|_| missing())?;
+                    cached(&mut slot, &head, leaves, &vrf)?;
+                    Ok(())
+                }) {
+                    let _ = task.await;
+                }
+            }
+        }
         result
     }
     // Callers hold kt_guard from before begin through commit/cache reconciliation.

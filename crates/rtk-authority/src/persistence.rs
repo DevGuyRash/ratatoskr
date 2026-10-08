@@ -35,6 +35,9 @@ pub(crate) struct Transaction {
     // Keep KT readers out from staging through durable apply. This is process-local only.
     #[serde(skip)]
     pub kt_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    // Every in-process journal writer owns this FIFO guard from before `begin` through commit.
+    #[serde(skip)]
+    pub writer_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &JournalEntry) -> ApplyFuture<'a> {
     // Decode before constructing the future to avoid tying its lifetime to `entry`.
@@ -103,6 +106,7 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
             events: vec![],
             notifications: vec![],
             kt_guard: None,
+            writer_guard: None,
         })
     }
     pub async fn sync(&self) -> Result<()> {

@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    error::{denied, missing},
+    error::{denied, missing, overloaded},
     persistence::{Database, Transaction, key},
 };
 use rtk_crypto::{ComputePool, KeyClass, KeyStore, Rng, StatementClass, VerifyingKey};
@@ -232,9 +232,9 @@ pub(crate) enum RateTable {
     Handle,
     DeviceKt,
     #[cfg(feature = "opaque")]
-    OpaqueKnown,
+    OpaqueLogin,
     #[cfg(feature = "opaque")]
-    OpaqueUnknown,
+    OpaqueWrite,
 }
 type RateBuckets = std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>;
 /// One org authority. Storage types are the repository's existing backend seam.
@@ -254,6 +254,7 @@ pub struct Authority<P, J, K> {
     pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) writer_guard: Arc<tokio::sync::Mutex<()>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -392,6 +393,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             kt_seeds,
             kt_cache: Arc::new(std::sync::Mutex::new(None)),
             kt_guard: Arc::new(tokio::sync::Mutex::new(())),
+            writer_guard: Arc::new(tokio::sync::Mutex::new(())),
             verifier_guard: tokio::sync::Mutex::new(()),
             rates: std::array::from_fn(|_| tokio::sync::Mutex::new(Default::default())),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
@@ -416,6 +418,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     pub fn journal_qualification(&self) -> rtk_store::Qualification {
         self.db.journal.qualification()
+    }
+    /// Start an in-process journal write after acquiring the single FIFO writer gate.
+    pub(crate) async fn begin_write(&self) -> Result<Transaction> {
+        let guard = self.writer_guard.clone().lock_owned().await;
+        let mut tx = self.db.begin().await?;
+        tx.writer_guard = Some(guard);
+        Ok(tx)
     }
     pub async fn journal_head(&self) -> Result<rtk_store::JournalHead> {
         Ok(self.db.journal.head(self.db.scope).await?)
@@ -521,7 +530,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<IssueTicket>>,
         rng: &mut dyn Rng,
     ) -> Result<IssuedTicket> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let request = self.operator(&command, &mut tx).await?;
         if !matches!(
             request.mode,
@@ -601,7 +610,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request: Signed<ParentTicketRequest>,
         rng: &mut dyn Rng,
     ) -> Result<IssuedTicket> {
-        let mut tx = self.db.begin().await?;
         let r = &request.statement;
         request.verify(&self.active_device(r.device).await?)?;
         if self
@@ -616,6 +624,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        // Finalization itself is a journal write. Run it before taking the writer gate so this
+        // operation never recursively waits on its own FIFO lock.
         self.require_high_risk_identity(r.parent).await?;
         self.validate_plan(&r.request.plan)?;
         if self
@@ -645,6 +655,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        let mut tx = self.begin_write().await?;
         let record = TicketRecord {
             admitting_device: Some(r.device),
             ticket,
@@ -654,6 +665,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(tk).await?.is_some() {
             return Err(Error::Refused(Outcome::CasConflict));
         }
+        self.charge_device_write(r.device).await?;
         tx.changes.push(self.db.change(tk, &record).await?);
         tx.changes.push(self.db.change(nonce, &true).await?);
         self.db.commit(tx).await?;
@@ -730,6 +742,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 claim.device_key,
                 now,
             )?;
+            self.charge_device_write(claim.device).await?;
             cert
         };
         let result = self
@@ -821,6 +834,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             claim.device_key,
             now,
         )?;
+        self.charge_device_write(claim.device).await?;
         rtk_identity::DeviceSet::from_initial(
             value.certificate.clone(),
             &claim.device_key,
@@ -1074,14 +1088,27 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             *since <= now && now.saturating_since(*since) < DurationMs::from_millis(60_000)
         });
         if !rates.contains_key(&bucket.0) && rates.len() >= 4096 {
-            return Err(Error::Refused(Outcome::Overloaded));
+            return Err(overloaded(DurationMs::from_millis(60_000)));
         }
-        let (_, count) = rates.entry(bucket.0).or_insert((now, 0));
+        let (since, count) = rates.entry(bucket.0).or_insert((now, 0));
         if *count >= limit {
-            return Err(Error::Refused(Outcome::Overloaded));
+            return Err(overloaded(
+                since
+                    .saturating_add(DurationMs::from_millis(60_000))
+                    .saturating_since(now),
+            ));
         }
         *count += 1;
         Ok(())
+    }
+    pub(crate) async fn charge_device_write(&self, device: DeviceId) -> Result<()> {
+        self.rate_limit(RateTable::DeviceKt, key("device-kt-writes", &device)?, 5)
+            .await
+    }
+    #[cfg(feature = "opaque")]
+    pub(crate) async fn charge_opaque_write(&self, device: DeviceId) -> Result<()> {
+        self.rate_limit(RateTable::OpaqueWrite, key("opaque-writes", &device)?, 5)
+            .await
     }
     /// Publish the device-certified custodian key and class into the same KT state clients
     /// use for sealing. The custodian secret never passes through this service.
@@ -1112,11 +1139,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .find(|d| d.statement.device == c.device)
             .ok_or_else(missing)?;
         rtk_identity::verify_custodian_key_certificate(&certificate, &device.statement)?;
-        if entry.custodian_keys.iter().any(|old| old == c) {
-            return Ok(());
+        if let Some(old) = entry
+            .custodian_keys
+            .iter()
+            .find(|old| old.device == c.device)
+        {
+            if old == c {
+                return Ok(());
+            }
+            if c.issued_at <= old.issued_at {
+                return Err(denied());
+            }
         }
-        self.rate_limit(RateTable::DeviceKt, key("device-kt-writes", &principal)?, 5)
-            .await?;
+        self.charge_device_write(c.device).await?;
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
         tx.changes.push(
@@ -1173,12 +1208,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
-        self.rate_limit(
-            RateTable::DeviceKt,
-            key("device-kt-writes", &c.principal)?,
-            5,
-        )
-        .await?;
+        self.charge_device_write(c.device).await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
         record.devices.push(certificate.clone());

@@ -166,7 +166,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         command: Signed<OperatorCommand<ProvisionApprovalKey>>,
         rng: &mut dyn rtk_crypto::Rng,
     ) -> Result<VerifyingKey> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let request = self.operator(&command, &mut tx).await?;
         if request.operator_separation != rtk_types::ControllerSeparation::Cc1 {
             return Err(Error::Refused(Outcome::SeparationRequired));
@@ -338,7 +338,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         confirmation: Signed<CeremonyConfirmation>,
         authorship: Signed<ManifestAuthorship>,
     ) -> Result<Signed<ManifestReview>> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let version = self.operator(&command, &mut tx).await?;
         let author = authorship.verify(&self.active_device(authorship.statement.device).await?)?;
         if author.author != version.author
@@ -416,7 +416,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     /// named approver other than the requesting operator. A service signature is never itself
     /// evidence of a human-required approval.
     pub async fn cosign(&self, request: CosignRequest) -> Result<SignedControllerStatement> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_write().await?;
         let statement = &request.statement.statement;
         let principal = statement.principal;
         if self
