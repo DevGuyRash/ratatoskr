@@ -9155,13 +9155,21 @@
           "type": "string"
         },
         "SecretAcknowledgment": {
-          "enum": [
-            "acknowledged: reveal-equivalent",
-            "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery",
-            "acknowledged: same-host-custody"
-          ],
-          "type": "string"
+          "oneOf": [
+            {
+              "enum": [
+                "acknowledged: reveal-equivalent",
+                "acknowledged: reviewed-not-tested",
+                "accept-unevidenced-recovery"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "acknowledged: same-host-custody",
+              "description": "Allow SC-2 only for signing-key, ssh-key, certificate or production secrets; never override the decryption or authority-minting hard floor (F2).",
+              "type": "string"
+            }
+          ]
         },
         "SecretBudgetInput": {
           "oneOf": [
@@ -9512,10 +9520,12 @@
             },
             "high_value": {
               "default": false,
+              "description": "D3: twin-gate bearer reads where possible, charge other bearer uses, and refuse pass-through; key-bound MRA-1 needs neither twin nor charge.",
               "type": "boolean"
             },
             "max_relay_depth": {
               "default": 0,
+              "description": "Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).",
               "format": "uint32",
               "maximum": 4294967295,
               "minimum": 0,
@@ -9541,10 +9551,12 @@
             },
             "require_attested": {
               "default": false,
+              "description": "Require a currently verified attested custodian class; refuse a declared-only class (F2).",
               "type": "boolean"
             },
             "require_charged": {
               "default": false,
+              "description": "Require every mediated response to be charged to the lineage's Q_L budget (§7.11).",
               "type": "boolean"
             },
             "reveal": {
@@ -13971,13 +13983,21 @@
           ]
         },
         "SecretAcknowledgment": {
-          "enum": [
-            "acknowledged: reveal-equivalent",
-            "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery",
-            "acknowledged: same-host-custody"
-          ],
-          "type": "string"
+          "oneOf": [
+            {
+              "enum": [
+                "acknowledged: reveal-equivalent",
+                "acknowledged: reviewed-not-tested",
+                "accept-unevidenced-recovery"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "acknowledged: same-host-custody",
+              "description": "Allow SC-2 only for signing-key, ssh-key, certificate or production secrets; never override the decryption or authority-minting hard floor (F2).",
+              "type": "string"
+            }
+          ]
         },
         "SecretBudgetInput": {
           "oneOf": [
@@ -14328,10 +14348,12 @@
             },
             "high_value": {
               "default": false,
+              "description": "D3: twin-gate bearer reads where possible, charge other bearer uses, and refuse pass-through; key-bound MRA-1 needs neither twin nor charge.",
               "type": "boolean"
             },
             "max_relay_depth": {
               "default": 0,
+              "description": "Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).",
               "format": "uint32",
               "maximum": 4294967295,
               "minimum": 0,
@@ -14357,10 +14379,12 @@
             },
             "require_attested": {
               "default": false,
+              "description": "Require a currently verified attested custodian class; refuse a declared-only class (F2).",
               "type": "boolean"
             },
             "require_charged": {
               "default": false,
+              "description": "Require every mediated response to be charged to the lineage's Q_L budget (§7.11).",
               "type": "boolean"
             },
             "reveal": {
@@ -14992,13 +15016,21 @@
           "type": "string"
         },
         "SecretAcknowledgment": {
-          "enum": [
-            "acknowledged: reveal-equivalent",
-            "acknowledged: reviewed-not-tested",
-            "accept-unevidenced-recovery",
-            "acknowledged: same-host-custody"
-          ],
-          "type": "string"
+          "oneOf": [
+            {
+              "enum": [
+                "acknowledged: reveal-equivalent",
+                "acknowledged: reviewed-not-tested",
+                "accept-unevidenced-recovery"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "acknowledged: same-host-custody",
+              "description": "Allow SC-2 only for signing-key, ssh-key, certificate or production secrets; never override the decryption or authority-minting hard floor (F2).",
+              "type": "string"
+            }
+          ]
         },
         "SecretBudgetInput": {
           "oneOf": [
@@ -15272,10 +15304,12 @@
             },
             "high_value": {
               "default": false,
+              "description": "D3: twin-gate bearer reads where possible, charge other bearer uses, and refuse pass-through; key-bound MRA-1 needs neither twin nor charge.",
               "type": "boolean"
             },
             "max_relay_depth": {
               "default": 0,
+              "description": "Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).",
               "format": "uint32",
               "maximum": 4294967295,
               "minimum": 0,
@@ -15301,10 +15335,12 @@
             },
             "require_attested": {
               "default": false,
+              "description": "Require a currently verified attested custodian class; refuse a declared-only class (F2).",
               "type": "boolean"
             },
             "require_charged": {
               "default": false,
+              "description": "Require every mediated response to be charged to the lineage's Q_L budget (§7.11).",
               "type": "boolean"
             },
             "reveal": {

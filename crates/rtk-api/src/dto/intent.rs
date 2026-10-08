@@ -110,6 +110,7 @@ pub struct SecretPolicyInput {
     #[serde(default)]
     #[schemars(with = "Vec<Via<rtk_proto::RelayTarget>>")]
     pub relay_to: Vec<rtk_proto::RelayTarget>,
+    /// Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).
     #[serde(default)]
     pub max_relay_depth: u32,
     pub budget: SecretBudgetInput,
@@ -121,10 +122,13 @@ pub struct SecretPolicyInput {
     pub acknowledgments: Vec<SecretAcknowledgment>,
     /// Exactly one registered adapter domain for a key secret.
     pub adapter_domain: Option<String>,
+    /// Require every mediated response to be charged to the lineage's Q_L budget (§7.11).
     #[serde(default)]
     pub require_charged: bool,
+    /// D3: twin-gate bearer reads where possible, charge other bearer uses, and refuse pass-through; key-bound MRA-1 needs neither twin nor charge.
     #[serde(default)]
     pub high_value: bool,
+    /// Require a currently verified attested custodian class; refuse a declared-only class (F2).
     #[serde(default)]
     pub require_attested: bool,
     /// Optional lower lifetime leakage ceiling; cannot mint budget.
@@ -379,6 +383,7 @@ pub enum SecretAcknowledgment {
     ReviewedNotTested,
     #[serde(rename = "accept-unevidenced-recovery")]
     AcceptUnevidencedRecovery,
+    /// Allow SC-2 only for signing-key, ssh-key, certificate or production secrets; never override the decryption or authority-minting hard floor (F2).
     #[serde(rename = "acknowledged: same-host-custody")]
     SameHostCustody,
 }
