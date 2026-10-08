@@ -97,3 +97,201 @@ proptest::proptest! {
         let _ = Deposit::from_age(live.declaration(), creator(), bytes);
     }
 }
+
+#[test]
+fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+    use rtk_links::{
+        discovery::*, dropbox::*, gateway::*, serving::Method, ticket::EnrollmentAuthorization,
+        wire::*,
+    };
+    let plan = prepare(
+        common::spec(81, LinkLevel::L0, LinkVerb::View),
+        &authority(),
+        NOW,
+        &registry(),
+    )
+    .unwrap();
+    let event = plan
+        .disclosure_event(attempt(81), &effect_key(), &signer())
+        .unwrap();
+    let ledger = ledger_from_event(event.clone());
+    let create = NewLink::new(
+        plan.activate(&ledger, &effect_key(), NOW).unwrap(),
+        None,
+        None,
+    )
+    .unwrap()
+    .into_request(vec![1], event, &signer())
+    .unwrap();
+    let redemption = Redemption::sign(
+        id(81),
+        creator(),
+        device(),
+        Some(KeyPackageRef([17; 32])),
+        &signer(),
+    )
+    .unwrap()
+    .statement;
+    let consume = Signed::sign(
+        ConsumeTicket {
+            device: device(),
+            space: space(),
+            redemption,
+            expiry: NOW.saturating_add(DurationMs::from_hours(1)),
+            declaration_digest: [18; 32],
+        },
+        &signer(),
+    )
+    .unwrap();
+    let invalidation = InvalidateLink {
+        link: id(81),
+        space: space(),
+        device: device(),
+        cause: InvalidationCause::Burn,
+    };
+    let invalidate = Signed::sign(invalidation.clone(), &signer()).unwrap();
+    let read = ReadRequest {
+        link: id(81),
+        space: space(),
+        scope_digest: [18; 32],
+        ledger: rtk_proto::LedgerId::from_bytes([81; 16]),
+        expiry: NOW.saturating_add(DurationMs::from_hours(1)),
+        method: Method::Post,
+        ip: IpClass::Public,
+    };
+    let read_request = Signed::sign(read.clone(), &signer()).unwrap();
+    let broker_key = SigningKey::generate(&mut SeededRng::from_u64(3), KeyClass::Broker);
+    let permit = Signed::sign(
+        ReadPermit {
+            request: read,
+            at: NOW,
+        },
+        &broker_key,
+    )
+    .unwrap();
+    let authority_key =
+        SigningKey::generate(&mut SeededRng::from_u64(44), KeyClass::IdentityAuthority);
+    let enrollment = Signed::sign(
+        EnrollmentAuthorization {
+            link: id(81),
+            org: OrgId::from_bytes([8; 16]),
+            principal: creator(),
+            device: device(),
+            device_key: signer().verifying_key(),
+            mode: rtk_identity::EnrollmentMode::HumanFirstDevice,
+            device_code_required: true,
+            device_code_approved: true,
+            approver: creator(),
+            issued_at: NOW,
+            expiry: NOW.saturating_add(DurationMs::from_hours(1)),
+        },
+        &authority_key,
+    )
+    .unwrap();
+    let depositor = Signed::sign(
+        DepositorAuthorization {
+            link: id(81),
+            depositor: creator(),
+            device: device(),
+            digest: [18; 32],
+        },
+        &signer(),
+    )
+    .unwrap();
+    let screen = Signed::sign(
+        DepositScreen {
+            link: id(81),
+            deposit_digest: [18; 32],
+            receiver: creator(),
+            device: device(),
+            poster: format!(
+                "link:{}",
+                data_encoding::BASE32_NOPAD.encode(id(81).as_bytes())
+            ),
+            importer: Some(creator()),
+            origin: Some(rtk_proto::IngestOrigin::Import),
+            trust_floor: "external".into(),
+            message_digest: [19; 32],
+        },
+        &signer(),
+    )
+    .unwrap();
+    let world = mls::World::new();
+    let mut header = world.device(201).header(space()).statement;
+    header.sender_device = device();
+    header.kind = Kind::Secret;
+    header.wake_requested = WakeLevel::None;
+    let screened = ScreenedDeposit {
+        receipt: screen.clone(),
+        header: Signed::sign(header, &signer()).unwrap(),
+        ciphertext: vec![19; 16],
+    };
+    let root_key = SigningKey::generate(&mut SeededRng::from_u64(44), KeyClass::OrgRoot);
+    let home = Signed::sign(
+        HomeKtBinding {
+            org: "org.example".into(),
+            org_id: OrgId::from_bytes([8; 16]),
+            origin: "org.example/kt/1".into(),
+            log_key: rtk_kt::TransparencySigningKey::from_seed(
+                "home-log",
+                rtk_kt::NoteRole::Log,
+                &[5; 32],
+            )
+            .unwrap()
+            .public_key(),
+            vrf: rtk_kt::VrfKey::from_secret(&[7; 32])
+                .public_key()
+                .to_bytes(),
+            issued_at: NOW,
+            expiry: NOW.saturating_add(DurationMs::from_days(1)),
+        },
+        &root_key,
+    )
+    .unwrap();
+    let forward = Signed::sign(
+        HandleForward {
+            handle: "old@org.example".into(),
+            device: device(),
+            successor: PrincipalId::from_bytes([77; 16]),
+            org: "successor.example".into(),
+            issued_at: NOW,
+            until: NOW.saturating_add(DurationMs::from_days(90)),
+        },
+        &signer(),
+    )
+    .unwrap();
+    let actual = [
+        ("create", wire_digest(&create)),
+        ("consume", wire_digest(&consume)),
+        ("invalidate", wire_digest(&invalidate)),
+        ("authority-invalidation", wire_digest(&invalidation)),
+        ("gateway-request", wire_digest(&read_request)),
+        ("gateway-permit", wire_digest(&permit)),
+        ("enrollment", wire_digest(&enrollment)),
+        ("depositor", wire_digest(&depositor)),
+        ("screen", wire_digest(&screen)),
+        ("screened", wire_digest(&screened)),
+        ("home", wire_digest(&home)),
+        ("forward", wire_digest(&forward)),
+        ("serving-revoked", wire_digest(&State::ServingRevoked)),
+    ];
+    assert_eq!(
+        actual.map(|(_, digest)| digest),
+        [
+            "18827bf12e29bb65c050c3c92af521035cd545009e188ac5c009e3d4d9e6237f",
+            "ede9d7c0373e4134c8cd07dd4211d6d541b152f8f61bffdb995d99ce1e705666",
+            "e68401f2ac6c86f1de193aba51c2c9161373cfb9e5dc9075f06c550a31e4ebf1",
+            "7df4aa826a459c427db20c17491c119b1ed1582276b63be262bfcef047b274a3",
+            "84541c99f8a599207b29a0683b144cda62ebfad986dcec75a43241017eba15b7",
+            "f5aa855f4626bcdea882d1d3fcfe0feb651d5898a36389f0acd45a2b72fba9a2",
+            "f8f8246f807ee543be81bc380b7da1835a4563013bafcca796f8776d95a07e32",
+            "17103932e5829f16a15f1bc14bea1f065de50a3f9a62578226ad081d450e46ac",
+            "aa642b5a349f042214deb37d254117165c425f4b19de8817136f157acd32dad0",
+            "980bc582bf5b8d4f71fd9b76911b9a5aeb93ccfac0ca1bc7244b9b117b71c19f",
+            "85154f22202dc9ac5fc6d08c9b0b7b9ba186b87c422d347aaa050cb4ac48f4b0",
+            "239aaa66a3294534e30f6dd94a40be9d3817e34b8c402f54eda650f4ae92db56",
+            "40a1189cf8a849c1c88b37ac24ec5778e1723f5e8cd65d69474e61e0bbe0b723"
+        ]
+    );
+}

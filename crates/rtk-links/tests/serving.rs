@@ -118,6 +118,14 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         store.inspect(id(82)).await.unwrap().state(NOW),
         State::ServingRevoked
     );
+    let events = journal
+        .read_from(Scope::Space(space()), 0, 1)
+        .await
+        .unwrap();
+    let mut expected = b"ratatoskr.link.serving-revoked/1\n".to_vec();
+    expected.extend(rtk_codec::to_vec(&invalidation.statement).unwrap());
+    assert_eq!(events[0].body(), expected);
+
     assert_eq!(
         store
             .serve(request_for_child(), ready_facts(&f), &broker)
