@@ -18,14 +18,20 @@ use std::time::Duration;
 pub async fn with_paused_time<T>(test: impl Future<Output = T>) -> T {
     tokio::time::pause();
     let (finished, wait) = mpsc::channel::<()>();
+    let (expired, deadline) = tokio::sync::oneshot::channel();
     // Tokio documents that an outstanding spawn_blocking task inhibits auto-advance.
-    let mut watchdog = tokio::task::spawn_blocking(move || {
-        let _ = wait.recv_timeout(Duration::from_secs(300));
+    let watchdog = tokio::task::spawn_blocking(move || {
+        if wait.recv_timeout(Duration::from_secs(300)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = expired.send(());
+            // Keep time frozen until the test observes the watchdog. Otherwise a broken
+            // timer could auto-advance and satisfy a should_panic assertion at the wrong time.
+            let _ = wait.recv();
+        }
     });
     let result = tokio::select! {
         result = test => result,
-        result = &mut watchdog => {
-            result.expect("paused-time watchdog worker");
+        result = deadline => {
+            result.expect("paused-time watchdog channel");
             panic!("paused-time test did not complete within 300s of wall time");
         }
     };
