@@ -23,3 +23,5 @@ mod revocation;
 pub use revocation::*;
 mod approval;
 pub use approval::*;
+mod opaque;
+pub use opaque::*;
