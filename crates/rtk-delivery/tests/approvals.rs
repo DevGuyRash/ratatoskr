@@ -165,6 +165,47 @@ fn human_approval_uses_ceremony_and_standing_scope_uses_reach_count() {
 }
 
 #[test]
+fn ineligible_human_approval_does_not_block_a_valid_threshold() {
+    let mut c = context();
+    c.human_required = true;
+    c.named_approvers.insert(p(3));
+    let a = candidate(p(1));
+    let b = candidate(p(2));
+    for failure in 0..3 {
+        let mut stray = candidate(p(3));
+        match failure {
+            0 => stray.human = false,
+            1 => stray.separation = ControllerSeparation::Cc3,
+            _ => stray.ceremony_confirmed = false,
+        }
+        let mut book = ApprovalBook::default();
+        for candidates in [
+            [stray.clone(), a.clone(), b.clone()],
+            [a.clone(), b.clone(), stray.clone()],
+        ] {
+            let plan = book.evaluate(&c, &candidates, t(2)).unwrap();
+            assert_eq!(plan.digests().len(), 2);
+        }
+        book.revoke(stray.approval.digest().unwrap()).unwrap();
+        assert_eq!(
+            book.evaluate(&c, &[a.clone(), stray.clone()], t(2))
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        let mut other_op = stray;
+        other_op.approval.statement.op_id = "other".into();
+        other_op.approval = Signed::sign(other_op.approval.statement, &signer(3)).unwrap();
+        assert_eq!(
+            ApprovalBook::default()
+                .evaluate(&c, &[a.clone(), other_op], t(2))
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+}
+#[test]
 fn standing_approval_is_consumed_by_reach_without_becoming_single_use() {
     let scope = ApprovalScope::Standing {
         selector: "future".into(),

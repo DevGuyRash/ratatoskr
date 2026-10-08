@@ -93,6 +93,7 @@ impl ApprovalBook {
         let scope = c.scope.digest()?;
         let mut principals = BTreeSet::new();
         let mut digests = BTreeSet::new();
+        let mut human_refusal = None;
         if let ApprovalScope::Standing {
             expiry,
             reach_bound,
@@ -112,14 +113,6 @@ impl ApprovalBook {
                 || !c.named_approvers.contains(&candidate.principal)
             {
                 continue;
-            }
-            if c.human_required {
-                if !candidate.human || candidate.separation == ControllerSeparation::Cc3 {
-                    return Err(Outcome::SeparationRequired.into());
-                }
-                if !candidate.ceremony_confirmed {
-                    return Err(Outcome::CeremonyRequired.into());
-                }
             }
             if a.space_id != c.space
                 || a.policy_generation != c.policy_generation
@@ -146,13 +139,23 @@ impl ApprovalBook {
             {
                 continue;
             }
+            if c.human_required {
+                if !candidate.human || candidate.separation == ControllerSeparation::Cc3 {
+                    human_refusal.get_or_insert(Outcome::SeparationRequired);
+                    continue;
+                }
+                if !candidate.ceremony_confirmed {
+                    human_refusal.get_or_insert(Outcome::CeremonyRequired);
+                    continue;
+                }
+            }
             principals.insert(candidate.principal);
             // Every verified device digest is consumed, even when two devices represent one
             // principal. Distinct principals still determine the threshold.
             digests.insert(digest);
         }
         if principals.len() < c.threshold {
-            return Err(Outcome::PolicyDenied.into());
+            return Err(human_refusal.unwrap_or(Outcome::PolicyDenied).into());
         }
         let revisions = digests
             .iter()
