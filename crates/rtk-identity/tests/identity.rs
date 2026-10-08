@@ -774,7 +774,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
 }
 
 #[test]
-fn unsupported_external_controller_material_is_refused_until_its_verifier_exists() {
+fn allowed_external_controller_material_can_join_a_controller_set() {
     let mut rng = SeededRng::from_u64(56);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let set = ControllerSet::new(
@@ -795,10 +795,9 @@ fn unsupported_external_controller_material_is_refused_until_its_verifier_exists
             primary: vec![3; 20],
         },
     ] {
-        let error =
-            apply_controller_change(&set, &ControllerSetChange::AddKey(key), &[]).unwrap_err();
-        assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
-        assert_eq!(error.to_string(), "capability-absent");
+        let changed =
+            apply_controller_change(&set, &ControllerSetChange::AddKey(key.clone()), &[]).unwrap();
+        assert!(changed.keys().contains(&key));
     }
 }
 
@@ -1883,10 +1882,28 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         None,
     )
     .unwrap();
-    binding.revoke(
-        Timestamp::from_millis(500),
-        Some(Timestamp::from_millis(200)),
-    );
+    let revocation = binding
+        .revocation_statement(Some(Timestamp::from_millis(200)))
+        .unwrap();
+    binding
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                ),
+            )],
+            &controller_set,
+            &[],
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
     assert_eq!(
         binding.state(
             Timestamp::from_millis(300),
@@ -1897,7 +1914,26 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         ),
         Ok(BindingState::Suspect)
     );
-    binding.revoke(Timestamp::from_millis(200), None);
+    let revocation = binding.revocation_statement(None).unwrap();
+    binding
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                ),
+            )],
+            &controller_set,
+            &[],
+            Timestamp::from_millis(200),
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
     assert_eq!(
         binding.state(
             Timestamp::from_millis(300),

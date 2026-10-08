@@ -199,8 +199,14 @@ fn external_binding_is_live(
     }) else {
         return Ok(false);
     };
-    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+    if kt_head_at > now
+        || sequenced_at > kt_head_at
+        || now.saturating_since(kt_head_at) > kt_max_staleness
+    {
         return Err(IdentityError::PolicyInputStale);
+    }
+    if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at) {
+        return Ok(false);
     }
     Ok(matches!(
         binding.state(
@@ -225,40 +231,139 @@ fn verify_controller_signature(
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
+    verify_controller_material(
+        key,
+        signature,
+        statement.statement.principal,
+        statement.statement.statement_class(),
+        &statement.statement,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_controller_material<T: serde::Serialize>(
+    key: &KeyMaterial,
+    signature: &ControllerSignature,
+    principal: PrincipalId,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+) -> Result<bool, IdentityError> {
+    let binding = bindings.iter().find(|binding| {
+        binding.principal() == principal
+            && binding.key() == key
+            && binding.role() == rtk_proto::BindingRole::Controller
+    });
+    if (!matches!(key, KeyMaterial::Ed25519(_)) || binding.is_some())
+        && !external_binding_is_live(
+            principal,
+            key,
+            bindings,
+            now,
+            sequenced_at,
+            kt_head_at,
+            kt_max_staleness,
+        )?
+    {
+        return Ok(false);
+    }
     match (key, signature) {
-        (KeyMaterial::Ed25519(verifying), ControllerSignature::Ed25519(_)) => {
-            Ok(statement.verify_ed25519(verifying).unwrap_or(false))
+        (KeyMaterial::Ed25519(key), ControllerSignature::Ed25519(signature)) => {
+            Ok(key.verify(class, value, signature).is_ok())
         }
         (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
-            if !external_binding_is_live(
-                statement.statement.principal,
-                key,
-                bindings,
-                now,
-                sequenced_at,
-                kt_head_at,
-                kt_max_staleness,
-            )? {
-                return Ok(false);
-            }
             let public = rtk_crypto::SshPublicKey::from_openssh(public)
                 .map_err(|_| IdentityError::SignatureInvalid)?;
             Ok(rtk_crypto::verify_sshsig(
                 &public,
                 rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
-                statement.statement.statement_class(),
-                &statement.statement,
+                class,
+                value,
                 armored,
                 false,
             )
             .is_ok())
         }
-        (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_))
-        | (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
-            Err(IdentityError::ExternalControllerUnavailable)
+        (
+            KeyMaterial::OpenPgp {
+                fingerprint,
+                primary,
+            },
+            ControllerSignature::OpenPgp(bytes),
+        ) => {
+            let Some(armored) = binding.and_then(|binding| binding.openpgp_certificate.as_ref())
+            else {
+                return Err(IdentityError::PolicyInputStale);
+            };
+            let cert = rtk_crypto::OpenPgpCert::from_armored(armored)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if cert.fingerprint() != *primary {
+                return Ok(false);
+            }
+            let Ok(signature) = std::str::from_utf8(bytes) else {
+                return Ok(false);
+            };
+            Ok(
+                rtk_crypto::verify_openpgp_detached(&cert, fingerprint, class, value, signature)
+                    .is_ok(),
+            )
+        }
+        (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
+            let digest = crate::external::webauthn_evidence_digest(key, class, value, signature)?;
+            Ok(binding.is_some_and(|binding| binding.verified_webauthn == Some(digest)))
         }
         _ => Ok(false),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_controller_proof<T: serde::Serialize>(
+    set: &WireControllerSet,
+    principal: PrincipalId,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    signatures: &[(ControllerKeyId, ControllerSignature)],
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    head: Timestamp,
+    max_staleness: DurationMs,
+) -> Result<usize, IdentityError> {
+    let mut counted = BTreeSet::new();
+    for key in set.keys() {
+        let id = key
+            .id()
+            .map_err(|_| IdentityError::Invalid("controller key"))?;
+        for (signer, signature) in signatures {
+            if *signer == id
+                && verify_controller_material(
+                    key,
+                    signature,
+                    principal,
+                    class,
+                    value,
+                    bindings,
+                    now,
+                    sequenced_at,
+                    head,
+                    max_staleness,
+                )?
+            {
+                counted.insert(id);
+                break;
+            }
+        }
+    }
+    Ok(counted.len())
 }
 
 /// Verifies controller signatures and counts distinct keys. External keys count only through a
@@ -329,14 +434,11 @@ pub fn apply_controller_change(
     change: &ControllerSetChange,
     device_keys: &[VerifyingKey],
 ) -> Result<WireControllerSet, IdentityError> {
-    let supported =
-        |key: &KeyMaterial| matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_));
+    // Role membership alone grants nothing: external signatures additionally require a live
+    // binding and verified material. All §4.11 controller formats may be enrolled.
     let mut keys = set.keys().to_vec();
     match change {
         ControllerSetChange::AddKey(key) => {
-            if !supported(key) {
-                return Err(IdentityError::ExternalControllerUnavailable);
-            }
             if let KeyMaterial::Ed25519(candidate) = key
                 && device_keys.iter().any(|device| device == candidate)
             {
@@ -358,9 +460,6 @@ pub fn apply_controller_change(
             }
         }
         ControllerSetChange::ReplaceKey { old, new } => {
-            if !supported(new) {
-                return Err(IdentityError::ExternalControllerUnavailable);
-            }
             if let KeyMaterial::Ed25519(candidate) = new
                 && device_keys.iter().any(|device| device == candidate)
             {
@@ -854,9 +953,6 @@ pub fn default_org_managed_set(
 ) -> Result<WireControllerSet, IdentityError> {
     let mut ids = BTreeSet::new();
     for key in &keys {
-        if !matches!(&key.key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)) {
-            return Err(IdentityError::ExternalControllerUnavailable);
-        }
         let id = key
             .key
             .id()

@@ -71,6 +71,59 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         None,
     )
     .unwrap();
+    // N24: each failed renewal preserves the entire binding, including its authority.
+    let other = SigningKey::generate(&mut rng, KeyClass::Controller);
+    for (renew_start, signed_start, identity, material, signer) in [
+        (
+            500,
+            500,
+            PrincipalId::from_bytes([99; 16]),
+            key.clone(),
+            &external,
+        ),
+        (
+            500,
+            500,
+            principal(),
+            KeyMaterial::Ed25519(other.verifying_key()),
+            &other,
+        ),
+        (1000, 1000, principal(), key.clone(), &external),
+        (499, 500, principal(), key.clone(), &external),
+    ] {
+        let attestation = IdentityAttestation::sign_ed25519(
+            identity,
+            material.clone(),
+            at(signed_start),
+            at(2000),
+            &controller,
+            signer,
+            None,
+        )
+        .unwrap();
+        let mut authorization = authorize(material, signed_start, 2000, &controller);
+        authorization.statement.principal = identity;
+        authorization =
+            SignedControllerStatement::sign_ed25519(authorization.statement, &[&controller])
+                .unwrap();
+        let mut unchanged = binding.clone();
+        assert_eq!(
+            unchanged.renew(
+                at(renew_start),
+                at(2000),
+                attestation,
+                &set,
+                &authorization,
+                None,
+                at(600),
+                at(600),
+                DurationMs::from_hours(1),
+                None
+            ),
+            Err(IdentityError::PolicyDenied)
+        );
+        assert_eq!(unchanged, binding);
+    }
     let authorization = authorize(key.clone(), 500, 2000, &controller);
     let mut extended = binding.clone();
     assert_eq!(
@@ -123,7 +176,26 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
         .unwrap();
     assert_eq!(extended.expiry(), at(2000));
     let mut revoked = binding.clone();
-    revoked.revoke(at(400), None);
+    let revocation = revoked.revocation_statement(None).unwrap();
+    revoked
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                ),
+            )],
+            &set,
+            &[],
+            at(400),
+            at(400),
+            at(400),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
     let before = revoked.clone();
     assert_eq!(
         revoked.renew(

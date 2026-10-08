@@ -32,6 +32,7 @@ mod controller;
 mod core;
 mod enrollment;
 mod error;
+mod external;
 mod handles;
 mod join;
 mod org;
@@ -66,6 +67,7 @@ pub use enrollment::{
     prepare_human_enrollment, validate_device_link,
 };
 pub use error::{AdmissionCheck, IdentityError};
+pub use external::*;
 pub use handles::{
     AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
     Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
@@ -116,6 +118,11 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_REMOVAL,
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
+            crate::external::BINDING_REVOCATION,
+            crate::external::DEVICE_BINDING_REVOCATION,
+            crate::external::RECOVERY_BINDING_REVOCATION,
+            crate::external::REIDENTIFIED_BINDING_REVOCATION,
+            crate::external::BINDING_STATUS,
             crate::handles::IDENTITY_ATTESTATION,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
