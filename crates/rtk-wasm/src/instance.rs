@@ -524,13 +524,27 @@ impl ExtensionInstance {
         c.grants.clear();
         c.declaration = None;
         drop(c);
+        let maintenance_account = Arc::new(Mutex::new(Account::default()));
         let migration = (|| {
             let mut state = snapshot.clone();
             if old.manifest().state.is_some() {
-                state = self.maintenance(&old, next, state, "export_state")?;
-                state = self.maintenance(&new, next, state, "migrate")?;
+                state = self.maintenance(
+                    &old,
+                    next,
+                    state,
+                    "export_state",
+                    maintenance_account.clone(),
+                )?;
+                state =
+                    self.maintenance(&new, next, state, "migrate", maintenance_account.clone())?;
             }
-            state = self.maintenance(&new, next, state, "health_check")?;
+            state = self.maintenance(
+                &new,
+                next,
+                state,
+                "health_check",
+                maintenance_account.clone(),
+            )?;
             Ok::<_, Error>(state)
         })();
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
@@ -551,6 +565,13 @@ impl ExtensionInstance {
                 SwapStatus::RolledBack { cause }
             }
         };
+        // No old invocations remain; the fresh generation owns fresh spend ceilings.
+        {
+            let mut account = self.inner.account.lock().map_err(|_| Error::Host)?;
+            account.usage.fuel = 0;
+            account.usage.wall_clock_ms = 0;
+            account.usage.output = 0;
+        }
         c.state_version = c.state_version.saturating_add(1);
         c.quiescing = false;
         let effects = c
@@ -573,6 +594,7 @@ impl ExtensionInstance {
         generation: Generation,
         state: Zeroizing<Vec<u8>>,
         export: &str,
+        account: SharedAccount,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let op = module
             .manifest()
@@ -586,7 +608,7 @@ impl ExtensionInstance {
             request: rtk_types::RequestId::from_bytes([0; 16]),
             operation: op.name.clone(),
         };
-        let mut meter = Meter::new(self.inner.budgets, self.inner.account.clone())?;
+        let mut meter = Meter::new(self.inner.budgets, account)?;
         meter.charge(MeterAxis::HostAllocation, 192 * 1024 + state.len() as u64)?;
         let mut host = HostContext::new(
             self.inner.clone(),

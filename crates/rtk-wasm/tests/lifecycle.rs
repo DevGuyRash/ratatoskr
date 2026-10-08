@@ -447,10 +447,14 @@ fn stateless_swap_also_requires_a_healthy_candidate() {
 #[test]
 fn swapped_guest_cannot_reuse_buffer_or_timer_handles_from_state() {
     for host in runtimes() {
-        for (create, consume, cap) in [("buffer_new", "buffer_read", Capability::Resources), ("timer_new", "timer_wait", Capability::Timer)] {
+        for (create, consume, cap) in [
+            ("buffer_new", "buffer_read", Capability::Resources),
+            ("timer_new", "timer_wait", Capability::Timer),
+        ] {
             let mut m = state_manifest();
             m.capabilities.insert(cap.clone());
-            let wat = format!(r#"(module
+            let wat = format!(
+                r#"(module
                 (import "rtk" "{create}" (func $new (param i64 i64 i64) (result i64)))
                 (import "rtk" "{consume}" (func $use (param i64 i64 i64) (result i64)))
                 (import "rtk" "state_len" (func $len (param i64 i64 i64) (result i64)))
@@ -468,13 +472,62 @@ fn swapped_guest_cannot_reuse_buffer_or_timer_handles_from_state() {
                     end i32.const 0)
                 (func (export "export_state") (result i32) i32.const 0)
                 (func (export "migrate") (result i32) i32.const 0)
-                (func (export "health_check") (result i32) i32.const 0))"#);
+                (func (export "health_check") (result i32) i32.const 0))"#
+            );
             let instance = install(&*host, m.clone(), &wat, Budgets::default());
             authorize(&instance, [Capability::State, cap.clone()]);
             instance.invoke(scope(), InvocationInput::Empty).unwrap();
             let (a, grants) = grant_set(Generation(2), [Capability::State, cap]);
-            instance.hot_swap(compiled(&*host, m, &wat), grants.into_iter().map(|g| (a.clone(), g)).collect(), None, DurationMs::ZERO).unwrap();
-            assert_eq!(instance.invoke(scope(), InvocationInput::Empty).err().unwrap().outcome(), Outcome::Fenced);
+            instance
+                .hot_swap(
+                    compiled(&*host, m, &wat),
+                    grants.into_iter().map(|g| (a.clone(), g)).collect(),
+                    None,
+                    DurationMs::ZERO,
+                )
+                .unwrap();
+            assert_eq!(
+                instance
+                    .invoke(scope(), InvocationInput::Empty)
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                Outcome::Fenced
+            );
         }
+    }
+}
+
+#[test]
+fn exhausted_instance_can_swap_with_separate_maintenance_budget() {
+    for host in runtimes() {
+        let mut b = Budgets::default();
+        b.invocation.fuel = 1000;
+        b.instance.fuel = 1000;
+        let i = install(
+            &*host,
+            manifest([]),
+            &module(&[], "(loop $l br $l) i32.const 0"),
+            b,
+        );
+        assert_eq!(
+            i.invoke(scope(), InvocationInput::Empty)
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::ExtensionBudgetExceeded {
+                axis: MeterAxis::Fuel
+            }
+        );
+        let report = i
+            .hot_swap(
+                compiled(&*host, manifest([]), &module(&[], "i32.const 17")),
+                vec![],
+                None,
+                DurationMs::ZERO,
+            )
+            .unwrap();
+        assert!(matches!(report.status, SwapStatus::Activated));
+        assert_eq!(i.invoke(scope(), InvocationInput::Empty).unwrap().value, 17);
     }
 }
