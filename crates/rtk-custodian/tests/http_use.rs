@@ -684,7 +684,15 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
             world.env.now(),
         )
     };
-    world.acme.lock().unwrap().delay_ms = 1000;
+    // The destination answers after one second. Commits are serialized by design, so the
+    // baseline is one use alone, storage cost included: two uses of different handles in
+    // parallel take about one destination delay more than their commits, and run one after the
+    // other they would take two.
+    let delay = Duration::from_millis(1000);
+    world.acme.lock().unwrap().delay_ms = delay.as_millis() as u64;
+    let started = Instant::now();
+    done(&world.custodian.use_secret(call(&second)).await);
+    let alone = started.elapsed();
     let started = Instant::now();
     let (a, b) = tokio::join!(
         world.custodian.use_secret(call(&first)),
@@ -694,8 +702,8 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
     done(&a);
     done(&b);
     assert!(
-        elapsed < Duration::from_millis(1800),
-        "uses of different handles ran one after the other: {elapsed:?}"
+        elapsed < alone * 2 - delay / 2,
+        "uses of different handles ran one after the other: {elapsed:?} against {alone:?} alone"
     );
     world.acme.lock().unwrap().delay_ms = 0;
 
@@ -716,7 +724,7 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
         }
     }
     assert_eq!((performed, exhausted), (4, 8));
-    assert_eq!(world.orders_sent(), 2 + 4);
+    assert_eq!(world.orders_sent(), 3 + 4);
 }
 
 /// SEC-7.11-SCRUB, SEC-7.11-REVOKE-BURN (advice): the value echoed raw, base64, hex or
@@ -1691,4 +1699,62 @@ async fn an_unreviewed_adapter_use_needs_the_creator_reveal_equivalent_grant() {
             reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
         }
     );
+}
+
+mod untrusted_responses {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn json_value() -> impl Strategy<Value = serde_json::Value> {
+        let leaf = prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::from),
+            any::<i64>().prop_map(serde_json::Value::from),
+            "[ -~]{0,80}".prop_map(serde_json::Value::from),
+        ];
+        leaf.prop_recursive(3, 32, 6, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(serde_json::Value::from),
+                proptest::collection::btree_map(
+                    prop_oneof![
+                        Just("outcome".to_owned()),
+                        Just("id".to_owned()),
+                        Just("extra".to_owned()),
+                        "[a-z_]{1,8}"
+                    ],
+                    inner,
+                    0..5
+                )
+                .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        /// A destination's answer is untrusted: whatever it returns, the typed projection
+        /// yields only declared fields of declared types, or the one fixed error.
+        #[test]
+        fn a_destination_answer_projects_only_declared_fields(
+            status in 100u16..600,
+            body in json_value(),
+            raw in proptest::collection::vec(any::<u8>(), 0..256),
+            use_raw in any::<bool>(),
+        ) {
+            let adapter = rtk_custodian::adapter::harness::compiled("acme-http").unwrap();
+            let clause = create_order(Destination::Origin {
+                origin: "https://api.acme.test".into(),
+                identity_pin: [0; 32],
+            });
+            let bytes = if use_raw { raw } else { serde_json::to_vec(&body).unwrap() };
+            let report = rtk_custodian::adapter::harness::check_reflection(
+                adapter.as_ref(),
+                "create_order",
+                &order(1),
+                &clause,
+                [b"first-credential", b"second-credential"],
+                |_| rtk_custodian::adapter::harness::FakeResponse { status, body: bytes.clone() },
+            );
+            prop_assert!(report.is_ok());
+        }
+    }
 }

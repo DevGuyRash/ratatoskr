@@ -1077,3 +1077,111 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         Outcome::SecretBudgetExhausted
     );
 }
+
+/// Spend registers (§7.11 `sequenced`, §6.13): a sequenced budget's use is performed only after
+/// the space's spend register sequenced a conditional write and it won its slot; the custodian
+/// asks for the reservation, verifies the sequencer's signature on the winner, and never
+/// performs a use the register did not grant.
+#[tokio::test]
+async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    // A sequenced budget is accepted only with its space's sequencer key.
+    assert_eq!(
+        custodian
+            .accept(payload.clone(), creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut register = rtk_secrets::budget::SpendRegister::new(&policy).unwrap();
+    let win = |register: &mut rtk_secrets::budget::SpendRegister,
+               call: &UseCall,
+               seq: u64,
+               signer: &rtk_crypto::SigningKey| {
+        let won = register.reserve(
+            CustodianId::from(key),
+            rtk_secrets::budget::use_count_command(&call.passport.statement).unwrap(),
+            // A conditional write on the register's previous sequence.
+            (seq > 1).then(|| rtk_types::Seq(seq - 1)),
+            rtk_types::Seq(seq),
+            1,
+            true,
+        );
+        won.map(|won| {
+            rtk_proto::Signed::sign(
+                rtk_custodian::protocol::RegisterWin {
+                    handle: policy.handle,
+                    seq: rtk_types::Seq(seq),
+                    reservation: rtk_codec::to_vec(&won).unwrap(),
+                },
+                signer,
+            )
+            .unwrap()
+        })
+    };
+    for seq in 1..=2 {
+        let mut call = jwt_call(&cell, &creator, &policy, 60, &env);
+        // First call: every check passes, then the custodian asks for the reservation.
+        let answer = custodian.use_secret(call.clone()).await;
+        assert_eq!(
+            answer.result,
+            UseResult::Refused(Outcome::SecretBudgetUnreachable)
+        );
+        let reserve = answer.reserve.expect("a reservation request");
+        assert_eq!((reserve.handle, reserve.uses), (policy.handle, 1));
+        // A winner the sequencer did not sign is refused.
+        let impostor = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+        let mut forged = call.clone();
+        forged.register = Some(win(&mut register.clone(), &call, seq, &impostor).unwrap());
+        assert_eq!(
+            refusal(&custodian.use_secret(forged).await),
+            Outcome::SignatureInvalid
+        );
+        // The same passport with the register's signed winner performs the use, once.
+        call.register = Some(win(&mut register, &call, seq, &sequencer).unwrap());
+        done(&custodian.use_secret(call.clone()).await);
+        assert!(matches!(
+            custodian.use_secret(call).await.result,
+            UseResult::Refused(_)
+        ));
+    }
+    // The register is the authority: with no slot left it grants nothing.
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    assert_eq!(
+        win(&mut register, &call, 3, &sequencer)
+            .unwrap_err()
+            .outcome,
+        Outcome::SecretBudgetExhausted
+    );
+}

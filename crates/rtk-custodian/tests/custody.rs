@@ -755,3 +755,23 @@ async fn revoke_and_burn_are_recorded_and_burn_deletes_the_envelope() {
         ]
     );
 }
+
+mod untrusted_input {
+    use proptest::prelude::*;
+    use rtk_custodian::PolicyBundle;
+    use rtk_custodian::protocol::{GateCall, IngestCall, RelayNarrowing};
+
+    proptest! {
+        /// The policy bytes of a received `secret` message, the frames on both sockets and a
+        /// relay narrowing are untrusted: decoding arbitrary bytes returns a typed error or a
+        /// value, never a panic.
+        #[test]
+        fn decoding_untrusted_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = PolicyBundle::decode(&bytes);
+            let limits = rtk_codec::Limits { max_size: 1024 * 1024, max_depth: 48, max_seq_len: 65536 };
+            let _ = rtk_codec::from_slice_with_limits::<GateCall>(&bytes, limits);
+            let _ = rtk_codec::from_slice_with_limits::<IngestCall>(&bytes, limits);
+            let _ = rtk_codec::from_slice_with_limits::<RelayNarrowing>(&bytes, limits);
+        }
+    }
+}
