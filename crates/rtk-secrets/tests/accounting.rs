@@ -1,3 +1,4 @@
+mod common;
 use proptest::prelude::*;
 use rtk_secrets::{CustodianId, ReleaseId, SliceId, budget::*, ledger::*};
 use rtk_types::{DurationMs, HasOutcome, LineageId, Outcome, Param, Seq, Timestamp, defaults};
@@ -199,30 +200,36 @@ fn partitioned_transfer_exact_decrements_and_restore() {
 }
 #[test]
 fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
-    let mut b = counted(BudgetMode::Sequenced);
+    let mut p = common::policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(4),
+        slices: vec![],
+    };
+    let mut b = SpendRegister::new(&p).unwrap();
     assert_eq!(
-        b.reserve_sequenced(CustodianId([1; 32]), None, Seq(1), 1, false)
+        b.reserve(CustodianId([1; 32]), [1; 32], None, Seq(1), 1, false)
             .unwrap_err()
             .outcome(),
         Outcome::SecretBudgetUnreachable
     );
     let stamp = b
-        .reserve_sequenced(CustodianId([1; 32]), None, Seq(1), 4, true)
+        .reserve(CustodianId([1; 32]), [1; 32], None, Seq(1), 4, true)
         .unwrap();
     assert_eq!(
-        b.reserve_sequenced(CustodianId([1; 32]), None, Seq(2), 1, true)
+        b.reserve(CustodianId([1; 32]), [1; 32], None, Seq(2), 1, true)
             .unwrap_err()
             .outcome(),
         Outcome::CasConflict
     );
     assert_eq!(
-        b.reserve_sequenced(CustodianId([1; 32]), Some(Seq(1)), Seq(2), 1, true)
+        b.reserve(CustodianId([1; 32]), [1; 32], Some(Seq(1)), Seq(2), 1, true)
             .unwrap_err()
             .outcome(),
         Outcome::SecretBudgetExhausted
     );
-    b.discard_restored_slices(CustodianId([1; 32]));
-    assert_eq!(b.remaining(CustodianId([1; 32])), Some(0));
+    assert_eq!(b.remaining(), 0);
+    let stamp = stamp.stamp();
     let mut audit = SpendAudit::default();
     audit.observe(stamp).unwrap();
     assert_eq!(

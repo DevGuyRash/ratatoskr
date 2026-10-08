@@ -26,6 +26,13 @@ fn run(
         &mut rng,
     )?;
     let mut verification = verification(&key);
+    let caller = p
+        .recipients
+        .iter()
+        .find(|r| r.custodian == c.custodian)
+        .unwrap()
+        .principal;
+    verification.caller = caller;
     verification.now = at;
     verification.revocation_as_of = c.revocation_as_of;
     let verified = cred.verify(issuer.root().unwrap(), &verification)?;
@@ -44,8 +51,9 @@ fn run(
     let req = Signed::sign(req, &key).unwrap();
     let mut att = attestation(&key);
     att.valid_until = p.expires;
+    att.caller = caller;
     let mut book = PassportBook::default();
-    let passport = book.redeem(&req, &att, principal(2), req.statement.request_id, at)?;
+    let passport = book.redeem(&req, &att, caller, req.statement.request_id, at)?;
     s.admit(&verified, &passport, c, l, at)
 }
 fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
@@ -591,52 +599,70 @@ fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppre
     );
 }
 
+fn reserve_use(
+    register: &mut SpendRegister,
+    p: &UsePolicy,
+    n: u8,
+    owner: CustodianId,
+) -> rtk_secrets::Result<WonReservation> {
+    let mut rng = SeededRng::from_seed([2; 32]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let command = use_count_command(&request(p, &key, n).statement).unwrap();
+    register.reserve(
+        owner,
+        command,
+        register.sequence(),
+        Seq(u64::from(n)),
+        1,
+        true,
+    )
+}
+
 #[test]
-fn restored_use_machine_discards_local_slices_and_preserves_register_spends() {
+fn restored_use_machine_discards_local_slices_and_uses_live_register() {
     for mode in [BudgetMode::Partitioned, BudgetMode::Sequenced] {
         let mut p = policy();
         p.budget.mode = mode;
         if mode == BudgetMode::Sequenced {
             p.budget.slices.clear();
         }
+        let mut register = (mode == BudgetMode::Sequenced).then(|| SpendRegister::new(&p).unwrap());
         let d = destination();
         let a = adapter();
         let mut c = context(&d, &a);
-        c.register = Some((None, Seq(1)));
         let mut state = UseState::new(&p, now()).unwrap();
+        let snapshot = rtk_codec::to_vec(&state).unwrap();
+        let first = register
+            .as_mut()
+            .map(|r| reserve_use(r, &p, 1, c.custodian).unwrap());
+        c.register = first.as_ref();
         let mut l = ledger();
         run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
-        // Partitioned state comes from the restored custodian; sequenced state comes
-        // from the live register at the store's authenticated current head.
-        let mut restored: UseState =
-            rtk_codec::from_slice(&rtk_codec::to_vec(&state).unwrap()).unwrap();
+        let mut restored: UseState = rtk_codec::from_slice(&snapshot).unwrap();
         restored.discard_restored_slices(c.custodian);
         c.release = ReleaseId([2; 16]);
-        c.register = Some((Some(Seq(1)), Seq(2)));
-        match mode {
-            BudgetMode::Partitioned => {
-                assert_eq!(restored.counts().remaining(c.custodian), Some(0));
-                assert_eq!(
-                    run(&p, &mut restored, &mut l, &c, 2, now())
-                        .unwrap_err()
-                        .outcome(),
-                    Outcome::SecretBudgetExhausted
-                );
-            }
-            BudgetMode::Sequenced => {
-                assert_eq!(restored.counts().remaining(c.custodian), Some(99));
-                let next = run(&p, &mut restored, &mut l, &c, 2, now()).unwrap();
-                assert_eq!(
-                    next.count,
-                    SpendStamp::Sequenced {
-                        slot: 1,
-                        seq: Seq(2),
-                        uses: 1
-                    }
-                );
-                assert_eq!(restored.counts().remaining(c.custodian), Some(98));
-            }
-            BudgetMode::None => unreachable!(),
+        let second = register
+            .as_mut()
+            .map(|r| reserve_use(r, &p, 2, c.custodian).unwrap());
+        c.register = second.as_ref();
+        if mode == BudgetMode::Partitioned {
+            assert_eq!(
+                run(&p, &mut restored, &mut l, &c, 2, now())
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::SecretBudgetExhausted
+            );
+        } else {
+            assert_eq!(
+                run(&p, &mut restored, &mut l, &c, 2, now()).unwrap().count,
+                SpendStamp::Sequenced {
+                    slot: 1,
+                    seq: Seq(2),
+                    uses: 1
+                }
+            );
+            assert_eq!(register.as_ref().unwrap().remaining(), 98);
+            assert_eq!(restored.counts().remaining(c.custodian), None);
         }
     }
 }
@@ -709,3 +735,210 @@ fn a_charged_use_cannot_adopt_another_uses_consumed_release() {
     assert_eq!(state.counts().remaining(c.custodian), Some(100));
     assert_eq!(l.spent_bits(), 1.0);
 }
+
+#[test]
+fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(5),
+        slices: vec![],
+    };
+    p.recipients.push(Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([2; 32]),
+    });
+    let d = destination();
+    let a = adapter();
+    let mut register = SpendRegister::new(&p).unwrap();
+    for n in 1..=5 {
+        let mut c = context(&d, &a);
+        c.custodian = CustodianId([if n % 2 == 0 { 2 } else { 1 }; 32]);
+        c.release = ReleaseId([n; 16]);
+        let won = reserve_use(&mut register, &p, n, c.custodian).unwrap();
+        c.register = Some(&won);
+        let mut state = UseState::new(&p, now()).unwrap();
+        let admitted = run(&p, &mut state, &mut ledger(), &c, n, now()).unwrap();
+        assert_eq!(
+            admitted.count,
+            SpendStamp::Sequenced {
+                slot: u64::from(n - 1),
+                seq: Seq(u64::from(n)),
+                uses: 1
+            }
+        );
+        // A winner cannot be borrowed for a different request, policy or recipient.
+        assert!(
+            run(
+                &p,
+                &mut UseState::new(&p, now()).unwrap(),
+                &mut ledger(),
+                &c,
+                n + 10,
+                now()
+            )
+            .is_err()
+        );
+        c.custodian = CustodianId([if n % 2 == 0 { 1 } else { 2 }; 32]);
+        assert!(
+            run(
+                &p,
+                &mut UseState::new(&p, now()).unwrap(),
+                &mut ledger(),
+                &c,
+                n,
+                now()
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(register.remaining(), 0);
+    assert_eq!(
+        register
+            .reserve(CustodianId([2; 32]), [9; 32], Some(Seq(4)), Seq(6), 1, true)
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    assert_eq!(
+        reserve_use(&mut register, &p, 6, CustodianId([2; 32]))
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    let c = context(&d, &a);
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            6,
+            now()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+}
+
+#[test]
+fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(3),
+        slices: vec![],
+    };
+    let mut rng = SeededRng::from_u64(80);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.relay = true;
+    let verified = cred.verify(issuer.root().unwrap(), &check).unwrap();
+    let grant = SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 2,
+    };
+    let mut child = p.clone();
+    child.depth = 1;
+    child.recipients = vec![Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: grant.custodian,
+    }];
+    child.budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(2),
+        slices: vec![grant.clone()],
+    };
+    let mut input = RelayContext {
+        observed_capabilities: &OBSERVED,
+        leakage: LeakTransfer {
+            source: SliceId([1; 16]),
+            child: SliceId([2; 16]),
+            bits: 12,
+        },
+        role_membership_verified: false,
+        target: &rtk_proto::RelayTarget::Principal(principal(3)),
+        share_authorized: true,
+        consent: true,
+        source_custodian: CustodianId([1; 32]),
+        source_slice: SliceId([1; 16]),
+        grant,
+        register: None,
+        revocation_as_of: now(),
+        path: recipient_path(),
+    };
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    assert_eq!(
+        state
+            .relay(&verified, &child, &input, &mut l, now())
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(48));
+    let mut register = SpendRegister::new(&p).unwrap();
+    let won = register
+        .reserve(
+            input.source_custodian,
+            child.digest().unwrap(),
+            None,
+            Seq(1),
+            2,
+            true,
+        )
+        .unwrap();
+    input.register = Some(&won);
+    let decision = state
+        .relay(&verified, &child, &input, &mut l, now())
+        .unwrap();
+    assert_eq!(decision.policy.budget.mode, BudgetMode::Partitioned);
+    assert_eq!(decision.transferred, 2);
+    assert_eq!(register.remaining(), 1);
+    let mut child_state = UseState::new(&decision.policy, now()).unwrap();
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    c.custodian = input.grant.custodian;
+    c.count_slice = input.grant.id;
+    run(&decision.policy, &mut child_state, &mut l, &c, 1, now()).unwrap();
+    c.release = ReleaseId([2; 16]);
+    run(&decision.policy, &mut child_state, &mut l, &c, 2, now()).unwrap();
+    c.release = ReleaseId([3; 16]);
+    assert_eq!(
+        run(&decision.policy, &mut child_state, &mut l, &c, 3, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(
+        register
+            .reserve(
+                input.source_custodian,
+                child.digest().unwrap(),
+                Some(Seq(1)),
+                Seq(2),
+                2,
+                true
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+}
+

@@ -78,9 +78,6 @@ pub enum SpendStamp {
 pub struct CountBudget {
     mode: BudgetMode,
     slices: BTreeMap<SliceId, CountSlice>,
-    count: Option<u64>,
-    next_slot: u64,
-    seq: Option<Seq>,
     recipients: BTreeSet<CustodianId>,
 }
 impl CountBudget {
@@ -102,20 +99,11 @@ impl CountBudget {
                     )
                 })
                 .collect(),
-            count: policy.count,
-            next_slot: 0,
-            seq: None,
             recipients,
         })
     }
     pub fn mode(&self) -> BudgetMode {
         self.mode
-    }
-    pub fn sequence(&self) -> Option<Seq> {
-        self.seq
-    }
-    pub fn next_slot(&self) -> u64 {
-        self.next_slot
     }
     pub fn remaining(&self, custodian: CustodianId) -> Option<u64> {
         match self.mode {
@@ -126,7 +114,7 @@ impl CountBudget {
                     .filter(|s| s.owner == custodian)
                     .fold(0u64, |n, s| n.saturating_add(s.remaining)),
             ),
-            BudgetMode::Sequenced => self.count.map(|c| c.saturating_sub(self.next_slot)),
+            BudgetMode::Sequenced => None,
         }
     }
     /// Total allowance in this authoritative snapshot, including every locally held slice.
@@ -139,7 +127,7 @@ impl CountBudget {
                     .values()
                     .fold(0u64, |n, s| n.saturating_add(s.remaining)),
             ),
-            BudgetMode::Sequenced => self.count.map(|c| c.saturating_sub(self.next_slot)),
+            BudgetMode::Sequenced => None,
         }
     }
     /// Exact decrement, never a saturating spend. Caller persists this state before execution.
@@ -174,39 +162,6 @@ impl CountBudget {
         };
         s.remaining -= 1;
         s.next_ordinal = next;
-        Ok(stamp)
-    }
-    /// The spend-register's conditional write. Run at its single sequenced authority.
-    pub fn reserve_sequenced(
-        &mut self,
-        custodian: CustodianId,
-        expected: Option<Seq>,
-        at: Seq,
-        uses: u64,
-        reachable: bool,
-    ) -> Result<SpendStamp> {
-        if !reachable {
-            return Err(Outcome::SecretBudgetUnreachable.into());
-        }
-        if self.mode != BudgetMode::Sequenced || !self.recipients.contains(&custodian) || uses == 0
-        {
-            return Err(Error::denied("invalid register reservation"));
-        }
-        if self.seq != expected || self.seq.is_some_and(|s| at <= s) {
-            return Err(Outcome::CasConflict.into());
-        }
-        let end = self
-            .next_slot
-            .checked_add(uses)
-            .filter(|n| self.count.is_some_and(|c| *n <= c))
-            .ok_or_else(|| Error::from(Outcome::SecretBudgetExhausted))?;
-        let stamp = SpendStamp::Sequenced {
-            slot: self.next_slot,
-            seq: at,
-            uses,
-        };
-        self.next_slot = end;
-        self.seq = Some(at);
         Ok(stamp)
     }
     /// Transfers allowance, never copies it. The returned grant becomes usable after this
@@ -267,6 +222,121 @@ impl CountBudget {
     pub fn backup_allowed(&self) -> bool {
         self.mode != BudgetMode::Partitioned
     }
+}
+
+/// The single authoritative spend register in the creating space. It is never restored
+/// from a recipient custodian snapshot. Persist each successful CAS before handing its
+/// won reservation to `UseState::admit` or `relay`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpendRegister {
+    policy: [u8; 32],
+    count: u64,
+    next_slot: u64,
+    seq: Option<Seq>,
+    recipients: BTreeSet<CustodianId>,
+}
+impl SpendRegister {
+    pub fn new(policy: &crate::policy::UsePolicy) -> Result<Self> {
+        let recipients = policy.recipients.iter().map(|r| r.custodian).collect();
+        policy.budget.validate(&recipients)?;
+        if policy.budget.mode != BudgetMode::Sequenced {
+            return Err(Error::policy("spend register needs sequenced policy"));
+        }
+        Ok(Self {
+            policy: policy.digest()?,
+            count: policy
+                .budget
+                .count
+                .ok_or_else(|| Error::policy("count required"))?,
+            next_slot: 0,
+            seq: None,
+            recipients,
+        })
+    }
+    pub fn remaining(&self) -> u64 {
+        self.count.saturating_sub(self.next_slot)
+    }
+    pub fn sequence(&self) -> Option<Seq> {
+        self.seq
+    }
+    pub fn next_slot(&self) -> u64 {
+        self.next_slot
+    }
+    /// The spend-register's conditional write. Run at its single sequenced authority.
+    pub fn reserve(
+        &mut self,
+        custodian: CustodianId,
+        command: [u8; 32],
+        expected: Option<Seq>,
+        at: Seq,
+        uses: u64,
+        reachable: bool,
+    ) -> Result<WonReservation> {
+        if !reachable {
+            return Err(Outcome::SecretBudgetUnreachable.into());
+        }
+        if !self.recipients.contains(&custodian) || uses == 0 {
+            return Err(Error::denied("invalid register reservation"));
+        }
+        if self.seq != expected || self.seq.is_some_and(|s| at <= s) {
+            return Err(Outcome::CasConflict.into());
+        }
+        let end = self
+            .next_slot
+            .checked_add(uses)
+            .filter(|n| *n <= self.count)
+            .ok_or_else(|| Error::from(Outcome::SecretBudgetExhausted))?;
+        let stamp = SpendStamp::Sequenced {
+            slot: self.next_slot,
+            seq: at,
+            uses,
+        };
+        self.next_slot = end;
+        self.seq = Some(at);
+        Ok(WonReservation {
+            policy: self.policy,
+            custodian,
+            command,
+            stamp,
+        })
+    }
+}
+
+/// An authenticated register decision, bound to the policy, custodian and exact use or
+/// child-policy digest. Drivers deserialize only after verifying the sequenced winning write.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WonReservation {
+    policy: [u8; 32],
+    custodian: CustodianId,
+    command: [u8; 32],
+    stamp: SpendStamp,
+}
+impl WonReservation {
+    pub fn stamp(&self) -> SpendStamp {
+        self.stamp
+    }
+    pub(crate) fn validate(
+        &self,
+        policy: &crate::policy::UsePolicy,
+        custodian: CustodianId,
+        command: [u8; 32],
+        uses: u64,
+    ) -> Result<SpendStamp> {
+        if self.policy != policy.digest()?
+            || self.custodian != custodian
+            || self.command != command
+            || !matches!(self.stamp, SpendStamp::Sequenced { uses: n, .. } if n == uses && n > 0)
+        {
+            return Err(Error::denied("winning reservation binding"));
+        }
+        Ok(self.stamp)
+    }
+}
+
+/// Bind a register slot to the complete signed passport request, not a caller's CAS head.
+pub fn use_count_command(request: &rtk_proto::UseRequest) -> Result<[u8; 32]> {
+    rtk_proto::tagged_digest("ratatoskr.secret.count-use", request)
+        .map_err(|_| Error::malformed("count request"))
 }
 
 /// Creator/recipient comparison of use-ledger stamps. A duplicate contradicts the space.

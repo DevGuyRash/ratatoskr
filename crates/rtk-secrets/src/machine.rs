@@ -1,6 +1,9 @@
 //! The ordered `secret.use` and relay decisions. No action can occur until the driver
 //! durably records the returned admission, its nonce, its count debit and response reserve.
-use crate::budget::{BudgetMode, CountBudget, RateWindow, SliceGrant, SpendStamp, check_freshness};
+use crate::budget::{
+    BudgetMode, CountBudget, RateWindow, SliceGrant, SpendStamp, WonReservation, check_freshness,
+    use_count_command,
+};
 use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
 use crate::ledger::{Charge, LeakageLedger};
 use crate::passport::VerifiedPassport;
@@ -12,7 +15,7 @@ use crate::{CustodianId, Error, ReleaseId, Result, SliceId};
 use rtk_proto::{ExternalClass, RelayTarget, UseEffect};
 use rtk_types::{
     DurationMs, EffectClass, Generation, MraClass, Outcome, Param, PrincipalId, SecretHandleId,
-    Seq, Timestamp, UseClass, defaults,
+    Timestamp, UseClass, defaults,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +85,7 @@ pub struct UseContext<'a> {
     pub grant: Option<&'a VerifiedControllerGrant>,
     pub veiled_cell_available: bool,
     pub count_slice: SliceId,
-    pub register: Option<(Option<Seq>, Seq)>,
+    pub register: Option<&'a WonReservation>,
     pub leak_slice: SliceId,
     pub release: ReleaseId,
     pub response_charge: Charge,
@@ -494,12 +497,10 @@ impl UseState {
             BudgetMode::None | BudgetMode::Partitioned => {
                 counts.spend_partitioned(context.custodian, context.count_slice)?
             }
-            BudgetMode::Sequenced => {
-                let (expected, at) = context
-                    .register
-                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?;
-                counts.reserve_sequenced(context.custodian, expected, at, 1, true)?
-            }
+            BudgetMode::Sequenced => context
+                .register
+                .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
+                .validate(p, context.custodian, use_count_command(request)?, 1)?,
         };
         self.counts = counts;
         self.used.insert(nonce);
@@ -716,16 +717,10 @@ impl UseState {
                 counts.export_slice(input.grant.id)?;
             }
             BudgetMode::Sequenced => {
-                let (expected, at) = input
+                input
                     .register
-                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?;
-                counts.reserve_sequenced(
-                    input.source_custodian,
-                    expected,
-                    at,
-                    input.grant.size,
-                    true,
-                )?;
+                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?
+                    .validate(p, input.source_custodian, child.digest()?, input.grant.size)?;
             }
             BudgetMode::None => {}
         }
@@ -754,7 +749,7 @@ pub struct RelayContext<'a> {
     pub source_custodian: CustodianId,
     pub source_slice: SliceId,
     pub grant: SliceGrant,
-    pub register: Option<(Option<Seq>, Seq)>,
+    pub register: Option<&'a WonReservation>,
     pub revocation_as_of: Timestamp,
     pub path: RecipientPath,
 }
