@@ -126,9 +126,12 @@ pub enum Denial {
 impl Denial {
     /// Projects only the permitted denial metadata, never the manifest or consent decision.
     pub fn from_consent(view: &ConsentView) -> Option<Self> {
-        view.outcome().map(|outcome| Self::Recipient {
-            outcome: outcome.clone(),
-            revealed_rule: view.revealed_rule().cloned(),
+        view.outcome().map(|outcome| match view.revealed_rule() {
+            Some(rule) => Self::Recipient {
+                outcome: outcome.clone(),
+                revealed_rule: Some(rule.clone()),
+            },
+            None => Self::Outcome(outcome.clone()).normalized(),
         })
     }
 

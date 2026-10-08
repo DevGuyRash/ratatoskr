@@ -1049,6 +1049,8 @@ fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
         ConsentAction::Contact,
         ConsentAction::Wake,
         ConsentAction::Mention,
+        ConsentAction::ReplyNotification,
+        ConsentAction::Dispatch,
     ] {
         for reveal in [false, true] {
             let view = ConsentView::evaluate(
