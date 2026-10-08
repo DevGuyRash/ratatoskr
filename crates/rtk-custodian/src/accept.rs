@@ -16,8 +16,7 @@ use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
 use rtk_secrets::policy::{UseClause, UseForm, UsePolicy};
 use rtk_secrets::registry::{Fingerprint, Registration};
-use rtk_secrets::{CustodianId, SliceId};
-use rtk_types::{LineageId, MraClass, Outcome, SecretHandle, UseClass, defaults};
+use rtk_types::{MraClass, Outcome, SecretHandle, UseClass, defaults};
 use std::collections::BTreeSet;
 
 /// Whether `activation` is the creator's separate ceremony over this exact import: confirmed on

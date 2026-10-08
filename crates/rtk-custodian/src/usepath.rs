@@ -51,6 +51,8 @@ pub(crate) struct Prepared {
     pub(crate) adapter: Option<Arc<dyn BoundAdapter>>,
     pub(crate) operation: Option<&'static crate::adapter::OperationManifest>,
     pub(crate) params: crate::adapter::ParamMap,
+    /// The document the operation consumes, bound by `content_sha256`.
+    pub(crate) content: Option<Vec<u8>>,
     pub(crate) plan: Option<Plan>,
     pub(crate) clause: UseClause,
     pub(crate) domain: String,
@@ -215,6 +217,7 @@ impl Custodian {
             adapter: None,
             operation: None,
             params,
+            content: None,
             plan: None,
             domain: String::new(),
             decryption: None,
@@ -255,6 +258,7 @@ impl Custodian {
             UseEffect::Internal => None,
         };
         if content_ok {
+            prepared.content = content.map(<[u8]>::to_vec);
             let input = PlanInput {
                 operation: op,
                 params: &prepared.params,
@@ -789,7 +793,7 @@ impl Custodian {
         let input = PlanInput {
             operation: op,
             params: &prepared.params,
-            content: None,
+            content: prepared.content.as_deref(),
             clause: &prepared.clause,
             domain: &prepared.domain,
             caller: rtk_types::PrincipalId::from_bytes([0; 16]),

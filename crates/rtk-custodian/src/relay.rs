@@ -67,7 +67,14 @@ impl Custodian {
         let me = self.inner.keys.custodian_id();
         let recipient_id = CustodianId::from(call.request.recipient.custodian_key);
         let uses = u64::from(call.request.uses.unwrap_or(0));
-        let child_slice = SliceId(self.random());
+        // The child's partition is the one slice its policy names: the relayer's endpoint chose
+        // its identifier when it built the narrowing.
+        let child_slice = narrowing
+            .child
+            .budget
+            .slices
+            .first()
+            .map_or(SliceId([0; 16]), |s| s.id);
         let child_leak = SliceId(self.random());
         let keys = &self.inner.keys;
         let signers: BTreeMap<CustodianId, rtk_crypto::VerifyingKey> = record
@@ -122,7 +129,8 @@ impl Custodian {
                     leakage: LeakTransfer {
                         source: record.leak_slice,
                         child: child_leak,
-                        // The child receives half of this custodian's leakage slice.
+                        // The child receives half of this custodian's leakage slice: bits move
+                        // with the budget, never copied.
                         bits: source_cap / 2,
                     },
                     role_membership_verified: call.role_membership_verified,
