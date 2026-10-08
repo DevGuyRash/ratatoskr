@@ -406,15 +406,31 @@ fn closed_claim_cannot_append_a_new_attempt() {
     }
 }
 
-#[test]
-fn replay_refuses_a_journal_suffix_from_a_different_primary_history() {
-    let (a, e) = scopes();
-    let mut store = new_store(a, e);
-    store
-        .commit_authority(lease(), &revocation(), CommitFault::None)
+#[tokio::test]
+async fn replay_refuses_a_journal_suffix_from_a_different_primary_history() {
+    use rtk_store::{ApplyTxn, JournalApplier, SqlitePrimaryStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (a, _) = scopes();
+    let directory = tempfile::tempdir().unwrap();
+    let primary = SqlitePrimaryStore::open(directory.path().join("primary.db")).unwrap();
+    rtk_store::commit_authority_event(
+        &primary,
+        &MemoryJournal::new(JournalImage::empty(a, lease())),
+        lease(),
+        &revocation(),
+        |_| Box::pin(async { Ok(()) }),
+        &|tx, entry| {
+            Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
+        },
+    )
+    .await
+    .unwrap();
+    // A restored primary at position one carries the original branch's predecessor hash.
+    let original = primary
+        .applied_head(JournalKind::Authority, a)
+        .await
         .unwrap();
-    let original = store.applied_head(JournalKind::Authority).unwrap();
-    let backup = store.backup().unwrap();
     let mut fork = JournalImage::empty(a, lease());
     for n in [3, 4] {
         let event = AuthorityEvent::Revocation {
@@ -441,19 +457,34 @@ fn replay_refuses_a_journal_suffix_from_a_different_primary_history() {
             .complete()
     );
     assert_ne!(fork.entries[0].head().hash, original.hash);
-    store.load_backup(&backup).unwrap();
-    store.set_journal(JournalKind::Authority, fork).unwrap();
-    let input = store
-        .restore_input(None, None, Timestamp::UNIX_EPOCH)
-        .unwrap();
-    let result = store.restart(&input);
+    let applied = AtomicUsize::new(0);
+    let result = rtk_store::replay_journal(
+        &primary,
+        &MemoryJournal::new(fork),
+        JournalKind::Authority,
+        a,
+        &|tx, entry| {
+            applied.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
+        },
+    )
+    .await;
+    // SQLite also verifies in record_applied, after the domain handler. A final error alone
+    // would therefore hide a missing verification in the shared replay protocol.
+    assert_eq!(
+        applied.load(Ordering::Relaxed),
+        0,
+        "replay refuses diverged primary history before domain apply"
+    );
     assert!(
         result.is_err(),
         "replay refuses diverged primary history: {result:?}"
     );
-    assert!(!store.serving());
     assert_eq!(
-        store.applied_head(JournalKind::Authority).unwrap(),
+        primary
+            .applied_head(JournalKind::Authority, a)
+            .await
+            .unwrap(),
         original
     );
 }
