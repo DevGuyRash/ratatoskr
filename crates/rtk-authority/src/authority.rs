@@ -56,11 +56,66 @@ impl<T: Serialize> Statement for OperatorCommand<T> {
 pub struct EnrollmentPlan {
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
-    pub controllers: ControllerSet,
+    /// Absent on a human invitation; the first device supplies its own keys in the ceremony.
+    pub controllers: Option<ControllerSet>,
     pub client_class: ClientClass,
     pub key_custody: KeyCustody,
     pub credential_expiry: Timestamp,
     pub recovery_key: Option<VerifyingKey>,
+}
+/// Public first-device decision. The recovery secret stays on the enrolling device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanEnrollment {
+    pub ticket: EnrollmentTicketId,
+    pub certificate: Signed<DeviceCertificate>,
+    pub working_controller: VerifyingKey,
+    pub recovery_controller: VerifyingKey,
+    pub recovery_key: VerifyingKey,
+    pub credential_expiry: Timestamp,
+}
+impl Statement for HumanEnrollment {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.human-enrollment", KeyClass::Device)
+    }
+}
+impl HumanEnrollment {
+    pub fn render(&self) -> String {
+        format!(
+            "Enroll human {} with device {} (key {:?}), client {:?}, custody {:?}, issued at {}, credential expiry {}. Working controller {:?}; offline controller {:?}; recovery signer {:?}. These keys were generated on your first device. Recovery codes are bearer secrets and can be phished. Losing all devices and recovery material makes your encrypted content unrecoverable; re-identification creates a new identity without continuity.",
+            self.certificate.statement.principal,
+            self.certificate.statement.device,
+            self.certificate.statement.device_key.to_bytes(),
+            self.certificate.statement.client_class,
+            self.certificate.statement.key_custody,
+            self.certificate.statement.issued_at.as_millis(),
+            self.credential_expiry.as_millis(),
+            self.working_controller.to_bytes(),
+            self.recovery_controller.to_bytes(),
+            self.recovery_key.to_bytes()
+        )
+    }
+    pub fn proposal(&self, ticket: &EnrollmentTicket) -> Result<rtk_proto::Proposal> {
+        if self.ticket != ticket.id {
+            return Err(denied());
+        }
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.authority.human-enrollment-proposal", self)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(rtk_proto::Proposal {
+            id: rtk_types::ProposalId::from_bytes(id),
+            principal: self.certificate.statement.principal,
+            class: rtk_proto::CeremonyClass::FirstDeviceEnrollment,
+            decision: crate::persistence::encode(self)?,
+            created_at: self.certificate.statement.issued_at,
+            expiry: ticket.expiry.min(
+                self.certificate
+                    .statement
+                    .issued_at
+                    .saturating_add(crate::DEVICE_CODE_LIFETIME),
+            ),
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueTicket {
@@ -300,13 +355,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let unique = plan
-            .controllers
+        let Some(controllers) = &plan.controllers else {
+            return if plan.kind == PrincipalKind::Human && plan.recovery_key.is_none() {
+                Ok(())
+            } else {
+                Err(denied())
+            };
+        };
+        let unique = controllers
             .keys()
             .iter()
             .map(|k| k.id())
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        if unique.len() != plan.controllers.keys().len() {
+        if unique.len() != controllers.keys().len() {
             return Err(denied());
         }
         Ok(())
@@ -327,6 +388,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         self.validate_plan(&request.plan)?;
+        if request.mode == EnrollmentMode::HumanFirstDevice
+            && (request.plan.controllers.is_some() || request.plan.recovery_key.is_some())
+        {
+            return Err(denied());
+        }
         if request.mode == EnrollmentMode::OrgManaged
             && !matches!(
                 request.plan.kind,
@@ -430,7 +496,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("ticket", &id)?)
             .await?
             .ok_or_else(missing)?;
-        if record.ticket.mode == EnrollmentMode::DeviceCode {
+        if matches!(
+            record.ticket.mode,
+            EnrollmentMode::DeviceCode | EnrollmentMode::HumanFirstDevice
+        ) {
             return Err(denied());
         }
         self.validate_plan(&record.plan)?;
@@ -498,6 +567,103 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await?;
         Ok(result)
     }
+    /// The invitation identifies the human; only the first device can authorize its keys.
+    pub async fn enroll_human(
+        &self,
+        token: EnrollmentToken,
+        proof: EnrollmentProof,
+        enrollment: Signed<HumanEnrollment>,
+        confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<EnrollmentResult> {
+        use rtk_proto::{CeremonyChannel, CeremonyDecision, KeyMaterial, rendered_digest};
+        let mut tx = self.db.begin().await?;
+        let value = &enrollment.statement;
+        let mut record: TicketRecord = self
+            .db
+            .read(key("ticket", &value.ticket)?)
+            .await?
+            .ok_or_else(missing)?;
+        if record.ticket.mode != EnrollmentMode::HumanFirstDevice
+            || record.plan.kind != PrincipalKind::Human
+            || record.plan.controllers.is_some()
+            || record.plan.recovery_key.is_some()
+            || value.certificate.statement.principal != record.plan.principal
+        {
+            return Err(denied());
+        }
+        let now = self.clock.now();
+        let claim = record.ticket.redeem(&token, &proof, now)?;
+        enrollment.verify(&claim.device_key)?;
+        let proposal = value.proposal(&record.ticket)?;
+        let confirmed = confirmation.verify(&claim.device_key)?;
+        if confirmed.proposal != proposal.id
+            || confirmed.class != proposal.class
+            || confirmed.device != claim.device
+            || confirmed.decision != CeremonyDecision::Confirm
+            || confirmed.confirmed_at < proposal.created_at
+            || confirmed.confirmed_at > now
+            || confirmed.confirmed_at >= proposal.expiry
+            || now >= proposal.expiry
+            || proposal.created_at < record.ticket.issued_at
+            || !matches!(
+                confirmed.channel,
+                CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
+            )
+            || confirmed.rendered != rendered_digest(&proposal, &value.render())?
+            || value.working_controller == value.recovery_controller
+            || [
+                value.working_controller,
+                value.recovery_controller,
+                value.recovery_key,
+            ]
+            .contains(&claim.device_key)
+            || [value.working_controller, value.recovery_controller].contains(&value.recovery_key)
+        {
+            return Err(Error::CeremonyRequired {
+                proposal: proposal.id,
+            });
+        }
+        let plan = EnrollmentPlan {
+            principal: record.plan.principal,
+            kind: PrincipalKind::Human,
+            controllers: Some(ControllerSet::new(
+                0,
+                vec![
+                    KeyMaterial::Ed25519(value.working_controller),
+                    KeyMaterial::Ed25519(value.recovery_controller),
+                ],
+                1,
+                2,
+            )?),
+            client_class: value.certificate.statement.client_class,
+            key_custody: value.certificate.statement.key_custody.clone(),
+            credential_expiry: value.credential_expiry,
+            recovery_key: Some(value.recovery_key),
+        };
+        self.validate_plan(&plan)?;
+        self.check_certificate(
+            &value.certificate.statement,
+            &plan,
+            claim.device,
+            claim.device_key,
+            now,
+        )?;
+        rtk_identity::DeviceSet::from_initial(
+            value.certificate.clone(),
+            &claim.device_key,
+            Some(value.recovery_key),
+        )?;
+        let result = self
+            .record_enrollment(&plan, value.certificate.clone(), &mut tx)
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("ticket", &value.ticket)?, &record)
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(result)
+    }
     pub(crate) fn check_certificate(
         &self,
         cert: &DeviceCertificate,
@@ -526,8 +692,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let pk = key("principal", &plan.principal)?;
         let dk = key("device", &certificate.statement.device)?;
         let public_key = key("device-public-key", &certificate.statement.device_key)?;
-        if plan
-            .controllers
+        let controllers = plan.controllers.as_ref().ok_or_else(denied)?;
+        if controllers
             .keys()
             .contains(&rtk_proto::KeyMaterial::Ed25519(
                 certificate.statement.device_key,
@@ -535,10 +701,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        if self.db.raw(pk).await?.is_some()
-            || self.db.raw(dk).await?.is_some()
-            || self.db.raw(public_key).await?.is_some()
-        {
+        if self.db.raw(pk).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        if self.db.raw(dk).await?.is_some() || self.db.raw(public_key).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
         let credential = self
@@ -547,7 +713,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 kind: plan.kind,
                 org: self.config.org,
                 handle: None,
-                controller_set: Some(plan.controllers.clone()),
+                controller_set: Some(controllers.clone()),
                 issued_at: self.clock.now(),
                 expiry: plan.credential_expiry,
             })

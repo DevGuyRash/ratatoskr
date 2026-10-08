@@ -165,6 +165,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let request = self.operator(&command, &mut tx).await?;
         self.validate_plan(&request.replacement)?;
         if request.old == request.replacement.principal
+            || (request.replacement.kind == rtk_proto::PrincipalKind::Human
+                && (request.replacement.controllers.is_some()
+                    || request.replacement.recovery_key.is_some()))
             || request.procedure_evidence == [0; 32]
             || self
                 .db

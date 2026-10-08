@@ -9,6 +9,153 @@ use rtk_types::*;
 use std::sync::Arc;
 use support::Fixture;
 
+#[tokio::test]
+async fn human_ticket_refuses_operator_controller_and_recovery_keys() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let mut plan = f.plan(42, PrincipalKind::Human);
+    plan.recovery_key =
+        Some(SigningKey::generate(&mut f.rng, KeyClass::RecoverySigner).verifying_key());
+    let result = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                plan,
+                mode: EnrollmentMode::HumanFirstDevice,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut f.rng,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Refused(Outcome::PolicyDenied))));
+}
+
+#[tokio::test]
+async fn human_keys_are_bound_to_device_proof_and_ceremony() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let plan = f.plan(43, PrincipalKind::Human);
+    let issued = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                plan: plan.clone(),
+                mode: EnrollmentMode::HumanFirstDevice,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut rtk_crypto::SeededRng::from_u64(44),
+        )
+        .await
+        .unwrap();
+    let token = || {
+        rtk_identity::EnrollmentTicket::issue(
+            rtk_identity::TicketIssuer::Org(f.config.statement.org),
+            f.config.statement.org,
+            Some(plan.principal),
+            EnrollmentMode::HumanFirstDevice,
+            f.clock.now(),
+            DurationMs::from_hours(1),
+            &mut rtk_crypto::SeededRng::from_u64(44),
+        )
+        .unwrap()
+        .1
+    };
+    let second_token = token();
+    let third_token = token();
+    let key = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([43; 16]);
+    let proof = EnrollmentProof::sign(&issued.ticket, &issued.token, device, &key).unwrap();
+    let cert = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal: plan.principal,
+            device_key: key.verifying_key(),
+            client_class: plan.client_class,
+            key_custody: plan.key_custody,
+            admitted_by: Admitter::Device(device),
+            issued_at: f.clock.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    let (submission, confirmation) = f.human_submission(&issued.ticket, cert, &key, None);
+    let mut forged = submission.clone();
+    forged.statement.recovery_key =
+        SigningKey::generate(&mut f.rng, KeyClass::RecoverySigner).verifying_key();
+    assert!(
+        a.enroll_human(
+            issued.token,
+            proof.clone(),
+            forged.clone(),
+            confirmation.clone()
+        )
+        .await
+        .is_err()
+    );
+    // Even a re-signed device submission must retain the user's exact confirmation.
+    forged = Signed::sign(forged.statement, &key).unwrap();
+    assert_eq!(
+        a.enroll_human(second_token, proof.clone(), forged, confirmation.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    let result = a
+        .enroll_human(third_token, proof, submission.clone(), confirmation)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.principal(plan.principal).await.unwrap().recovery_key,
+        Some(submission.statement.recovery_key)
+    );
+    let set = result.credential.statement.controller_set.unwrap();
+    assert_eq!(
+        set.keys(),
+        &[
+            KeyMaterial::Ed25519(submission.statement.working_controller),
+            KeyMaterial::Ed25519(submission.statement.recovery_controller)
+        ]
+    );
+    assert_eq!(set.change_threshold(), 2);
+    let plan = f.plan(43, PrincipalKind::Human);
+    let duplicate = a
+        .issue_ticket(
+            f.command(IssueTicket {
+                plan,
+                mode: EnrollmentMode::HumanFirstDevice,
+                lifetime: DurationMs::from_hours(1),
+            }),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
+    let next = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([44; 16]);
+    let proof = EnrollmentProof::sign(&duplicate.ticket, &duplicate.token, device, &next).unwrap();
+    let mut cert = submission.statement.certificate.statement;
+    cert.device = device;
+    cert.device_key = next.verifying_key();
+    cert.admitted_by = Admitter::Device(device);
+    let cert = Signed::sign(cert, &next).unwrap();
+    let (submission, confirmation) = f.human_submission(&duplicate.ticket, cert, &next, None);
+    assert_eq!(
+        a.enroll_human(duplicate.token, proof, submission, confirmation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+}
+
 async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let mut f = Fixture::new();
     let a = f.open(p.clone(), j.clone()).await;

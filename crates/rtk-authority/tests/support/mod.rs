@@ -19,6 +19,8 @@ pub struct Fixture {
     pub compute: Arc<ComputePool>,
     pub rng: SeededRng,
     pub nonce: u8,
+    pub controllers: std::collections::BTreeMap<PrincipalId, Vec<SigningKey>>,
+    pub recovery: std::collections::BTreeMap<PrincipalId, RecoveryCode>,
 }
 impl Fixture {
     pub fn new() -> Self {
@@ -66,6 +68,8 @@ impl Fixture {
             ),
             rng,
             nonce: 0,
+            controllers: Default::default(),
+            recovery: Default::default(),
         }
     }
     pub async fn open<P: JournalApplier, J: JournalStore>(
@@ -124,7 +128,8 @@ impl Fixture {
         EnrollmentPlan {
             principal: PrincipalId::from_bytes([n; 16]),
             kind,
-            controllers: ControllerSet::new(1, controllers, 1, 2).unwrap(),
+            controllers: (kind != PrincipalKind::Human)
+                .then(|| ControllerSet::new(1, controllers, 1, 2).unwrap()),
             client_class: ClientClass::Native,
             key_custody: KeyCustody::PrincipalHeld,
             credential_expiry: self.clock.now().saturating_add(DurationMs::from_days(30)),
@@ -153,26 +158,81 @@ impl Fixture {
         let device = DeviceId::from_bytes([n; 16]);
         let proof =
             EnrollmentProof::sign(&issued.ticket, &issued.token, device, &device_key).unwrap();
-        let cert = (kind == PrincipalKind::Human).then(|| {
-            Signed::sign(
+        let result = if kind == PrincipalKind::Human {
+            let certificate = Signed::sign(
                 DeviceCertificate {
                     device,
                     principal: plan.principal,
                     device_key: device_key.verifying_key(),
                     client_class: plan.client_class,
-                    key_custody: plan.key_custody.clone(),
+                    key_custody: plan.key_custody,
                     admitted_by: Admitter::Device(device),
                     issued_at: self.clock.now(),
                 },
                 &device_key,
             )
-            .unwrap()
-        });
-        (
-            a.enroll(issued.ticket.id, issued.token, proof, cert)
+            .unwrap();
+            let (submission, confirmation) =
+                self.human_submission(&issued.ticket, certificate, &device_key, None);
+            a.enroll_human(issued.token, proof, submission, confirmation)
                 .await
-                .unwrap(),
+                .unwrap()
+        } else {
+            a.enroll(issued.ticket.id, issued.token, proof, None)
+                .await
+                .unwrap()
+        };
+        (result, device_key)
+    }
+    pub fn human_submission(
+        &mut self,
+        ticket: &EnrollmentTicket,
+        certificate: Signed<DeviceCertificate>,
+        device_key: &SigningKey,
+        working: Option<SigningKey>,
+    ) -> (Signed<HumanEnrollment>, Signed<CeremonyConfirmation>) {
+        let working =
+            working.unwrap_or_else(|| SigningKey::generate(&mut self.rng, KeyClass::Controller));
+        let recovery_controller = SigningKey::generate(&mut self.rng, KeyClass::Controller);
+        let recovery = RecoveryCode::generate(&mut self.rng);
+        let value = HumanEnrollment {
+            ticket: ticket.id,
+            certificate,
+            working_controller: working.verifying_key(),
+            recovery_controller: recovery_controller.verifying_key(),
+            recovery_key: recovery.verifying_key(),
+            credential_expiry: self.clock.now().saturating_add(DurationMs::from_days(365)),
+        };
+        let proposal = value.proposal(ticket).unwrap();
+        let confirmation = Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered_digest(&proposal, &value.render()).unwrap(),
+                channel: CeremonyChannel::SeparateDevice,
+                device: value.certificate.statement.device,
+                confirmed_at: self.clock.now(),
+            },
             device_key,
         )
+        .unwrap();
+        let (prepared, recovery) = prepare_human_enrollment(
+            proposal.principal,
+            value.certificate.statement.device,
+            value.working_controller,
+            value.recovery_controller,
+            recovery,
+            &proposal,
+            &confirmation,
+            &device_key.verifying_key(),
+            &value.render(),
+        )
+        .unwrap();
+        assert_eq!(prepared.recovery_signer, recovery.signer_id());
+        self.controllers
+            .insert(proposal.principal, vec![working, recovery_controller]);
+        self.recovery.insert(proposal.principal, recovery);
+        (Signed::sign(value, device_key).unwrap(), confirmation)
     }
 }

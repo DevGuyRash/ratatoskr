@@ -181,7 +181,8 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         &key,
     )
     .unwrap();
-    a.enroll(ticket.ticket.id, ticket.token, proof, Some(certificate))
+    let (submission, confirmation) = f.human_submission(&ticket.ticket, certificate, &key, None);
+    a.enroll_human(ticket.token, proof, submission, confirmation)
         .await
         .unwrap();
     assert!(

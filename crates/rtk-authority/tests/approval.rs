@@ -47,17 +47,19 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let operator_key = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let recovery = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let mut plan = f.plan(4, PrincipalKind::Agent);
-    plan.controllers = ControllerSet::new(
-        1,
-        vec![
-            KeyMaterial::Ed25519(service),
-            KeyMaterial::Ed25519(operator_key.verifying_key()),
-            KeyMaterial::Ed25519(recovery.verifying_key()),
-        ],
-        1,
-        2,
-    )
-    .unwrap();
+    plan.controllers = Some(
+        ControllerSet::new(
+            1,
+            vec![
+                KeyMaterial::Ed25519(service),
+                KeyMaterial::Ed25519(operator_key.verifying_key()),
+                KeyMaterial::Ed25519(recovery.verifying_key()),
+            ],
+            1,
+            2,
+        )
+        .unwrap(),
+    );
     let issued = a
         .issue_ticket(
             f.command(IssueTicket {

@@ -16,15 +16,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let external = SigningKey::generate(&mut f.rng, KeyClass::Controller);
     let material = KeyMaterial::Ed25519(external.verifying_key());
     let id = material.id().unwrap();
-    let set = ControllerSet::new(
-        1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
-        1,
-        1,
-    )
-    .unwrap();
-    let mut plan = f.plan(2, PrincipalKind::Human);
-    plan.controllers = set.clone();
+    let plan = f.plan(2, PrincipalKind::Human);
     let principal = plan.principal;
     let ticket = a
         .issue_ticket(
@@ -54,7 +46,21 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         &dk,
     )
     .unwrap();
-    a.enroll(ticket.ticket.id, ticket.token, pop, Some(cert))
+    let (submission, confirmation) =
+        f.human_submission(&ticket.ticket, cert, &dk, Some(controller));
+    let set = ControllerSet::new(
+        0,
+        f.controllers[&principal]
+            .iter()
+            .map(|k| KeyMaterial::Ed25519(k.verifying_key()))
+            .collect(),
+        1,
+        2,
+    )
+    .unwrap();
+    let controller = &f.controllers[&principal][0];
+    let recovery_controller = &f.controllers[&principal][1];
+    a.enroll_human(ticket.token, pop, submission, confirmation)
         .await
         .unwrap();
     let now = f.clock.now();
@@ -81,7 +87,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             }),
             signed_at: now,
         },
-        &[&controller],
+        &[controller, recovery_controller],
     )
     .unwrap();
     let binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
@@ -162,7 +168,9 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     if let ControllerStatementBody::RoleBinding(body) = &mut authorized.body {
         body.status_sources = vec![format!("{}/status", destination.origin().as_str())];
     }
-    let authorized = SignedControllerStatement::sign_ed25519(authorized, &[&controller]).unwrap();
+    let authorized =
+        SignedControllerStatement::sign_ed25519(authorized, &[controller, recovery_controller])
+            .unwrap();
     a.monitor_binding(f.command(registration), binding, authorized)
         .await
         .unwrap();
