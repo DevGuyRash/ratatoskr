@@ -31,6 +31,6 @@ pub(crate) fn control(name: &str, value: &impl Serialize) -> Result<ControlPaylo
 }
 impl Skipped {
     pub fn control(&self) -> Result<ControlPayload> {
-        control("webhook.skipped", self)
+        control("webhook-skipped", self)
     }
 }

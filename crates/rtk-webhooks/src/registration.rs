@@ -278,7 +278,7 @@ impl Registration {
             return Err(Error::policy("registration publication state"));
         }
         let declaration = crate::records::control(
-            "webhook.declared",
+            "webhook-declared",
             &crate::records::Declared {
                 registration: self.config.clone(),
                 approval_text: self.approval_text()?,

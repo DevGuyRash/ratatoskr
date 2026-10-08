@@ -339,7 +339,7 @@ impl RegistrationJournal for TestHost {
         let rtk_proto::ControlPayload::Domain { name, body } = declaration else {
             panic!("domain declaration required")
         };
-        assert_eq!(name, "webhook.declared");
+        assert_eq!(name, "webhook-declared");
         let declared: records::Declared = rtk_codec::from_slice(body).unwrap();
         let config = &declared.registration;
         if self.unavailable.load(Ordering::SeqCst) {

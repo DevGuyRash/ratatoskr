@@ -80,7 +80,7 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
     else {
         panic!("missing skip report")
     };
-    assert_eq!(name, "webhook.skipped");
+    assert_eq!(name, "webhook-skipped");
     let report: records::Skipped = rtk_codec::from_slice(&body).unwrap();
     assert_eq!(report.reason, error.outcome());
     assert_eq!(

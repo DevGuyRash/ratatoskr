@@ -744,7 +744,7 @@ impl Dispatcher {
             .then_some(rtk_proto::ReceiptKind::WebhookDelivered);
         let control = if job.machine.state() == OutboundState::DeadLettered {
             Some(crate::records::control(
-                "webhook.dead-lettered",
+                "webhook-dead-lettered",
                 &crate::records::DeadLettered {
                     registration: job.registration,
                     event: job.event.id().clone(),

@@ -335,7 +335,7 @@ async fn verified_egress_journals_before_send_and_preserves_payload() {
     let rtk_proto::ControlPayload::Domain { name, body } = &declarations[0] else {
         panic!("missing declaration")
     };
-    assert_eq!(name, "webhook.declared");
+    assert_eq!(name, "webhook-declared");
     let declared: records::Declared = rtk_codec::from_slice(body).unwrap();
     assert_eq!(declared.registration.id, reg.config().id);
     let mut tx = f
@@ -612,7 +612,7 @@ async fn ping_retries_same_event_breaker_trips_and_manual_redrive_is_bounded() {
     let rtk_proto::ControlPayload::Domain { name, body } = controls.last().unwrap() else {
         panic!("missing dead letter")
     };
-    assert_eq!(name, "webhook.dead-lettered");
+    assert_eq!(name, "webhook-dead-lettered");
     let report: records::DeadLettered = rtk_codec::from_slice(body).unwrap();
     assert_eq!(report.event, *job.event().id());
     f.dispatcher.redrive(&mut job, &reg, &f.host).await.unwrap();
