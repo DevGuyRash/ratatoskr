@@ -38,6 +38,126 @@ fn register(
     r.register(entry, &fp, v, &a, Some(&proof), now())
 }
 #[test]
+fn non_independent_rotation_cannot_join_another_registered_lineage() {
+    for origin in [
+        rtk_proto::IngestOrigin::Exchange,
+        rtk_proto::IngestOrigin::Import,
+    ] {
+        for replaces in [None, Some(VersionId([1; 16]))] {
+            let mut r = LineageRegistry::default();
+            let mut v = VerifierState::new(set()).unwrap();
+            register(&mut r, &mut v, registration(1), 1).unwrap();
+            let first = LineageId::from_bytes([1; 16]);
+            *r.ledgers_mut().get_mut(&first).unwrap() = ledger();
+            let l = r.ledgers_mut().get_mut(&first).unwrap();
+            l.reserve(
+                ReleaseId([1; 16]),
+                SliceId([1; 16]),
+                CustodianId([1; 32]),
+                Charge::bits(3).unwrap(),
+            )
+            .unwrap();
+            l.consume(ReleaseId([1; 16])).unwrap();
+            let mut other = registration(2);
+            other.slot = SecretHandleId::from_bytes([2; 16]);
+            register(&mut r, &mut v, other, 2).unwrap();
+            let before = r.ledgers().clone();
+            let recovery = r.recovery(SecretHandleId::from_bytes([1; 16]), now());
+            let mut next = registration(3);
+            next.independent = false;
+            next.origin = origin;
+            next.replaces = replaces;
+            next.accept_unevidenced_recovery = true;
+            let fp = Fingerprint::from_hmac([2; 32]);
+            let command = r.registration_command(&next, &fp, v.epoch()).unwrap();
+            let proof = QuorumEvidence {
+                epoch: v.epoch(),
+                command,
+                signers: BTreeSet::from([principal(1)]),
+            };
+            let auth = v
+                .authorize(AuthorizationId([3; 16]), command, None, Some(&proof))
+                .unwrap();
+            let result = r.register(next, &fp, &mut v, &auth, Some(&proof), now());
+            if origin == rtk_proto::IngestOrigin::Import {
+                // Collision-dependent refusals retain the uniform import acknowledgment.
+                assert_eq!(
+                    result.unwrap(),
+                    RegistrationResult::ImportedPendingActivation
+                );
+                let command = r
+                    .activation_command(VersionId([3; 16]), principal(1))
+                    .unwrap();
+                let proof = QuorumEvidence {
+                    epoch: v.epoch(),
+                    command,
+                    signers: BTreeSet::from([principal(1)]),
+                };
+                let auth = v
+                    .authorize(AuthorizationId([4; 16]), command, None, Some(&proof))
+                    .unwrap();
+                assert_eq!(
+                    r.activate(
+                        VersionId([3; 16]),
+                        principal(1),
+                        true,
+                        &mut v,
+                        &auth,
+                        Some(&proof)
+                    )
+                    .unwrap_err()
+                    .outcome(),
+                    Outcome::SecretUseDenied { reason: None }
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().outcome(),
+                    Outcome::SecretUseDenied { reason: None }
+                );
+            }
+            assert_eq!(r.ledgers(), &before);
+            assert_eq!(
+                r.recovery(SecretHandleId::from_bytes([1; 16]), now()),
+                recovery
+            );
+            assert_eq!(r.usable(VersionId([1; 16]), now()).unwrap().lineage, first);
+            assert!(r.usable(VersionId([3; 16]), now()).is_err());
+        }
+    }
+}
+
+#[test]
+fn independent_replacement_acknowledgment_cannot_select_a_stale_predecessor() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    register(&mut r, &mut v, registration(2), 2).unwrap();
+    let before = rtk_codec::to_vec(&r).unwrap();
+    let mut third = registration(3);
+    third.replaces = Some(VersionId([1; 16]));
+    third.accept_unevidenced_recovery = true;
+    assert_eq!(
+        register(&mut r, &mut v, third.clone(), 3)
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(rtk_codec::to_vec(&r).unwrap(), before);
+    assert_eq!(
+        r.ledgers()[&LineageId::from_bytes([2; 16])].status(),
+        LedgerStatus::Active
+    );
+    r.usable(VersionId([2; 16]), now()).unwrap();
+    third.replaces = Some(VersionId([2; 16]));
+    register(&mut r, &mut v, third, 4).unwrap();
+    assert_eq!(
+        r.ledgers()[&LineageId::from_bytes([2; 16])].status(),
+        LedgerStatus::Frozen
+    );
+    r.usable(VersionId([3; 16]), now()).unwrap();
+}
+
+#[test]
 fn anchored_registration_independent_replacement_and_death_evidence() {
     let mut r = LineageRegistry::default();
     let mut v = VerifierState::new(set()).unwrap();

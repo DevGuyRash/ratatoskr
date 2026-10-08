@@ -250,6 +250,13 @@ impl LineageRegistry {
         if r.independent && old.is_some() && found.is_some() {
             return Err(Error::denied("replacement fingerprint already registered"));
         }
+        if !r.independent
+            && old
+                .as_ref()
+                .is_some_and(|old| found.is_some_and(|id| id != old.lineage))
+        {
+            return Err(Error::denied("non-independent replacement changes lineage"));
+        }
         let lineage = if let Some(id) = found {
             id
         } else if !r.independent
