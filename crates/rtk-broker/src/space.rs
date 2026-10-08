@@ -1,0 +1,2107 @@
+//! The single-writer actor of one space (§15.1) and its fan-out.
+//!
+//! Each space has exactly one actor task. Connection tasks prepare requests in parallel
+//! (decoding, header-signature verification on the compute pool, MLS framing checks) and hand
+//! them to the actor through a bounded mailbox; a full mailbox answers `overloaded` with a retry
+//! delay at once (§15.2). The actor makes the space's serial decisions, each inside one
+//! `rtk-store` sequenced transaction that locks the space's fence row first and re-reads every
+//! stored input under that lock (§19): acceptance, scoped send deduplication and scheduling
+//! through `rtk-delivery`'s [`Sequencer`] machine, the roster and epoch, request ancestry, claims
+//! through `rtk-delivery`'s [`ClaimCoordinator`], receipts and cursors. One ciphertext is stored
+//! per item and each recipient's queue holds pointers into the space log (§15.1); a recipient
+//! past its queue limit stops getting pointers and catches up by cursor (§15.2).
+//!
+//! After a commit the item goes to the space's fan-out task through a bounded channel. The
+//! fan-out signs each recipient class's frame once on the compute pool and offers the shared
+//! item to every subscribed session's bounded channel; a full channel marks that session lagging
+//! instead of queueing. The sequencer machine's schedule is the fan-out backlog: when fan-out
+//! falls behind by the configured queue limit, new sends get `overloaded`.
+//!
+//! Failpoints: `broker.before_send_commit`, `broker.after_send_commit`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rtk_delivery::{
+    Acceptance, Claim, ClaimCoordinator, ClaimState, ParentAncestry, QuorumStatus, SendKey,
+    SendRequest, Sequencer, SequencerConfig, SequencerDecision, StoredAcceptance,
+    validate_header_ancestry,
+};
+use rtk_proto::{
+    AncestryDigest, AttemptAck, Audience, BurnAuthorization, BurnNotice, BurnRequest,
+    BurnTriggerClass, EvidenceEvent, Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts,
+    Scope, SendAccepted, SendMessage, SessionId, Signed, StateChange,
+};
+use rtk_store::{
+    JournalApplier, JournalKind, JournalStore, PrimaryStore, QueuePointer, SeqClaim, SequencedTxn,
+    SequencerLease, StateTable,
+};
+use rtk_types::{
+    DeviceId, Discoverability, DurationMs, EffectClass, Generation, Kind, MessageRef, OpClass,
+    Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
+};
+use rtk_wake::{
+    WakeBudget, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest,
+    grant_wake,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::context::{Caller, Shared};
+use crate::error::{BrokerError, BrokerResult};
+use crate::hub::{LiveItem, Subscriber};
+use crate::journal::{SpaceState, policy_key, space_state_key};
+use crate::mls::{ContentType, Envelope};
+use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
+use crate::wire::{
+    Accepted, AuthorityAck, CommitRecord, LogRecord, MembershipCommit, MessageRecord, Notice,
+    NoticeRecord, PolicyChange, Recipient, Roster, RosterEntry, SpaceCreate, SpaceCreated, classes,
+    decode, encode, frame, notice_dedup_key, send_dedup_key, state_key,
+};
+
+/// What a space actor is asked to do.
+pub(crate) enum Command {
+    Create {
+        caller: Caller,
+        create: SpaceCreate,
+        reply: oneshot::Sender<BrokerResult<SpaceCreated>>,
+    },
+    Send {
+        caller: Caller,
+        message: SendMessage,
+        envelope: Envelope,
+        reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+    },
+    Commit {
+        caller: Caller,
+        commit: MembershipCommit,
+        envelope: Envelope,
+        reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+    },
+    Subscribe {
+        caller: Caller,
+        subscriber: Subscriber,
+        reply: oneshot::Sender<BrokerResult<Subscribed>>,
+    },
+    Unsubscribe {
+        session: SessionId,
+    },
+    Member {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<Recipient>>,
+    },
+    Receipts {
+        caller: Caller,
+        receipts: Vec<Signed<Receipt>>,
+        reply: oneshot::Sender<BrokerResult<()>>,
+    },
+    Policy {
+        caller: Caller,
+        change: PolicyChange,
+        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+    },
+    Burn {
+        caller: Caller,
+        request: Signed<BurnRequest>,
+        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+    },
+    JoinRequest {
+        caller: Caller,
+        sealed: Vec<u8>,
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
+    Evidence {
+        caller: Caller,
+        event: EvidenceEvent,
+        reply: oneshot::Sender<BrokerResult<AttemptAck>>,
+    },
+    /// The lease coordinator lost this space's lease: stop sequencing.
+    LeaseLost,
+}
+
+/// A subscription's starting point: the subscriber's place in the roster.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Subscribed {
+    pub(crate) recipient: Recipient,
+}
+
+/// A handle to a running space actor.
+#[derive(Clone)]
+pub(crate) struct SpaceHandle {
+    tx: mpsc::Sender<Command>,
+}
+
+impl SpaceHandle {
+    /// Hand a command to the actor; a full mailbox is backpressure (`overloaded`).
+    pub(crate) fn submit(&self, command: Command, retry_after: DurationMs) -> BrokerResult<()> {
+        self.tx.try_send(command).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => BrokerError::Overloaded { retry_after },
+            mpsc::error::TrySendError::Closed(_) => {
+                BrokerError::refused(Outcome::TargetUnavailable)
+            }
+        })
+    }
+
+    /// Hand a command that must not be dropped (unsubscriptions, lease loss), waiting for room.
+    pub(crate) async fn submit_wait(&self, command: Command) {
+        let _ = self.tx.send(command).await;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Start (or find) the actor of `space`.
+pub(crate) fn handle<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> SpaceHandle
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut spaces = shared.spaces.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = spaces.get(&space)
+        && !handle.is_closed()
+    {
+        return handle.clone();
+    }
+    let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
+    let handle = SpaceHandle { tx };
+    spaces.insert(space, handle.clone());
+    let shared_task = shared.clone();
+    shared.tracker.spawn(async move {
+        let cancel = shared_task.cancel.clone();
+        tokio::select! {
+            () = run(shared_task.clone(), space, rx) => {}
+            () = cancel.cancelled() => {}
+        }
+        let mut spaces = shared_task.spaces.lock().unwrap_or_else(|e| e.into_inner());
+        if spaces.get(&space).is_some_and(SpaceHandle::is_closed) {
+            spaces.remove(&space);
+        }
+    });
+    handle
+}
+
+/// How long an actor with no subscribers and no requests stays up.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn run<P, J>(shared: Arc<Shared<P, J>>, space: SpaceId, mut rx: mpsc::Receiver<Command>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut actor = match Actor::load(shared, space).await {
+        Ok(actor) => actor,
+        Err(error) => {
+            // The space could not be loaded: answer what is queued, then stop.
+            rx.close();
+            while let Some(command) = rx.recv().await {
+                refuse(command, error.clone());
+            }
+            return;
+        }
+    };
+    loop {
+        let command = tokio::select! {
+            command = rx.recv() => command,
+            () = tokio::time::sleep(IDLE), if actor.idle() => None,
+        };
+        let Some(command) = command else { break };
+        let stop = matches!(command, Command::LeaseLost);
+        actor.handle(command).await;
+        if stop || actor.deposed {
+            break;
+        }
+    }
+    rx.close();
+    while let Some(command) = rx.recv().await {
+        refuse(command, BrokerError::refused(Outcome::Fenced));
+    }
+    actor.stop().await;
+}
+
+fn refuse(command: Command, error: BrokerError) {
+    match command {
+        Command::Create { reply, .. } => drop(reply.send(Err(error))),
+        Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
+        Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
+        Command::Member { reply, .. } => drop(reply.send(Err(error))),
+        Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
+        Command::Policy { reply, .. } | Command::Burn { reply, .. } => drop(reply.send(Err(error))),
+        Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
+        Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
+        Command::Unsubscribe { .. } | Command::LeaseLost => {}
+    }
+}
+
+/// A request's ancestry record, kept so children can be checked against it (§6.4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RequestRecord {
+    digest: AncestryDigest,
+    hop_count: u32,
+    effect_class: Option<EffectClass>,
+    requester: DeviceId,
+}
+
+/// A request's claim state under the space's fence (§14.2).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ClaimRecord {
+    last_generation: Generation,
+    claim: Option<Claim>,
+    declined: BTreeSet<DeviceId>,
+    closed_at: Option<Timestamp>,
+}
+
+fn roster_key() -> rtk_proto::DedupKey {
+    state_key("roster", &[])
+}
+
+fn request_key(request: RequestId) -> rtk_proto::DedupKey {
+    state_key("request", request.as_bytes())
+}
+
+fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
+    state_key("claim", request.as_bytes())
+}
+
+/// The sequencer machine names its holder as a device ID; the broker's holder is its broker ID.
+fn holder_device(lease: SequencerLease) -> DeviceId {
+    let bytes = lease.holder.as_bytes();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&bytes[..16]);
+    DeviceId::from_bytes(id)
+}
+
+struct Actor<P, J> {
+    shared: Arc<Shared<P, J>>,
+    space: SpaceId,
+    lease: Option<SequencerLease>,
+    state: SpaceState,
+    roster: Roster,
+    policy: SpacePolicy,
+    backlog: VecDeque<StoredAcceptance>,
+    drained: Arc<AtomicUsize>,
+    consumed: usize,
+    pending: BTreeMap<DeviceId, u32>,
+    fanout: mpsc::Sender<Fanout>,
+    subscribers: usize,
+    budgets: WakeBudgetLedger,
+    coalescer: WakeCoalescer,
+    cycles: WakeCycleDetector,
+    deposed: bool,
+}
+
+impl<P, J> Actor<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// Load a space: its policy from the applied authority journal, its roster and state under
+    /// its fence. A space without a policy does not exist; it may still be created.
+    async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
+        let policy = shared
+            .journals
+            .authority_state(Scope::Space(space), policy_key())
+            .await?
+            .map(|bytes| decode::<SpacePolicy>(&bytes))
+            .transpose()?;
+        let (state, roster) = if policy.is_some() {
+            let mut tx = shared
+                .journals
+                .primary
+                .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+                .await?;
+            let state = rtk_store::ApplyTxn::get_sequenced(
+                &mut tx,
+                StateTable::Registers,
+                space_state_key(),
+            )
+            .await?
+            .map(|bytes| decode::<SpaceState>(&bytes))
+            .transpose()?;
+            let roster =
+                rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers, roster_key())
+                    .await?
+                    .map(|bytes| decode::<Roster>(&bytes))
+                    .transpose()?;
+            drop(tx);
+            (state.unwrap_or_default(), roster.unwrap_or_default())
+        } else {
+            (SpaceState::default(), Roster::default())
+        };
+        let limits = shared.limits;
+        let (fanout, fanout_rx) = mpsc::channel(limits.space_queue_limit.saturating_add(16));
+        let drained = Arc::new(AtomicUsize::new(0));
+        shared.tracker.spawn(fanout_task(
+            shared.clone(),
+            space,
+            fanout_rx,
+            drained.clone(),
+        ));
+        let window = DurationMs::from_millis(limits.wake_budget_window_ms);
+        let mut actor = Self {
+            space,
+            lease: None,
+            state,
+            roster,
+            policy: policy
+                .unwrap_or_else(|| SpacePolicy::new_private(PrincipalId::from_bytes([0; 16]))),
+            backlog: VecDeque::new(),
+            drained,
+            consumed: 0,
+            pending: BTreeMap::new(),
+            fanout,
+            subscribers: 0,
+            budgets: WakeBudgetLedger::new(
+                WakeBudget::new(limits.wake_sender_budget, window),
+                WakeBudget::new(limits.wake_recipient_budget, window),
+            ),
+            coalescer: WakeCoalescer::new(DurationMs::from_millis(limits.wake_window_ms)),
+            cycles: WakeCycleDetector::default(),
+            deposed: false,
+            shared,
+        };
+        if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
+        {
+            // Repair: sequence any notice a crash left unsequenced, and count queues.
+            if let Err(error) = actor.writable().await {
+                tracing::warn!(%space, %error, "space loaded read-only");
+            } else {
+                let _ = actor.publish_notices().await;
+                let _ = actor.count_pending().await;
+            }
+        }
+        if actor.policy.visibility == Discoverability::Listed {
+            actor.shared.directory.set(space, actor.policy.card.clone());
+        }
+        Ok(actor)
+    }
+
+    fn exists(&self) -> bool {
+        self.state.policy_generation != Generation(0)
+    }
+
+    fn idle(&self) -> bool {
+        self.subscribers == 0
+    }
+
+    async fn stop(&mut self) {
+        if let Some(_lease) = self.lease.take() {
+            self.shared.leases.release(Scope::Space(self.space));
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.shared.now()
+    }
+
+    fn retry_after(&self) -> DurationMs {
+        DurationMs::from_millis(self.shared.limits.retry_after_ms)
+    }
+
+    /// The lease, acquiring it (and advancing every store's fence) on first write.
+    async fn writable(&mut self) -> BrokerResult<SequencerLease> {
+        if let Some(lease) = self.lease {
+            return Ok(lease);
+        }
+        let lease = acquire_space_lease(&self.shared, self.space).await?;
+        self.lease = Some(lease);
+        Ok(lease)
+    }
+
+    /// Map a storage fence failure to `fenced` and stop: this broker no longer sequences here.
+    fn fenced<T>(&mut self, result: BrokerResult<T>) -> BrokerResult<T> {
+        if let Err(BrokerError::Refused(Outcome::Fenced)) = &result {
+            self.deposed = true;
+            tracing::warn!(space = %self.space, "storage fence refused this sequencer; stopping");
+        }
+        result
+    }
+
+    async fn handle(&mut self, command: Command) {
+        match command {
+            Command::Create {
+                caller,
+                create,
+                reply,
+            } => {
+                let result = self.create(caller, create).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Send {
+                caller,
+                message,
+                envelope,
+                reply,
+            } => {
+                let result = self.send(caller, message, envelope).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Commit {
+                caller,
+                commit,
+                envelope,
+                reply,
+            } => {
+                let result = self.commit(caller, commit, envelope).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Subscribe {
+                caller,
+                subscriber,
+                reply,
+            } => {
+                let result = self.subscribe(caller, subscriber).await;
+                let _ = reply.send(result);
+            }
+            Command::Unsubscribe { session } => {
+                if self.fanout.send(Fanout::Unsubscribe(session)).await.is_ok() {
+                    self.subscribers = self.subscribers.saturating_sub(1);
+                }
+            }
+            Command::Member { caller, reply } => {
+                let _ = reply.send(self.member(&caller).map(|entry| Recipient {
+                    device: caller.device,
+                    principal: entry.principal,
+                    joined_at: entry.joined_at,
+                }));
+            }
+            Command::Receipts {
+                caller,
+                receipts,
+                reply,
+            } => {
+                let result = self.receipts(caller, receipts).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Policy {
+                caller,
+                change,
+                reply,
+            } => {
+                let result = self.change_policy(caller, change).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Burn {
+                caller,
+                request,
+                reply,
+            } => {
+                let result = self.burn(caller, request).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::JoinRequest {
+                caller,
+                sealed,
+                reply,
+            } => {
+                let result = self.join_request(caller, sealed).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::Evidence {
+                caller,
+                event,
+                reply,
+            } => {
+                let result = self.evidence(caller, event).await;
+                let result = self.fenced(result);
+                let _ = reply.send(result);
+            }
+            Command::LeaseLost => {
+                self.lease = None;
+                self.deposed = true;
+            }
+        }
+    }
+
+    /// The caller's roster entry; a non-member gets the uniform not-found (§13.9).
+    fn member(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        self.roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| entry.principal == caller.principal)
+            .ok_or_else(BrokerError::not_found)
+    }
+
+    /// The checks every write by a member passes first.
+    async fn member_write(&self, caller: &Caller) -> BrokerResult<()> {
+        self.shared.journals.require_not_fail_closed()?;
+        self.member(caller)?;
+        if self
+            .shared
+            .is_revoked(caller.principal, caller.device)
+            .await?
+        {
+            // The broker denies a revoked party's sends until its Removes land (§4.7).
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        Ok(())
+    }
+
+    /// Re-read the space's state under the fence and reload what changed underneath this actor
+    /// (another holder of the same lease serializes behind the same lock, INV-STO-9).
+    async fn sync(&mut self, txn: &mut P::Txn) -> BrokerResult<SpaceState> {
+        let state: SpaceState = match txn.get(StateTable::Registers, space_state_key()).await? {
+            Some(bytes) => decode(&bytes)?,
+            None => return Err(BrokerError::not_found()),
+        };
+        if state.roster_version != self.state.roster_version {
+            self.roster = match txn.get(StateTable::Registers, roster_key()).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => Roster::default(),
+            };
+        }
+        if state.policy_generation != self.policy.generation
+            && let Some(bytes) = self
+                .shared
+                .journals
+                .authority_state(Scope::Space(self.space), policy_key())
+                .await?
+        {
+            self.policy = decode(&bytes)?;
+        }
+        self.state = state;
+        Ok(state)
+    }
+
+    fn drain(&mut self) {
+        let drained = self.drained.load(Ordering::Acquire);
+        let newly = drained.saturating_sub(self.consumed);
+        for _ in 0..newly {
+            self.backlog.pop_front();
+        }
+        self.consumed = drained;
+    }
+
+    /// The sequencer machine rebuilt from the stored next sequence and the fan-out backlog.
+    fn machine(&mut self, lease: SequencerLease, next_seq: Seq) -> BrokerResult<Sequencer> {
+        self.drain();
+        let config = SequencerConfig {
+            queue_limit: self.shared.limits.space_queue_limit,
+            retry_after: self.retry_after(),
+        };
+        let backlog: Vec<StoredAcceptance> = self
+            .backlog
+            .iter()
+            .filter(|row| row.accepted.seq < next_seq)
+            .cloned()
+            .collect();
+        let mut machine = Sequencer::from_stored(
+            self.space,
+            lease.generation,
+            holder_device(lease),
+            next_seq,
+            config,
+            backlog,
+        )?;
+        machine.set_quorum(QuorumStatus::Established);
+        Ok(machine)
+    }
+
+    async fn create(&mut self, caller: Caller, create: SpaceCreate) -> BrokerResult<SpaceCreated> {
+        self.shared.journals.require_not_fail_closed()?;
+        let shared = self.shared.clone();
+        let now = self.now();
+        if self.exists() {
+            if self.roster.members.contains_key(&caller.device) {
+                let lease = self.writable().await?;
+                return Ok(SpaceCreated {
+                    space: self.space,
+                    generation: lease.generation,
+                });
+            }
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if !shared.limiter.allow_identity(
+            "space-creation",
+            &caller,
+            shared.rates.space_creation,
+            &shared.rates,
+            now,
+        ) {
+            return Err(BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(shared.rates.space_creation.per_ms),
+            });
+        }
+        let policy = create.policy;
+        policy.validate(self.space)?;
+        let creator_rights = policy.rights_of(caller.principal);
+        if policy.generation != Generation(1)
+            || !holds(&creator_rights, rights::ADMIN)
+            || !policy.lock_permits(caller.principal)
+            || (policy.visibility == Discoverability::Listed && caller.probationary)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if let Some(card) = &policy.card {
+            card.verify(&caller.key)?;
+        }
+        let lease = self.writable().await?;
+        let event = rtk_proto::AuthorityEvent::PolicyGeneration {
+            space: self.space,
+            generation: policy.generation,
+            policy: encode(&policy)?,
+        };
+        shared
+            .journals
+            .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+            .await?;
+        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let stored: Option<SpaceState> = txn
+            .get(StateTable::Registers, space_state_key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        let mut state = stored.unwrap_or(SpaceState {
+            next_seq: Seq(1),
+            epoch: create.epoch,
+            roster_version: 0,
+            policy_generation: policy.generation,
+            noticed_through: 0,
+        });
+        let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
+            Some(bytes) => decode::<Roster>(&bytes)?,
+            None => Roster {
+                epoch: create.epoch,
+                members: BTreeMap::new(),
+            },
+        };
+        if roster.members.is_empty() {
+            roster.members.insert(
+                caller.device,
+                RosterEntry {
+                    principal: caller.principal,
+                    certificate: caller.certificate.clone(),
+                    joined_at: Seq(0),
+                },
+            );
+            state.roster_version = state.roster_version.saturating_add(1);
+        } else if !roster.members.contains_key(&caller.device) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        state.policy_generation = policy.generation;
+        txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
+            .await?;
+        txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
+            .await?;
+        txn.commit().await?;
+        self.state = state;
+        self.roster = roster;
+        self.policy = policy;
+        if self.policy.visibility == Discoverability::Listed {
+            shared.directory.set(self.space, self.policy.card.clone());
+        }
+        self.publish_notices().await?;
+        tracing::info!(space = %self.space, "space created");
+        Ok(SpaceCreated {
+            space: self.space,
+            generation: lease.generation,
+        })
+    }
+
+    /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
+    async fn send(
+        &mut self,
+        caller: Caller,
+        message: SendMessage,
+        envelope: Envelope,
+    ) -> BrokerResult<SendAccepted> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let header = message.header.statement.clone();
+        let digest = message.header.digest()?;
+        let now = self.now();
+        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let state = self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        let key = SendKey {
+            sender_device: caller.device,
+            space: self.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+        };
+        let dedup = send_dedup_key(&key)?;
+        if let Some(prior) = txn.get_dedup(dedup).await? {
+            drop(txn);
+            let prior: Acceptance = decode(&prior)?;
+            if prior.header_digest != digest {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            return self.accepted(prior.seq, true).await;
+        }
+        if envelope.epoch != state.epoch {
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
+        if header.policy_generation != self.policy.generation {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        let role_rights = self.policy.rights_of(caller.principal);
+        let registry = &shared.registry;
+        let op = if header.kind == Kind::Reaction {
+            "reaction.send"
+        } else {
+            "send"
+        };
+        authorize(
+            registry,
+            caller.principal,
+            &role_rights,
+            op,
+            self.space,
+            None,
+            now,
+        )?;
+        if let Some(claim) = &header.budget_claim {
+            authorize(
+                registry,
+                caller.principal,
+                &role_rights,
+                "spend",
+                self.space,
+                Some(claim.ledger.clone()),
+                now,
+            )?;
+        }
+        if header.kind == Kind::Request {
+            self.check_request(&mut txn, &caller, &header, &role_rights, now)
+                .await?;
+        }
+        if let Some(change) = header.claimed_state_change {
+            self.apply_claim(&mut txn, &caller, &header, change, now)
+                .await?;
+        }
+        self.check_dispatch_consent(&caller, &header, now).await?;
+        let (grants, wake) = self
+            .grant_wakes(&caller, &header, &role_rights, state.next_seq, now)
+            .await?;
+        let request = SendRequest {
+            sender_device: caller.device,
+            space: self.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+            generation: lease.generation,
+            holder: holder_device(lease),
+            header_digest: digest,
+        };
+        let mut machine = self.machine(lease, state.next_seq)?;
+        let decision = machine.accept(now, request.clone())?;
+        let acceptance = match decision {
+            SequencerDecision::Accepted(acceptance) => acceptance,
+            SequencerDecision::Deduplicated(prior) => {
+                drop(txn);
+                return self.accepted(prior.seq, true).await;
+            }
+            SequencerDecision::Overloaded { retry_after, .. } => {
+                return Err(BrokerError::Overloaded { retry_after });
+            }
+        };
+        let record = LogRecord::Message(MessageRecord {
+            header: message.header,
+            mls: message.mls,
+            accepted_at: now,
+            epoch: envelope.epoch,
+            grants,
+            wake,
+        });
+        let item = txn.append_ciphertext(dedup, record.encode()?).await?;
+        if item.seq != acceptance.seq {
+            return Err(BrokerError::Failed(
+                "store sequence diverged from the sequencer",
+            ));
+        }
+        let mut next = state;
+        next.next_seq = Seq(acceptance.seq.0 + 1);
+        txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
+            .await?;
+        txn.put_dedup(dedup, encode(&acceptance)?).await?;
+        self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
+            .await?;
+        machine.commit(request, &decision)?;
+        rtk_env::failpoint!("broker.before_send_commit")
+            .map_err(|_| BrokerError::refused(Outcome::Unknown))?;
+        txn.commit().await?;
+        rtk_env::failpoint!("broker.after_send_commit")
+            .map_err(|_| BrokerError::refused(Outcome::Unknown))?;
+        self.state = next;
+        self.backlog.push_back(StoredAcceptance {
+            key,
+            accepted: acceptance,
+            scheduled: true,
+        });
+        self.ping_offline(&record, now);
+        let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
+        self.publish(acceptance.seq, lease.generation, record).await;
+        reply
+    }
+
+    /// The `send.accepted` result for the item at `seq`, re-derived from the stored record.
+    async fn accepted(&self, seq: Seq, deduplicated: bool) -> BrokerResult<SendAccepted> {
+        let items = self
+            .shared
+            .journals
+            .primary
+            .read_space_from(self.space, seq, 1)
+            .await?;
+        let item = items
+            .into_iter()
+            .find(|item| item.seq == seq)
+            .ok_or(BrokerError::refused(Outcome::BurnedBeforeDelivery))?;
+        let record = LogRecord::decode(&item.ciphertext)?;
+        self.accepted_from(seq, item.generation, &record, deduplicated)
+    }
+
+    fn accepted_from(
+        &self,
+        seq: Seq,
+        generation: Generation,
+        record: &LogRecord,
+        deduplicated: bool,
+    ) -> BrokerResult<SendAccepted> {
+        let signer = self.shared.signer();
+        let (wake, sender_view) = match record {
+            LogRecord::Message(m) => (
+                m.wake.clone(),
+                m.grants.values().copied().min().unwrap_or(WakeLevel::None),
+            ),
+            _ => (None, WakeLevel::None),
+        };
+        let annotation = signer.annotation(self.space, seq, generation, record, sender_view)?;
+        let receipt = signer.accepted_receipt(
+            MessageRef {
+                space: self.space,
+                seq,
+                header_digest: record.digest()?,
+            },
+            record.accepted_at(),
+        )?;
+        Ok(SendAccepted {
+            receipt,
+            annotation,
+            wake,
+            deduplicated,
+        })
+    }
+
+    /// Check a request's ancestry and hop count against the broker's request records (§6.4) and
+    /// record it for its children. Cross-broker parents need signed ancestry receipts, which
+    /// federation carries; a parent unknown here is refused.
+    async fn check_request(
+        &mut self,
+        txn: &mut P::Txn,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        role_rights: &BTreeSet<rtk_policy::Right>,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        if txn
+            .get(StateTable::Registers, request_key(header.request_id))
+            .await?
+            .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let parent = match header.parent_request {
+            None => None,
+            Some(parent) => {
+                let record: RequestRecord =
+                    match txn.get(StateTable::Registers, request_key(parent)).await? {
+                        Some(bytes) => decode(&bytes)?,
+                        None => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                    };
+                Some(ParentAncestry {
+                    request: parent,
+                    digest: record.digest,
+                    hop_count: record.hop_count,
+                })
+            }
+        };
+        let root_authorized = parent.is_some()
+            || authorize(
+                &self.shared.registry,
+                caller.principal,
+                role_rights,
+                rights::REQUEST_ROOT,
+                self.space,
+                None,
+                now,
+            )
+            .is_ok();
+        let max_hops = self.policy.max_hops.min(self.shared.limits.max_hops);
+        validate_header_ancestry(header, parent, root_authorized, max_hops)?;
+        let record = RequestRecord {
+            digest: header.ancestry_digest,
+            hop_count: header.hop_count,
+            effect_class: header.effect_class,
+            requester: caller.device,
+        };
+        txn.put(
+            StateTable::Registers,
+            request_key(header.request_id),
+            encode(&record)?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Apply a claimed state change under the fence (§14.2), mirroring the claim into the
+    /// store's claim table, which the evidence journal fences attempts against (§10.4).
+    async fn apply_claim(
+        &mut self,
+        txn: &mut P::Txn,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        change: StateChange,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let request = header.request_id;
+        let Some(request_record) = txn
+            .get(StateTable::Registers, request_key(request))
+            .await?
+            .map(|bytes| decode::<RequestRecord>(&bytes))
+            .transpose()?
+        else {
+            return Err(BrokerError::not_found());
+        };
+        let mut record: ClaimRecord =
+            match txn.get(StateTable::Registers, claim_key(request)).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => ClaimRecord::default(),
+            };
+        if record.closed_at.is_some() && matches!(change, StateChange::Claim | StateChange::Renew) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
+        let mut coordinator = ClaimCoordinator::from_stored(
+            request,
+            record.last_generation,
+            record.claim,
+            BTreeSet::new(),
+            record.declined.clone(),
+        )?;
+        coordinator.set_quorum(QuorumStatus::Established);
+        let lease = DurationMs::from_millis(self.shared.limits.claim_lease_ms);
+        let mut closed = false;
+        match change {
+            StateChange::Claim => {
+                let role_rights = self.policy.rights_of(caller.principal);
+                authorize(
+                    &self.shared.registry,
+                    caller.principal,
+                    &role_rights,
+                    rights::CLAIM,
+                    self.space,
+                    None,
+                    now,
+                )?;
+                let claim = coordinator.acquire(caller.device, now, lease)?;
+                if claim.claim_generation != header.claim_generation {
+                    return Err(BrokerError::refused(Outcome::Fenced));
+                }
+            }
+            StateChange::Renew => {
+                coordinator.renew(caller.device, header.claim_generation, now, lease)?;
+            }
+            StateChange::Decline => {
+                coordinator.decline(caller.device, header.claim_generation, now)?;
+            }
+            StateChange::Complete | StateChange::DeadLetter => {
+                coordinator.release(caller.device, header.claim_generation, now)?;
+                closed = true;
+            }
+            StateChange::Cancel => {
+                let holder = matches!(coordinator.state(), ClaimState::Held(claim)
+                    if claim.accepts(caller.device, header.claim_generation, now));
+                if !holder && request_record.requester != caller.device {
+                    return Err(BrokerError::refused(Outcome::Fenced));
+                }
+                closed = true;
+            }
+            StateChange::Accept | StateChange::Dispute | StateChange::ResolveDispute => {
+                return Ok(());
+            }
+        }
+        record.last_generation = coordinator.next_generation();
+        record.claim = match coordinator.state() {
+            ClaimState::Held(claim) => Some(claim),
+            ClaimState::Unclaimed => None,
+        };
+        if change == StateChange::Decline {
+            record.declined.insert(caller.device);
+        }
+        if closed {
+            record.closed_at = Some(now);
+        }
+        txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
+            .await?;
+        let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
+        let executor = record.claim.map_or(caller.device, |claim| claim.holder);
+        let executor_key = self
+            .roster
+            .members
+            .get(&executor)
+            .map_or(caller.key, RosterEntry::key);
+        let previous = txn.get_claim(request).await?;
+        txn.put_claim(SeqClaim {
+            request,
+            generation: record.last_generation,
+            executor,
+            executor_key,
+            effect_class,
+            claimable_at: previous.map_or(now, |claim| claim.claimable_at),
+            closed_at: record.closed_at,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// A request addressed to principals that opted into a broker-enforced dispatch filter is
+    /// refused here when the filter declines it (§12.9); the endpoint still decides the rest.
+    async fn check_dispatch_consent(
+        &self,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let Audience::Principals(targets) = &header.audience else {
+            return Ok(());
+        };
+        if header.kind != Kind::Request {
+            return Ok(());
+        }
+        for target in targets {
+            if let Some(filter) = self.shared.consent_filter(*target).await? {
+                let world = consent_world(caller, self.space, header);
+                let result = rtk_policy::evaluate_published_consent(
+                    now,
+                    Some(rtk_policy::PublishedConsent::new(Some(&filter))),
+                    rtk_proto::ConsentAction::Dispatch,
+                    &world,
+                    rtk_proto::PrincipalKind::Agent,
+                    None,
+                );
+                if matches!(result, rtk_policy::ConsentResult::Deny { .. }) {
+                    return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute each woken principal's grant (§11.2) from the sender's role rights, wake budgets,
+    /// coalescing, the loop detector and any broker-enforced consent ceiling. The grant goes in
+    /// each recipient's annotation; the sender's receipt names the reduction, never the rule.
+    async fn grant_wakes(
+        &mut self,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        role_rights: &BTreeSet<rtk_policy::Right>,
+        next_seq: Seq,
+        now: Timestamp,
+    ) -> BrokerResult<(BTreeMap<PrincipalId, WakeLevel>, Option<Outcome>)> {
+        let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
+        if request.wake_requested() == WakeLevel::None {
+            return Ok((BTreeMap::new(), None));
+        }
+        let rights = wake_rights(role_rights, caller.probationary);
+        let members = self.roster.principals();
+        let mut grants = BTreeMap::new();
+        let mut outcome: Option<(WakeLevel, Outcome)> = None;
+        for target in request.wake_targets() {
+            if !members.contains(target) {
+                continue;
+            }
+            let consent_ceiling = match self.shared.consent_filter(*target).await? {
+                Some(filter) => {
+                    let world = consent_world(caller, self.space, header);
+                    match rtk_policy::evaluate_published_consent(
+                        now,
+                        Some(rtk_policy::PublishedConsent::new(Some(&filter))),
+                        rtk_proto::ConsentAction::Wake,
+                        &world,
+                        rtk_proto::PrincipalKind::Agent,
+                        None,
+                    ) {
+                        rtk_policy::ConsentResult::Allow { ceiling } => {
+                            ceiling.unwrap_or(WakeLevel::Interrupt)
+                        }
+                        rtk_policy::ConsentResult::Unknown => WakeLevel::Interrupt,
+                        _ => WakeLevel::None,
+                    }
+                }
+                None => WakeLevel::Interrupt,
+            };
+            let grant = grant_wake(WakeGrantInput {
+                now,
+                sender: caller.principal,
+                recipient: *target,
+                request: &request,
+                rights: &rights,
+                consent_ceiling,
+                quiet_hours_ceiling: WakeLevel::Interrupt,
+                budgets: &mut self.budgets,
+                coalescer: &mut self.coalescer,
+                group: Some(self.space),
+                role: None,
+                message_seq: Some(next_seq),
+                cycles: &self.cycles,
+            })?;
+            if grant.granted != WakeLevel::None {
+                grants.insert(*target, grant.granted);
+                let _ = self.cycles.record_edge(now, caller.principal, *target);
+            }
+            if let Some(reduced) = grant.outcome()
+                && outcome
+                    .as_ref()
+                    .is_none_or(|(level, _)| grant.granted < *level)
+            {
+                outcome = Some((grant.granted, reduced));
+            }
+        }
+        Ok((grants, outcome.map(|(_, outcome)| outcome)))
+    }
+
+    /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none
+    /// and catches up by cursor instead (§15.2).
+    async fn queue_pointers(
+        &mut self,
+        txn: &mut P::Txn,
+        record: &LogRecord,
+        seq: Seq,
+        sender: DeviceId,
+    ) -> BrokerResult<()> {
+        let limit = u32::try_from(self.shared.limits.recipient_queue_limit).unwrap_or(u32::MAX);
+        let recipients: Vec<Recipient> = self
+            .roster
+            .members
+            .iter()
+            .filter(|(device, _)| **device != sender)
+            .map(|(device, entry)| Recipient {
+                device: *device,
+                principal: entry.principal,
+                joined_at: entry.joined_at,
+            })
+            .collect();
+        let mut added: Vec<Recipient> = Vec::new();
+        if let LogRecord::Commit(commit) = record {
+            for cert in &commit.adds {
+                added.push(Recipient {
+                    device: cert.statement.device,
+                    principal: cert.statement.principal,
+                    joined_at: seq,
+                });
+            }
+        }
+        for recipient in recipients.into_iter().chain(added) {
+            if crate::wire::classify(record, seq, recipient) == crate::wire::ViewClass::Skip {
+                continue;
+            }
+            let pending = self.pending.entry(recipient.device).or_insert(0);
+            if *pending >= limit {
+                continue;
+            }
+            txn.queue_pointer(QueuePointer {
+                recipient: recipient.device,
+                seq,
+            })
+            .await?;
+            *pending += 1;
+        }
+        Ok(())
+    }
+
+    /// Count each member's undelivered pointers (after its stored cursor).
+    async fn count_pending(&mut self) -> BrokerResult<()> {
+        let lease = self.writable().await?;
+        let mut txn = self
+            .shared
+            .journals
+            .primary
+            .sequenced(self.space, lease)
+            .await?;
+        let devices: Vec<DeviceId> = self.roster.members.keys().copied().collect();
+        for device in devices {
+            let cursor = txn.get_cursor(device).await?.unwrap_or_default();
+            let queued = txn.queue(device).await?;
+            let pending = queued.iter().filter(|seq| **seq > cursor).count();
+            self.pending
+                .insert(device, u32::try_from(pending).unwrap_or(u32::MAX));
+        }
+        drop(txn);
+        Ok(())
+    }
+
+    /// A content-free ping to each woken principal's devices that have no live session (§5).
+    fn ping_offline(&self, record: &LogRecord, now: Timestamp) {
+        let LogRecord::Message(message) = record else {
+            return;
+        };
+        for (principal, level) in &message.grants {
+            if *level == WakeLevel::None {
+                continue;
+            }
+            for device in self.roster.devices_of(*principal) {
+                if self.shared.hub.is_online(device) {
+                    continue;
+                }
+                let Some(platform) = self.shared.push_registrations.platform(device) else {
+                    continue;
+                };
+                if !self.shared.limiter.allow(
+                    "push-ping",
+                    &[(
+                        crate::limits::Subject::Device(device),
+                        self.shared.rates.pings,
+                    )],
+                    now,
+                ) {
+                    continue;
+                }
+                let shared = self.shared.clone();
+                let ping = crate::push::PushPing {
+                    device,
+                    platform,
+                    broker: shared.broker_id(),
+                    at: now,
+                };
+                self.shared.tracker.spawn(async move {
+                    if let Err(outcome) = shared.push.ping(ping).await {
+                        tracing::debug!(%device, %outcome, "push ping not sent");
+                    }
+                });
+            }
+        }
+    }
+
+    /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
+    async fn commit(
+        &mut self,
+        caller: Caller,
+        commit: MembershipCommit,
+        envelope: Envelope,
+    ) -> BrokerResult<SendAccepted> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let header = commit.header.statement.clone();
+        let digest = commit.header.digest()?;
+        let now = self.now();
+        if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let state = self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        let key = SendKey {
+            sender_device: caller.device,
+            space: self.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+        };
+        let dedup = send_dedup_key(&key)?;
+        if let Some(prior) = txn.get_dedup(dedup).await? {
+            drop(txn);
+            let prior: Acceptance = decode(&prior)?;
+            if prior.header_digest != digest {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            return self.accepted(prior.seq, true).await;
+        }
+        if envelope.epoch != state.epoch {
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
+        if header.policy_generation != self.policy.generation {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        let role_rights = self.policy.rights_of(caller.principal);
+        let registry = &shared.registry;
+        let mut added = BTreeSet::new();
+        for cert in &commit.adds {
+            let statement = &cert.statement;
+            if self.roster.members.contains_key(&statement.device)
+                || !added.insert(statement.device)
+                || !self.policy.lock_permits(statement.principal)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            // The broker checks what it can of the certificate (its signature, where the
+            // admitting key is known to it); endpoints validate admission (§4.3).
+            if let rtk_proto::Admitter::Device(admitter) = statement.admitted_by {
+                let key = if admitter == statement.device {
+                    Some(statement.device_key)
+                } else {
+                    self.roster.members.get(&admitter).map(RosterEntry::key)
+                };
+                if let Some(key) = key {
+                    cert.verify(&key)?;
+                }
+            }
+        }
+        if !commit.adds.is_empty() {
+            authorize(
+                registry,
+                caller.principal,
+                &role_rights,
+                rights::INVITE,
+                self.space,
+                None,
+                now,
+            )?;
+            crate::mls::check_welcome(&commit.welcome)
+                .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        } else if !commit.welcome.is_empty() {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut removed = BTreeSet::new();
+        for device in &commit.removes {
+            let Some(entry) = self.roster.members.get(device) else {
+                return Err(BrokerError::not_found());
+            };
+            if entry.principal != caller.principal {
+                authorize(
+                    registry,
+                    caller.principal,
+                    &role_rights,
+                    rights::REMOVE,
+                    self.space,
+                    None,
+                    now,
+                )?;
+            }
+            if !removed.insert(*device) || added.contains(device) {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+        }
+        let request = SendRequest {
+            sender_device: caller.device,
+            space: self.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+            generation: lease.generation,
+            holder: holder_device(lease),
+            header_digest: digest,
+        };
+        let mut machine = self.machine(lease, state.next_seq)?;
+        let decision = machine.accept(now, request.clone())?;
+        let acceptance = match decision {
+            SequencerDecision::Accepted(acceptance) => acceptance,
+            SequencerDecision::Deduplicated(prior) => {
+                drop(txn);
+                return self.accepted(prior.seq, true).await;
+            }
+            SequencerDecision::Overloaded { retry_after, .. } => {
+                return Err(BrokerError::Overloaded { retry_after });
+            }
+        };
+        let record = LogRecord::Commit(CommitRecord {
+            header: commit.header,
+            mls: commit.mls,
+            accepted_at: now,
+            epoch: envelope.epoch,
+            adds: commit.adds,
+            removes: commit.removes,
+            welcome: commit.welcome,
+        });
+        let item = txn.append_ciphertext(dedup, record.encode()?).await?;
+        if item.seq != acceptance.seq {
+            return Err(BrokerError::Failed(
+                "store sequence diverged from the sequencer",
+            ));
+        }
+        let mut roster = self.roster.clone();
+        if let LogRecord::Commit(c) = &record {
+            for cert in &c.adds {
+                roster.members.insert(
+                    cert.statement.device,
+                    RosterEntry {
+                        principal: cert.statement.principal,
+                        certificate: cert.clone(),
+                        joined_at: acceptance.seq,
+                    },
+                );
+            }
+            for device in &c.removes {
+                roster.members.remove(device);
+            }
+        }
+        roster.epoch = envelope.epoch.saturating_add(1);
+        let mut next = state;
+        next.next_seq = Seq(acceptance.seq.0 + 1);
+        next.epoch = roster.epoch;
+        next.roster_version = next.roster_version.saturating_add(1);
+        txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
+            .await?;
+        txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
+            .await?;
+        txn.put_dedup(dedup, encode(&acceptance)?).await?;
+        self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
+            .await?;
+        machine.commit(request, &decision)?;
+        txn.commit().await?;
+        self.state = next;
+        self.roster = roster;
+        for device in &removed {
+            self.pending.remove(device);
+        }
+        self.backlog.push_back(StoredAcceptance {
+            key,
+            accepted: acceptance,
+            scheduled: true,
+        });
+        let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
+        self.publish(acceptance.seq, lease.generation, record).await;
+        for device in removed {
+            let _ = self.fanout.send(Fanout::Remove(device)).await;
+        }
+        reply
+    }
+
+    async fn subscribe(
+        &mut self,
+        caller: Caller,
+        subscriber: Subscriber,
+    ) -> BrokerResult<Subscribed> {
+        let entry = self.member(&caller)?;
+        let recipient = Recipient {
+            device: caller.device,
+            principal: entry.principal,
+            joined_at: entry.joined_at,
+        };
+        self.fanout
+            .send(Fanout::Subscribe(recipient, subscriber))
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+        self.subscribers += 1;
+        Ok(Subscribed { recipient })
+    }
+
+    /// Record endpoint receipts (§9.2) and advance the recipient's cursor on
+    /// `delivered-to-endpoint`, then forward them to each message's sender.
+    async fn receipts(
+        &mut self,
+        caller: Caller,
+        receipts: Vec<Signed<Receipt>>,
+    ) -> BrokerResult<()> {
+        self.shared.journals.require_not_fail_closed()?;
+        self.member(&caller)?;
+        let key = caller.key;
+        let checked = receipts.clone();
+        let space = self.space;
+        let device = caller.device;
+        self.shared
+            .journals
+            .compute()
+            .submit(move || {
+                checked.iter().all(|signed| {
+                    signed.verify(&key).is_ok()
+                        && signed.statement.issuer() == Issuer::Device(device)
+                        && signed.statement.kind() != ReceiptKind::AcceptedByBroker
+                        && matches!(signed.statement.subject(), ReceiptSubject::Message(r) if r.space == space)
+                })
+            })?
+            .await?
+            .then_some(())
+            .ok_or(BrokerError::refused(Outcome::SignatureInvalid))?;
+        let lease = self.writable().await?;
+        let mut txn = self
+            .shared
+            .journals
+            .primary
+            .sequenced(self.space, lease)
+            .await?;
+        self.sync(&mut txn).await?;
+        let mut delivered_through: Option<Seq> = None;
+        for signed in &receipts {
+            let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
+            txn.put(
+                StateTable::Receipts,
+                rtk_proto::DedupKey(digest),
+                encode(signed)?,
+            )
+            .await?;
+            if signed.statement.kind() == ReceiptKind::DeliveredToEndpoint
+                && let ReceiptSubject::Message(reference) = signed.statement.subject()
+            {
+                delivered_through =
+                    Some(delivered_through.map_or(reference.seq, |s| s.max(reference.seq)));
+            }
+        }
+        if let Some(seq) = delivered_through {
+            txn.set_cursor(caller.device, seq).await?;
+            let cursor = txn.get_cursor(caller.device).await?.unwrap_or(seq);
+            let queued = txn.queue(caller.device).await?;
+            let pending = queued.iter().filter(|s| **s > cursor).count();
+            self.pending
+                .insert(caller.device, u32::try_from(pending).unwrap_or(u32::MAX));
+        }
+        txn.commit().await?;
+        for signed in receipts {
+            let ReceiptSubject::Message(reference) = signed.statement.subject() else {
+                continue;
+            };
+            let Ok(items) = self
+                .shared
+                .journals
+                .primary
+                .read_space_from(self.space, reference.seq, 1)
+                .await
+            else {
+                continue;
+            };
+            let Some(sender) = items
+                .first()
+                .filter(|item| item.seq == reference.seq)
+                .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
+                .and_then(|record| record.sender())
+            else {
+                continue;
+            };
+            if let Ok(frame) = Frame::wrap(
+                0,
+                &Receipts {
+                    receipts: vec![signed],
+                },
+            ) {
+                self.shared.hub.send(sender, &frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a new policy generation journal-first (§19 category 6) and sequence its notice.
+    async fn change_policy(
+        &mut self,
+        caller: Caller,
+        change: PolicyChange,
+    ) -> BrokerResult<AuthorityAck> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let now = self.now();
+        let current = self.policy.clone();
+        let policy = change.policy;
+        policy.validate(self.space)?;
+        policy.check_change(&current, caller.principal)?;
+        let listing = policy.visibility == Discoverability::Listed
+            && (current.visibility != Discoverability::Listed || policy.card != current.card);
+        if listing {
+            if caller.probationary {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if !shared.limiter.allow_identity(
+                "card-creation",
+                &caller,
+                shared.rates.card_creation,
+                &shared.rates,
+                now,
+            ) {
+                return Err(BrokerError::Overloaded {
+                    retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
+                });
+            }
+            if let Some(card) = &policy.card {
+                card.verify(&caller.key)?;
+            }
+        }
+        let event = rtk_proto::AuthorityEvent::PolicyGeneration {
+            space: self.space,
+            generation: policy.generation,
+            policy: encode(&policy)?,
+        };
+        let expected = current.generation;
+        let outcome = shared
+            .journals
+            .commit_authority(lease, &event, move |tx| {
+                Box::pin(async move {
+                    let stored = rtk_store::ApplyTxn::get(tx, policy_key()).await?;
+                    let generation = stored
+                        .map(|bytes| rtk_codec::from_slice::<SpacePolicy>(&bytes))
+                        .transpose()
+                        .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
+                        .map(|p| p.generation);
+                    if generation != Some(expected) {
+                        return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
+        self.policy = policy;
+        self.state.policy_generation = self.policy.generation;
+        shared.directory.set(
+            self.space,
+            (self.policy.visibility == Discoverability::Listed)
+                .then(|| self.policy.card.clone())
+                .flatten(),
+        );
+        self.publish_notices().await?;
+        Ok(ack(&outcome))
+    }
+
+    /// An explicit burn by a holder of `burn` (§8.4): committed journal-first as a burn-feed
+    /// entry, whose application removes the ciphertext and its queue pointers; its notice is
+    /// then sequenced so members delete their copies, before anything later in catch-up.
+    async fn burn(
+        &mut self,
+        caller: Caller,
+        request: Signed<BurnRequest>,
+    ) -> BrokerResult<AuthorityAck> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let now = self.now();
+        request.verify(&caller.key)?;
+        let target = request.statement.target;
+        if request.statement.requester != caller.device || target.space != self.space {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let role_rights = self.policy.rights_of(caller.principal);
+        authorize(
+            &shared.registry,
+            caller.principal,
+            &role_rights,
+            rights::BURN,
+            self.space,
+            None,
+            now,
+        )?;
+        let items = shared
+            .journals
+            .primary
+            .read_space_from(self.space, target.seq, 1)
+            .await?;
+        let found = items
+            .into_iter()
+            .find(|item| item.seq == target.seq)
+            .map(|item| LogRecord::decode(&item.ciphertext))
+            .transpose()?;
+        match found {
+            Some(record) if record.digest()? == target.header_digest => {}
+            Some(_) => return Err(BrokerError::not_found()),
+            None => {
+                // Already burned (or never existed): a retry gets the earlier result.
+                let existing = shared
+                    .journals
+                    .authority_state(
+                        Scope::Space(self.space),
+                        crate::journal::burn_key(target.seq),
+                    )
+                    .await?;
+                if existing.is_none() {
+                    return Err(BrokerError::not_found());
+                }
+            }
+        }
+        let notice = BurnNotice {
+            space: self.space,
+            seq: target.seq,
+            header_digest: target.header_digest,
+            trigger_class: BurnTriggerClass::Explicit,
+            authorization_ref: BurnAuthorization::Explicit(request).digest()?,
+        };
+        let outcome = shared
+            .journals
+            .commit_authority(lease, &rtk_proto::AuthorityEvent::Burn(notice), |_| {
+                Box::pin(async { Ok(()) })
+            })
+            .await?;
+        self.publish_notices().await?;
+        Ok(ack(&outcome))
+    }
+
+    /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
+    /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
+    /// receive it as an instruction.
+    async fn join_request(&mut self, caller: Caller, sealed: Vec<u8>) -> BrokerResult<Accepted> {
+        self.shared.journals.require_not_fail_closed()?;
+        let now = self.now();
+        if !self.exists() || self.policy.visibility == Discoverability::Private {
+            return Err(BrokerError::not_found());
+        }
+        if self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
+            || self.roster.principals().contains(&caller.principal)
+            || !self.shared.limiter.allow_identity(
+                "join-request",
+                &caller,
+                self.shared.rates.join_requests,
+                &self.shared.rates,
+                now,
+            )
+        {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        let notice = Notice::JoinRequest {
+            requester: caller.principal,
+            sealed,
+        };
+        let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
+            "ratatoskr.broker.join-request",
+            &notice,
+        )?);
+        let seq = self.sequence_notices(vec![(key, notice)], None).await?;
+        Ok(Accepted {
+            seq: seq.first().copied(),
+        })
+    }
+
+    /// Journal an execution-evidence event (§10.3): the attempt is acknowledged only once its
+    /// append is durable in the independent journal.
+    async fn evidence(&mut self, caller: Caller, event: EvidenceEvent) -> BrokerResult<AttemptAck> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let now = self.now();
+        let attempt_id = match &event {
+            EvidenceEvent::Attempt(attempt) => {
+                let record = &attempt.record().statement;
+                if record.executor != caller.device {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                record.attempt_id
+            }
+            EvidenceEvent::Outcome(outcome) => {
+                if outcome.statement.executor != caller.device {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                outcome.statement.attempt_id
+            }
+            EvidenceEvent::Reconciliation(resolution) => {
+                if resolution.statement.reconciler != caller.device {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let role_rights = self.policy.rights_of(caller.principal);
+                authorize(
+                    &shared.registry,
+                    caller.principal,
+                    &role_rights,
+                    rights::RECONCILE,
+                    self.space,
+                    None,
+                    now,
+                )?;
+                shared
+                    .journals
+                    .admit_reconciler(self.space, lease, caller.device, caller.key)
+                    .await?;
+                resolution.statement.attempt_id
+            }
+            EvidenceEvent::ApprovalConsumption(_) => {
+                // Approval consumption is recorded by the broker's own E1 commit, not submitted.
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        };
+        let outcome = shared
+            .journals
+            .commit_evidence(self.space, lease, &event, |_| Box::pin(async { Ok(()) }))
+            .await?;
+        let (position, deduplicated) = match &outcome {
+            rtk_store::AppendOutcome::Committed(head) => (head.position, false),
+            rtk_store::AppendOutcome::Deduplicated(entry) => (entry.position(), true),
+        };
+        Ok(AttemptAck {
+            attempt_id,
+            position,
+            deduplicated,
+        })
+    }
+
+    /// Sequence a notice for every applied authority entry of this space not yet noticed
+    /// (policy generations and burns), in journal order. Also run at load, so a crash between an
+    /// authority commit and its notice is repaired before the space serves.
+    async fn publish_notices(&mut self) -> BrokerResult<()> {
+        let shared = self.shared.clone();
+        let scope = Scope::Space(self.space);
+        let applied = shared
+            .journals
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?
+            .position;
+        let mut from = self.state.noticed_through;
+        while from < applied {
+            let entries = shared
+                .journals
+                .authority
+                .read_from(scope, from + 1, shared.limits.catch_up_page)
+                .await?;
+            if entries.is_empty() {
+                break;
+            }
+            let mut notices = Vec::new();
+            let mut last = from;
+            for entry in entries.iter().take_while(|e| e.position() <= applied) {
+                last = entry.position();
+                let notice = match rtk_proto::AuthorityEvent::from_body(entry.body())? {
+                    rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
+                        Some(Notice::Policy(Box::new(decode(&policy)?)))
+                    }
+                    rtk_proto::AuthorityEvent::Burn(notice) => Some(Notice::Burn(notice)),
+                    _ => None,
+                };
+                if let Some(notice) = notice {
+                    notices.push((notice_dedup_key(entry.position())?, notice));
+                }
+            }
+            if last == from {
+                break;
+            }
+            self.sequence_notices(notices, Some(last)).await?;
+            from = last;
+        }
+        Ok(())
+    }
+
+    /// Append broker notices to the log in one sequenced transaction (advancing
+    /// `noticed_through` with them), then fan them out.
+    async fn sequence_notices(
+        &mut self,
+        notices: Vec<(rtk_proto::DedupKey, Notice)>,
+        noticed_through: Option<u64>,
+    ) -> BrokerResult<Vec<Seq>> {
+        let lease = self.writable().await?;
+        let now = self.now();
+        let mut txn = self
+            .shared
+            .journals
+            .primary
+            .sequenced(self.space, lease)
+            .await?;
+        let mut state = self.sync(&mut txn).await?;
+        let mut sequenced = Vec::new();
+        for (key, notice) in notices {
+            let record = LogRecord::Notice(NoticeRecord {
+                accepted_at: now,
+                epoch: state.epoch,
+                notice,
+            });
+            let item = txn.append_ciphertext(key, record.encode()?).await?;
+            if item.seq == state.next_seq {
+                state.next_seq = Seq(item.seq.0 + 1);
+                self.queue_pointers(&mut txn, &record, item.seq, DeviceId::from_bytes([0; 16]))
+                    .await?;
+                sequenced.push((item.seq, item.generation, record));
+            } else if item.seq > state.next_seq {
+                return Err(BrokerError::Failed(
+                    "store sequence diverged from the sequencer",
+                ));
+            }
+        }
+        if let Some(through) = noticed_through {
+            state.noticed_through = state.noticed_through.max(through);
+        }
+        txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
+            .await?;
+        txn.commit().await?;
+        self.state = state;
+        let seqs = sequenced.iter().map(|(seq, _, _)| *seq).collect();
+        for (seq, generation, record) in sequenced {
+            self.publish(seq, generation, record).await;
+        }
+        Ok(seqs)
+    }
+
+    /// Hand a committed item to the fan-out (bounded; the sequencer machine's schedule keeps the
+    /// backlog under the queue limit, so this waits only briefly).
+    async fn publish(&mut self, seq: Seq, generation: Generation, record: LogRecord) {
+        let item = Committed {
+            seq,
+            generation,
+            record,
+        };
+        if self
+            .fanout
+            .send(Fanout::Item(Box::new(item)))
+            .await
+            .is_err()
+        {
+            tracing::warn!(space = %self.space, "fan-out stopped; subscribers catch up by cursor");
+        }
+    }
+}
+
+fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
+    match outcome {
+        rtk_store::AppendOutcome::Committed(head) => AuthorityAck {
+            position: head.position,
+            deduplicated: false,
+        },
+        rtk_store::AppendOutcome::Deduplicated(entry) => AuthorityAck {
+            position: entry.position(),
+            deduplicated: true,
+        },
+    }
+}
+
+fn consent_world(
+    caller: &Caller,
+    space: SpaceId,
+    header: &rtk_proto::PublicHeader,
+) -> rtk_policy::ConsentWorld {
+    rtk_policy::ConsentWorld {
+        sender: Some(caller.principal),
+        sender_org: Some(caller.org),
+        space: Some(space),
+        thread: Some(header.thread),
+        ..rtk_policy::ConsentWorld::default()
+    }
+}
+
+/// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).
+pub(crate) async fn acquire_space_lease<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<SequencerLease>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let scope = Scope::Space(space);
+    let journals = &shared.journals;
+    let fenced = journals
+        .authority
+        .head(scope)
+        .await?
+        .generation
+        .max(journals.evidence.head(scope).await?.generation);
+    let lease = shared.leases.acquire(scope, fenced).await?;
+    journals.primary.ensure_space(space).await?;
+    journals
+        .primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await?;
+    journals
+        .authority
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await?;
+    journals
+        .evidence
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await?;
+    Ok(lease)
+}
+
+/// What the actor hands the fan-out.
+pub(crate) enum Fanout {
+    Item(Box<Committed>),
+    Subscribe(Recipient, Subscriber),
+    Unsubscribe(SessionId),
+    Remove(DeviceId),
+}
+
+/// A committed item awaiting fan-out.
+pub(crate) struct Committed {
+    seq: Seq,
+    generation: Generation,
+    record: LogRecord,
+}
+
+/// The space's fan-out: sign each item's recipient-class frames once on the compute pool, then
+/// offer the shared item to every subscriber. Every item goes to every subscriber, which picks
+/// its own frame, so subscriptions see contiguous sequence numbers.
+async fn fanout_task<P, J>(
+    shared: Arc<Shared<P, J>>,
+    space: SpaceId,
+    mut rx: mpsc::Receiver<Fanout>,
+    drained: Arc<AtomicUsize>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut subscribers: BTreeMap<SessionId, (Recipient, Subscriber)> = BTreeMap::new();
+    while let Some(command) = rx.recv().await {
+        match command {
+            Fanout::Subscribe(recipient, subscriber) => {
+                subscribers.insert(subscriber.session, (recipient, subscriber));
+            }
+            Fanout::Unsubscribe(session) => {
+                subscribers.remove(&session);
+            }
+            Fanout::Remove(device) => {
+                subscribers.retain(|_, (recipient, _)| recipient.device != device);
+            }
+            Fanout::Item(committed) => {
+                let item = match sign_item(&shared, space, *committed).await {
+                    Ok(item) => Arc::new(item),
+                    Err(error) => {
+                        tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
+                        for (_, subscriber) in subscribers.values() {
+                            subscriber
+                                .lagged
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        drained.fetch_add(1, Ordering::AcqRel);
+                        continue;
+                    }
+                };
+                subscribers.retain(|_, (_, subscriber)| subscriber.offer(&item));
+                drained.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Sign every recipient class's frame of a committed item on the compute pool.
+async fn sign_item<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    committed: Committed,
+) -> BrokerResult<LiveItem>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let record = Arc::new(committed.record);
+    let shared_job = shared.clone();
+    let job_record = record.clone();
+    let (seq, generation) = (committed.seq, committed.generation);
+    let frames = run_compute(shared, move || {
+        let signer = shared_job.signer();
+        let mut frames = BTreeMap::new();
+        for class in classes(&job_record) {
+            if let Some(frame) = frame(&signer, space, seq, generation, &job_record, class)? {
+                frames.insert(class, frame);
+            }
+        }
+        Ok(frames)
+    })
+    .await?;
+    Ok(LiveItem {
+        space,
+        seq,
+        record,
+        frames,
+    })
+}
+
+/// Run a CPU-bound job on the compute pool (never on the I/O executor, §15.1). A saturated pool
+/// is retried briefly, then reported as `overloaded`.
+pub(crate) async fn run_compute<P, J, T, F>(shared: &Shared<P, J>, job: F) -> BrokerResult<T>
+where
+    F: Fn() -> BrokerResult<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let job = Arc::new(job);
+    for attempt in 0..20u64 {
+        let work = job.clone();
+        match shared.journals.compute().submit(move || work()) {
+            Ok(pending) => return pending.await?,
+            Err(rtk_crypto::PoolError::Saturated) => {
+                tokio::time::sleep(std::time::Duration::from_millis(1 + attempt * 2)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(BrokerError::Overloaded {
+        retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
+    })
+}

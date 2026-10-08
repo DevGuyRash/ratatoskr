@@ -1,0 +1,123 @@
+//! The broker's one error type.
+
+use rtk_types::{DurationMs, HasOutcome, Outcome};
+
+/// Why the broker refused or could not complete an operation.
+///
+/// Every variant maps to exactly one typed outcome ([`HasOutcome`]); a refusal sent to a client
+/// carries that outcome (and, for backpressure, the retry delay). Messages never echo request
+/// bytes, keys or sealed content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BrokerError {
+    /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
+    #[error("{0}")]
+    Refused(Outcome),
+    /// Backpressure: the caller retries after the delay (§15.2).
+    #[error("overloaded; retry after {} ms", .retry_after.as_millis())]
+    Overloaded {
+        /// When to retry.
+        retry_after: DurationMs,
+    },
+    /// The broker could not complete the operation and nothing took effect.
+    #[error("failed: {0}")]
+    Failed(&'static str),
+    /// The configuration is unusable; the broker does not start.
+    #[error("configuration: {0}")]
+    Config(String),
+}
+
+impl BrokerError {
+    /// A refusal with `outcome`.
+    pub fn refused(outcome: Outcome) -> Self {
+        BrokerError::Refused(outcome)
+    }
+
+    /// The uniform not-found every API returns for an identifier that does not exist, is
+    /// private, or that the caller may not see (§13.9).
+    pub fn not_found() -> Self {
+        BrokerError::Refused(Outcome::NotFound)
+    }
+
+    /// Map any typed error into a refusal carrying its outcome.
+    pub fn from_outcome<E: HasOutcome>(error: &E) -> Self {
+        match error.outcome() {
+            Outcome::Overloaded => BrokerError::Overloaded {
+                retry_after: DurationMs::from_secs(1),
+            },
+            outcome => BrokerError::Refused(outcome),
+        }
+    }
+}
+
+impl HasOutcome for BrokerError {
+    fn outcome(&self) -> Outcome {
+        match self {
+            BrokerError::Refused(outcome) => outcome.clone(),
+            BrokerError::Overloaded { .. } => Outcome::Overloaded,
+            BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,
+        }
+    }
+}
+
+impl From<rtk_store::StoreError> for BrokerError {
+    fn from(error: rtk_store::StoreError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_proto::ProtoError> for BrokerError {
+    fn from(error: rtk_proto::ProtoError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_codec::Error> for BrokerError {
+    fn from(error: rtk_codec::Error) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_crypto::CryptoError> for BrokerError {
+    fn from(error: rtk_crypto::CryptoError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_crypto::PoolError> for BrokerError {
+    fn from(error: rtk_crypto::PoolError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_delivery::DeliveryError> for BrokerError {
+    fn from(error: rtk_delivery::DeliveryError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_policy::PolicyError> for BrokerError {
+    fn from(error: rtk_policy::PolicyError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_wake::WakeError> for BrokerError {
+    fn from(error: rtk_wake::WakeError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_identity::IdentityError> for BrokerError {
+    fn from(error: rtk_identity::IdentityError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+impl From<rtk_kt::KtError> for BrokerError {
+    fn from(error: rtk_kt::KtError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
+/// The broker's result alias.
+pub type BrokerResult<T> = Result<T, BrokerError>;

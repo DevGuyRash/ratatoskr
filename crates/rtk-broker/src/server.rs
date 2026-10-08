@@ -1,0 +1,942 @@
+//! The network bindings (§5, §4.9): one TLS 1.3 listener (rustls through `rtk-net`'s recorded
+//! server profile: no TLS 1.2, no 0-RTT, no session tickets) serving
+//!
+//! - **WSS** at `/v1/ws` (primary): session establishment frames, then session-key-signed frame
+//!   batches in, streaming deliveries out;
+//! - **HTTPS**: `POST /v1/session/hello` and `/v1/session/prove`; `POST /v1/frames` for
+//!   request/response; `GET /v1/poll` (long-poll) and `GET /v1/events` (server-sent events) as
+//!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
+//!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
+//!   and nonce;
+//! - unauthenticated reads: `GET /v1/operator-statement`, `GET /v1/directory?q=`, and the KT
+//!   reads (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
+//!
+//! Every HTTP response carries HSTS. Every unknown path and every identifier that does not
+//! exist, is private, or may not be seen gets the same 404 response (§13.9). Edge hardening
+//! (ID-4.9-EDGE): a bounded number of connections, a TLS-handshake and header deadline, bounded
+//! frames and bodies, an idle timeout, and a write deadline after which a slow client is
+//! dropped; one connection's failure never touches another's.
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rtk_kt::{LogHead, LookupIdentifier, LookupResult};
+use rtk_proto::{
+    ClientHello, Frame, FrameBatch, HttpRequestProof, SessionProve, Signed, caps, ops as core_ops,
+};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::Outcome;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+
+use crate::context::Shared;
+use crate::error::{BrokerError, BrokerResult};
+use crate::limits::Subject;
+use crate::router::Router;
+use crate::session::{
+    Session, Sessions, close_frame, decode_body, decode_frame, dispatch, ready_frame, refusal,
+};
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// The TLS exporter label binding a session proof to its connection (§4.9).
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
+/// The header carrying an HTTPS request's proof of possession.
+pub const PROOF_HEADER: &str = "rtk-proof";
+
+/// Everything a connection needs.
+pub(crate) struct Server<P, J> {
+    pub(crate) shared: Arc<Shared<P, J>>,
+    pub(crate) sessions: Arc<Sessions>,
+    pub(crate) router: Arc<Router>,
+    pub(crate) tls: Arc<rustls::ServerConfig>,
+    pub(crate) allowed_origins: Vec<String>,
+    pub(crate) statement: Bytes,
+}
+
+/// Accept connections until the broker shuts down.
+pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: TcpListener)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let permits = Arc::new(Semaphore::new(shared.limits.max_connections));
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = shared.cancel.cancelled() => break,
+        };
+        let Ok((tcp, peer)) = accepted else {
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            // At the connection bound: refuse at once rather than queue.
+            drop(tcp);
+            continue;
+        };
+        let server = server.clone();
+        shared.tracker.spawn(async move {
+            let _permit = permit;
+            if let Err(error) = connection(server, tcp, peer).await {
+                tracing::debug!(%peer, %error, "connection ended");
+            }
+        });
+    }
+}
+
+async fn connection<P, J>(
+    server: Arc<Server<P, J>>,
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let _ = tcp.set_nodelay(true);
+    let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server.tls.clone());
+    let tls = tokio::time::timeout(deadline, acceptor.accept(tcp))
+        .await
+        .map_err(|_| BrokerError::Failed("TLS handshake deadline"))?
+        .map_err(|_| BrokerError::Failed("TLS handshake"))?;
+    let mut exporter = [0u8; 32];
+    tls.get_ref()
+        .1
+        .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
+        .map_err(|_| BrokerError::Failed("TLS exporter"))?;
+    let shared = server.shared.clone();
+    let service = hyper::service::service_fn(move |request| {
+        let server = server.clone();
+        async move { Ok::<_, Infallible>(route(server, request, peer.ip(), exporter).await) }
+    });
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(deadline)
+        .keep_alive(true)
+        .max_buf_size(64 * 1024);
+    let connection = http
+        .serve_connection(TokioIo::new(tls), service)
+        .with_upgrades();
+    tokio::pin!(connection);
+    tokio::select! {
+        result = connection.as_mut() => {
+            result.map_err(|_| BrokerError::Failed("HTTP connection"))?;
+        }
+        () = shared.cancel.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+    Ok(())
+}
+
+fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Body> {
+    let mut response = Response::new(Full::new(body).boxed_unsync());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+/// The one response for every identifier that does not exist, is private, or may not be seen
+/// (§13.9): identical status, headers and body.
+pub(crate) fn not_found() -> Response<Body> {
+    respond(
+        StatusCode::NOT_FOUND,
+        "text/plain",
+        Bytes::from_static(b"not-found"),
+    )
+}
+
+fn unauthorized() -> Response<Body> {
+    respond(
+        StatusCode::UNAUTHORIZED,
+        "text/plain",
+        Bytes::from_static(b"signature-invalid"),
+    )
+}
+
+fn frames_response(frames: &[Frame]) -> Response<Body> {
+    match rtk_codec::to_vec(frames) {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.frames",
+            bytes.into(),
+        ),
+        Err(_) => respond(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            Bytes::from_static(b"failed"),
+        ),
+    }
+}
+
+fn frame_response(frame: &Frame) -> Response<Body> {
+    match frame.encode() {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.frame",
+            bytes.into(),
+        ),
+        Err(_) => respond(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            Bytes::from_static(b"failed"),
+        ),
+    }
+}
+
+async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
+    Limited::new(body, limit)
+        .collect()
+        .await
+        .ok()
+        .map(|collected| collected.to_bytes())
+}
+
+async fn route<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+    exporter: [u8; 32],
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let path = request.uri().path().to_owned();
+    let method = request.method().clone();
+    match (method, path.as_str()) {
+        (Method::GET, "/v1/ws") => websocket(server, request, exporter),
+        (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
+        (Method::POST, "/v1/session/prove") => session_prove(server, request, exporter).await,
+        (Method::POST, "/v1/frames") => frames(server, request).await,
+        (Method::GET, "/v1/poll") => poll(server, request).await,
+        (Method::GET, "/v1/events") => events(server, request).await,
+        (Method::GET, "/v1/operator-statement") => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.operator-statement",
+            server.statement.clone(),
+        ),
+        (Method::GET, "/v1/directory") => directory(server, request, ip),
+        (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
+        (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
+        (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+        _ => not_found(),
+    }
+}
+
+async fn session_hello<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let limit = server.shared.limits.max_frame_bytes;
+    let Some(body) = read_body(request.into_body(), limit).await else {
+        return respond(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            Bytes::from_static(b"malformed"),
+        );
+    };
+    let result = decode_frame(&body, limit)
+        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
+        .and_then(|hello| server.sessions.hello(&server.shared, hello))
+        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    match result {
+        Ok(frame) => frame_response(&frame),
+        Err(error) => frame_response(&refusal(&error)),
+    }
+}
+
+async fn session_prove<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    exporter: [u8; 32],
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let limit = server.shared.limits.max_frame_bytes;
+    let Some(body) = read_body(request.into_body(), limit).await else {
+        return respond(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            Bytes::from_static(b"malformed"),
+        );
+    };
+    let prove = match decode_frame(&body, limit).and_then(|frame| Ok(frame.open::<SessionProve>()?))
+    {
+        Ok(prove) => prove,
+        Err(error) => return frame_response(&refusal(&error)),
+    };
+    match server
+        .sessions
+        .prove(&server.shared, prove, Some(exporter))
+        .await
+        .and_then(|session| ready_frame(&session))
+    {
+        Ok(frame) => frame_response(&frame),
+        Err(error) => frame_response(&refusal(&error)),
+    }
+}
+
+/// The session behind an HTTPS request, after checking its proof of possession.
+fn authenticate<P, J>(
+    server: &Server<P, J>,
+    parts: &http::request::Parts,
+    body: &[u8],
+) -> Option<Arc<Session>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let value = parts.headers.get(PROOF_HEADER)?.to_str().ok()?;
+    if value.len() > 4_096 {
+        return None;
+    }
+    let bytes = data_encoding::BASE64URL_NOPAD
+        .decode(value.as_bytes())
+        .ok()?;
+    let proof: Signed<HttpRequestProof> = decode_body(&bytes).ok()?;
+    let now = shared.now();
+    let session = server.sessions.get(proof.statement.session, now)?;
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
+    session
+        .verify_request(
+            &proof,
+            parts.method.as_str(),
+            &path,
+            body,
+            now,
+            &shared.limits,
+        )
+        .ok()?;
+    Some(session)
+}
+
+async fn frames<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, body) = request.into_parts();
+    let Some(body) = read_body(body, server.shared.limits.max_body_bytes).await else {
+        return respond(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            Bytes::from_static(b"malformed"),
+        );
+    };
+    let Some(session) = authenticate(&server, &parts, &body) else {
+        return unauthorized();
+    };
+    let Ok(requests) = decode_body::<Vec<Frame>>(&body) else {
+        return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
+    };
+    if requests.len() > 256 {
+        return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
+    }
+    let mut responses = Vec::new();
+    for frame in requests {
+        responses.extend(
+            dispatch(
+                &server.shared,
+                &server.sessions,
+                &server.router,
+                &session,
+                frame,
+            )
+            .await,
+        );
+    }
+    frames_response(&responses)
+}
+
+fn query_value<'a>(uri: &'a http::Uri, key: &str) -> Option<&'a str> {
+    uri.query()?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+async fn poll<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, _) = request.into_parts();
+    let Some(session) = authenticate(&server, &parts, &[]) else {
+        return unauthorized();
+    };
+    let shared = server.shared.clone();
+    let wait = query_value(&parts.uri, "wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(shared.limits.long_poll_ms)
+        .min(shared.limits.long_poll_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
+    let page = shared.limits.catch_up_page;
+    let mut outbox = session.outbox.lock().await;
+    loop {
+        let frames = match outbox.fill(&shared, page).await {
+            Ok(frames) => frames,
+            Err(error) => return frames_response(&[refusal(&error)]),
+        };
+        if !frames.is_empty() {
+            return frames_response(&frames);
+        }
+        if let Some(reason) = session.closer.reason() {
+            return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
+        }
+        if outbox.catching_up() {
+            continue;
+        }
+        tokio::select! {
+            live = outbox.recv() => match live {
+                Some(live) => outbox.absorb(live),
+                None => return frames_response(&[]),
+            },
+            () = tokio::time::sleep_until(deadline) => return frames_response(&[]),
+            () = session.closer.closed() => {}
+            () = shared.cancel.cancelled() => return frames_response(&[]),
+        }
+    }
+}
+
+async fn events<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, _) = request.into_parts();
+    let Some(session) = authenticate(&server, &parts, &[]) else {
+        return unauthorized();
+    };
+    let shared = server.shared.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(shared.limits.catch_up_page);
+    let pump_shared = shared.clone();
+    shared.tracker.spawn(async move {
+        let shared = pump_shared;
+        let page = shared.limits.catch_up_page;
+        let mut outbox = session.outbox.lock().await;
+        let keepalive = Duration::from_secs(15);
+        loop {
+            let frames = match outbox.fill(&shared, page).await {
+                Ok(frames) => frames,
+                Err(error) => vec![refusal(&error)],
+            };
+            for frame in &frames {
+                let Ok(bytes) = frame.encode() else { continue };
+                let event = format!(
+                    "data: {}\n\n",
+                    data_encoding::BASE64URL_NOPAD.encode(&bytes)
+                );
+                if tx.send(Bytes::from(event)).await.is_err() {
+                    return;
+                }
+            }
+            if let Some(reason) = session.closer.reason() {
+                if let Some(frame) = close_frame(reason)
+                    && let Ok(bytes) = frame.encode()
+                {
+                    let event = format!(
+                        "data: {}\n\n",
+                        data_encoding::BASE64URL_NOPAD.encode(&bytes)
+                    );
+                    let _ = tx.send(Bytes::from(event)).await;
+                }
+                return;
+            }
+            if !frames.is_empty() || outbox.catching_up() {
+                continue;
+            }
+            tokio::select! {
+                live = outbox.recv() => match live {
+                    Some(live) => outbox.absorb(live),
+                    None => return,
+                },
+                () = tokio::time::sleep(keepalive) => {
+                    if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                        return;
+                    }
+                }
+                () = session.closer.closed() => {}
+                () = shared.cancel.cancelled() => return,
+                () = tx.closed() => return,
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, Infallible>(hyper::body::Frame::data(chunk)), rx))
+    });
+    let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+fn directory<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if !shared.limiter.allow(
+        "directory-search",
+        &[(Subject::Address(ip), shared.rates.directory_searches)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let query = query_value(request.uri(), "q").unwrap_or("");
+    if query.len() > 256 {
+        return not_found();
+    }
+    let query = percent_decode(query);
+    let cards = shared.directory.search(&query);
+    match rtk_codec::to_vec(&cards) {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.cards",
+            bytes.into(),
+        ),
+        Err(_) => not_found(),
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let escaped = (byte == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (byte, escaped) {
+            (_, Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (other, None) => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn kt_lookup<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    if !shared.limiter.allow(
+        "kt-lookup",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let Some(body) = read_body(request.into_body(), 4_096).await else {
+        return not_found();
+    };
+    let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
+        return not_found();
+    };
+    let lookup_shared = shared.clone();
+    let result =
+        crate::space::run_compute(&shared, move || lookup_shared.kt.lookup(identifier.clone()))
+            .await;
+    match result {
+        Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
+            Ok(bytes) => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.kt-lookup",
+                bytes.into(),
+            ),
+            Err(_) => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+async fn kt_checkpoint<P, J>(server: Arc<Server<P, J>>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let job_shared = shared.clone();
+    let note = crate::space::run_compute(&shared, move || {
+        job_shared.kt.checkpoint(job_shared.keys.kt_log())
+    })
+    .await;
+    match note {
+        Ok(note) => respond(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            Bytes::copy_from_slice(note.as_bytes()),
+        ),
+        Err(_) => not_found(),
+    }
+}
+
+async fn kt_consistency<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let size = query_value(request.uri(), "size").and_then(|v| v.parse::<u64>().ok());
+    let root = query_value(request.uri(), "root")
+        .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let (Some(size), Some(root)) = (size, root) else {
+        return not_found();
+    };
+    let shared = &server.shared;
+    let old = LogHead {
+        origin: shared.kt.head().origin,
+        size,
+        root,
+    };
+    match shared.kt.consistency(&old) {
+        Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
+        Err(_) => not_found(),
+    }
+}
+
+/// Accept a WebSocket upgrade. A browser (`Origin` present) must come from an allowed origin.
+fn websocket<P, J>(
+    server: Arc<Server<P, J>>,
+    mut request: Request<Incoming>,
+    exporter: [u8; 32],
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let headers = request.headers();
+    let upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let version = headers
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .is_some_and(|v| v.as_bytes() == b"13");
+    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).cloned() else {
+        return not_found();
+    };
+    if !upgrade || !version {
+        return not_found();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let allowed = origin
+            .to_str()
+            .is_ok_and(|origin| server.allowed_origins.iter().any(|a| a == origin));
+        if !allowed {
+            return respond(
+                StatusCode::FORBIDDEN,
+                "text/plain",
+                Bytes::from_static(b"policy-denied"),
+            );
+        }
+    }
+    let upgraded = hyper::upgrade::on(&mut request);
+    let shared = server.shared.clone();
+    shared.tracker.spawn(async move {
+        let Ok(upgraded) = upgraded.await else {
+            return;
+        };
+        let limits = server.shared.limits;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(limits.max_frame_bytes))
+            .max_frame_size(Some(limits.max_frame_bytes));
+        let ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        if let Err(error) = ws_session(server, ws, exporter).await {
+            tracing::debug!(%error, "websocket session ended");
+        }
+    });
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let mut response = Response::new(Full::new(Bytes::new()).boxed_unsync());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Ok(accept) = HeaderValue::from_str(&accept) {
+        headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    }
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+async fn ws_send<S>(
+    ws: &mut WebSocketStream<S>,
+    frame: &Frame,
+    timeout: Duration,
+) -> BrokerResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let bytes = frame.encode()?;
+    tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
+        .await
+        .map_err(|_| BrokerError::Failed("slow client"))?
+        .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// One WSS session: establishment frames, then signed batches in and deliveries out.
+async fn ws_session<P, J, S>(
+    server: Arc<Server<P, J>>,
+    mut ws: WebSocketStream<S>,
+    exporter: [u8; 32],
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = server.shared.clone();
+    let limits = shared.limits;
+    let write_timeout = Duration::from_millis(limits.write_timeout_ms);
+    // Establishment: hello and prove within the handshake deadline.
+    let handshake = Duration::from_millis(limits.handshake_timeout_ms);
+    let session = tokio::time::timeout(handshake, async {
+        loop {
+            let Some(Ok(message)) = ws.next().await else {
+                return Err(BrokerError::Failed("closed during establishment"));
+            };
+            let Message::Binary(bytes) = message else {
+                continue;
+            };
+            let frame = decode_frame(&bytes, limits.max_frame_bytes)?;
+            if frame.cap.as_str() != caps::SIGNATURE_BINDING {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            match frame.op.as_str() {
+                core_ops::SESSION_HELLO => {
+                    let reply = frame
+                        .open::<ClientHello>()
+                        .map_err(BrokerError::from)
+                        .and_then(|hello| server.sessions.hello(&shared, hello))
+                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply = reply.unwrap_or_else(|error| refusal(&error));
+                    ws_send(&mut ws, &reply, write_timeout).await?;
+                }
+                core_ops::SESSION_PROVE => {
+                    let prove = frame.open::<SessionProve>()?;
+                    match server.sessions.prove(&shared, prove, Some(exporter)).await {
+                        Ok(session) => {
+                            let mut ready = ready_frame(&session)?;
+                            ready.corr = frame.corr;
+                            ws_send(&mut ws, &ready, write_timeout).await?;
+                            return Ok(session);
+                        }
+                        Err(error) => {
+                            let mut refused = refusal(&error);
+                            refused.corr = frame.corr;
+                            ws_send(&mut ws, &refused, write_timeout).await?;
+                            return Err(error);
+                        }
+                    }
+                }
+                _ => return Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| BrokerError::Failed("session establishment deadline"))??;
+    let result = ws_serve(&server, &mut ws, &session).await;
+    server.sessions.end(&shared, &session);
+    if let Some(reason) = session.closer.reason()
+        && let Some(frame) = close_frame(reason)
+    {
+        let _ = ws_send(&mut ws, &frame, write_timeout).await;
+    }
+    let _ = tokio::time::timeout(write_timeout, ws.close(None)).await;
+    result
+}
+
+async fn ws_serve<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = server.shared.clone();
+    let limits = shared.limits;
+    let write_timeout = Duration::from_millis(limits.write_timeout_ms);
+    let idle = Duration::from_millis(limits.idle_timeout_ms);
+    let mut last_heard = tokio::time::Instant::now();
+    loop {
+        // Deliver what is ready, including at most one catch-up page.
+        let frames = {
+            let mut outbox = session.outbox.lock().await;
+            outbox.fill(&shared, limits.catch_up_page).await?
+        };
+        for frame in &frames {
+            ws_send(ws, frame, write_timeout).await?;
+        }
+        let catching_up = session.outbox.lock().await.catching_up();
+        if !frames.is_empty() || catching_up {
+            // Keep catching up, but stay responsive to the client.
+            if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
+                last_heard = tokio::time::Instant::now();
+                handle_message(server, ws, session, message).await?;
+            }
+            continue;
+        }
+        let expires_in =
+            Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
+        tokio::select! {
+            message = ws.next() => {
+                let Some(message) = message else { return Ok(()) };
+                last_heard = tokio::time::Instant::now();
+                handle_message(server, ws, session, message).await?;
+            }
+            live = async { session.outbox.lock().await.recv().await } => {
+                match live {
+                    Some(live) => session.outbox.lock().await.absorb(live),
+                    None => return Ok(()),
+                }
+            }
+            () = session.closer.closed() => return Ok(()),
+            () = tokio::time::sleep_until(last_heard + idle) => {
+                return Err(BrokerError::Failed("idle timeout"));
+            }
+            () = tokio::time::sleep(expires_in) => {
+                session.closer.close(Outcome::TimedOut);
+                return Ok(());
+            }
+            () = shared.cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+async fn handle_message<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    message: Result<Message, tokio_tungstenite::tungstenite::Error>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = &server.shared;
+    let write_timeout = Duration::from_millis(shared.limits.write_timeout_ms);
+    let message = message.map_err(|_| BrokerError::Failed("websocket read"))?;
+    match message {
+        Message::Binary(bytes) => {
+            let batch: Signed<FrameBatch> = match decode_body(&bytes) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    ws_send(ws, &refusal(&error), write_timeout).await?;
+                    return Err(error);
+                }
+            };
+            let frames = match session.verify_batch(shared, batch).await {
+                Ok(frames) => frames,
+                Err(error) => {
+                    // An unsigned, mis-signed or replayed batch ends the session (§4.9).
+                    ws_send(ws, &refusal(&error), write_timeout).await?;
+                    return Err(error);
+                }
+            };
+            if frames.len() > 256 {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            for frame in frames {
+                let resume = frame.cap.as_str() == caps::SIGNATURE_BINDING
+                    && frame.op == core_ops::SESSION_CLOSE;
+                for response in
+                    dispatch(shared, &server.sessions, &server.router, session, frame).await
+                {
+                    ws_send(ws, &response, write_timeout).await?;
+                }
+                if resume {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        Message::Ping(payload) => {
+            tokio::time::timeout(write_timeout, ws.send(Message::Pong(payload)))
+                .await
+                .map_err(|_| BrokerError::Failed("slow client"))?
+                .map_err(|_| BrokerError::Failed("websocket write"))
+        }
+        Message::Pong(_) | Message::Frame(_) => Ok(()),
+        Message::Text(_) => Err(BrokerError::refused(Outcome::Malformed)),
+        Message::Close(_) => {
+            session.closer.close(Outcome::Failed);
+            Ok(())
+        }
+    }
+}

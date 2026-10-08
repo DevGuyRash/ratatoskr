@@ -12,7 +12,56 @@ publish.workspace = true
 name = "rtk-broker"
 path = "src/bin/rtk-broker.rs"
 
+[features]
+default = ["postgres"]
+# PostgreSQL primary and journal stores and the PostgreSQL lease row. Off in the minimal daemon
+# build (`rtkd --no-default-features`), which embeds the broker over SQLite only.
+postgres = ["dep:rtk-store-pg", "dep:tokio-postgres", "dep:deadpool-postgres"]
+
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-wake.workspace = true
+rtk-delivery.workspace = true
+rtk-net.workspace = true
+rtk-store.workspace = true
+rtk-store-pg = { workspace = true, optional = true }
+rtk-kt.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+futures = { workspace = true, features = ["std"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+deadpool-postgres = { workspace = true, optional = true }
+toml.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+
+[dev-dependencies]
+rtk-testkit.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
+tempfile.workspace = true
+rusqlite.workspace = true
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
 
 [lints]
 workspace = true

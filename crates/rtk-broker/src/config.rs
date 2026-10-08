@@ -1,0 +1,496 @@
+//! The broker's TOML configuration and the bounded operational limits it sets.
+//!
+//! Configuration never holds a secret value (architecture §3.1 rule 10): TLS keys, the broker's
+//! key seed and database credentials live in files the configuration names, and a PostgreSQL
+//! connection string that carries a password is refused.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use rtk_types::DurationMs;
+use serde::Deserialize;
+
+use crate::error::{BrokerError, BrokerResult};
+
+/// The whole configuration file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerConfig {
+    /// Network listener and TLS.
+    pub server: ServerConfig,
+    /// Where the broker keeps its key seed and local databases.
+    pub state: StateConfig,
+    /// The primary store.
+    pub store: StoreConfig,
+    /// The authority and execution-evidence journals.
+    pub journal: JournalConfig,
+    /// The sequencer lease coordinator.
+    #[serde(default)]
+    pub lease: LeaseConfig,
+    /// Bounded operational limits.
+    #[serde(default)]
+    pub limits: Limits,
+    /// Rate limits and abuse controls (§13.3).
+    #[serde(default)]
+    pub rate: RateLimits,
+    /// Pinned org roots the broker authenticates principals against.
+    #[serde(default)]
+    pub trust: TrustConfig,
+    /// The operator statement this broker publishes (§3.8).
+    pub operator: OperatorConfig,
+    /// Content-free push providers.
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+impl BrokerConfig {
+    /// Parse a configuration file's text.
+    pub fn parse(text: &str) -> BrokerResult<Self> {
+        let config: BrokerConfig =
+            toml::from_str(text).map_err(|e| BrokerError::Config(e.message().to_owned()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Read and parse the configuration at `path`.
+    pub fn load(path: &Path) -> BrokerResult<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))?;
+        Self::parse(&text)
+    }
+
+    fn validate(&self) -> BrokerResult<()> {
+        self.limits.validate()?;
+        for target in [&self.journal.authority, &self.journal.evidence] {
+            if let JournalTarget::Postgres { conninfo, .. } = target {
+                refuse_password(conninfo)?;
+            }
+        }
+        if let StoreConfig::Postgres { conninfo, .. } = &self.store {
+            refuse_password(conninfo)?;
+        }
+        if let LeaseConfig::Postgres { conninfo, .. } = &self.lease {
+            refuse_password(conninfo)?;
+        }
+        if self.journal.authority == self.journal.evidence {
+            return Err(BrokerError::Config(
+                "the authority and evidence journals must be separate stores".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve a path from the configuration against the state directory.
+    pub fn state_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_owned()
+        } else {
+            self.state.dir.join(path)
+        }
+    }
+}
+
+fn refuse_password(conninfo: &str) -> BrokerResult<()> {
+    let lowered = conninfo.to_ascii_lowercase();
+    if lowered.contains("password") || lowered.contains(":@") || lowered.contains("passfile") {
+        return Err(BrokerError::Config(
+            "a database connection string must not carry a password; use TLS client certificates"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The TLS listener.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// The address to listen on.
+    pub listen: SocketAddr,
+    /// The certificate chain (PEM).
+    pub tls_cert: PathBuf,
+    /// The PKCS#8 private key (PEM).
+    pub tls_key: PathBuf,
+    /// Browser `Origin` values allowed to open WSS sessions; empty refuses every browser.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+/// Broker state.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateConfig {
+    /// The directory holding `broker.seed` and relative database paths.
+    pub dir: PathBuf,
+}
+
+/// The primary store.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum StoreConfig {
+    /// SQLite in WAL mode, one writer per database.
+    Sqlite {
+        /// The database file (relative paths resolve against the state directory).
+        path: PathBuf,
+    },
+    /// PostgreSQL under the §19 fencing construction, over TLS 1.3.
+    Postgres {
+        /// A `tokio-postgres` connection string without a password.
+        conninfo: String,
+        /// The CA certificate (PEM) the server's certificate must chain to.
+        ca: PathBuf,
+    },
+}
+
+/// The two journals; they must be separate stores.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalConfig {
+    /// The authority journal (§19).
+    pub authority: JournalTarget,
+    /// The execution-evidence journal (§10.3).
+    pub evidence: JournalTarget,
+}
+
+/// One journal store.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum JournalTarget {
+    /// A local SQLite journal; never independent (restores over it fail closed).
+    Sqlite {
+        /// The database file.
+        path: PathBuf,
+    },
+    /// A PostgreSQL journal; independent only on a separate cluster with a synchronous quorum.
+    Postgres {
+        /// A `tokio-postgres` connection string without a password.
+        conninfo: String,
+        /// The CA certificate (PEM).
+        ca: PathBuf,
+    },
+}
+
+/// The sequencer lease coordinator (§18.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "coordinator", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LeaseConfig {
+    /// One broker sequences every space it serves; each start is a new acquisition.
+    #[default]
+    Single,
+    /// A lease row per space in PostgreSQL, renewed while held.
+    Postgres {
+        /// A `tokio-postgres` connection string without a password.
+        conninfo: String,
+        /// The CA certificate (PEM).
+        ca: PathBuf,
+        /// How long an unrenewed lease stays valid.
+        #[serde(default = "default_lease_ttl")]
+        ttl_ms: u64,
+    },
+}
+
+fn default_lease_ttl() -> u64 {
+    10_000
+}
+
+/// Bounded operational limits. Every channel and buffer in the broker is sized from these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// The largest encoded frame or frame batch accepted.
+    pub max_frame_bytes: usize,
+    /// The largest HTTPS request body accepted.
+    pub max_body_bytes: usize,
+    /// TLS plus session handshake deadline.
+    pub handshake_timeout_ms: u64,
+    /// A connection that sends nothing for this long is closed.
+    pub idle_timeout_ms: u64,
+    /// A send to a slow client that does not complete in this time closes the connection.
+    pub write_timeout_ms: u64,
+    /// How long a session lasts before it must be re-established.
+    pub session_ttl_ms: u64,
+    /// The bounded replay window for HTTPS request proofs (§4.9).
+    pub replay_window_ms: u64,
+    /// Nonces remembered per session within the replay window.
+    pub nonce_cache: usize,
+    /// Concurrent connections.
+    pub max_connections: usize,
+    /// Pending requests in a space actor's mailbox before `overloaded`.
+    pub space_mailbox: usize,
+    /// Accepted messages awaiting fan-out before `overloaded` (the sequencer queue limit).
+    pub space_queue_limit: usize,
+    /// Undelivered pointers queued for one recipient before it switches to catch-up (§15.2).
+    pub recipient_queue_limit: usize,
+    /// Live deliveries buffered per connection before it is moved to catch-up reads.
+    pub subscription_buffer: usize,
+    /// Items read per catch-up page.
+    pub catch_up_page: usize,
+    /// The delay `overloaded` asks the sender to wait.
+    pub retry_after_ms: u64,
+    /// The largest request hop count accepted (§6.4).
+    pub max_hops: u32,
+    /// Claim lease length (§14.2).
+    pub claim_lease_ms: u64,
+    /// A long-poll waits at most this long.
+    pub long_poll_ms: u64,
+    /// Bounded compute pool threads (0: available parallelism).
+    pub compute_threads: usize,
+    /// Bounded compute pool queue.
+    pub compute_queue: usize,
+    /// Wake coalescing window per recipient (§11.5).
+    pub wake_window_ms: u64,
+    /// Wakes a sender may cause per window (§11.5).
+    pub wake_sender_budget: u32,
+    /// Wakes a recipient may receive per window (§11.5).
+    pub wake_recipient_budget: u32,
+    /// The wake budget window.
+    pub wake_budget_window_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: 1 << 20,
+            max_body_bytes: 4 << 20,
+            handshake_timeout_ms: 10_000,
+            idle_timeout_ms: 120_000,
+            write_timeout_ms: 10_000,
+            session_ttl_ms: 12 * 3_600_000,
+            replay_window_ms: 300_000,
+            nonce_cache: 4_096,
+            max_connections: 10_000,
+            space_mailbox: 256,
+            space_queue_limit: 1_024,
+            recipient_queue_limit: 1_024,
+            subscription_buffer: 256,
+            catch_up_page: 128,
+            retry_after_ms: 1_000,
+            max_hops: 8,
+            claim_lease_ms: 300_000,
+            long_poll_ms: 25_000,
+            compute_threads: 0,
+            compute_queue: 1_024,
+            wake_window_ms: 2_000,
+            wake_sender_budget: 120,
+            wake_recipient_budget: 60,
+            wake_budget_window_ms: 60_000,
+        }
+    }
+}
+
+impl Limits {
+    fn validate(&self) -> BrokerResult<()> {
+        let positive = [
+            self.max_frame_bytes,
+            self.max_body_bytes,
+            self.nonce_cache,
+            self.max_connections,
+            self.space_mailbox,
+            self.space_queue_limit,
+            self.recipient_queue_limit,
+            self.subscription_buffer,
+            self.catch_up_page,
+            self.compute_queue,
+        ];
+        if positive.contains(&0)
+            || self.handshake_timeout_ms == 0
+            || self.idle_timeout_ms == 0
+            || self.write_timeout_ms == 0
+            || self.session_ttl_ms == 0
+            || self.replay_window_ms == 0
+            || self.claim_lease_ms == 0
+            || self.wake_budget_window_ms == 0
+        {
+            return Err(BrokerError::Config("every limit must be positive".into()));
+        }
+        if self.max_frame_bytes > rtk_proto::MAX_FRAME_LEN {
+            return Err(BrokerError::Config(
+                "max_frame_bytes exceeds the protocol's frame bound".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A duration limit.
+    pub fn ms(value: u64) -> DurationMs {
+        DurationMs::from_millis(value)
+    }
+}
+
+/// A count per window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rate {
+    /// Events allowed per window.
+    pub count: u32,
+    /// The window in milliseconds.
+    pub per_ms: u64,
+}
+
+impl Rate {
+    const fn new(count: u32, per_ms: u64) -> Self {
+        Self { count, per_ms }
+    }
+}
+
+/// Rate limits per identity and per org (§13.3). Probationary identities get the
+/// `probationary_divisor`-th part of each rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimits {
+    /// Space creation, per identity.
+    pub space_creation: Rate,
+    /// Card publication (listing), per identity and per org.
+    pub card_creation: Rate,
+    /// Join requests, per identity and per org.
+    pub join_requests: Rate,
+    /// Handle and KT lookups, per caller.
+    pub lookups: Rate,
+    /// Directory searches, per caller.
+    pub directory_searches: Rate,
+    /// Session establishments, per device.
+    pub sessions: Rate,
+    /// Push pings, per device.
+    pub pings: Rate,
+    /// Each limit is divided by this for probationary identities.
+    pub probationary_divisor: u32,
+    /// The org-wide limit is this multiple of the identity limit.
+    pub org_multiplier: u32,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            space_creation: Rate::new(30, 60_000),
+            card_creation: Rate::new(5, 3_600_000),
+            join_requests: Rate::new(10, 3_600_000),
+            lookups: Rate::new(60, 60_000),
+            directory_searches: Rate::new(60, 60_000),
+            sessions: Rate::new(30, 60_000),
+            pings: Rate::new(30, 60_000),
+            probationary_divisor: 4,
+            org_multiplier: 50,
+        }
+    }
+}
+
+/// The pinned org roots.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustConfig {
+    /// Trust-anchor files (RCE-encoded [`crate::TrustAnchor`]).
+    #[serde(default)]
+    pub anchors: Vec<PathBuf>,
+}
+
+/// The operator statement fields (§3.8).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorConfig {
+    /// Operator identity.
+    pub operator: String,
+    /// Jurisdiction.
+    pub jurisdiction: String,
+    /// Retention of connection IP addresses.
+    pub client_ip_retention: String,
+    /// Retention of session logs.
+    pub session_log_retention: String,
+    /// Retention of the audit log.
+    pub audit_log_retention: String,
+    /// Retention of delivery records.
+    pub delivery_record_retention: String,
+    /// Retention of link and webhook logs.
+    pub link_webhook_log_retention: String,
+    /// Retention of join requests.
+    pub join_request_retention: String,
+    /// Retention of call metadata.
+    pub call_metadata_retention: String,
+    /// Storage encryption at rest, as the operator declares it (§19).
+    pub at_rest_encryption: String,
+    /// Backup retention *B*, in days (§19).
+    pub backup_retention_days: Option<u64>,
+    /// Policy for legal demands.
+    pub legal_demand_policy: String,
+    /// Transparency report cadence.
+    pub transparency_report_cadence: String,
+    /// Roles the operator plays (`release-signer`, `kt-witness`, `proxy`, …).
+    #[serde(default)]
+    pub roles: Vec<rtk_kt::OperatorRole>,
+}
+
+/// Push provider credentials. Without them, push registration answers `capability-absent`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// APNs provider credential file, if configured.
+    pub apns_credentials: Option<PathBuf>,
+    /// FCM service credential file, if configured.
+    pub fcm_credentials: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[server]
+listen = "127.0.0.1:0"
+tls_cert = "cert.pem"
+tls_key = "key.pem"
+[state]
+dir = "/tmp/rtk"
+[store]
+backend = "sqlite"
+path = "primary.db"
+[journal.authority]
+backend = "sqlite"
+path = "authority.db"
+[journal.evidence]
+backend = "sqlite"
+path = "evidence.db"
+[operator]
+operator = "Example"
+jurisdiction = "EU"
+client_ip_retention = "7d"
+session_log_retention = "7d"
+audit_log_retention = "1y"
+delivery_record_retention = "30d"
+link_webhook_log_retention = "30d"
+join_request_retention = "14d"
+call_metadata_retention = "7d"
+at_rest_encryption = "LUKS2 volume encryption"
+backup_retention_days = 30
+legal_demand_policy = "published"
+transparency_report_cadence = "yearly"
+"#;
+
+    #[test]
+    fn parses_a_minimal_configuration_with_bounded_defaults() {
+        let config = BrokerConfig::parse(BASE).unwrap();
+        assert_eq!(config.lease, LeaseConfig::Single);
+        assert_eq!(config.limits, Limits::default());
+    }
+
+    #[test]
+    fn refuses_a_password_in_a_connection_string_and_one_shared_journal() {
+        let with_password = BASE.replace(
+            "[store]\nbackend = \"sqlite\"\npath = \"primary.db\"",
+            "[store]\nbackend = \"postgres\"\nconninfo = \"host=db password=hunter2\"\nca = \"ca.pem\"",
+        );
+        assert!(matches!(
+            BrokerConfig::parse(&with_password),
+            Err(BrokerError::Config(_))
+        ));
+        let shared = BASE.replace("evidence.db", "authority.db");
+        assert!(matches!(
+            BrokerConfig::parse(&shared),
+            Err(BrokerError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_unknown_fields_and_zero_limits() {
+        assert!(BrokerConfig::parse(&format!("{BASE}\n[limits]\nspace_mailbox = 0\n")).is_err());
+        assert!(BrokerConfig::parse(&format!("{BASE}\nsurprise = 1\n")).is_err());
+    }
+}

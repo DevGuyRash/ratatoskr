@@ -1,0 +1,159 @@
+//! What every broker task shares: the stores and journals, the keys, the limits, and the
+//! broker-wide caches derived from the authority journal.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use rtk_env::Clock;
+use rtk_policy::OperationRegistry;
+use rtk_proto::{BrokerId, ConsentManifest, Scope};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::{Limits, RateLimits};
+use crate::directory::Directory;
+use crate::error::BrokerResult;
+use crate::hub::Hub;
+use crate::journal::{Journals, consent_filter_key};
+use crate::keys::BrokerKeys;
+use crate::lease::Leases;
+use crate::limits::RateLimiter;
+use crate::push::PushDispatcher;
+use crate::wire::{Signer, TrustAnchor, decode};
+
+/// The authenticated party behind a request: a session's device and principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The device.
+    pub device: DeviceId,
+    /// Its principal.
+    pub principal: PrincipalId,
+    /// The principal's org.
+    pub org: OrgId,
+    /// The device's key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// Whether the principal is probationary (§13.3).
+    pub probationary: bool,
+    /// The device's certificate, as presented at session establishment.
+    pub certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+}
+
+/// Broker-wide state.
+pub(crate) struct Shared<P, J> {
+    pub(crate) journals: Journals<P, J>,
+    pub(crate) keys: BrokerKeys,
+    pub(crate) limits: Limits,
+    pub(crate) rates: RateLimits,
+    pub(crate) leases: Leases,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) hub: Hub,
+    pub(crate) registry: OperationRegistry,
+    pub(crate) directory: Directory,
+    pub(crate) push: Arc<dyn PushDispatcher>,
+    pub(crate) push_registrations: crate::push::Registrations,
+    pub(crate) limiter: RateLimiter,
+    pub(crate) trust: Vec<TrustAnchor>,
+    pub(crate) tracker: TaskTracker,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
+    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<ConsentManifest>>>>,
+    pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
+    pub(crate) kt: crate::kt::KtLog,
+    pub(crate) postgres: bool,
+}
+
+impl<P, J> Shared<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    pub(crate) fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    pub(crate) fn broker_id(&self) -> BrokerId {
+        self.keys.broker_id()
+    }
+
+    pub(crate) fn signer(&self) -> Signer<'_> {
+        Signer {
+            broker: self.keys.broker_id(),
+            key: self.keys.signing(),
+            franking: self.keys.franking(),
+        }
+    }
+
+    /// The serialization lock of a non-space scope (authority events of one scope are
+    /// processed serially, INV-JNL-9).
+    pub(crate) fn scope_lock(&self, scope: Scope) -> Arc<tokio::sync::Mutex<()>> {
+        self.scope_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(scope)
+            .or_default()
+            .clone()
+    }
+
+    /// Whether `device` of `principal` (or the whole principal) is revoked; positive answers are
+    /// cached, the journal-derived state is consulted otherwise.
+    pub(crate) async fn is_revoked(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        {
+            let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+            if revoked.contains(&(principal, None)) || revoked.contains(&(principal, Some(device)))
+            {
+                return Ok(true);
+            }
+        }
+        let revoked = self.journals.is_revoked(principal, device).await?;
+        if revoked {
+            self.revoked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((principal, Some(device)));
+        }
+        Ok(revoked)
+    }
+
+    /// The principal's broker-enforced consent filter projection, if it published one.
+    pub(crate) async fn consent_filter(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<Arc<ConsentManifest>>> {
+        if let Some(cached) = self
+            .consent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&principal)
+        {
+            return Ok(cached.clone());
+        }
+        let stored = self
+            .journals
+            .authority_state(Scope::Principal(principal), consent_filter_key())
+            .await?;
+        let filter = match stored {
+            Some(bytes) => {
+                let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
+                Some(Arc::new(decode::<ConsentManifest>(&filter)?))
+            }
+            None => None,
+        };
+        self.consent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(principal, filter.clone());
+        Ok(filter)
+    }
+
+    /// The trust anchor of `org`, if pinned.
+    pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
+        self.trust.iter().find(|anchor| anchor.org == org)
+    }
+}

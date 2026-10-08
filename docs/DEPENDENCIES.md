@@ -58,7 +58,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** defaults (`std`, `attributes`).
+- **Features:** `std` only, with default features off (narrowed by its first user, `rtk-broker`): call sites use the `tracing::info!`-style macros, so the `attributes` proc macro is not needed.
 
 ### `tracing-subscriber`
 
@@ -66,7 +66,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the binaries' log output (human and JSON) and `RUST_LOG`-style filtering.
 - **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
 - **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** defaults (`smallvec`, `fmt`, `ansi`, `tracing-log`, `std`) plus `env-filter`, `fmt`, `json`.
+- **Features:** `std`, `fmt`, `env-filter`, with default features off (narrowed by its first user, the `rtk-broker` binary): plain-text output with `RUST_LOG`-style filtering; no ANSI colors, no `log` bridge, no JSON formatter until a binary needs one.
 
 ## MLS and the cryptographic stack
 

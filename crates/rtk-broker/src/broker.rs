@@ -1,0 +1,335 @@
+//! Assembling and running a broker over any primary store and journal store.
+
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rtk_crypto::{ComputePool, VerifyingKey};
+use rtk_env::Clock;
+use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
+use rtk_proto::{BrokerId, Scope};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{CapabilityId, Discoverability, Timestamp};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::{Limits, RateLimits};
+use crate::context::Shared;
+use crate::directory::Directory;
+use crate::error::{BrokerError, BrokerResult};
+use crate::journal::{Journals, RestoreReport, ServingMode, policy_key};
+use crate::keys::BrokerKeys;
+use crate::lease::Leases;
+use crate::limits::RateLimiter;
+use crate::push::{PushDispatcher, Registrations};
+use crate::router::{FrameService, Router};
+use crate::server::{Server, serve};
+use crate::session::Sessions;
+use crate::space::{Command, handle};
+use crate::wire::{TrustAnchor, decode};
+
+/// Everything a broker is built from.
+pub struct BrokerBuilder<P, J> {
+    primary: P,
+    authority: J,
+    evidence: J,
+    keys: BrokerKeys,
+    leases: Leases,
+    clock: Arc<dyn Clock>,
+    limits: Limits,
+    rates: RateLimits,
+    trust: Vec<TrustAnchor>,
+    operator: OperatorStatement,
+    tls: Arc<rustls::ServerConfig>,
+    listen: SocketAddr,
+    allowed_origins: Vec<String>,
+    push: Arc<dyn PushDispatcher>,
+    router: Router,
+    kt_path: PathBuf,
+    kt_origin: String,
+    restored: bool,
+    postgres: bool,
+}
+
+impl<P, J> BrokerBuilder<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// A builder over `primary` and the two journals (which must be separate stores).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        primary: P,
+        authority: J,
+        evidence: J,
+        keys: BrokerKeys,
+        leases: Leases,
+        clock: Arc<dyn Clock>,
+        tls: Arc<rustls::ServerConfig>,
+        listen: SocketAddr,
+        operator: OperatorStatement,
+        push: Arc<dyn PushDispatcher>,
+        kt_path: PathBuf,
+    ) -> Self {
+        Self {
+            primary,
+            authority,
+            evidence,
+            keys,
+            leases,
+            clock,
+            limits: Limits::default(),
+            rates: RateLimits::default(),
+            trust: Vec::new(),
+            operator,
+            tls,
+            listen,
+            allowed_origins: Vec::new(),
+            push,
+            router: Router::default(),
+            kt_path,
+            kt_origin: "rtk.broker/kt".to_owned(),
+            restored: false,
+            postgres: false,
+        }
+    }
+
+    /// Operational limits.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Rate limits.
+    pub fn rates(mut self, rates: RateLimits) -> Self {
+        self.rates = rates;
+        self
+    }
+
+    /// Pinned org roots.
+    pub fn trust(mut self, trust: Vec<TrustAnchor>) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Browser origins allowed to open WSS sessions.
+    pub fn allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = origins;
+        self
+    }
+
+    /// The KT log's origin name.
+    pub fn kt_origin(mut self, origin: impl Into<String>) -> Self {
+        self.kt_origin = origin.into();
+        self
+    }
+
+    /// Start as a restore from a backup (§19): a journal that cannot prove its completeness
+    /// (including any `LocalOnly` journal) makes the broker fail closed.
+    pub fn restored(mut self, restored: bool) -> Self {
+        self.restored = restored;
+        self
+    }
+
+    /// Offer the PostgreSQL fencing capability (`store.postgres.fenced`).
+    pub fn postgres(mut self, postgres: bool) -> Self {
+        self.postgres = postgres;
+        self
+    }
+
+    /// Register a service for `(cap, op)` (links, webhooks, federation).
+    pub fn service(
+        mut self,
+        cap: CapabilityId,
+        op: &str,
+        service: Arc<dyn FrameService>,
+    ) -> BrokerResult<Self> {
+        self.router.register(cap, op, service)?;
+        Ok(self)
+    }
+
+    /// Repair and check the journals, then serve.
+    pub async fn start(self) -> BrokerResult<Broker<P, J>> {
+        let threads = NonZeroUsize::new(self.limits.compute_threads)
+            .or_else(|| std::thread::available_parallelism().ok())
+            .unwrap_or(NonZeroUsize::MIN);
+        let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
+        let compute = Arc::new(ComputePool::new(threads, queue)?);
+        let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
+        let report = journals.restore(self.restored).await;
+        for (kind, scope, failure) in &report.failures {
+            tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
+        }
+        for (space, gap) in &report.evidence_gaps {
+            tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        tracing::info!(mode = ?report.mode, "journals checked");
+        let kt = crate::kt::KtLog::open(&self.kt_path, &self.kt_origin, self.keys.kt_vrf())?;
+        let statement: SignedOperatorStatement =
+            rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
+        let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
+        let shared = Arc::new(Shared {
+            journals,
+            keys: self.keys,
+            limits: self.limits,
+            rates: self.rates,
+            leases: self.leases,
+            clock: self.clock,
+            hub: Default::default(),
+            registry: crate::policy::registry(),
+            directory: Directory::default(),
+            push: self.push,
+            push_registrations: Registrations::default(),
+            limiter: RateLimiter::new(100_000),
+            trust: self.trust,
+            tracker: TaskTracker::new(),
+            cancel: CancellationToken::new(),
+            revoked: Default::default(),
+            consent: Default::default(),
+            scope_locks: Default::default(),
+            spaces: Default::default(),
+            kt,
+            postgres: self.postgres,
+        });
+        rebuild_directory(&shared).await;
+        if let Some(interval) = shared.leases.renew_interval() {
+            let renewer = shared.clone();
+            shared.tracker.spawn(async move {
+                let period = std::time::Duration::from_millis(interval.as_millis());
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(period) => {}
+                        () = renewer.cancel.cancelled() => return,
+                    }
+                    for scope in renewer.leases.renew().await {
+                        if let Scope::Space(space) = scope {
+                            handle(&renewer, space)
+                                .submit_wait(Command::LeaseLost)
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+        let listener = TcpListener::bind(self.listen)
+            .await
+            .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let server = Arc::new(Server {
+            shared: shared.clone(),
+            sessions: Arc::new(Sessions::default()),
+            router: Arc::new(self.router),
+            tls: self.tls,
+            allowed_origins: self.allowed_origins,
+            statement,
+        });
+        shared.tracker.spawn(serve(server, listener));
+        tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
+        Ok(Broker {
+            shared,
+            local_addr,
+            report,
+        })
+    }
+}
+
+/// Re-list every Listed space from the applied authority journal.
+async fn rebuild_directory<P, J>(shared: &Arc<Shared<P, J>>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Ok(scopes) = shared.journals.authority.scopes().await else {
+        return;
+    };
+    for scope in scopes {
+        let Scope::Space(space) = scope else { continue };
+        let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
+            continue;
+        };
+        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
+            && policy.visibility == Discoverability::Listed
+        {
+            shared.directory.set(space, policy.card);
+        }
+    }
+}
+
+/// A running broker.
+pub struct Broker<P, J> {
+    shared: Arc<Shared<P, J>>,
+    local_addr: SocketAddr,
+    report: RestoreReport,
+}
+
+impl<P, J> Broker<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// The address it listens on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Its broker ID.
+    pub fn broker_id(&self) -> BrokerId {
+        self.shared.broker_id()
+    }
+
+    /// Its signing key (endpoints pin it as the sequencer key).
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.shared.keys.verifying_key()
+    }
+
+    /// What the startup repair and restore check found (the restore report, §19).
+    pub fn restore_report(&self) -> &RestoreReport {
+        &self.report
+    }
+
+    /// The serving mode.
+    pub fn serving_mode(&self) -> ServingMode {
+        self.shared.journals.mode()
+    }
+
+    /// Append a principal's state to the hosted KT log (the identity authority's path).
+    pub fn kt_append(
+        &self,
+        identifier: LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+        at: Timestamp,
+    ) -> BrokerResult<LogAppend> {
+        self.shared.kt.append(identifier, entry, at)
+    }
+
+    /// The current KT checkpoint's signer key.
+    pub fn kt_log_key(&self) -> rtk_kt::TransparencyPublicKey {
+        self.shared.keys.kt_log().public_key()
+    }
+
+    /// The KT VRF public key.
+    pub fn kt_vrf_key(&self) -> rtk_kt::VrfPublicKey {
+        self.shared.keys.kt_vrf().public_key()
+    }
+
+    /// Stop accepting work, cancel every task, and wait for them to end.
+    pub async fn shutdown(self) {
+        self.shared.cancel.cancel();
+        self.shared.tracker.close();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.shared.tracker.wait(),
+        )
+        .await;
+    }
+
+    /// The number of broker tasks still running (none after [`Broker::shutdown`]).
+    pub fn task_count(&self) -> usize {
+        self.shared.tracker.len()
+    }
+}
