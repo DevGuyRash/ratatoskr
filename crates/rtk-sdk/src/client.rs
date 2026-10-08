@@ -585,23 +585,7 @@ async fn handle_frame<T: FrameTransport>(
     if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
         match endpoint.process_delivery(deliver).await {
-            Ok(report) => {
-                let mut frames = Vec::new();
-                if !report.receipts.is_empty() {
-                    let corr = session.corr();
-                    frames.push(Frame::wrap(
-                        corr,
-                        &Receipts {
-                            receipts: report.receipts,
-                        },
-                    )?);
-                }
-                if let Some(denial) = report.denial {
-                    let corr = session.corr();
-                    frames.push(Frame::wrap(corr, &denial)?);
-                }
-                session.send(frames).await?;
-            }
+            Ok(reports) => send_reports(session, reports).await?,
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
             Err(error) => {
                 tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed; it is redelivered on resume");
@@ -610,17 +594,25 @@ async fn handle_frame<T: FrameTransport>(
     } else if frame.is::<SendAccepted>() {
         let accepted: SendAccepted = frame.open()?;
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            inflight.ids.remove(&id);
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
-            endpoint
+            let annotation = accepted.annotation;
+            let taken = endpoint
                 .run_changed(move |ctx| {
-                    if let Some(entry) = outbox::load(ctx.tx, id)? {
-                        receive::accept_entry(ctx, entry, accepted.annotation)?;
-                    }
-                    Ok(())
+                    receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await?;
+            match taken {
+                receive::Taken::Applied(reports) => {
+                    inflight.ids.remove(&id);
+                    send_reports(session, reports).await?;
+                }
+                // Sequenced past a gap: applied once the earlier items arrive, not resent.
+                receive::Taken::Held => {}
+                receive::Taken::Already => {
+                    inflight.ids.remove(&id);
+                }
+            }
         }
     } else if frame.is::<Refused>() {
         let refused: Refused = frame.open()?;
@@ -674,6 +666,30 @@ async fn handle_frame<T: FrameTransport>(
         return Ok(Some(SessionEnd::Lost(close.reason)));
     }
     Ok(None)
+}
+
+/// Report receipts and denials to the broker.
+async fn send_reports<T: FrameTransport>(
+    session: &mut Session<T>,
+    reports: Vec<receive::DeliveryReport>,
+) -> Result<()> {
+    let mut frames = Vec::new();
+    for report in reports {
+        if !report.receipts.is_empty() {
+            let corr = session.corr();
+            frames.push(Frame::wrap(
+                corr,
+                &Receipts {
+                    receipts: report.receipts,
+                },
+            )?);
+        }
+        if let Some(denial) = report.denial {
+            let corr = session.corr();
+            frames.push(Frame::wrap(corr, &denial)?);
+        }
+    }
+    session.send(frames).await
 }
 
 async fn refuse(

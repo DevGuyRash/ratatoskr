@@ -52,6 +52,7 @@ pub(crate) mod kind {
     pub const AIRLOCK: &str = "airlock";
     pub const WELCOME: &str = "welcome";
     pub const MESSAGE: &str = "message";
+    pub const AHEAD: &str = "ahead";
     pub const OUTBOX: &str = "outbox";
     pub const OUTBOX_ID: &str = "outbox-id";
     pub const INBOX: &str = "inbox";

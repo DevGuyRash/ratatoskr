@@ -103,11 +103,10 @@ fn export(
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     for (_, message) in held {
+        // Refused items travel too (the importer validates every item itself); burned ones
+        // do not, and leave a gap the broker fills.
         if message.annotation.statement.seq <= after
-            || matches!(
-                message.status,
-                MessageStatus::Burned | MessageStatus::Denied(_)
-            )
+            || message.status == MessageStatus::Burned
             || message.mls.is_empty()
         {
             continue;
@@ -227,28 +226,23 @@ fn apply_item(
     {
         return Ok(Some(Outcome::ExpiredUndelivered));
     }
-    if annotation.seq <= record.cursor {
+    // Applied in sequence order like any delivery; an item past a gap waits for it.
+    match receive::take(
+        ctx,
+        receive::Sequenced::Delivery {
+            deliver,
+            freshness: freshness.cloned(),
+        },
+    )? {
+        receive::Taken::Applied(reports) => Ok(reports
+            .into_iter()
+            .find(|report| report.message == message)
+            .and_then(|report| report.denial)
+            .map(|denial| denial.outcome)),
+        receive::Taken::Held => Ok(Some(Outcome::DependencyMissing)),
         // Already held, or before this device joined.
-        return Ok(None);
+        receive::Taken::Already => Ok(None),
     }
-    let report = receive::process_delivery(ctx, deliver)?;
-    if let Some(denial) = report.denial {
-        return Ok(Some(denial.outcome));
-    }
-    if let Some(state) = match freshness {
-        Some(Outcome::BundleStale) => Some(InboxState::HistoryOnly),
-        Some(Outcome::OfflineStale) => Some(InboxState::Held(Outcome::OfflineStale)),
-        _ => None,
-    } && let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)?
-    {
-        entry.state = state;
-        ctx.tx.put(
-            kind::INBOX,
-            &crate::store::seq_key(message.space, message.seq),
-            &entry,
-        )?;
-    }
-    Ok(None)
 }
 
 impl Endpoint {

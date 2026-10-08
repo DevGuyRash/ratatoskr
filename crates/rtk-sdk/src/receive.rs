@@ -356,27 +356,176 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
     ))
 }
 
-/// Process one delivery: verify the annotation, skip what is already held, and route it as
-/// this device's own message, a commit, or an application message through steps 1–5.
-pub(crate) fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<DeliveryReport> {
+/// How far past the cursor an item is held while an earlier one is missing. Anything further
+/// ahead is dropped; the broker sends it again when the space is resumed from its cursor.
+const MAX_AHEAD: u64 = 1024;
+
+/// A sequenced item: a delivery (from the broker or a bundle) or the broker's acceptance of
+/// one of this device's own sends.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Sequenced {
+    /// A delivered item; a bundle import also says how fresh it is.
+    Delivery {
+        deliver: Deliver,
+        freshness: Option<Outcome>,
+    },
+    /// The acceptance of an outbox entry.
+    Accepted {
+        id: outbox::OutboxId,
+        annotation: SignedAnnotation,
+    },
+}
+
+impl Sequenced {
+    fn annotation(&self) -> &SignedAnnotation {
+        match self {
+            Sequenced::Delivery { deliver, .. } => &deliver.annotation,
+            Sequenced::Accepted { annotation, .. } => annotation,
+        }
+    }
+}
+
+/// What taking one sequenced item did.
+pub(crate) enum Taken {
+    /// Applied, followed by any held items it unblocked; the item's own report comes first
+    /// (none for an acceptance).
+    Applied(Vec<DeliveryReport>),
+    /// Held until the earlier items arrive.
+    Held,
+    /// Already applied.
+    Already,
+}
+
+/// Take one sequenced item. Everything that depends on order (MLS epochs, registers, edits,
+/// the resume cursor) is applied strictly in sequence order: the next item is applied, an
+/// item past a gap is held until the gap closes, and an item at or below the cursor was
+/// already applied. The cursor only ever names a prefix of the log this endpoint holds.
+pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
+    let statement = item.annotation().verify(&ctx.inner.trust.broker)?.clone();
+    let Some(record) = space::find(ctx.tx, statement.space)? else {
+        return Err(SdkError::Outcome(Outcome::NotFound));
+    };
+    if statement.seq <= record.cursor {
+        return Ok(Taken::Already);
+    }
+    let key = seq_key(statement.space, statement.seq);
+    if statement.seq.0 > record.cursor.0.saturating_add(1) {
+        if statement.seq.0 - record.cursor.0 <= MAX_AHEAD {
+            ctx.tx.put(kind::AHEAD, &key, &item)?;
+        }
+        return Ok(Taken::Held);
+    }
+    let mut reports = Vec::new();
+    apply(ctx, item, &mut reports)?;
+    loop {
+        let record = space::load(ctx.tx, statement.space)?;
+        let key = seq_key(statement.space, Seq(record.cursor.0.saturating_add(1)));
+        let Some(next) = ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? else {
+            break;
+        };
+        ctx.tx.delete(kind::AHEAD, &key)?;
+        apply(ctx, next, &mut reports)?;
+    }
+    Ok(Taken::Applied(reports))
+}
+
+/// Whether an error is about the item (it is refused and the log moves on) rather than this
+/// endpoint's storage or runtime (the transaction rolls back and the item comes again).
+fn item_error(error: &SdkError) -> bool {
+    !matches!(
+        error,
+        SdkError::Store(_)
+            | SdkError::Pool(_)
+            | SdkError::KeyStore(_)
+            | SdkError::Failpoint(_)
+            | SdkError::Transport(_)
+            | SdkError::Net(_)
+    )
+}
+
+/// Apply the next item and move the cursor past it.
+fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) -> Result<()> {
+    let statement = item.annotation().statement.clone();
+    let message = statement.message_ref();
+    match item {
+        Sequenced::Delivery { deliver, freshness } => {
+            let annotation = deliver.annotation.clone();
+            let header = deliver.header.clone();
+            let mls = deliver.mls.clone();
+            ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
+            match process_delivery(ctx, deliver) {
+                Ok(report) => {
+                    ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
+                    if report.denial.is_none() {
+                        hold_as(ctx, message, freshness.as_ref())?;
+                    }
+                    reports.push(report);
+                }
+                Err(error) if item_error(&error) => {
+                    // A delivery that cannot be processed at all is refused like any other
+                    // step failure, so one bad item never stalls the space.
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)
+                        .unwrap_or(PrincipalId::from_bytes([0; 16]));
+                    reports.push(deny(
+                        ctx,
+                        &annotation,
+                        &header,
+                        &mls,
+                        sender,
+                        error.outcome(),
+                        Vec::new(),
+                    )?);
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
+                    return Err(error);
+                }
+            }
+        }
+        Sequenced::Accepted { id, annotation } => {
+            if let Some(entry) = outbox::load(ctx.tx, id)? {
+                accept_entry(ctx, entry, annotation)?;
+            }
+        }
+    }
+    let mut record = space::load(ctx.tx, statement.space)?;
+    record.cursor = record.cursor.max(statement.seq);
+    space::store(ctx.tx, &record)
+}
+
+/// A bundle item's freshness decides how its inbox entry is held (§5.1).
+fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
+    let state = match freshness {
+        Some(Outcome::BundleStale) => crate::dispatch::InboxState::HistoryOnly,
+        Some(Outcome::OfflineStale) => crate::dispatch::InboxState::Held(Outcome::OfflineStale),
+        _ => return Ok(()),
+    };
+    if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
+        entry.state = state;
+        ctx.tx
+            .put(kind::INBOX, &seq_key(message.space, message.seq), &entry)?;
+    }
+    Ok(())
+}
+
+/// Process the next delivery: check that the annotation names this header, fence an older
+/// sequencer generation, and route it as this device's own message, a commit, or an
+/// application message through steps 1–5.
+fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<DeliveryReport> {
     let annotation = deliver.annotation.clone();
     let header = deliver.header.clone();
-    let statement = annotation.verify(&ctx.inner.trust.broker)?.clone();
+    let statement = annotation.statement.clone();
     let message = statement.message_ref();
     let digest = header.digest()?;
     if statement.space != header.statement.space || statement.header_digest != digest {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    let Some(mut record) = space::find(ctx.tx, statement.space)? else {
-        return Err(SdkError::Outcome(Outcome::NotFound));
-    };
-    if statement.seq <= record.cursor || message_known(ctx.tx, message)? {
-        return Ok(DeliveryReport {
-            message,
-            receipts: Vec::new(),
-            denial: None,
-        });
-    }
+    let record = space::load(ctx.tx, statement.space)?;
     // A sequenced item from an older sequencer generation than this space has seen is fenced.
     let mut marks = facts::marks(ctx.tx)?;
     if let Some(high) = marks.sequencer_generation {
@@ -389,32 +538,20 @@ pub(crate) fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver) -> Result<De
             .map_or(statement.generation, |g| g.max(statement.generation)),
     );
     facts::put_marks(ctx.tx, &marks)?;
+    let quiet = DeliveryReport {
+        message,
+        receipts: Vec::new(),
+        denial: None,
+    };
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
-        return Ok(DeliveryReport {
-            message,
-            receipts: Vec::new(),
-            denial: None,
-        });
+        return Ok(quiet);
     }
-    let report = if header.statement.sender_device == ctx.inner.device {
+    if header.statement.sender_device == ctx.inner.device {
         own_delivery(ctx, &annotation, &header)?;
-        DeliveryReport {
-            message,
-            receipts: Vec::new(),
-            denial: None,
-        }
-    } else {
-        foreign_delivery(ctx, &record, deliver)?
-    };
-    record = space::load(ctx.tx, statement.space)?;
-    record.cursor = record.cursor.max(statement.seq);
-    space::store(ctx.tx, &record)?;
-    Ok(report)
-}
-
-fn message_known(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
-    tx.exists(kind::MESSAGE, &seq_key(message.space, message.seq))
+        return Ok(quiet);
+    }
+    foreign_delivery(ctx, &record, deliver)
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
@@ -791,10 +928,24 @@ impl Endpoint {
         .await
     }
 
-    /// Process one delivered message through the pipeline (the broker client calls this for
-    /// every `deliver` frame; bundle import calls it for every sequenced item).
-    pub async fn process_delivery(&self, deliver: Deliver) -> Result<DeliveryReport> {
-        self.run_changed(move |ctx| process_delivery(ctx, deliver))
-            .await
+    /// Take one delivered item (the broker client calls this for every `deliver` frame) and
+    /// return the reports of everything it let this endpoint apply, in sequence order: an item
+    /// past a gap is held until the gap closes.
+    pub async fn process_delivery(&self, deliver: Deliver) -> Result<Vec<DeliveryReport>> {
+        self.run_changed(move |ctx| {
+            Ok(
+                match take(
+                    ctx,
+                    Sequenced::Delivery {
+                        deliver,
+                        freshness: None,
+                    },
+                )? {
+                    Taken::Applied(reports) => reports,
+                    Taken::Held | Taken::Already => Vec::new(),
+                },
+            )
+        })
+        .await
     }
 }
