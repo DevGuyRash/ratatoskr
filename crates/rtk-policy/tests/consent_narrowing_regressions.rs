@@ -3,7 +3,7 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     PrincipalKind,
 };
-use rtk_types::{HasOutcome, PrincipalId, Timestamp, WakeLevel};
+use rtk_types::{HasOutcome, PrincipalId, SpaceId, Timestamp, WakeLevel};
 
 use ConsentAction::*;
 use ConsentDecision::*;
@@ -312,5 +312,186 @@ fn merge_does_not_restore_reveal_on_a_tightened_rule() {
                 revealed_rule: None
             }
         );
+    }
+}
+
+#[test]
+fn subject_and_scope_narrowings_merge_to_their_intersection() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let base = manifest(
+        1,
+        None,
+        vec![rule(Anyone, Contact, Allow, None, Global, Some(200), false)],
+    );
+    let left = manifest(
+        2,
+        Some(1),
+        vec![rule(
+            Principal(principal(1)),
+            Contact,
+            Allow,
+            None,
+            Global,
+            Some(100),
+            false,
+        )],
+    );
+    let right = manifest(
+        2,
+        Some(1),
+        vec![rule(
+            Anyone,
+            Contact,
+            Allow,
+            None,
+            Space(space),
+            Some(50),
+            false,
+        )],
+    );
+    let intersection = rule(
+        Principal(principal(1)),
+        Contact,
+        Allow,
+        None,
+        Space(space),
+        Some(50),
+        false,
+    );
+    assert!(validate_narrowing(&base, &left).is_ok());
+    assert!(validate_narrowing(&base, &right).is_ok());
+    assert!(validate_narrowing(&base, &manifest(3, Some(1), vec![intersection.clone()])).is_ok());
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        let merged = merge_narrowings(&base, left, right).expect("the intersection is expressible");
+        assert_eq!(merged.rules, vec![intersection.clone()]);
+        for (sender, scope, time, expected) in [
+            (1, Some(space), 50, ConsentResult::Allow { ceiling: None }),
+            (2, Some(space), 50, ConsentResult::Ask),
+            (1, None, 50, ConsentResult::Ask),
+            (1, Some(space), 51, ConsentResult::Ask),
+        ] {
+            let world = ConsentWorld {
+                sender: Some(principal(sender)),
+                space: scope,
+                ..Default::default()
+            };
+            assert_eq!(evaluate(&merged, time, Contact, &world), expected);
+        }
+    }
+}
+
+#[test]
+fn narrowing_cannot_fold_distinct_or_duplicate_base_rules_into_one() {
+    let global = rule(Anyone, Mention, Allow, None, Global, Some(100), false);
+    let scoped = rule(
+        Anyone,
+        Mention,
+        Allow,
+        None,
+        Space(SpaceId::from_bytes([1; 16])),
+        Some(100),
+        false,
+    );
+    for first in [global, scoped.clone()] {
+        let base = manifest(1, None, vec![first, scoped.clone()]);
+        let folded = manifest(2, Some(1), vec![scoped.clone()]);
+        let error = validate_narrowing(&base, &folded).unwrap_err();
+        assert_eq!(error, PolicyError::NonMonotoneConsent);
+        assert_eq!(error.outcome().to_string(), "policy-denied");
+        assert_eq!(merge_narrowings(&base, &folded, &folded), Err(error));
+    }
+}
+
+#[test]
+fn merged_ask_remains_a_valid_narrowing_of_the_original_base() {
+    let base = manifest(
+        1,
+        None,
+        vec![rule(
+            Anyone,
+            Wake,
+            Allow,
+            Some(WakeLevel::Interrupt),
+            Global,
+            Some(200),
+            false,
+        )],
+    );
+    let left = manifest(
+        2,
+        Some(1),
+        vec![rule(
+            Anyone,
+            Wake,
+            Ask,
+            Some(WakeLevel::Interrupt),
+            Global,
+            Some(200),
+            false,
+        )],
+    );
+    let right = manifest(
+        2,
+        Some(1),
+        vec![rule(
+            Anyone,
+            Wake,
+            Allow,
+            Some(WakeLevel::Normal),
+            Global,
+            Some(50),
+            false,
+        )],
+    );
+    let merged = merge_narrowings(&base, &left, &right).unwrap();
+    assert!(validate_narrowing(&base, &merged).is_ok());
+    let repeated = merge_narrowings(&base, &merged, &merged).unwrap();
+    for time in [1, 50, 51, 200, 201] {
+        assert_eq!(
+            evaluate(&repeated, time, Wake, &ConsentWorld::default()),
+            ConsentResult::Ask
+        );
+    }
+}
+
+#[test]
+fn added_denies_do_not_consume_the_match_for_a_rewritten_allow() {
+    let base = manifest(
+        1,
+        None,
+        vec![rule(Anyone, Contact, Allow, None, Global, Some(200), false)],
+    );
+    let narrowed = rule(
+        Principal(principal(1)),
+        Contact,
+        Allow,
+        None,
+        Global,
+        Some(200),
+        false,
+    );
+    let deny = rule(Anyone, Contact, Deny, None, Global, Some(50), false);
+    for rules in [
+        vec![narrowed.clone(), deny.clone()],
+        vec![deny.clone(), narrowed.clone()],
+    ] {
+        let side = manifest(2, Some(1), rules);
+        assert!(validate_narrowing(&base, &side).is_ok());
+        let merged = merge_narrowings(&base, &side, &side).unwrap();
+        assert!(validate_narrowing(&base, &merged).is_ok());
+        assert!(merged.rules.contains(&narrowed));
+        assert!(merged.rules.contains(&deny));
+        for time in [1, 50, 51, 200, 201] {
+            for sender in [1, 2] {
+                let world = ConsentWorld {
+                    sender: Some(principal(sender)),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    evaluate(&merged, time, Contact, &world),
+                    evaluate(&side, time, Contact, &world)
+                );
+            }
+        }
     }
 }

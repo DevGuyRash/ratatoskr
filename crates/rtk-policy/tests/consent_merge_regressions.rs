@@ -204,7 +204,7 @@ fn merge_is_idempotent_for_rewritten_rules() {
 }
 
 #[test]
-fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
+fn incomplete_identity_mapping_is_rejected_by_validation() {
     let make = |subject, scope| mention_rule(subject, scope, None, 100);
     let role = ConsentSubject::Role {
         space: space(1),
@@ -227,15 +227,18 @@ fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
             ),
         ],
     );
-    assert!(validate_narrowing(&base, &side).is_ok());
+    assert_eq!(
+        validate_narrowing(&base, &side),
+        Err(PolicyError::NonMonotoneConsent)
+    );
     assert_eq!(
         merge_narrowings(&base, &side, &side),
-        Err(PolicyError::CasConflict)
+        Err(PolicyError::NonMonotoneConsent)
     );
 }
 
 #[test]
-fn unmatched_allowances_and_asks_require_renarrowing() {
+fn narrowing_cannot_add_unmatched_allowances_or_asks() {
     let make = |subject, decision, ceiling, expiry| {
         ConsentRule::new(
             subject,
@@ -295,11 +298,14 @@ fn unmatched_allowances_and_asks_require_renarrowing() {
                 make(ConsentSubject::Anyone, decision, ceiling, expiry),
             ],
         );
-        assert!(validate_narrowing(&base, &left).is_ok());
+        assert_eq!(
+            validate_narrowing(&base, &left),
+            Err(PolicyError::NonMonotoneConsent)
+        );
         for (left, right) in [(&left, &right), (&right, &left)] {
             let error = merge_narrowings(&base, left, right).unwrap_err();
-            assert_eq!(error, PolicyError::CasConflict);
-            assert_eq!(error.outcome().to_string(), "cas-conflict");
+            assert_eq!(error, PolicyError::NonMonotoneConsent);
+            assert_eq!(error.outcome().to_string(), "policy-denied");
         }
     }
 }

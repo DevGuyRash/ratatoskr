@@ -768,22 +768,13 @@ pub fn validate_narrowing(old: &ConsentManifest, new: &ConsentManifest) -> Resul
     {
         return Err(PolicyError::NonMonotoneConsent);
     }
+    let mut used = vec![false; new.rules.len()];
     for old_rule in &old.rules {
-        let Some(_new_rule) = new
-            .rules
-            .iter()
-            .find(|candidate| narrowing_candidate(old_rule, candidate))
-        else {
-            return Err(PolicyError::NonMonotoneConsent);
-        };
+        let index = side_rule_index(old_rule, new, &used).ok_or(PolicyError::NonMonotoneConsent)?;
+        used[index] = true;
     }
-    for rule in &new.rules {
-        if !old
-            .rules
-            .iter()
-            .any(|old_rule| narrowing_candidate(old_rule, rule))
-            && rule.decision() != ConsentDecision::Deny
-        {
+    for (used, rule) in used.iter().zip(&new.rules) {
+        if !used && rule.decision() != ConsentDecision::Deny {
             return Err(PolicyError::NonMonotoneConsent);
         }
     }
@@ -851,14 +842,20 @@ pub fn merge_narrowings(
             rules.push(right_rule.clone());
         } else if narrowing_candidate(right_rule, left_rule) {
             rules.push(left_rule.clone());
+        } else if [left_rule, right_rule]
+            .iter()
+            .all(|rule| rule.decision() == ConsentDecision::Allow && rule.ceiling().is_none())
+        {
+            // Independent subject and scope restrictions can intersect without removing a cap.
+            rules.push(merge_rule(left_rule, right_rule)?);
         } else {
             // Incomparable conditions cannot be expressed as one subject in this vocabulary.
             return Err(PolicyError::CasConflict);
         }
     }
     // An unmatched allowance could restore a domain the other side removed. Only independent
-    // denies may be added. Keep every matched non-allow too: a concurrent shorter allowance
-    // must not make a deny lapse to ask before that deny's own expiry.
+    // denies may be added. Keep matched denies too: a concurrent shorter allowance must not
+    // make a deny lapse to ask early. A matched ask already stays ask after its merged expiry.
     for (used, rule) in left_used
         .iter()
         .zip(&left.rules)
@@ -867,7 +864,7 @@ pub fn merge_narrowings(
         if !used && rule.decision() != ConsentDecision::Deny {
             return Err(PolicyError::CasConflict);
         }
-        if rule.decision() != ConsentDecision::Allow && !rules.contains(rule) {
+        if rule.decision() == ConsentDecision::Deny && !rules.contains(rule) {
             rules.push(rule.clone());
         }
     }
@@ -882,21 +879,15 @@ fn side_rule_index(old: &ConsentRule, side: &ConsentManifest, used: &[bool]) -> 
     side.rules
         .iter()
         .enumerate()
-        .filter(|(index, _)| !used[*index])
-        .find(|(_, rule)| *rule == old)
-        .or_else(|| {
-            side.rules
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .find(|(_, rule)| same_key(rule, old) && narrowing_candidate(old, rule))
-        })
-        .or_else(|| {
-            side.rules
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .find(|(_, rule)| narrowing_candidate(old, rule))
+        .filter(|(index, rule)| !used[*index] && narrowing_candidate(old, rule))
+        .min_by_key(|(_, rule)| {
+            // Only denies may be added independently; leave them unmatched before an allow
+            // or ask that must account for an existing rule. Exact matches still come first.
+            (
+                *rule != old,
+                rule.decision() == ConsentDecision::Deny,
+                !same_key(rule, old),
+            )
         })
         .map(|(index, _)| index)
 }
@@ -1003,6 +994,20 @@ fn derivative_value_widens(old: DerivativeValue, new: DerivativeValue) -> bool {
 }
 
 fn merge_rule(left: &ConsentRule, right: &ConsentRule) -> Result<ConsentRule, PolicyError> {
+    let subject = if subject_narrows(left.subject(), right.subject()) {
+        right.subject()
+    } else if subject_narrows(right.subject(), left.subject()) {
+        left.subject()
+    } else {
+        return Err(PolicyError::CasConflict);
+    };
+    let scope = if scope_narrows(left.scope(), right.scope()) {
+        right.scope()
+    } else if scope_narrows(right.scope(), left.scope()) {
+        left.scope()
+    } else {
+        return Err(PolicyError::CasConflict);
+    };
     let decision = if decision_rank(left.decision()) >= decision_rank(right.decision()) {
         left.decision()
     } else {
@@ -1018,11 +1023,11 @@ fn merge_rule(left: &ConsentRule, right: &ConsentRule) -> Result<ConsentRule, Po
     };
     let derivative = merge_derivative(left.derivative(), right.derivative());
     ConsentRule::new(
-        left.subject().clone(),
+        subject.clone(),
         left.action(),
         decision,
         ceiling,
-        left.scope(),
+        scope,
         expiry,
         left.reveal() && right.reveal(),
         left.bridge().cloned(),
