@@ -43,7 +43,7 @@ fn a_valid_message_passes_every_step_in_order() {
     assert_eq!(opened.digest(), sent.deliver.header.digest().unwrap());
     let validated = validate(opened);
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
+    let dispatchable = DispatchableMessage::new(validated, gates, None, None).unwrap();
     assert_eq!(dispatchable.level(), WakeLevel::Normal);
     assert!(!dispatchable.requires_dispatch_record());
     match dispatchable.payload() {
@@ -172,6 +172,25 @@ fn an_altered_header_or_a_foreign_aad_never_opens() {
     assert_eq!(error.outcome(), Outcome::SignatureInvalid);
 }
 
+/// The registry's entry for `webhook.deliver`-like operations: `act`, with `effect_class`.
+fn registered(effect_class: EffectClass) -> Option<OperationClasses> {
+    Some(OperationClasses {
+        op_class: OpClass::Act,
+        effect_class,
+    })
+}
+
+/// A request header claiming `effect_class`, and a request body with or without its key.
+fn request_with(effect_class: EffectClass, effect_key: bool) -> (PublicHeader, SealedBody) {
+    let mut header = header(Kind::Request, OpClass::Act);
+    header.effect_class = Some(effect_class);
+    let mut body = request_body();
+    if !effect_key {
+        body.effect_key = None;
+    }
+    (header, body)
+}
+
 #[test]
 fn header_honesty_checks_kind_size_op_class_and_effect_key() {
     let keys = keys();
@@ -185,7 +204,7 @@ fn header_honesty_checks_kind_size_op_class_and_effect_key() {
     );
     let opened = open(&keys, &sent).unwrap();
     assert_eq!(
-        HeaderHonest::check(&opened, Some(OpClass::Inform), false).unwrap_err(),
+        HeaderHonest::check(&opened, registered(EffectClass::E3), false).unwrap_err(),
         ProtoError::HeaderMismatch("kind")
     );
 
@@ -197,24 +216,29 @@ fn header_honesty_checks_kind_size_op_class_and_effect_key() {
         &[],
     );
     let opened = open(&keys, &sent).unwrap();
-    let error = HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap_err();
+    let error = HeaderHonest::check(&opened, registered(EffectClass::E3), false).unwrap_err();
+    assert_eq!(error, ProtoError::HeaderMismatch("op_class"));
     assert_eq!(error.outcome(), Outcome::HeaderMismatch);
 
-    // An E3 request without its effect_key.
-    let mut body = request_body();
-    body.effect_key = None;
-    let sent = send(&keys, header(Kind::Request, OpClass::Act), &body, &[]);
-    let opened = open(&keys, &sent).unwrap();
+    // An operation the registry does not know cannot be honest about its class.
+    let (e3, body) = request_with(EffectClass::E3, true);
+    let opened = open(&keys, &send(&keys, e3, &body, &[])).unwrap();
     assert_eq!(
-        HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap_err(),
+        HeaderHonest::check(&opened, None, false).unwrap_err(),
+        ProtoError::HeaderMismatch("op_class")
+    );
+
+    // An E3 request without its effect_key.
+    let (e3, body) = request_with(EffectClass::E3, false);
+    let opened = open(&keys, &send(&keys, e3, &body, &[])).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, registered(EffectClass::E3), false).unwrap_err(),
         ProtoError::HeaderMismatch("effect_key missing")
     );
     // E1 requests need none.
-    let mut e1 = header(Kind::Request, OpClass::Act);
-    e1.effect_class = Some(EffectClass::E1);
-    let sent = send(&keys, e1, &body, &[]);
-    let opened = open(&keys, &sent).unwrap();
-    assert!(HeaderHonest::check(&opened, Some(OpClass::Act), false).is_ok());
+    let (e1, body) = request_with(EffectClass::E1, false);
+    let opened = open(&keys, &send(&keys, e1, &body, &[])).unwrap();
+    assert!(HeaderHonest::check(&opened, registered(EffectClass::E1), false).is_ok());
 
     // A size bucket that is not the padded size.
     let mut sent = send(
@@ -248,6 +272,62 @@ fn header_honesty_checks_kind_size_op_class_and_effect_key() {
 }
 
 #[test]
+fn a_header_cannot_misstate_the_registrys_effect_class() {
+    let keys = keys();
+    let check = |claimed: EffectClass, key: bool, registry: EffectClass| {
+        let (header, body) = request_with(claimed, key);
+        let opened = open(&keys, &send(&keys, header, &body, &[])).unwrap();
+        HeaderHonest::check(&opened, registered(registry), false)
+    };
+
+    // An E3 operation labeled E1 would let an executor skip the attempt journal (§10.3).
+    assert_eq!(
+        check(EffectClass::E1, true, EffectClass::E3).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_class")
+    );
+    assert_eq!(
+        check(EffectClass::E1, false, EffectClass::E3).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_class")
+    );
+    // An E1 operation labeled E3 or E2, and E2 labeled E3, are as dishonest.
+    for (claimed, registry) in [
+        (EffectClass::E3, EffectClass::E1),
+        (EffectClass::E2, EffectClass::E1),
+        (EffectClass::E3, EffectClass::E2),
+        (EffectClass::E2, EffectClass::E3),
+    ] {
+        assert_eq!(
+            check(claimed, true, registry).unwrap_err(),
+            ProtoError::HeaderMismatch("effect_class"),
+            "{claimed:?} claimed for a registered {registry:?}"
+        );
+    }
+
+    // The effect key travels with exactly the external classes.
+    assert!(check(EffectClass::E2, true, EffectClass::E2).is_ok());
+    assert!(check(EffectClass::E3, true, EffectClass::E3).is_ok());
+    assert!(check(EffectClass::E1, false, EffectClass::E1).is_ok());
+    assert_eq!(
+        check(EffectClass::E2, false, EffectClass::E2).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_key missing")
+    );
+    assert_eq!(
+        check(EffectClass::E1, true, EffectClass::E1).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_key on an E1 operation")
+    );
+
+    // No other kind of message carries one.
+    let mut stray = text_body("x");
+    stray.effect_key = request_body().effect_key;
+    let sent = send(&keys, header(Kind::Text, OpClass::Inform), &stray, &[]);
+    let opened = open(&keys, &sent).unwrap();
+    assert_eq!(
+        HeaderHonest::check(&opened, None, false).unwrap_err(),
+        ProtoError::HeaderMismatch("effect_key outside a request")
+    );
+}
+
+#[test]
 fn step_four_cannot_be_skipped_for_a_request() {
     let keys = keys();
     let sent = send(
@@ -259,7 +339,7 @@ fn step_four_cannot_be_skipped_for_a_request() {
     let opened = open(&keys, &sent).unwrap();
     assert!(RequestChecked::not_a_request(&opened).is_err());
     let admission = AdmissionChecked::attest(&opened);
-    let honesty = HeaderHonest::check(&opened, Some(OpClass::Act), false).unwrap();
+    let honesty = HeaderHonest::check(&opened, registered(EffectClass::E3), false).unwrap();
     let request = RequestChecked::attest(&opened);
     let consent = ConsentApplied::attest(&opened);
     let validated = ValidatedMessage::new(opened, admission, honesty, request, consent).unwrap();
@@ -313,7 +393,7 @@ fn evidence_about_one_message_cannot_validate_another() {
     );
     let gates = GatesPassed::attest(&validated_first, WakeLevel::Normal);
     assert_eq!(
-        DispatchableMessage::new(validated_other, gates, None).unwrap_err(),
+        DispatchableMessage::new(validated_other, gates, None, None).unwrap_err(),
         ProtoError::EvidenceMismatch
     );
 }
@@ -327,7 +407,7 @@ fn a_secret_is_dispatched_only_as_its_handle() {
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    assert!(DispatchableMessage::new(validated, gates, None).is_err());
+    assert!(DispatchableMessage::new(validated, gates, None, None).is_err());
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
@@ -340,11 +420,12 @@ fn a_secret_is_dispatched_only_as_its_handle() {
         T0,
         Vec::new(),
     );
-    assert!(DispatchableMessage::new(validated, gates, Some(stranger)).is_err());
+    assert!(DispatchableMessage::new(validated, gates, Some(stranger), None).is_err());
 
     let validated = make();
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    let dispatchable = DispatchableMessage::new(validated, gates, Some(secret_handle())).unwrap();
+    let dispatchable =
+        DispatchableMessage::new(validated, gates, Some(secret_handle()), None).unwrap();
     match dispatchable.payload() {
         DispatchPayload::Secret(handle) => assert_eq!(handle.id(), handle_id()),
         other => panic!("a secret dispatched as {other:?}"),
@@ -359,17 +440,78 @@ fn a_secret_is_dispatched_only_as_its_handle() {
 }
 
 #[test]
-fn per_principal_triggers_need_a_durable_dispatch_record() {
+fn per_principal_triggers_need_a_durable_dispatch_record_before_the_payload_is_reachable() {
     let keys = keys();
-    let mut header = header(Kind::Text, OpClass::Inform);
-    header.burn_class = HeaderBurnClass {
-        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
-        hide_until_floor: false,
-    };
-    let sent = send(&keys, header, &text_body("once"), &[]);
+    for trigger in [BurnTrigger::ViewOnce, BurnTrigger::AfterNReads { n: 2 }] {
+        let mut header = header(Kind::Text, OpClass::Inform);
+        header.burn_class = HeaderBurnClass {
+            triggers: BurnClass::new([trigger]),
+            hide_until_floor: false,
+        };
+        let sent = send(&keys, header, &text_body("once"), &[]);
+        let make = || validate(open(&keys, &sent).unwrap());
+
+        let validated = make();
+        assert!(validated.requires_dispatch_record());
+        let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+        assert_eq!(
+            DispatchableMessage::new(validated, gates, None, None).unwrap_err(),
+            ProtoError::Invalid("dispatch-attempted is not recorded"),
+            "{trigger:?} without its record"
+        );
+
+        // A record of another message is no record of this one.
+        let validated = make();
+        let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+        let other = validate(
+            open(
+                &keys,
+                &send(
+                    &keys,
+                    self::header(Kind::Text, OpClass::Inform),
+                    &text_body("another"),
+                    &[],
+                ),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            DispatchableMessage::new(
+                validated,
+                gates,
+                None,
+                Some(DispatchRecorded::attest(&other))
+            )
+            .unwrap_err(),
+            ProtoError::EvidenceMismatch
+        );
+
+        // With the record the message is dispatchable at the gates' level, inbox entry or not.
+        for level in [WakeLevel::None, WakeLevel::Normal] {
+            let validated = make();
+            let gates = GatesPassed::attest(&validated, level);
+            let recorded = DispatchRecorded::attest(&validated);
+            let dispatchable =
+                DispatchableMessage::new(validated, gates, None, Some(recorded)).unwrap();
+            assert!(dispatchable.requires_dispatch_record());
+            assert_eq!(dispatchable.level(), level.min(WakeLevel::Normal));
+            assert!(matches!(
+                dispatchable.payload(),
+                DispatchPayload::Content(Payload::Text(_))
+            ));
+        }
+    }
+
+    // A message without such a trigger needs no record, and a spare one does no harm.
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("plain"),
+        &[],
+    );
     let validated = validate(open(&keys, &sent).unwrap());
-    let gates = GatesPassed::attest(&validated, WakeLevel::None);
-    let dispatchable = DispatchableMessage::new(validated, gates, None).unwrap();
-    assert!(dispatchable.requires_dispatch_record());
-    assert_eq!(dispatchable.level(), WakeLevel::None, "an inbox entry only");
+    assert!(!validated.requires_dispatch_record());
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let recorded = DispatchRecorded::attest(&validated);
+    assert!(DispatchableMessage::new(validated, gates, None, Some(recorded)).is_ok());
 }

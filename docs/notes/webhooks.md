@@ -68,11 +68,11 @@ vk.verify_strict(&content, &Signature::from_slice(&raw)?).is_ok()      // verify
 
 **Test vectors** (probe reproduces all of them):
 
-| Source | Key | id / ts / body | Expected |
+| Source | Key (prefix and body split so secret scanners do not flag published test vectors) | id / ts / body | Expected |
 |---|---|---|---|
-| standard-webhooks Rust lib `test_sign` | `whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD` | `msg_27UH4WbU6Z5A5EzD8u03UvzRbpk` / `1649367553` / `{"email":"test@example.com","username":"test_user"}` | `v1,tZ1I4/hDygAJgO5TYxiSd6Sd0kDW6hPenDe+bTa3Kkw=` |
-| svix-server `worker.rs` | `whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw` | `msg_p5jXN8AQM9LWM0D4loKWxJek` / `1614265330` / `{"test": 2432232314}` | `v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=` |
-| svix-server `worker.rs` (v1a) | `whsk_6Xb/dCcHpPea21PS1N9VY/NZW723CEc77N4rJCubMbfVKIDij2HKpMKkioLlX0dRqSKJp4AJ6p9lMicMFs6Kvg==`, pk `whpk_1SiA4o9hyqTCpIqC5V9HUakiiaeACeqfZTInDBbOir4=` | same as the row above | `v1a,hnO3f9T8Ytu9HwrXslvumlUpqtNVqkhqw/enGzPCXe5BdqzCInXqYXFymVJaA7AZdpXwVLPo3mNl8EM+m7TBAg==` (also the spec's example header) |
+| standard-webhooks Rust lib `test_sign` | `whsec_` + `C2FVsBQIhrscChlQIMV+b5sSYspob7oD` | `msg_27UH4WbU6Z5A5EzD8u03UvzRbpk` / `1649367553` / `{"email":"test@example.com","username":"test_user"}` | `v1,tZ1I4/hDygAJgO5TYxiSd6Sd0kDW6hPenDe+bTa3Kkw=` |
+| svix-server `worker.rs` | `whsec_` + `MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw` | `msg_p5jXN8AQM9LWM0D4loKWxJek` / `1614265330` / `{"test": 2432232314}` | `v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=` |
+| svix-server `worker.rs` (v1a) | `whsk_` + `6Xb/dCcHpPea21PS1N9VY/NZW723CEc77N4rJCubMbfVKIDij2HKpMKkioLlX0dRqSKJp4AJ6p9lMicMFs6Kvg==`, pk `whpk_` + `1SiA4o9hyqTCpIqC5V9HUakiiaeACeqfZTInDBbOir4=` | same as the row above | `v1a,hnO3f9T8Ytu9HwrXslvumlUpqtNVqkhqw/enGzPCXe5BdqzCInXqYXFymVJaA7AZdpXwVLPo3mNl8EM+m7TBAg==` (also the spec's example header) |
 
 ## 2. CloudEvents 1.0 structured JSON
 

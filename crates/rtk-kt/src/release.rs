@@ -1,0 +1,327 @@
+//! Threshold-signed releases, rollback authorizations, signer rotation and dated listings.
+
+use crate::policy::{KtFreshness, evaluate_freshness};
+use crate::{CheckpointNote, KtError, WitnessPolicy, verify_inclusion};
+use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
+use rtk_types::{DurationMs, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const RELEASE: StatementClass =
+    StatementClass::new("ratatoskr.kt.release", KeyClass::ReleaseSigner);
+pub const DOWNGRADE: StatementClass =
+    StatementClass::new("ratatoskr.kt.downgrade", KeyClass::ReleaseSigner);
+pub const TESTED_LISTING: StatementClass =
+    StatementClass::new("ratatoskr.kt.tested-listing", KeyClass::ReleaseSigner);
+pub const RELEASE_SIGNER_ROTATION: StatementClass = StatementClass::new(
+    "ratatoskr.kt.release-signer-rotation",
+    KeyClass::ReleaseSigner,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseArtifact {
+    pub version: u64,
+    pub digest: [u8; 32],
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSignature {
+    pub signer: VerifyingKey,
+    pub signature: Signature,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSignerSet {
+    pub keys: Vec<VerifyingKey>,
+    pub threshold: u8,
+    pub generation: u64,
+}
+impl ReleaseSignerSet {
+    pub fn new(keys: Vec<VerifyingKey>, threshold: u8) -> Result<Self, KtError> {
+        let set = Self {
+            keys,
+            threshold,
+            generation: 0,
+        };
+        set.validate()?;
+        Ok(set)
+    }
+    pub(crate) fn validate(&self) -> Result<(), KtError> {
+        let distinct = self
+            .keys
+            .iter()
+            .map(VerifyingKey::to_bytes)
+            .collect::<BTreeSet<_>>();
+        if self.threshold == 0
+            || usize::from(self.threshold) > distinct.len()
+            || distinct.len() != self.keys.len()
+        {
+            return Err(KtError::Malformed("release threshold or duplicate key"));
+        }
+        Ok(())
+    }
+    pub(crate) fn verify<T: Serialize + ?Sized>(
+        &self,
+        class: StatementClass,
+        value: &T,
+        signatures: &[ReleaseSignature],
+    ) -> Result<(), KtError> {
+        self.validate()?;
+        let verified = signatures
+            .iter()
+            .filter(|signature| {
+                self.keys.contains(&signature.signer)
+                    && signature
+                        .signer
+                        .verify(class, value, &signature.signature)
+                        .is_ok()
+            })
+            .map(|signature| signature.signer.to_bytes())
+            .collect::<BTreeSet<_>>();
+        if verified.len() < usize::from(self.threshold) {
+            return Err(KtError::ReleaseSignatureInvalid);
+        }
+        Ok(())
+    }
+    pub fn verify_release(
+        &self,
+        artifact: &ReleaseArtifact,
+        signatures: &[ReleaseSignature],
+    ) -> Result<(), KtError> {
+        self.verify(RELEASE, artifact, signatures)
+    }
+    /// Keys removed by the rotation do not contribute to its remaining threshold.
+    pub fn accept_rotation(
+        &self,
+        next: &Self,
+        signatures: &[ReleaseSignature],
+    ) -> Result<(), KtError> {
+        self.validate()?;
+        next.validate()?;
+        if self.generation.checked_add(1) != Some(next.generation) {
+            return Err(KtError::ReleaseSignatureInvalid);
+        }
+        let remaining = signatures
+            .iter()
+            .filter(|signature| next.keys.contains(&signature.signer))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.verify(RELEASE_SIGNER_ROTATION, &(self, next), &remaining)
+    }
+}
+fn sign<T: Serialize + ?Sized>(
+    key: &SigningKey,
+    class: StatementClass,
+    value: &T,
+) -> Result<ReleaseSignature, KtError> {
+    Ok(ReleaseSignature {
+        signer: key.verifying_key(),
+        signature: key.sign(class, value)?,
+    })
+}
+pub fn sign_release(
+    key: &SigningKey,
+    artifact: &ReleaseArtifact,
+) -> Result<ReleaseSignature, KtError> {
+    sign(key, RELEASE, artifact)
+}
+pub fn sign_release_signer_rotation(
+    key: &SigningKey,
+    current: &ReleaseSignerSet,
+    next: &ReleaseSignerSet,
+) -> Result<ReleaseSignature, KtError> {
+    sign(key, RELEASE_SIGNER_ROTATION, &(current, next))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DowngradeStatement {
+    pub from_version: u64,
+    pub to_version: u64,
+    pub digest: [u8; 32],
+    pub signatures: Vec<ReleaseSignature>,
+}
+impl DowngradeStatement {
+    pub fn verify(&self, set: &ReleaseSignerSet) -> Result<(), KtError> {
+        if self.to_version >= self.from_version {
+            return Err(KtError::ReleaseRollbackRefused);
+        }
+        set.verify(
+            DOWNGRADE,
+            &(self.from_version, self.to_version, self.digest),
+            &self.signatures,
+        )
+        .map_err(|_| KtError::ReleaseRollbackRefused)
+    }
+}
+pub fn sign_downgrade(
+    key: &SigningKey,
+    from: u64,
+    artifact: &ReleaseArtifact,
+) -> Result<ReleaseSignature, KtError> {
+    sign(key, DOWNGRADE, &(from, artifact.version, artifact.digest))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseLogLeaf {
+    pub artifact: ReleaseArtifact,
+    pub logged_at: Timestamp,
+}
+impl ReleaseLogLeaf {
+    pub fn encode(&self) -> Result<Vec<u8>, KtError> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseUpdate {
+    pub artifact: ReleaseArtifact,
+    pub signatures: Vec<ReleaseSignature>,
+    #[serde(with = "serde_bytes")]
+    pub log_leaf: Vec<u8>,
+    pub log_index: u64,
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+    pub checkpoint: CheckpointNote,
+    #[serde(with = "serde_bytes")]
+    pub consistency_proof: Vec<u8>,
+    pub downgrade: Option<DowngradeStatement>,
+}
+
+// These arguments are independent trust anchors and inputs; no speculative policy wrapper.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_release_update(
+    update: &ReleaseUpdate,
+    installed_version: u64,
+    signer_set: &ReleaseSignerSet,
+    witness_policy: &WitnessPolicy,
+    previous_head: Option<&CheckpointNote>,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    release_origin: &str,
+    release_log_key: &crate::TransparencyPublicKey,
+) -> Result<(), KtError> {
+    signer_set.verify_release(&update.artifact, &update.signatures)?;
+    if update.artifact.version < installed_version {
+        let downgrade = update
+            .downgrade
+            .as_ref()
+            .ok_or(KtError::ReleaseRollbackRefused)?;
+        if downgrade.to_version != update.artifact.version
+            || downgrade.digest != update.artifact.digest
+            || downgrade.from_version < installed_version
+        {
+            return Err(KtError::ReleaseRollbackRefused);
+        }
+        downgrade.verify(signer_set)?;
+    }
+    let leaf: ReleaseLogLeaf = rtk_codec::from_slice(&update.log_leaf)?;
+    if leaf.artifact != update.artifact {
+        return Err(KtError::ReleaseNotLogged);
+    }
+    let head = update.checkpoint.head();
+    if head.origin != release_origin {
+        return Err(KtError::ReleaseNotLogged);
+    }
+    update.checkpoint.verify_log_signature(release_log_key)?;
+    verify_inclusion(
+        head,
+        update.log_index,
+        &update.log_leaf,
+        &update.inclusion_proof,
+    )
+    .map_err(|_| KtError::ReleaseNotLogged)?;
+    let freshness = evaluate_freshness(
+        &update.checkpoint,
+        previous_head,
+        &update.consistency_proof,
+        witness_policy,
+        now,
+        max_staleness,
+        release_origin,
+        release_log_key,
+    )?;
+    if !matches!(freshness, KtFreshness::Fresh(_)) {
+        return Err(KtError::ReleaseNotLogged);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestedListing {
+    pub component: String,
+    pub build_digest: [u8; 32],
+    pub envelope_digest: [u8; 32],
+    pub hosted: bool,
+    pub last_pass: Timestamp,
+    pub signatures: Vec<ReleaseSignature>,
+    #[serde(with = "serde_bytes")]
+    pub log_leaf: Vec<u8>,
+    pub log_index: u64,
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+    pub checkpoint: CheckpointNote,
+}
+impl TestedListing {
+    pub fn digest(&self) -> Result<[u8; 32], KtError> {
+        Ok(rtk_crypto::sha256(&rtk_crypto::signed_bytes(
+            TESTED_LISTING,
+            &(
+                &self.component,
+                self.build_digest,
+                self.envelope_digest,
+                self.hosted,
+                self.last_pass,
+            ),
+        )?))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        signer_set: &ReleaseSignerSet,
+        witness_policy: &WitnessPolicy,
+        now: Timestamp,
+        max_staleness: DurationMs,
+        release_origin: &str,
+        release_log_key: &crate::TransparencyPublicKey,
+    ) -> Result<(), KtError> {
+        signer_set.verify(TESTED_LISTING, &self.digest()?, &self.signatures)?;
+        if self.last_pass > now
+            || (self.hosted && now.saturating_since(self.last_pass) >= DurationMs::from_days(30))
+        {
+            return Err(KtError::ListingLapsed);
+        }
+        if self.checkpoint.head().origin != release_origin
+            || self.log_leaf != self.digest()?.as_slice()
+        {
+            return Err(KtError::ReleaseNotLogged);
+        }
+        self.checkpoint.verify_log_signature(release_log_key)?;
+        verify_inclusion(
+            self.checkpoint.head(),
+            self.log_index,
+            &self.log_leaf,
+            &self.inclusion_proof,
+        )
+        .map_err(|_| KtError::ReleaseNotLogged)?;
+        if !matches!(
+            evaluate_freshness(
+                &self.checkpoint,
+                None,
+                &[],
+                witness_policy,
+                now,
+                max_staleness,
+                release_origin,
+                release_log_key
+            )?,
+            KtFreshness::Fresh(_)
+        ) {
+            return Err(KtError::ReleaseNotLogged);
+        }
+        Ok(())
+    }
+}
+pub fn sign_tested_listing(
+    key: &SigningKey,
+    listing: &TestedListing,
+) -> Result<ReleaseSignature, KtError> {
+    sign(key, TESTED_LISTING, &listing.digest()?)
+}

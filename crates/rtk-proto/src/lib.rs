@@ -27,7 +27,8 @@
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
 //! - **Typestate (§6.4):** [`UnvalidatedMessage`] → ([`Opened`], [`AdmissionChecked`],
 //!   [`HeaderHonest`], [`RequestChecked`], [`ConsentApplied`]) → [`ValidatedMessage`] →
-//!   ([`GatesPassed`]) → [`DispatchableMessage`].
+//!   ([`GatesPassed`], and [`DispatchRecorded`] for a per-principal burn trigger) →
+//!   [`DispatchableMessage`].
 //! - **Records:** [`Receipt`] (15 kinds, issuer-checked), [`BurnNotice`], [`Tombstone`],
 //!   [`BurnAuthorization`], [`Checkpoint`], [`Approval`], [`AttemptRecord`], [`OutcomeRecord`],
 //!   [`ReconciliationRecord`], [`DisclosureIntent`], [`EvidenceEvent`] (an attempt and its
@@ -47,7 +48,8 @@
 //!   [`MemoryTransport`].
 //! - **Custodian protocol:** [`UseRequest`] (E2/E3 uses carry `attempt_id` and `ext_key`),
 //!   [`IngestRequest`], [`RelayRequest`], [`ReserveRequest`] and their results.
-//! - **Bundles:** [`Bundle`], [`FreshnessStamp`], [`BundleItem`], [`split_export`], [`QrPart`],
+//! - **Bundles:** [`UnverifiedBundle`] (a decoded file; verify the exporter's signature to get a
+//!   [`Bundle`]), [`FreshnessStamp`], [`BundleItem`], [`split_export`], [`QrPart`],
 //!   [`QrReassembly`].
 //! - **Ceremonies and cards:** [`Proposal`], [`CeremonyConfirmation`], [`rendered_digest`];
 //!   [`Card`].
@@ -96,7 +98,7 @@ pub use body::{
 pub use bundle::{
     Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
     MAX_BUNDLE_ITEMS, MAX_BUNDLE_LEN, MAX_QR_PART_LEN, MAX_QR_PARTS, Mark, QrPart, QrReassembly,
-    qr_parts, split_export,
+    UnverifiedBundle, qr_parts, split_export,
 };
 pub use burn::{
     BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,
@@ -141,8 +143,9 @@ pub use identity::{
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
 pub use message::{
-    AdmissionChecked, ConsentApplied, DispatchPayload, DispatchableMessage, GatesPassed,
-    HeaderHonest, Opened, RequestChecked, UnvalidatedMessage, ValidatedMessage,
+    AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
+    GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,
+    ValidatedMessage,
 };
 pub use negotiation::{
     CapabilityOffer, CapabilitySelection, check_requirements, mandatory, negotiate,

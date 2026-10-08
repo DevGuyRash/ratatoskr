@@ -150,7 +150,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
 - **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
 - **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `stream` (STREAM chunks). The default `alloc` and `getrandom` are unused: `rtk-crypto` draws nonces and keys from its injected RNG.
+- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`), `stream` (STREAM chunks). The default `getrandom` is unused: `rtk-crypto` draws nonces and keys from its injected RNG.
 
 ### `hkdf`
 
@@ -190,7 +190,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20), including `rtk-net`'s TLS PKCS#8 input, HTTP bodies, ACME credential export and OHTTP gateway key material and `rtk-ipc`'s token and bearer values (the protocol libraries keep their own key representations, governed upstream).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `derive`. `rtk-ipc` adds `alloc` in its own manifest for `Zeroizing<String>` and `Zeroizing<Vec<u8>>` (the `Zeroize` impls for `String` and `Vec`), so the crate builds on its own, not only beside crates that already enable it.
+- **Features:** `default-features = false`; `alloc` (the `Zeroize` implementations for `Vec` and `String`, so `Zeroizing<Vec<u8>>` and `Zeroizing<String>` hold decrypted payloads, key-file contents and passphrases), `derive`. `rtk-ipc` also names `alloc` in its own manifest so it builds on its own.
 
 ### `subtle`
 
@@ -591,6 +591,31 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
 - **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
 - **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.
+
+### `signed_note`
+
+- **Why:** Adopted C2SP signed-note parsing and serialization for tlog checkpoints and witness signatures (§7.6, docs/notes/kt-witness.md). The crate validates note text and canonical base64; `rtk-kt` verifies each witness separately so one forged cosignature cannot discard valid independent signatures.
+- **Alternatives considered:** a first-party port of Go `x/mod/sumdb/note` (rejected while the frozen permissively licensed crate remains available).
+- **Attack surface:** parses attacker-supplied signed notes and verifies Ed25519 signatures; no native code; upstream is small and frozen, so the format is pinned and covered by integration tests.
+- **Features:** `default-features = false`.
+- **License:** BSD-3-Clause.
+- **Duplicate versions:** thiserror 1 and base64 0.21 are forced by this frozen C2SP implementation; `deny.toml` records those exact paths.
+
+### `ct-merkle`
+
+- **Why:** RFC 6962/9162 Merkle roots, inclusion proofs, and consistency proofs for the append-only KT and release logs.
+- **Alternatives considered:** hand-written tree arithmetic (rejected because the adopted implementation has cross-implementation vectors and bounded proof verification).
+- **Attack surface:** pure Rust proof arithmetic over hostile sizes; `rtk-kt` rejects sizes at the documented panic boundary before verification and uses fallible proof constructors.
+- **Features:** `default-features = false` (serde disabled; leaves are persisted by the crate).
+- **License:** MIT OR Apache-2.0.
+
+### `vrf-rfc9381`
+
+- **Why:** RFC 9381 ECVRF-EDWARDS25519-SHA512-TAI for non-enumerable exact-match KT indexing (§13.9 and docs/notes/kt-witness.md).
+- **Alternatives considered:** `akd_core` (different construction and no public output bytes), KEYTRANS crates without an acceptable license, or a first-party VRF (rejected by P16).
+- **Attack surface:** verifies attacker-supplied VRF proofs; the upstream crate is unaudited and 0.0.x, so `rtk-kt` enforces decode/re-encode canonicality and marks the construction `unreviewed`.
+- **Features:** `default-features = false`, `edwards25519`.
+- **License:** MIT OR Apache-2.0.
 
 ### `toml_edit`
 

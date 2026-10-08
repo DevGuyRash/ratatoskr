@@ -32,10 +32,24 @@ pub struct ArgsCommitment(pub [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExtKey(pub [u8; 32]);
 
-/// The attempt record (§10.3), journaled with status `started` before any external call and
-/// signed by the executing device. Its later coarse status (`done`, `failed-definite`,
-/// `unknown`) and the sequence reference of its sealed outcome details are appended as an
-/// [`OutcomeRecord`] naming this `attempt_id`, so each append is immutable once journaled.
+/// The first append of an attempt's logical record (§10.3, Spec 09 §2.5, §3.7, rule 40), signed
+/// by the executing device.
+///
+/// PRD §10.3 specifies one signed attempt record. The execution-evidence journal is append-only
+/// (§19), so that logical record is two appends, joined by `attempt_id`: this `AttemptRecord`,
+/// journaled and durably acknowledged before any external call, then the [`OutcomeRecord`] the
+/// executor appends after the call. Where each §10.3 field lives:
+///
+/// - The coarse status `started` is this append itself. There is no status field to set: an
+///   `AttemptRecord` in the journal means the attempt is `started`, and until an `OutcomeRecord`
+///   for the same `attempt_id` follows, it stays `started` (a crash before the outcome leaves
+///   exactly this state).
+/// - `attempt_id`, `effect_id`, `request_id`, `claim_generation`, `effect_class`, the executor,
+///   the time, `disclosure_ref` (where the operation is a disclosure) and `args_commitment` are
+///   fields of this record and are fixed by this append.
+/// - The coarse statuses `done`, `failed-definite` and `unknown`, and the outcome sequence
+///   reference, are not here: no outcome exists yet. They are the `status` and `details_seq` of
+///   the [`OutcomeRecord`] appended later. No journaled entry is ever rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     /// This attempt.
@@ -64,7 +78,8 @@ impl Statement for AttemptRecord {
     }
 }
 
-/// The coarse outcome status a record shows (§10.3).
+/// The coarse statuses an [`OutcomeRecord`] shows (§10.3). The fourth status, `started`, is not a
+/// variant: it is the [`AttemptRecord`] append itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutcomeStatus {
@@ -94,9 +109,23 @@ pub enum DisclosureState {
     EndpointClaimed,
 }
 
-/// The outcome record (§10.3): the coarse status of an attempt and the sequence reference of the
-/// sealed control message holding its details. Signed by the executing device.
+/// The second append of an attempt's logical record (§10.3 step 5, Spec 09 §3.9), signed by the
+/// executing device and journaled the same way (journal-first) after the external call.
+///
+/// It completes the [`AttemptRecord`] with the same `attempt_id`, and carries the two §10.3 fields
+/// that record cannot have yet:
+///
+/// - the coarse status `done`, `failed-definite` or `unknown` ([`OutcomeStatus`]), and
+/// - the outcome sequence reference, `details_seq`: the sequence number of the sealed control
+///   message holding the outcome details, required for every recorded outcome, `unknown`
+///   included.
+///
+/// `disclosure_ref` stays in the `AttemptRecord` and is not repeated here; for a disclosure,
+/// `disclosure_state` is the state the intent's ledger entry moves to. An attempt with no
+/// `OutcomeRecord` is still `started`: that absence, not a record without details, is how a crash
+/// before the outcome shows. Decoding refuses a record that fails [`OutcomeRecord::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawOutcomeRecord")]
 pub struct OutcomeRecord {
     /// The attempt this is the outcome of.
     pub attempt_id: AttemptId,
@@ -112,10 +141,88 @@ pub struct OutcomeRecord {
     pub time: Timestamp,
     /// The coarse status.
     pub status: OutcomeStatus,
-    /// The sealed outcome-details message, once sequenced.
+    /// The sequence reference of the sealed outcome-details control message. Required for every
+    /// recorded outcome, `unknown` included (Spec 09 §3.9): [`OutcomeRecord::validate`] refuses
+    /// `None`. It is an `Option` so that a record lacking it can be represented and refused where
+    /// it is encoded and where it is decoded.
     pub details_seq: Option<Seq>,
     /// For a disclosure, the state its ledger entry moves to.
     pub disclosure_state: Option<DisclosureState>,
+}
+
+impl OutcomeRecord {
+    /// Check the record's own invariants (§10.3, §7.10; Spec 09 §3.9): every explicitly recorded
+    /// outcome references its sealed details message (the broker sees that the attempt finished,
+    /// or that its result is uncertain, never what it returned), and a disclosure state is the one
+    /// its status moves a ledger entry to: `acknowledged` or `endpoint-claimed` for `done`,
+    /// `rejected` for `failed-definite`, `possible` for `unknown`. `authorized` is the intent's
+    /// state and `not-occurred` a reconciler's, so neither is an outcome's. Whether the attempt is
+    /// a disclosure at all is for whoever holds its [`AttemptRecord`].
+    ///
+    /// An `unknown` status is not a record without details: it is an outcome the executor
+    /// records, with its sealed details like any other. An attempt that crashed before any
+    /// outcome was recorded has no `OutcomeRecord` at all, and that absence, not an
+    /// `OutcomeRecord`, is what a restoring endpoint reads as `outcome-unknown`.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.details_seq.is_none() {
+            return Err(ProtoError::Invalid(
+                "outcome: recorded outcome without its sealed details sequence reference",
+            ));
+        }
+        let fits = matches!(
+            (self.status, self.disclosure_state),
+            (_, None)
+                | (
+                    OutcomeStatus::Done,
+                    Some(DisclosureState::Acknowledged | DisclosureState::EndpointClaimed)
+                )
+                | (
+                    OutcomeStatus::FailedDefinite,
+                    Some(DisclosureState::Rejected)
+                )
+                | (OutcomeStatus::Unknown, Some(DisclosureState::Possible))
+        );
+        if !fits {
+            return Err(ProtoError::Invalid(
+                "outcome: disclosure state its status cannot produce",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The decoded form before [`OutcomeRecord::validate`] runs.
+#[derive(Deserialize)]
+struct RawOutcomeRecord {
+    attempt_id: AttemptId,
+    effect_id: EffectId,
+    request_id: RequestId,
+    claim_generation: Generation,
+    executor: DeviceId,
+    time: Timestamp,
+    status: OutcomeStatus,
+    details_seq: Option<Seq>,
+    disclosure_state: Option<DisclosureState>,
+}
+
+impl TryFrom<RawOutcomeRecord> for OutcomeRecord {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawOutcomeRecord) -> Result<Self, Self::Error> {
+        let record = OutcomeRecord {
+            attempt_id: raw.attempt_id,
+            effect_id: raw.effect_id,
+            request_id: raw.request_id,
+            claim_generation: raw.claim_generation,
+            executor: raw.executor,
+            time: raw.time,
+            status: raw.status,
+            details_seq: raw.details_seq,
+            disclosure_state: raw.disclosure_state,
+        };
+        record.validate()?;
+        Ok(record)
+    }
 }
 
 impl Statement for OutcomeRecord {
@@ -136,8 +243,10 @@ pub enum Resolution {
     Abandoned,
 }
 
-/// A reconciler's record, signed by the reconciler's device.
+/// A reconciler's record, signed by the reconciler's device. Decoding refuses a record that fails
+/// [`ReconciliationRecord::validate`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawReconciliationRecord")]
 pub struct ReconciliationRecord {
     /// The attempt resolved.
     pub attempt_id: AttemptId,
@@ -151,8 +260,59 @@ pub struct ReconciliationRecord {
     pub reconciler: DeviceId,
     /// When it was resolved.
     pub time: Timestamp,
-    /// The `attempt_epoch` a deliberate re-run uses, for `confirmed-not-done`.
+    /// The `attempt_epoch` a deliberate re-run uses: present for `confirmed-not-done` and for no
+    /// other resolution.
     pub next_attempt_epoch: Option<u64>,
+}
+
+impl ReconciliationRecord {
+    /// Check the record's own invariants (§10.2, §10.3 rule 37): the epoch increases only when a
+    /// reconciler records `confirmed-not-done`, so that resolution names a next epoch above 0 (the
+    /// first attempt's) and `confirmed-done` and `abandoned` name none. That it is exactly one
+    /// more than the effect's previous epoch needs the effect's earlier records, so whoever folds
+    /// them checks it.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match (self.resolution, self.next_attempt_epoch) {
+            (Resolution::ConfirmedNotDone, Some(epoch)) if epoch >= 1 => Ok(()),
+            (Resolution::ConfirmedNotDone, _) => Err(ProtoError::Invalid(
+                "reconciliation: confirmed-not-done without a next attempt epoch above 0",
+            )),
+            (_, None) => Ok(()),
+            (_, Some(_)) => Err(ProtoError::Invalid(
+                "reconciliation: a next attempt epoch outside confirmed-not-done",
+            )),
+        }
+    }
+}
+
+/// The decoded form before [`ReconciliationRecord::validate`] runs.
+#[derive(Deserialize)]
+struct RawReconciliationRecord {
+    attempt_id: AttemptId,
+    effect_id: EffectId,
+    request_id: RequestId,
+    resolution: Resolution,
+    reconciler: DeviceId,
+    time: Timestamp,
+    next_attempt_epoch: Option<u64>,
+}
+
+impl TryFrom<RawReconciliationRecord> for ReconciliationRecord {
+    type Error = ProtoError;
+
+    fn try_from(raw: RawReconciliationRecord) -> Result<Self, Self::Error> {
+        let record = ReconciliationRecord {
+            attempt_id: raw.attempt_id,
+            effect_id: raw.effect_id,
+            request_id: raw.request_id,
+            resolution: raw.resolution,
+            reconciler: raw.reconciler,
+            time: raw.time,
+            next_attempt_epoch: raw.next_attempt_epoch,
+        };
+        record.validate()?;
+        Ok(record)
+    }
 }
 
 impl Statement for ReconciliationRecord {
@@ -366,12 +526,20 @@ impl EvidenceEvent {
         )?))
     }
 
-    /// The journal entry body: the event's RCE encoding.
+    /// The journal entry body: the event's RCE encoding. Refused when an outcome or a
+    /// reconciliation breaks its invariants, so no body is produced that [`Self::from_body`]
+    /// would refuse.
     pub fn to_body(&self) -> Result<Vec<u8>, ProtoError> {
+        match self {
+            EvidenceEvent::Outcome(outcome) => outcome.statement.validate()?,
+            EvidenceEvent::Reconciliation(record) => record.statement.validate()?,
+            EvidenceEvent::Attempt(_) | EvidenceEvent::ApprovalConsumption(_) => {}
+        }
         Ok(rtk_codec::to_vec(self)?)
     }
 
-    /// Decode a journal entry body.
+    /// Decode a journal entry body; an outcome or a reconciliation that fails its invariants is
+    /// refused.
     pub fn from_body(body: &[u8]) -> Result<Self, ProtoError> {
         Ok(rtk_codec::from_slice(body)?)
     }

@@ -1,0 +1,296 @@
+//! Freshness state, witness-list rotation, and the shared A3 independence test.
+
+use crate::crypto::TransparencyPublicKey;
+use crate::error::KtError;
+use crate::log::{CheckpointNote, LogHead};
+use crate::witness::{WitnessPolicy, WitnessRecord, validate_staleness_bound};
+use rtk_types::{DurationMs, EvidenceStatus, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// Evidence status for this Ratatoskr-designed construction.
+pub const KT_EVIDENCE_STATUS: EvidenceStatus = EvidenceStatus::Unreviewed;
+
+/// A verified freshness result cannot be built or deserialized by a caller as a claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FreshHead {
+    note: CheckpointNote,
+    counted: usize,
+    checked_at: Timestamp,
+    expires_at: Timestamp,
+}
+impl FreshHead {
+    pub fn head(&self) -> &LogHead {
+        self.note.head()
+    }
+    pub fn checkpoint(&self) -> &CheckpointNote {
+        &self.note
+    }
+    pub fn counted(&self) -> usize {
+        self.counted
+    }
+    pub fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
+    pub fn require_current(&self, now: Timestamp) -> Result<(), KtError> {
+        if now < self.checked_at || now > self.expires_at {
+            return Err(KtError::Stale);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KtFreshness {
+    Fresh(FreshHead),
+    Stale {
+        reason: StaleReason,
+    },
+    /// Only two authenticated same-size conflicting heads prove equivocation by this log.
+    Contradicted {
+        left: CheckpointNote,
+        right: CheckpointNote,
+    },
+    Unchecked,
+}
+impl KtFreshness {
+    pub fn require_fresh(&self, now: Timestamp) -> Result<&FreshHead, KtError> {
+        match self {
+            Self::Fresh(head) => {
+                head.require_current(now)?;
+                Ok(head)
+            }
+            Self::Contradicted { .. } => Err(KtError::Contradicted),
+            _ => Err(KtError::Stale),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StaleReason {
+    WitnessQuorum,
+    WitnessesTimely,
+    ReplayedHead,
+    InvalidConsistencyProof,
+}
+
+/// Verify the pinned log signature and actual independent timely cosignatures. Bad configuration
+/// returns its bound error; network/proof failures never manufacture authenticated fork evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_freshness(
+    note: &CheckpointNote,
+    previous: Option<&CheckpointNote>,
+    consistency_proof: &[u8],
+    policy: &WitnessPolicy,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    origin: &str,
+    log_key: &TransparencyPublicKey,
+) -> Result<KtFreshness, KtError> {
+    policy.validate()?;
+    validate_staleness_bound(max_staleness)?;
+    if note.head().origin != origin {
+        return Err(KtError::SignatureInvalid);
+    }
+    note.verify_log_signature(log_key)?;
+    if let Some(old) = previous {
+        if old.head().origin != origin {
+            return Err(KtError::SignatureInvalid);
+        }
+        old.verify_log_signature(log_key)?;
+        if old.head().size > note.head().size {
+            return Ok(KtFreshness::Stale {
+                reason: StaleReason::ReplayedHead,
+            });
+        }
+        if old.head().size == note.head().size && old.head().root != note.head().root {
+            return Ok(KtFreshness::Contradicted {
+                left: old.clone(),
+                right: note.clone(),
+            });
+        }
+        if crate::verify_consistency(old.head(), note.head(), consistency_proof).is_err() {
+            return Ok(KtFreshness::Stale {
+                reason: StaleReason::InvalidConsistencyProof,
+            });
+        }
+    }
+    let counted = policy.count_independent(note, now, max_staleness);
+    if counted < usize::from(policy.k) {
+        return Ok(KtFreshness::Stale {
+            reason: if counted == 0 {
+                StaleReason::WitnessesTimely
+            } else {
+                StaleReason::WitnessQuorum
+            },
+        });
+    }
+    // Expire when the actual quorum expires, never now + max_staleness. A nonessential old
+    // signature cannot shorten the lifetime of a still-complete independent quorum.
+    let mut expiries = note
+        .signatures()
+        .iter()
+        .filter_map(|signature| crate::Cosignature::from_note_signature(signature).ok())
+        .filter(|cosig| cosig.is_timely(now, max_staleness))
+        .map(|cosig| {
+            Timestamp::from_millis(cosig.timestamp.saturating_mul(1000))
+                .saturating_add(max_staleness)
+        })
+        .collect::<Vec<_>>();
+    expiries.sort_unstable();
+    expiries.dedup();
+    let expires_at = expiries
+        .into_iter()
+        .rev()
+        .find(|at| policy.count_independent(note, *at, max_staleness) >= usize::from(policy.k))
+        .ok_or(KtError::NoQuorum)?;
+    Ok(KtFreshness::Fresh(FreshHead {
+        note: note.clone(),
+        counted,
+        checked_at: now,
+        expires_at,
+    }))
+}
+
+pub const WITNESS_LIST: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.kt.witness-list",
+    rtk_crypto::KeyClass::ReleaseSigner,
+);
+
+/// A release-authenticated installer genesis, or a list sequenced under its predecessor's witnesses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessList {
+    pub version: u64,
+    pub k: u8,
+    pub witnesses: Vec<WitnessRecord>,
+    pub previous_digest: Option<[u8; 32]>,
+    /// Only installer-genesis authentication uses release signatures. Rotation uses the actual
+    /// old-list C2SP cosignatures on the checkpoint containing the next list.
+    pub signatures: Vec<crate::release::ReleaseSignature>,
+}
+impl WitnessList {
+    pub fn new(
+        version: u64,
+        k: u8,
+        witnesses: Vec<WitnessRecord>,
+        previous_digest: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            version,
+            k,
+            witnesses,
+            previous_digest,
+            signatures: Vec::new(),
+        }
+    }
+    pub fn digest(&self) -> Result<[u8; 32], KtError> {
+        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            self.version,
+            self.k,
+            &self.witnesses,
+            self.previous_digest,
+        ))?))
+    }
+    fn validate_members(
+        &self,
+        now: Timestamp,
+        minimum: usize,
+        pool: &crate::WitnessPool,
+    ) -> Result<(), KtError> {
+        if self.k < 2 || self.witnesses.iter().any(|w| !pool.contains(w, now)) {
+            return Err(KtError::WitnessListInvalid);
+        }
+        let statements = self
+            .witnesses
+            .iter()
+            .map(|w| w.independence.clone())
+            .collect::<Vec<_>>();
+        let distinct_keys = self
+            .witnesses
+            .iter()
+            .map(|w| w.public_key.to_bytes())
+            .collect::<std::collections::BTreeSet<_>>();
+        if crate::count_independent(&statements, &[]) < minimum.max(usize::from(self.k))
+            || distinct_keys.len() != self.witnesses.len()
+        {
+            return Err(KtError::WitnessListInvalid);
+        }
+        Ok(())
+    }
+    pub fn validate_genesis(
+        &self,
+        now: Timestamp,
+        pool: &crate::WitnessPool,
+    ) -> Result<(), KtError> {
+        if self.version != 0 || self.previous_digest.is_some() {
+            return Err(KtError::WitnessListInvalid);
+        }
+        self.validate_members(now, 3, pool)?;
+        pool.release_signers
+            .verify(WITNESS_LIST, &self.digest()?, &self.signatures)
+    }
+    /// Retaining a previous list permits verification of the heads it signed after removal.
+    pub fn verify_head(
+        &self,
+        note: &CheckpointNote,
+        log_key: &TransparencyPublicKey,
+        origin: &str,
+        now: Timestamp,
+        max_staleness: DurationMs,
+        host_operator: &crate::IndependenceStatement,
+    ) -> Result<(), KtError> {
+        if note.head().origin != origin {
+            return Err(KtError::SignatureInvalid);
+        }
+        note.verify_log_signature(log_key)?;
+        let policy = WitnessPolicy::new(self.k, self.witnesses.clone(), host_operator.clone())?;
+        evaluate_freshness(
+            note,
+            None,
+            &[],
+            &policy,
+            now,
+            max_staleness,
+            origin,
+            log_key,
+        )?
+        .require_fresh(now)
+        .map(|_| ())
+    }
+}
+pub fn sign_witness_list(
+    key: &rtk_crypto::SigningKey,
+    list: &WitnessList,
+) -> Result<crate::release::ReleaseSignature, KtError> {
+    Ok(crate::release::ReleaseSignature {
+        signer: key.verifying_key(),
+        signature: key.sign(WITNESS_LIST, &list.digest()?)?,
+    })
+}
+
+/// A new genesis requires a re-pinned installer. There is no rotation flag that bypasses trust.
+#[allow(clippy::too_many_arguments)]
+pub fn accept_witness_list_rotation(
+    current: &WitnessList,
+    next: &WitnessList,
+    note: &CheckpointNote,
+    log_index: u64,
+    inclusion_proof: &[u8],
+    log_key: &TransparencyPublicKey,
+    origin: &str,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    pool: &crate::WitnessPool,
+    host_operator: &crate::IndependenceStatement,
+) -> Result<(), KtError> {
+    if current.version.checked_add(1) != Some(next.version)
+        || next.previous_digest != Some(current.digest()?)
+    {
+        return Err(KtError::WitnessListInvalid);
+    }
+    next.validate_members(now, usize::from(next.k), pool)?;
+    // The cosigners belong to n, even if every operator migrates out of n+1.
+    current.verify_head(note, log_key, origin, now, max_staleness, host_operator)?;
+    crate::verify_inclusion(note.head(), log_index, &next.digest()?, inclusion_proof)
+        .map_err(|_| KtError::WitnessListInvalid)
+}

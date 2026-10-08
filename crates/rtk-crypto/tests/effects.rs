@@ -107,6 +107,44 @@ fn every_executor_derives_the_same_ext_key_and_epochs_differ() {
 }
 
 #[test]
+fn args_commitment_golden_vector() {
+    // The MACed bytes written out by hand from the §10.3 definition and the RCE rules, not
+    // produced by `rtk_codec::to_vec`: the tag as a length-prefixed string, then the tuple
+    // `(op, args, target, effect_id)` as its elements concatenated. `Args` is a map of two
+    // entries sorted by encoded key (`url` before `amount`, the shorter length prefix first),
+    // `amount` a varint, and the effect identifier a 32-byte string.
+    let key = EffectKey::from_bytes([7; 32]);
+    let id = effect_id(&SPACE, &REQUEST, STEP);
+    let mut framed = vec![14];
+    framed.extend_from_slice(b"ratatoskr.args");
+    framed.extend_from_slice(&[12]);
+    framed.extend_from_slice(b"webhook.send");
+    framed.extend_from_slice(&[2, 3]);
+    framed.extend_from_slice(b"url");
+    framed.extend_from_slice(&[24]);
+    framed.extend_from_slice(b"https://example.test/pay");
+    framed.extend_from_slice(&[6]);
+    framed.extend_from_slice(b"amount");
+    framed.extend_from_slice(&[5, 6]);
+    framed.extend_from_slice(b"sink-1");
+    framed.extend_from_slice(&[32]);
+    framed.extend_from_slice(id.as_bytes());
+
+    let args = Args {
+        url: "https://example.test/pay".into(),
+        amount: 5,
+    };
+    let commitment = args_commitment(&key, "webhook.send", &args, "sink-1", &id).unwrap();
+    assert_eq!(commitment, hmac_sha256(key.expose_secret(), &framed));
+    // Computed independently (Python hmac/hashlib) over those bytes: a change here changes
+    // every journaled args commitment, so the canonical encoding must not drift.
+    assert_eq!(
+        hex(&commitment),
+        "7dc14e31db6c52ba79cb7ac78e93009e47052b2d33f17c2986cb8ba25bf7e97d"
+    );
+}
+
+#[test]
 fn args_commitment_is_stable_for_equal_args_and_changes_with_any_input() {
     let key = EffectKey::from_bytes([7; 32]);
     let id = effect_id(&SPACE, &REQUEST, STEP);

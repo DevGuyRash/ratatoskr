@@ -67,7 +67,11 @@ fn decode_authority(bytes: &[u8]) -> Result<(), Outcome> {
 }
 
 fn decode_bundle(bytes: &[u8]) -> Result<(), Outcome> {
-    let bundle = Bundle::decode(bytes).map_err(|e| e.outcome())?;
+    let unverified = UnverifiedBundle::decode(bytes).map_err(|e| e.outcome())?;
+    // A mutation that survives decoding but changes what the exporter signed does not verify.
+    let bundle = unverified
+        .verify(&keys().device.verifying_key())
+        .map_err(|e| e.outcome())?;
     assert_eq!(bundle.encode().unwrap(), bytes);
     Ok(())
 }

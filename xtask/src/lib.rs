@@ -12,7 +12,7 @@
 //! reports what the tests recorded as unproven in this build ([`results::unproven`], for
 //! example PostgreSQL skipped under `RTK_ALLOW_SKIP_PG=1`);
 //! `tiers` ([`tiers::check`]), `unsafe` ([`forbid_unsafe::check`]), `deps`
-//! ([`deps::check_workspace`]) and `minimal` ([`minimal::check_tree`] over `cargo tree`, after
+//! ([`deps::check_workspace`]), `secrets` ([`secrets::check`], no secret-shaped literal in a tracked file) and `minimal` ([`minimal::check_tree`] over `cargo tree`, after
 //! building `rtkd --no-default-features`) run one check each.
 #![forbid(unsafe_code)]
 
@@ -20,5 +20,6 @@ pub mod deps;
 pub mod forbid_unsafe;
 pub mod minimal;
 pub mod results;
+pub mod secrets;
 pub mod tiers;
 pub mod workspace;

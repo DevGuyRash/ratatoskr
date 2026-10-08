@@ -1,0 +1,761 @@
+//! RFC 6962/9162-style append-only log, C2SP checkpoints, and VRF exact-match indexing.
+
+use crate::crypto::{
+    TransparencyPublicKey, TransparencySigningKey, VrfKey, VrfProof, VrfPublicKey,
+};
+use crate::error::KtError;
+use crate::handles::{ExternalKeyRoleBinding, HandleBinding};
+use crate::storage::LogStore;
+use ct_merkle::{ConsistencyProof, InclusionProof, RootHash, mem_backed_tree::MemoryBackedTree};
+use data_encoding::BASE64;
+use rtk_codec::{from_slice, to_vec};
+use rtk_crypto::sha256;
+use rtk_proto::{ControllerSet, CustodianKeyCertificate, DeviceCertificate, PrincipalCredential};
+use rtk_types::{PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::BTreeMap;
+
+const MAX_CHECKPOINT_SIZE: u64 = 1 << 63;
+
+/// The value indexed by a VRF lookup. The enum is deliberately exact-match only: there is no
+/// prefix or list operation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LookupIdentifier {
+    /// A principal's stable identifier.
+    Principal(PrincipalId),
+    /// A normalized `name@org` handle.
+    Handle(String),
+}
+
+impl LookupIdentifier {
+    /// Canonical bytes fed to the VRF, including a type byte to prevent cross-kind collisions.
+    pub fn alpha(&self) -> Result<Vec<u8>, KtError> {
+        if let Self::Handle(handle) = self
+            && (handle.len() > 512
+                || handle.chars().any(|c| c.is_whitespace() || c.is_control())
+                || !matches!(handle.split_once('@'), Some((name, org)) if !name.is_empty() && !org.is_empty() && !org.contains('@')))
+        {
+            return Err(KtError::Malformed("normalized handle"));
+        }
+        Ok(match self {
+            Self::Principal(id) => [&[0x01u8][..], id.as_bytes()].concat(),
+            Self::Handle(handle) => [&[0x02u8][..], handle.as_bytes()].concat(),
+        })
+    }
+}
+
+/// One principal's current KT state. Updates are append-only log leaves; old states remain
+/// provable through their earlier inclusion proofs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtEntry {
+    /// Principal represented by this entry.
+    pub principal: PrincipalId,
+    /// Current authenticated device set.
+    pub devices: Vec<DeviceCertificate>,
+    /// Custodian keys and their classes.
+    pub custodian_keys: Vec<CustodianKeyCertificate>,
+    /// Principal credentials issued by the identity authority.
+    pub credentials: Vec<PrincipalCredential>,
+    /// Controller set, when the principal has one.
+    pub controller_set: Option<ControllerSet>,
+    /// Handles and external-key bindings, including retired handles.
+    pub attributes: Vec<KtAttribute>,
+}
+
+/// Attributes carried by a KT principal entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KtAttribute {
+    /// A handle binding, live or retired.
+    Handle(HandleBinding),
+    /// An external key's role binding.
+    ExternalKeyRole(ExternalKeyRoleBinding),
+    /// A two-way identity attestation digest.
+    IdentityAttestation { peer: PrincipalId, digest: [u8; 32] },
+}
+
+/// RFC 6962 tree head used by the log and witness APIs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogHead {
+    /// The log origin.
+    pub origin: String,
+    /// Number of leaves.
+    pub size: u64,
+    /// RFC 6962 root hash.
+    pub root: [u8; 32],
+}
+
+impl LogHead {
+    /// The empty head for `origin`.
+    pub fn empty(origin: impl Into<String>) -> Result<Self, KtError> {
+        let origin = validate_origin(&origin.into())?;
+        Ok(Self {
+            origin,
+            size: 0,
+            root: sha256(b""),
+        })
+    }
+
+    /// Render the three-line C2SP tlog-checkpoint body.
+    pub fn checkpoint_text(&self) -> Result<String, KtError> {
+        validate_head(self)?;
+        Ok(format!(
+            "{}\n{}\n{}\n",
+            self.origin,
+            self.size,
+            BASE64.encode(&self.root)
+        ))
+    }
+
+    /// Parse a canonical tlog-checkpoint body. Extension lines are refused.
+    pub fn parse_checkpoint_text(text: &[u8]) -> Result<Self, KtError> {
+        if text.len() > 1_024 {
+            return Err(KtError::Malformed("checkpoint too large"));
+        }
+        let text = std::str::from_utf8(text).map_err(|_| KtError::Malformed("checkpoint UTF-8"))?;
+        let mut lines = text.split('\n');
+        let origin = lines
+            .next()
+            .ok_or(KtError::Malformed("checkpoint origin"))?;
+        let size_text = lines.next().ok_or(KtError::Malformed("checkpoint size"))?;
+        let root_text = lines.next().ok_or(KtError::Malformed("checkpoint root"))?;
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(KtError::Malformed("checkpoint extension"));
+        }
+        let size = if !size_text.is_empty()
+            && size_text.bytes().all(|byte| byte.is_ascii_digit())
+            && (size_text == "0" || !size_text.starts_with('0'))
+        {
+            size_text
+                .parse::<u64>()
+                .map_err(|_| KtError::Malformed("checkpoint size"))?
+        } else {
+            return Err(KtError::Malformed("checkpoint leading zero"));
+        };
+        let root = BASE64
+            .decode(root_text.as_bytes())
+            .map_err(|_| KtError::Malformed("checkpoint root"))?;
+        let root: [u8; 32] = root
+            .try_into()
+            .map_err(|_| KtError::Malformed("checkpoint root length"))?;
+        if BASE64.encode(&root) != root_text {
+            return Err(KtError::Malformed("checkpoint non-canonical base64"));
+        }
+        let head = Self {
+            origin: validate_origin(origin)?,
+            size,
+            root,
+        };
+        if head.size > MAX_CHECKPOINT_SIZE {
+            return Err(KtError::Malformed("checkpoint size too large"));
+        }
+        Ok(head)
+    }
+}
+
+fn validate_origin(origin: &str) -> Result<String, KtError> {
+    if origin.is_empty()
+        || origin.len() > 255
+        || !origin.is_ascii()
+        || origin.bytes().any(|b| b.is_ascii_whitespace() || b == b'+')
+    {
+        return Err(KtError::Malformed("checkpoint origin"));
+    }
+    Ok(origin.to_owned())
+}
+
+fn validate_head(head: &LogHead) -> Result<(), KtError> {
+    let _ = validate_origin(&head.origin)?;
+    if head.size > MAX_CHECKPOINT_SIZE {
+        return Err(KtError::Malformed("checkpoint size too large"));
+    }
+    if head.size == 0 && head.root != sha256(b"") {
+        return Err(KtError::Malformed("empty checkpoint root"));
+    }
+    Ok(())
+}
+
+/// A signature on the checkpoint body in the C2SP signed-note format.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSignature {
+    /// Key name from the signature line.
+    pub name: String,
+    /// C2SP key id.
+    pub key_id: u32,
+    /// Signature payload (64 bytes for a log signature, 72 for a cosignature).
+    #[serde(with = "serde_bytes")]
+    pub payload: Vec<u8>,
+}
+
+impl NoteSignature {
+    fn from_signed_note(signature: &signed_note::Signature) -> Self {
+        Self {
+            name: signature.name().to_owned(),
+            key_id: signature.id(),
+            payload: signature.signature().to_vec(),
+        }
+    }
+
+    fn to_signed_note(&self) -> Result<signed_note::Signature, KtError> {
+        Ok(signed_note::Signature::new(
+            self.name.clone(),
+            self.key_id,
+            self.payload.clone(),
+        )?)
+    }
+}
+
+/// A parsed checkpoint note, retaining unknown signatures so a witness can append without
+/// destroying signatures from other roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+pub struct CheckpointNote {
+    /// Unsigned checkpoint body.
+    pub(crate) head: LogHead,
+    /// Raw note bytes, including the signature block.
+    #[serde(with = "serde_bytes")]
+    pub(crate) bytes: Vec<u8>,
+    /// Parsed signature lines.
+    pub(crate) signatures: Vec<NoteSignature>,
+}
+
+impl TryFrom<Vec<u8>> for CheckpointNote {
+    type Error = KtError;
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::from_note(bytes)
+    }
+}
+impl From<CheckpointNote> for Vec<u8> {
+    fn from(note: CheckpointNote) -> Self {
+        note.bytes
+    }
+}
+
+impl CheckpointNote {
+    pub fn head(&self) -> &LogHead {
+        &self.head
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn signatures(&self) -> &[NoteSignature] {
+        &self.signatures
+    }
+    pub fn text(&self) -> &[u8] {
+        // The first blank line was validated by the signed-note parser.
+        let end = self
+            .bytes
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .unwrap_or(0);
+        &self.bytes[..end + 1]
+    }
+    /// Construct and sign a note with the log's Ed25519 key.
+    pub fn sign(head: LogHead, signer: &TransparencySigningKey) -> Result<Self, KtError> {
+        let text = head.checkpoint_text()?;
+        let signature = signed_note::Signature::new(
+            signer.name().to_owned(),
+            signer.public_key().key_id(),
+            signer
+                .sign_c2sp(crate::crypto::NoteRole::Log, text.as_bytes())?
+                .to_vec(),
+        )?;
+        let note = signed_note::Note::new(text.as_bytes(), &[signature])?;
+        Self::from_note(note.to_bytes())
+    }
+
+    /// Parse a C2SP note and its checkpoint text.
+    pub fn from_note(bytes: Vec<u8>) -> Result<Self, KtError> {
+        if bytes.len() > 16_384 {
+            return Err(KtError::Malformed("checkpoint note too large"));
+        }
+        let note = signed_note::Note::from_bytes(&bytes)?;
+        let head = LogHead::parse_checkpoint_text(note.text())?;
+        let signatures = parse_note_signatures(&bytes)?;
+        Ok(Self {
+            head,
+            bytes,
+            signatures,
+        })
+    }
+
+    /// Append a C2SP signature line and return a newly parsed note.
+    pub fn with_signature(&self, signature: NoteSignature) -> Result<Self, KtError> {
+        let mut signatures = self.signatures.clone();
+        signatures.push(signature);
+        let signed: Vec<signed_note::Signature> = signatures
+            .iter()
+            .map(NoteSignature::to_signed_note)
+            .collect::<Result<_, _>>()?;
+        let note = signed_note::Note::new(self.head.checkpoint_text()?.as_bytes(), &signed)?;
+        Self::from_note(note.to_bytes())
+    }
+
+    /// Verify that at least one valid log signature from `key` is present.
+    pub fn verify_log_signature(&self, key: &TransparencyPublicKey) -> Result<(), KtError> {
+        if self.signatures.iter().any(|signature| {
+            signature.name == key.name()
+                && signature.key_id == key.key_id()
+                && signature.payload.len() == 64
+                && key.verify_message(self.text(), &signature.payload)
+        }) {
+            Ok(())
+        } else {
+            Err(KtError::SignatureInvalid)
+        }
+    }
+}
+
+fn parse_note_signatures(bytes: &[u8]) -> Result<Vec<NoteSignature>, KtError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| KtError::Malformed("signed note UTF-8"))?;
+    let (_body, sig_block) = text
+        .rsplit_once("\n\n")
+        .ok_or(KtError::Malformed("signed note signature block"))?;
+    let sig_block = sig_block
+        .strip_suffix('\n')
+        .ok_or(KtError::Malformed("signed note signature block"))?;
+    let mut result = Vec::new();
+    for line in sig_block.split('\n') {
+        let parsed = signed_note::Signature::from_bytes(line.as_bytes())?;
+        result.push(NoteSignature::from_signed_note(&parsed));
+    }
+    if result.is_empty() {
+        return Err(KtError::Malformed("signed note has no signatures"));
+    }
+    Ok(result)
+}
+
+/// The public log leaf commits the current VRF-indexed state without exposing an entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MapCheckpoint {
+    recorded_at: Timestamp,
+    root: [u8; 32],
+}
+
+/// Private persisted update, used to rebuild and validate the committed state at startup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LogLeaf {
+    identifier: LookupIdentifier,
+    vrf_output: Vec<u8>,
+    entry: KtEntry,
+    salt: [u8; 32],
+    checkpoint: MapCheckpoint,
+}
+
+/// The result of appending one state update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogAppend {
+    pub head: LogHead,
+    pub index: u64,
+    /// Public timestamp and state-root commitment, never another principal's entry.
+    pub leaf: Vec<u8>,
+    pub vrf_proof: VrfProof,
+    pub inclusion_proof: Vec<u8>,
+}
+
+/// Current exact-match state with its VRF, sparse-map, and final-checkpoint inclusion proofs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupResponse {
+    pub identifier: LookupIdentifier,
+    pub entry: KtEntry,
+    pub index: u64,
+    #[serde(with = "serde_bytes")]
+    pub leaf: Vec<u8>,
+    pub vrf_proof: VrfProof,
+    pub salt: [u8; 32],
+    /// Exactly 256 siblings, bottom-up, in the SHA-256-keyed sparse map.
+    pub map_proof: Vec<[u8; 32]>,
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+    pub head: LogHead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LookupResult {
+    Found(Box<LookupResponse>),
+    NotFound,
+}
+
+/// A persisted append-only log of sparse-map state roots.
+pub struct TransparencyLog<S: LogStore> {
+    origin: String,
+    vrf: VrfKey,
+    storage: S,
+    tree: MemoryBackedTree<Sha256, Vec<u8>>,
+    latest: BTreeMap<[u8; 32], LogLeaf>,
+    map_nodes: BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+    empty_hashes: [[u8; 32]; 257],
+    checkpoint: Option<Vec<u8>>,
+}
+
+fn value_hash(entry: &KtEntry, salt: &[u8; 32]) -> Result<[u8; 32], KtError> {
+    Ok(sha256(&to_vec(&("ratatoskr.kt.value", entry, salt))?))
+}
+
+fn map_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    sha256(&[&[1][..], left, right].concat())
+}
+
+fn verify_map(key: [u8; 32], value: [u8; 32], path: &[[u8; 32]]) -> Result<[u8; 32], KtError> {
+    if path.len() != 256 {
+        return Err(KtError::Malformed("sparse map proof length"));
+    }
+    let mut hash = sha256(&[&[0][..], &key, &value].concat());
+    for (sibling, bit) in path.iter().zip((0..256).rev()) {
+        hash = if key[bit / 8] & (1 << (7 - bit % 8)) == 0 {
+            map_parent(&hash, sibling)
+        } else {
+            map_parent(sibling, &hash)
+        };
+    }
+    Ok(hash)
+}
+
+fn check_identifier(identifier: &LookupIdentifier, entry: &KtEntry) -> Result<(), KtError> {
+    identifier.alpha()?;
+    if matches!(identifier, LookupIdentifier::Principal(id) if *id != entry.principal) {
+        return Err(KtError::Malformed("identifier principal mismatch"));
+    }
+    Ok(())
+}
+
+impl<S: LogStore> TransparencyLog<S> {
+    /// Rebuild the log, checking the VRF key and every recorded state-root commitment.
+    pub fn open(origin: impl Into<String>, vrf: VrfKey, storage: S) -> Result<Self, KtError> {
+        let origin = validate_origin(&origin.into())?;
+        let mut empty_hashes = [[0; 32]; 257];
+        empty_hashes[0] = sha256(b"ratatoskr.kt.empty");
+        for height in 1..=256 {
+            empty_hashes[height] = map_parent(&empty_hashes[height - 1], &empty_hashes[height - 1]);
+        }
+        let mut log = Self {
+            origin,
+            vrf,
+            storage,
+            tree: MemoryBackedTree::new(),
+            latest: BTreeMap::new(),
+            map_nodes: BTreeMap::new(),
+            empty_hashes,
+            checkpoint: None,
+        };
+        log.storage.visit_leaves(&log.origin, &mut |bytes| {
+            if bytes.len() > 1_048_576 {
+                return Err(KtError::Malformed("log leaf too large"));
+            }
+            let record: LogLeaf = from_slice(bytes)?;
+            check_identifier(&record.identifier, &record.entry)?;
+            let output = log.vrf.prove(&record.identifier.alpha()?)?.output;
+            if record.vrf_output != output {
+                return Err(KtError::SignatureInvalid);
+            }
+            let checkpoint = record.checkpoint.clone();
+            let key = sha256(&output);
+            let path = Self::updated_map_path(
+                key,
+                value_hash(&record.entry, &record.salt)?,
+                &Self::map_path(&log.map_nodes, &log.empty_hashes, key),
+            );
+            if path[256] != checkpoint.root {
+                return Err(KtError::SignatureInvalid);
+            }
+            Self::cache_map_path(&mut log.map_nodes, key, path);
+            log.latest.insert(key, record);
+            let leaf = to_vec(&checkpoint)?;
+            log.tree.push(leaf.clone());
+            log.checkpoint = Some(leaf);
+            Ok(())
+        })?;
+        Ok(log)
+    }
+
+    // Present and absent queries read the same 256 sibling positions. Only non-empty nodes
+    // are cached; prefixes have all bits below their depth cleared.
+    fn map_path(
+        nodes: &BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+        empty: &[[u8; 32]; 257],
+        mut key: [u8; 32],
+    ) -> Vec<[u8; 32]> {
+        let mut path = Vec::with_capacity(256);
+        for bit in (0..256).rev() {
+            let mask = 1 << (7 - bit % 8);
+            let mut sibling = key;
+            sibling[bit / 8] ^= mask;
+            path.push(
+                nodes
+                    .get(&((bit + 1) as u16, sibling))
+                    .copied()
+                    .unwrap_or(empty[255 - bit]),
+            );
+            key[bit / 8] &= !mask;
+        }
+        path
+    }
+
+    // Prepare only the changed leaf-to-root path, without mutating state before durable commit.
+    fn updated_map_path(key: [u8; 32], value: [u8; 32], siblings: &[[u8; 32]]) -> [[u8; 32]; 257] {
+        let mut path = [[0; 32]; 257];
+        path[0] = sha256(&[&[0][..], &key, &value].concat());
+        for (height, sibling) in siblings.iter().enumerate() {
+            let bit = 255 - height;
+            path[height + 1] = if key[bit / 8] & (1 << (7 - bit % 8)) == 0 {
+                map_parent(&path[height], sibling)
+            } else {
+                map_parent(sibling, &path[height])
+            };
+        }
+        path
+    }
+
+    fn cache_map_path(
+        nodes: &mut BTreeMap<(u16, [u8; 32]), [u8; 32]>,
+        mut key: [u8; 32],
+        path: [[u8; 32]; 257],
+    ) {
+        for (height, hash) in path.into_iter().enumerate() {
+            nodes.insert(((256 - height) as u16, key), hash);
+            if height < 256 {
+                let bit = 255 - height;
+                key[bit / 8] &= !(1 << (7 - bit % 8));
+            }
+        }
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn head(&self) -> LogHead {
+        let root = self.tree.root();
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(root.as_bytes());
+        LogHead {
+            origin: self.origin.clone(),
+            size: root.num_leaves(),
+            root: bytes,
+        }
+    }
+
+    /// Commit an update durably before returning its checkpoint proof.
+    pub fn append(
+        &mut self,
+        identifier: LookupIdentifier,
+        entry: KtEntry,
+        recorded_at: Timestamp,
+    ) -> Result<LogAppend, KtError> {
+        check_identifier(&identifier, &entry)?;
+        let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
+        let position = self
+            .head()
+            .size
+            .checked_add(1)
+            .filter(|p| *p <= MAX_CHECKPOINT_SIZE)
+            .ok_or(KtError::Storage)?;
+        // Separate secret PRF input supplies a per-update hiding commitment; lookup inputs begin
+        // with 0x01 or 0x02, so cannot collide with this domain.
+        let salt = sha256(
+            &self
+                .vrf
+                .prove(&to_vec(&(
+                    "ratatoskr.kt.salt",
+                    &identifier,
+                    &entry,
+                    position,
+                    recorded_at,
+                ))?)?
+                .output,
+        );
+        let key = sha256(&vrf_proof.output);
+        let mut record = LogLeaf {
+            identifier,
+            vrf_output: vrf_proof.output.clone(),
+            entry,
+            salt,
+            checkpoint: MapCheckpoint {
+                recorded_at,
+                root: [0; 32],
+            },
+        };
+        let path = Self::updated_map_path(
+            key,
+            value_hash(&record.entry, &record.salt)?,
+            &Self::map_path(&self.map_nodes, &self.empty_hashes, key),
+        );
+        record.checkpoint.root = path[256];
+        let bytes = to_vec(&record)?;
+        let leaf = to_vec(&record.checkpoint)?;
+        self.storage.append_leaf(&self.origin, position, &bytes)?;
+        Self::cache_map_path(&mut self.map_nodes, key, path);
+        self.latest.insert(key, record);
+        self.tree.push(leaf.clone());
+        self.checkpoint = Some(leaf.clone());
+        let index = position - 1;
+        Ok(LogAppend {
+            head: self.head(),
+            index,
+            leaf,
+            vrf_proof,
+            inclusion_proof: self
+                .tree
+                .prove_inclusion(index as usize)
+                .as_bytes()
+                .to_vec(),
+        })
+    }
+
+    pub fn consistency_proof(&self, old: &LogHead) -> Result<Vec<u8>, KtError> {
+        let current = self.head();
+        if old.origin != current.origin || old.size > current.size {
+            return Err(KtError::Stale);
+        }
+        if old.size == 0 {
+            validate_head(old)?;
+            return Ok(Vec::new());
+        }
+        if old.size == current.size {
+            return if old.root == current.root {
+                Ok(Vec::new())
+            } else {
+                Err(KtError::Contradicted)
+            };
+        }
+        let additions = usize::try_from(current.size - old.size).map_err(|_| KtError::Storage)?;
+        let proof = self.tree.prove_consistency(additions).as_bytes().to_vec();
+        verify_consistency(old, &current, &proof)?;
+        Ok(proof)
+    }
+
+    pub fn lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult, KtError> {
+        let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
+        let key = sha256(&vrf_proof.output);
+        let map_proof = Self::map_path(&self.map_nodes, &self.empty_hashes, key);
+        let Some(record) = self.latest.get(&key) else {
+            return Ok(LookupResult::NotFound);
+        };
+        if record.identifier != identifier {
+            return Err(KtError::SignatureInvalid);
+        }
+        let head = self.head();
+        let index = head.size.checked_sub(1).ok_or(KtError::Storage)?;
+        Ok(LookupResult::Found(Box::new(LookupResponse {
+            identifier,
+            entry: record.entry.clone(),
+            index,
+            leaf: self.checkpoint.clone().ok_or(KtError::Storage)?,
+            vrf_proof,
+            salt: record.salt,
+            map_proof,
+            inclusion_proof: self
+                .tree
+                .prove_inclusion(index as usize)
+                .as_bytes()
+                .to_vec(),
+            head,
+        })))
+    }
+}
+
+/// Verify that the entry is current at the supplied head, not merely issued before it.
+/// Handle results must name this principal in a live binding; authenticated retirement returns
+/// `handle-retired`, while admission and monitoring additionally require the principal lookup.
+pub fn verify_lookup(
+    response: &LookupResponse,
+    vrf_public: VrfPublicKey,
+) -> Result<&KtEntry, KtError> {
+    check_identifier(&response.identifier, &response.entry)?;
+    let output = vrf_public.verify(&response.identifier.alpha()?, &response.vrf_proof)?;
+    if response.head.size.checked_sub(1) != Some(response.index) {
+        return Err(KtError::SignatureInvalid);
+    }
+    verify_inclusion(
+        &response.head,
+        response.index,
+        &response.leaf,
+        &response.inclusion_proof,
+    )?;
+    let checkpoint: MapCheckpoint = from_slice(&response.leaf)?;
+    if verify_map(
+        sha256(&output),
+        value_hash(&response.entry, &response.salt)?,
+        &response.map_proof,
+    )? != checkpoint.root
+    {
+        return Err(KtError::SignatureInvalid);
+    }
+    if let LookupIdentifier::Handle(handle) = &response.identifier {
+        let binding = response
+            .entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                KtAttribute::Handle(binding)
+                    if &binding.handle == handle
+                        && binding.principal == response.entry.principal =>
+                {
+                    Some(binding)
+                }
+                _ => None,
+            })
+            .ok_or(KtError::SignatureInvalid)?;
+        if binding.status != crate::HandleStatus::Active {
+            return Err(KtError::HandleRetired);
+        }
+    }
+    Ok(&response.entry)
+}
+
+/// Verify an RFC 6962 inclusion proof, with hostile-size guards before entering `ct-merkle`.
+pub fn verify_inclusion(
+    head: &LogHead,
+    index: u64,
+    leaf: &[u8],
+    proof: &[u8],
+) -> Result<(), KtError> {
+    validate_head(head)?;
+    if head.size > MAX_CHECKPOINT_SIZE || index >= MAX_CHECKPOINT_SIZE {
+        return Err(KtError::Malformed("proof size"));
+    }
+    let proof = InclusionProof::<Sha256>::try_from_bytes(proof.to_vec())
+        .map_err(|_| KtError::Malformed("inclusion proof"))?;
+    let root_digest = sha2::digest::Output::<Sha256>::try_from(head.root.as_slice())
+        .map_err(|_| KtError::Malformed("root length"))?;
+    let root = RootHash::<Sha256>::new(root_digest, head.size);
+    let leaf = leaf.to_vec();
+    root.verify_inclusion(&leaf, index, &proof)
+        .map_err(|_| KtError::SignatureInvalid)
+}
+
+/// Verify an RFC 6962 consistency proof. An empty old tree has an empty proof by C2SP rule.
+pub fn verify_consistency(old: &LogHead, new: &LogHead, proof: &[u8]) -> Result<(), KtError> {
+    validate_head(old)?;
+    validate_head(new)?;
+    if old.origin != new.origin || old.size > new.size {
+        return Err(KtError::Stale);
+    }
+    if old.size == 0 {
+        return if old.root == sha256(b"") && proof.is_empty() {
+            Ok(())
+        } else {
+            Err(KtError::Contradicted)
+        };
+    }
+    let proof = ConsistencyProof::<Sha256>::try_from_bytes(proof.to_vec())
+        .map_err(|_| KtError::Malformed("consistency proof"))?;
+    if old.size == new.size {
+        return if old.root == new.root && proof.as_bytes().is_empty() {
+            Ok(())
+        } else {
+            Err(KtError::Contradicted)
+        };
+    }
+    let new_digest = sha2::digest::Output::<Sha256>::try_from(new.root.as_slice())
+        .map_err(|_| KtError::Malformed("root length"))?;
+    let old_digest = sha2::digest::Output::<Sha256>::try_from(old.root.as_slice())
+        .map_err(|_| KtError::Malformed("root length"))?;
+    let new_root = RootHash::<Sha256>::new(new_digest, new.size);
+    let old_root = RootHash::<Sha256>::new(old_digest, old.size);
+    new_root
+        .verify_consistency(&old_root, &proof)
+        .map_err(|_| KtError::Contradicted)
+}

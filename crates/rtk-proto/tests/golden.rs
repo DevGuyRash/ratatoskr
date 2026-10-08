@@ -488,7 +488,13 @@ fn all_vectors() -> Vectors {
     // Bundles.
     let bundle = bundle(&keys);
     let file = bundle.encode().unwrap();
-    assert_eq!(Bundle::decode(&file).unwrap(), bundle);
+    assert_eq!(
+        UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&keys.device.verifying_key())
+            .unwrap(),
+        bundle
+    );
     v.bytes("bundle-file", file);
     v.add("bundle-stamp", &stamp());
     let part = QrPart::new([71; 16], 0, 2, vec![72; 8]).unwrap();

@@ -5,8 +5,8 @@ use std::sync::mpsc;
 
 use rtk_codec::Error as CodecError;
 use rtk_crypto::{
-    AeadKey, AeadNonce, Argon2Params, ComputePool, CryptoError, FileKeyStore, KeyClass,
-    KeyStoreError, MachineId, Passphrase, PoolError, SeededRng, Unlock,
+    AeadKey, AeadNonce, Argon2Params, ComputePool, CryptoError, KeyClass, KeyStoreError,
+    Passphrase, PoolError, SeededRng,
 };
 use rtk_types::{HasOutcome, Outcome, Param};
 
@@ -81,6 +81,8 @@ fn a_full_pool_reports_overload() {
 #[test]
 fn a_key_file_refusal_reports_why_it_stays_closed() {
     use std::os::unix::fs::PermissionsExt;
+
+    use rtk_crypto::{FileKeyStore, MachineId, Unlock};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.key");
@@ -181,6 +183,10 @@ fn every_variant_has_its_outcome() {
         (
             KeyStoreError::Io(std::io::ErrorKind::NotFound.into()),
             Outcome::Failed,
+        ),
+        (
+            KeyStoreError::Unconfirmed(std::io::ErrorKind::PermissionDenied.into()),
+            Outcome::Unknown,
         ),
     ];
     for (error, outcome) in key_store {
