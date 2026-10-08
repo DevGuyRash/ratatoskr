@@ -260,6 +260,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(ceremony_error());
         }
         self.validate_plan(&decision.plan)?;
+        self.rate_limit(key("device-kt-writes", &owner)?, 5).await?;
         let result = self
             .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
             .await?;

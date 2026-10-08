@@ -214,8 +214,29 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
     )
     .unwrap();
     for _ in 1..130 {
-        a.publish_custodian(certificate.clone()).await.unwrap();
+        let changed = Signed::sign(
+            CustodianKeyCertificate {
+                custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                ..certificate.statement.clone()
+            },
+            &device,
+        )
+        .unwrap();
+        a.publish_custodian(changed).await.unwrap();
+        f.clock.advance(DurationMs::from_millis(60_000));
     }
+    let writes: Vec<_> = (0..10)
+        .map(|_| {
+            Signed::sign(
+                CustodianKeyCertificate {
+                    custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                    ..certificate.statement.clone()
+                },
+                &device,
+            )
+            .unwrap()
+        })
+        .collect();
     p.historical_reads.store(0, Ordering::SeqCst);
     p.pause_commit.store(true, Ordering::SeqCst);
     let reader = || async {
@@ -231,8 +252,9 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
         }
     };
     let writer = async {
-        for _ in 0..10 {
-            a.publish_custodian(certificate.clone()).await.unwrap();
+        for certificate in writes {
+            a.publish_custodian(certificate).await.unwrap();
+            f.clock.advance(DurationMs::from_millis(60_000));
         }
     };
     let readers = async {
@@ -293,7 +315,16 @@ async fn lookup_after_thirty_and_one_hundred_twenty_updates() {
     let old = a.kt_checkpoint().await.unwrap().unwrap();
     old.verify_log_signature(&log).unwrap();
     for size in 2..=130 {
+        let certificate = Signed::sign(
+            CustodianKeyCertificate {
+                custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                ..certificate.statement.clone()
+            },
+            &device,
+        )
+        .unwrap();
         a.publish_custodian(certificate.clone()).await.unwrap();
+        f.clock.advance(DurationMs::from_millis(60_000));
         let head = a.journal_head().await.unwrap();
         let entries = j.read_from(head.scope, head.position, 1).await.unwrap();
         assert!(

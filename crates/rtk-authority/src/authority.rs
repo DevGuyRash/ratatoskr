@@ -1095,6 +1095,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .find(|d| d.statement.device == c.device)
             .ok_or_else(missing)?;
         rtk_identity::verify_custodian_key_certificate(&certificate, &device.statement)?;
+        if entry.custodian_keys.iter().any(|old| old == c) {
+            return Ok(());
+        }
+        self.rate_limit(key("device-kt-writes", &principal)?, 5)
+            .await?;
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
         tx.changes.push(
@@ -1151,6 +1156,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(kk).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
+        self.rate_limit(key("device-kt-writes", &c.principal)?, 5)
+            .await?;
         let mut entry = self.kt_entry(&record).await?;
         entry.devices.push(c.clone());
         record.devices.push(certificate.clone());

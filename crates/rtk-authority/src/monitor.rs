@@ -480,7 +480,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         id: ControllerKeyId,
         document: Vec<u8>,
     ) -> Result<()> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_kt().await?;
         self.require_external_binding(principal, id).await?;
         let watch: Watch = self
             .db
@@ -494,7 +494,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .ok_or_else(denied)?;
         self.record_external_revocation(principal, id, revocation, &mut tx)
             .await?;
-        self.db.commit(tx).await
+        self.commit_kt(tx).await
     }
 }
 

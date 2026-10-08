@@ -99,7 +99,44 @@ async fn collision<P: JournalApplier, J: JournalStore>(
             &old_key,
         )
         .unwrap();
-        a.veto_reissue(veto.clone()).await.unwrap();
+        // The enrolled successor floods KT while the old device vetoes it. All
+        // streams are bounded and joined; one revocation must complete without retry.
+        let certificates: Vec<_> = (0..5)
+            .map(|_| {
+                Signed::sign(
+                    CustodianKeyCertificate {
+                        device: new_device,
+                        custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+                        custodian_class: CustodianClass::Sc2,
+                        issued_at: f.clock.now(),
+                    },
+                    &key,
+                )
+                .unwrap()
+            })
+            .collect();
+        for certificate in &certificates {
+            a.publish_custodian(certificate.clone()).await.unwrap();
+        }
+        let flood = || async {
+            for _ in 0..20 {
+                let error = a
+                    .publish_custodian(certificates[0].clone())
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error.outcome(),
+                    Outcome::Overloaded | Outcome::NotAdmitted
+                ));
+            }
+        };
+        let ((), (), (), result) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(flood(), flood(), flood(), a.veto_reissue(veto.clone()))
+            })
+            .await
+            .unwrap();
+        result.unwrap();
         let head = a.journal_head().await.unwrap();
         a.veto_reissue(veto).await.unwrap();
         assert_eq!(head, a.journal_head().await.unwrap());
