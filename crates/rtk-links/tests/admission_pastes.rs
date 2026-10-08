@@ -442,63 +442,62 @@ fn exact_handles_display_org_rate_limit_and_hide_reserved() {
 }
 
 #[test]
-fn dropbox_external_and_secret_import_never_invoke_or_wake() {
-    let mut rng = SeededRng::from_u64(4);
-    let receiver = X25519Secret::generate(&mut rng);
-    let depositor = PrincipalId::from_bytes([8; 16]);
+fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
     for secret in [false, true] {
-        let mut s = spec(21, LinkLevel::L1, LinkVerb::Post);
-        s.receiver = Some(DropReceiver {
-            principal: creator(),
-            encryption_key: receiver.public_key(),
-            secret,
-        });
-        let plan = machine::prepare(s.clone(), &authority_for(&s), NOW, &registry()).unwrap();
+        let mut s = spec(19, LinkLevel::L1, LinkVerb::Post);
+        s.receiver.as_mut().unwrap().secret = secret;
+        let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
         let d = plan.declaration();
-        let deposit = if secret {
-            let envelope = rtk_crypto::hpke_seal(
-                &receiver.public_key(),
-                Deposit::hpke_info(),
-                &Deposit::associated_data(d, depositor).unwrap(),
-                b"test input from the posting tool",
-            )
-            .unwrap();
-            Deposit::from_custodian(d, depositor, envelope).unwrap()
-        } else {
-            Deposit::seal_external(d, depositor, b"{\"operation\":\"act\"}").unwrap()
-        };
-        let handle = secret.then(|| {
-            SecretHandle::new(
-                SecretHandleId::from_bytes([1; 16]),
-                "imported".into(),
-                SecretKind::Token,
-                vec![],
-                None,
-                NOW.saturating_add(DurationMs::from_days(1)),
-                vec![],
-            )
-        });
-        let accepted =
-            ScreenedDeposit::accept(d, &deposit, true, Some(depositor), vec![1], handle).unwrap();
-        assert_eq!(accepted.wake(), WakeLevel::None);
-        assert!(accepted.typed_operation().is_none());
-        assert!(accepted.lowest_trust_floor());
-        assert!(accepted.poster.starts_with("link:"));
+        let ciphertext =
+            age::encrypt(&drop_identity().to_public(), b"{\"operation\":\"act\"}").unwrap();
+        let deposit = Deposit::from_age(d, creator(), ciphertext).unwrap();
+        let (screened, receiver) = screened_deposit(d, &deposit);
+        screened.verify(d, &deposit, &receiver).unwrap();
+        assert_eq!(screened.header.statement.wake_requested, WakeLevel::None);
+        assert_eq!(screened.header.statement.op_class, OpClass::Inform);
+        assert_eq!(screened.receipt.statement.trust_floor, "external");
+        assert_eq!(
+            screened.header.statement.kind,
+            if secret { Kind::Secret } else { Kind::External }
+        );
+        assert!(screened.receipt.statement.poster.starts_with("link:"));
+        let mut substituted = screened.clone();
+        substituted.ciphertext.push(1);
+        assert!(substituted.verify(d, &deposit, &receiver).is_err());
         if secret {
-            assert_eq!(accepted.kind, Kind::Secret);
-            assert_eq!(accepted.origin, Some(rtk_proto::IngestOrigin::Import));
-            assert_eq!(accepted.importer, Some(depositor));
-            assert!(deposit.open_external(d, &receiver).is_err());
-        } else {
-            assert_eq!(accepted.kind, Kind::External);
+            assert_eq!(
+                screened.receipt.statement.origin,
+                Some(rtk_proto::IngestOrigin::Import)
+            );
+            assert_eq!(screened.receipt.statement.importer, Some(creator()));
+            assert!(deposit.open_external(d, &drop_identity()).is_err());
+            let mut auth = deposit.authorize(&certificate(), &signer()).unwrap();
+            auth.statement.depositor = PrincipalId::from_bytes([99; 16]);
             assert!(
-                deposit
-                    .open_external(d, &receiver)
-                    .unwrap()
-                    .starts_with(b"{")
+                rtk_links::dropbox::PreparedDeposit::secret(
+                    d,
+                    &deposit,
+                    &auth,
+                    &certificate(),
+                    imported_payload(d.expiry),
+                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
+                    |_| Ok(())
+                )
+                .is_err()
+            );
+        } else {
+            assert!(
+                rtk_links::dropbox::PreparedDeposit::external(
+                    d,
+                    &deposit,
+                    &drop_identity(),
+                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
+                    NOW,
+                    |_| Err(Error::new(Outcome::PolicyDenied, "screen rejected"))
+                )
+                .is_err()
             );
         }
-        assert!(ScreenedDeposit::accept(d, &deposit, false, None, vec![1], None).is_err());
     }
 }
 

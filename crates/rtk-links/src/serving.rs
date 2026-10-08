@@ -673,27 +673,39 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     }
     /// Atomically enqueue the receiving endpoint's screened, MLS-sealed message and consume
     /// the per-link quota. The endpoint's screen and current facts precede each deposit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "authenticated receiver certificate and explicit serving inputs"
+    )]
     pub async fn deposit(
         &self,
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
         screened: crate::dropbox::ScreenedDeposit,
+        receiver: rtk_proto::DeviceCertificate,
         credential: Option<&crate::dropbox::DepositCredential>,
         facts: impl std::future::Future<Output = Result<ActionFacts>>,
         broker: &BrokerSigner<'_>,
     ) -> Result<u32> {
         uniform(async {
             let facts = facts.await?;
-            self.deposit_inner(request, deposit, screened, credential, &facts, broker)
-                .await
+            self.deposit_inner(
+                request, deposit, screened, receiver, credential, &facts, broker,
+            )
+            .await
         })
         .await
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "same authenticated inputs as deposit"
+    )]
     async fn deposit_inner(
         &self,
         request: ServeRequest<'_>,
         deposit: &crate::dropbox::Deposit,
         screened: crate::dropbox::ScreenedDeposit,
+        receiver: rtk_proto::DeviceCertificate,
         credential: Option<&crate::dropbox::DepositCredential>,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
@@ -720,16 +732,21 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         {
             return Err(Error::hidden());
         }
-        deposit.check(&row.declaration)?;
-        if screened.link != request.link || screened.digest != deposit.digest()? {
-            return Err(Error::denied());
-        }
+        let declaration = row.declaration.clone();
+        let deposit = deposit.clone();
+        let screened = broker
+            .compute
+            .submit(move || {
+                screened.verify(&declaration, &deposit, &receiver)?;
+                Ok::<_, Error>(screened)
+            })?
+            .await??;
         row.redeem(request.ip, facts, now)?;
         if !row.ciphertext_available {
             tx.delete(box_key(request.link)).await?;
         }
         let key = deposit_key(request.link, row.redemptions)?;
-        tx.put_sequenced(StateTable::Registers, key, screened.sealed_message)
+        tx.put_sequenced(StateTable::Registers, key, encode(&screened)?)
             .await?;
         record_receipt(&mut tx, &row, request.ip, now, broker).await?;
         tx.put_sequenced(StateTable::Registers, row_key(request.link), encode(&row)?)

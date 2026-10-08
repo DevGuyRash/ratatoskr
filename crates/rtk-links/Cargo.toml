@@ -21,6 +21,7 @@ rtk-delivery.workspace = true
 rtk-net.workspace = true
 rtk-store.workspace = true
 rtk-kt.workspace = true
+rtk-mls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

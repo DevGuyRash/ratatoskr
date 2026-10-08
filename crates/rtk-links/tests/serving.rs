@@ -642,15 +642,10 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
                 .unwrap();
             let deposit = if opened.receiver.secret {
                 // The posting/receiving custodian owns this value; the endpoint-facing API
-                // receives only HPKE ciphertext and later a handle.
-                let envelope = rtk_crypto::hpke_seal(
-                    &opened.receiver.encryption_key,
-                    Deposit::hpke_info(),
-                    &opened.associated_data(creator()).unwrap(),
-                    b"custodian input",
-                )
-                .unwrap();
-                opened.from_custodian(creator(), envelope).unwrap()
+                // receives only age ciphertext and later a handle.
+                let ciphertext =
+                    age::encrypt(&drop_identity().to_public(), b"custodian input").unwrap();
+                Deposit::from_custodian(&d, creator(), ciphertext).unwrap()
             } else {
                 opened
                     .seal_external(creator(), b"untrusted deposit data")
@@ -658,13 +653,14 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
             };
             let bogus = DepositCredential::generate(&mut SeededRng::from_u64(101));
             for factor in [None, Some(&bogus)] {
-                let screen = screen_deposit(&d, &deposit, vec![1]);
+                let (screen, receiver) = screened_deposit(&d, &deposit);
                 assert_eq!(
                     store
                         .deposit(
                             request(n, Method::Post, 1),
                             &deposit,
                             screen,
+                            receiver.clone(),
                             factor,
                             ready_facts(&facts()),
                             broker
@@ -720,7 +716,26 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
         gateway: d.gateway.as_ref().map(|g| g.principal),
         ip: IpClass::Public,
     };
-    let screen = || screen_deposit(d, deposit, vec![n; 10]);
+    let (screened, receiver) = screened_deposit(d, deposit);
+    let screen = || screened.clone();
+    let mut substituted = deposit.clone();
+    *substituted.ciphertext.last_mut().unwrap() ^= 1;
+    assert!(
+        store
+            .deposit(
+                request(1),
+                &substituted,
+                screen(),
+                receiver.clone(),
+                credential,
+                ready_facts(&facts()),
+                broker
+            )
+            .await
+            .is_err()
+    );
+    assert!(store.deposit_outbox(id(n), 1).await.unwrap().is_none());
+
     for denied in [0, 1, 2, 3] {
         let mut f = facts();
         match denied {
@@ -735,6 +750,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                     request(1),
                     deposit,
                     screen(),
+                    receiver.clone(),
                     credential,
                     ready_facts(&f),
                     broker
@@ -757,6 +773,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                     request(key),
                     deposit,
                     screen(),
+                    receiver.clone(),
                     credential,
                     ready_facts(&facts()),
                     broker
@@ -765,14 +782,14 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                 .unwrap(),
             u32::from(key)
         );
-        assert_eq!(
-            store
-                .deposit_outbox(id(n), key.into())
-                .await
-                .unwrap()
-                .unwrap(),
-            vec![n; 10]
-        );
+        let outbox = store
+            .deposit_outbox(id(n), key.into())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved: dropbox::ScreenedDeposit = rtk_codec::from_slice(&outbox).unwrap();
+        saved.verify(d, deposit, &receiver).unwrap();
+        assert_eq!(saved, screened);
         let receipt = store
             .redemption_receipt(id(n), key.into())
             .await
@@ -790,6 +807,7 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
                 request(9),
                 deposit,
                 screen(),
+                receiver.clone(),
                 credential,
                 ready_facts(&facts()),
                 broker
@@ -813,62 +831,46 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
     );
 }
 
-fn screen_deposit(
-    d: &Declaration,
-    deposit: &rtk_links::dropbox::Deposit,
-    message: Vec<u8>,
-) -> rtk_links::dropbox::ScreenedDeposit {
-    let handle = deposit.secret.then(|| {
-        SecretHandle::new(
-            SecretHandleId::from_bytes([61; 16]),
-            "custodian import".into(),
-            SecretKind::Token,
-            vec![],
-            None,
-            d.expiry,
-            vec![],
-        )
-    });
-    let screen = rtk_links::dropbox::ScreenedDeposit::accept(
-        d,
-        deposit,
-        true,
-        Some(creator()),
-        message,
-        handle,
-    )
-    .unwrap();
-    if deposit.secret {
-        assert_eq!(screen.kind, Kind::Secret);
-        assert_eq!(screen.importer, Some(creator()));
-        assert_eq!(screen.origin, Some(rtk_proto::IngestOrigin::Import));
-    }
-    screen
-}
-
-#[tokio::test]
-async fn sqlite_and_postgres_serve_consume_revoke_and_replay() {
-    exercise(
-        &SqlitePrimaryStore::in_memory().unwrap(),
-        &SqliteJournalStore::in_memory().unwrap(),
-    )
-    .await;
-    let mut cluster = rtk_testkit::PgCluster::start()
-        .await
-        .expect("PostgreSQL is required");
-    let database = cluster.create_database().await;
-    let tls = pg_tls::TlsPools::configure(&mut cluster).await;
-    let primary =
-        rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&database), 4))
-            .await
-            .unwrap();
-    let journal = rtk_store_pg::PostgresJournalStore::from_pool(
-        tls.pool(cluster.config(&database), 4),
-        &primary,
-    )
-    .await
-    .unwrap();
-    exercise(&primary, &journal).await;
+#[test]
+fn sqlite_and_postgres_serve_consume_revoke_and_replay() {
+    // The full backend exercise plus PostgreSQL's TLS constructor exceeds libtest's
+    // 2 MiB stack in debug builds (confirmed at TlsConnector::connect_impl in gdb).
+    std::thread::Builder::new()
+        .name("links-backends".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    exercise(
+                        &SqlitePrimaryStore::in_memory().unwrap(),
+                        &SqliteJournalStore::in_memory().unwrap(),
+                    )
+                    .await;
+                    let mut cluster = rtk_testkit::PgCluster::start()
+                        .await
+                        .expect("PostgreSQL is required");
+                    let database = cluster.create_database().await;
+                    let tls = pg_tls::TlsPools::configure(&mut cluster).await;
+                    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(
+                        tls.pool(cluster.config(&database), 4),
+                    )
+                    .await
+                    .unwrap();
+                    let journal = rtk_store_pg::PostgresJournalStore::from_pool(
+                        tls.pool(cluster.config(&database), 4),
+                        &primary,
+                    )
+                    .await
+                    .unwrap();
+                    exercise(&primary, &journal).await;
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 fn request_for_child() -> ServeRequest<'static> {

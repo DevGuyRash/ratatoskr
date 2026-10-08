@@ -1,6 +1,5 @@
 mod common;
-#[path = "common/mls.rs"]
-mod mls;
+use common::mls;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::{
     AdmissionRequest, AdmissionRight, CommitterAdmission, DeviceSet, KtAdmissionEvidence,

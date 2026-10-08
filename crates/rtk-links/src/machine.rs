@@ -31,7 +31,8 @@ pub enum JoinTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DropReceiver {
     pub principal: PrincipalId,
-    pub encryption_key: rtk_crypto::X25519Public,
+    /// Standard age X25519 recipient; for secret boxes this belongs to the custodian.
+    pub age_recipient: String,
     pub secret: bool,
 }
 /// Source metadata resolved and authorized by the creating endpoint, after signature checks.
@@ -303,6 +304,12 @@ pub fn prepare(
         || (spec.verb == LinkVerb::Post) != spec.receiver.is_some()
     {
         return Err(Error::denied());
+    }
+    if let Some(receiver) = &spec.receiver {
+        receiver
+            .age_recipient
+            .parse::<age::x25519::Recipient>()
+            .map_err(|_| Error::malformed())?;
     }
     if spec.approve_on_redeem && !ticket {
         return Err(Error::denied());
@@ -748,9 +755,8 @@ impl ServingGate {
         Ok(())
     }
     pub fn effective_state(&self, facts: &ActionFacts, now: Timestamp) -> State {
-        if facts.burned {
-            State::ServingRevoked
-        } else if !facts.creator_authorized
+        if facts.burned
+            || !facts.creator_authorized
             || !facts.author_allows
             || self
                 .creator_revocation_ids

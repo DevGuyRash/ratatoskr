@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod mls;
 use rtk_crypto::{EffectKey, KeyClass, SeededRng, SigningKey};
 use rtk_labels::{
     DisclosureLedger, Epoch,
@@ -65,8 +66,7 @@ pub fn spec(n: u8, level: LinkLevel, verb: LinkVerb) -> CreateSpec {
         join_target: (verb == LinkVerb::JoinGuest).then_some(JoinTarget::Space),
         receiver: (verb == LinkVerb::Post).then(|| DropReceiver {
             principal: creator(),
-            encryption_key: rtk_crypto::X25519Secret::generate(&mut SeededRng::from_u64(4))
-                .public_key(),
+            age_recipient: drop_identity().to_public().to_string(),
             secret: false,
         }),
         guest_threads: if verb == LinkVerb::JoinGuest {
@@ -255,4 +255,97 @@ pub fn authority_for(spec: &CreateSpec) -> CreationAuthority {
 
 pub fn ready_facts(facts: &ActionFacts) -> std::future::Ready<rtk_links::Result<ActionFacts>> {
     std::future::ready(Ok(facts.clone()))
+}
+
+pub fn drop_identity() -> age::x25519::Identity {
+    use bech32::ToBase32;
+    let text = zeroize::Zeroizing::new(
+        bech32::encode(
+            "age-secret-key-",
+            [81u8; 32].to_base32(),
+            bech32::Variant::Bech32,
+        )
+        .unwrap()
+        .to_uppercase(),
+    );
+    text.parse().unwrap()
+}
+pub fn imported_payload(expiry: Timestamp) -> rtk_proto::SecretPayload {
+    rtk_proto::SecretPayload {
+        handle: SecretHandle::new(
+            SecretHandleId::from_bytes([61; 16]),
+            "custodian import".into(),
+            SecretKind::Token,
+            vec![],
+            None,
+            expiry,
+            vec![],
+        ),
+        envelopes: vec![],
+        policy: vec![],
+    }
+}
+pub fn prepared_deposit(
+    d: &Declaration,
+    deposit: &rtk_links::dropbox::Deposit,
+) -> rtk_links::dropbox::PreparedDeposit {
+    let franking = rtk_crypto::FrankingKey::from_bytes([19; 32]);
+    if deposit.secret {
+        let cert = rtk_proto::DeviceCertificate {
+            principal: deposit.depositor,
+            ..certificate()
+        };
+        let auth = deposit.authorize(&cert, &signer()).unwrap();
+        rtk_links::dropbox::PreparedDeposit::secret(
+            d,
+            deposit,
+            &auth,
+            &cert,
+            imported_payload(d.expiry),
+            franking,
+            |_| Ok(()),
+        )
+        .unwrap()
+    } else {
+        rtk_links::dropbox::PreparedDeposit::external(
+            d,
+            deposit,
+            &drop_identity(),
+            franking,
+            NOW,
+            |_| Ok(()),
+        )
+        .unwrap()
+    }
+}
+pub fn screened_deposit(
+    d: &Declaration,
+    deposit: &rtk_links::dropbox::Deposit,
+) -> (
+    rtk_links::dropbox::ScreenedDeposit,
+    rtk_proto::DeviceCertificate,
+) {
+    let prepared = prepared_deposit(d, deposit);
+    let world = mls::World::new();
+    let mut receiver = world.device_for(
+        201,
+        d.receiver.as_ref().unwrap().principal,
+        KeyCustody::PrincipalHeld,
+    );
+    let group = receiver.create(&world, d.space, rtk_mls::GroupPolicy::default());
+    let header = receiver.header(d.space).statement;
+    let tx = receiver.store.transaction();
+    let provider = rtk_mls::Provider::new(&world.crypto, &mut receiver.rng, &tx);
+    let result = prepared
+        .seal(
+            header,
+            &receiver.certificate,
+            &group,
+            &provider,
+            &receiver.signer,
+            &world.validation(),
+        )
+        .unwrap();
+    tx.commit();
+    (result, receiver.certificate)
 }
