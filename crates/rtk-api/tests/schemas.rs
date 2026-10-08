@@ -218,6 +218,51 @@ fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
 }
 
 #[test]
+fn completed_response_corpus_agrees_with_serde_and_both_schemas() {
+    let fixtures = corpus::responses();
+    let api = openapi();
+    assert_eq!(fixtures.len(), operations().len());
+    for (id, value) in fixtures {
+        let spec = rtk_api::operation(&id).unwrap();
+        spec.validate_response(&serde_json::to_vec(&value).unwrap())
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(
+            value["reply"]["status"],
+            if spec.build_refusal().is_some() {
+                "reported"
+            } else {
+                "completed"
+            }
+        );
+        let content = &api["paths"][spec.path()]["post"]["responses"]["200"]["content"];
+        let mut http = if spec.streaming {
+            content["text/event-stream"]["x-rtk-event-schema"].clone()
+        } else {
+            content["application/json"]["schema"].clone()
+        };
+        http["components"] = api["components"].clone();
+        for schema in [spec.response_schema(), http] {
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            let errors: Vec<_> = validator
+                .iter_errors(&value)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{id}: {errors:?}");
+            let mut invalid = value.clone();
+            invalid["reply"] = json!({"status":"completed","result":null});
+            assert!(
+                !validator.is_valid(&invalid),
+                "{id}: missing completed result accepted"
+            );
+            assert!(
+                spec.validate_response(&serde_json::to_vec(&invalid).unwrap())
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn compact_per_operation_schema_digests() {
     use sha2::{Digest, Sha256};
     let digest = |value: &Value| {

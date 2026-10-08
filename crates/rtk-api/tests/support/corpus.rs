@@ -2,6 +2,10 @@ use rtk_api::dto::Rce;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub fn responses() -> BTreeMap<String, Value> {
+    serde_json::from_str(include_str!("../golden/responses.json")).unwrap()
+}
+
 pub fn requests() -> BTreeMap<String, Value> {
     let mut requests: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../golden/requests.json")).unwrap();
