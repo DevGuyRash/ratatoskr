@@ -407,7 +407,7 @@ fn e2_and_duplicate_tolerant_variants_keep_event_id() {
             .unwrap();
         if class == EffectClass::E2 {
             assert_eq!(m.effect().state(), AttemptState::LookingUp);
-            m.lookup_result(LookupResult::NotFound, true).unwrap();
+            m.lookup_result(LookupResult::NotFound, true, t(3)).unwrap();
         }
         assert_eq!(m.state(), OutboundState::Queued);
         assert_eq!(m.event_id(), id);

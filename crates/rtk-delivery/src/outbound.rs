@@ -496,8 +496,13 @@ impl OutboundMachine {
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
-    pub fn lookup_result(&mut self, result: LookupResult, complete: bool) -> Result<OutboundState> {
-        let s = self.effect.lookup_result(result, complete)?;
+    pub fn lookup_result(
+        &mut self,
+        result: LookupResult,
+        complete: bool,
+        now: Timestamp,
+    ) -> Result<OutboundState> {
+        let s = self.effect.lookup_result(result, complete, now)?;
         self.state = match s {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::RetryReady => {

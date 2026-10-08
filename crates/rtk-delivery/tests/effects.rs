@@ -200,7 +200,9 @@ fn e2_lookup_and_at_least_once_keep_key_and_report_duplicates() {
         record_result(&mut machine, &key, ExternalResult::Ambiguous);
         if class == EffectClass::E2 {
             assert_eq!(machine.state(), AttemptState::LookingUp);
-            machine.lookup_result(LookupResult::NotFound, true).unwrap();
+            machine
+                .lookup_result(LookupResult::NotFound, true, t(3))
+                .unwrap();
         } else {
             assert_eq!(machine.duplicate_count(), 1);
         }
@@ -367,7 +369,8 @@ fn invalid_signature_commitment_and_evidence_gap_never_grant_execution() {
         RecoveryAction::Lookup(_)
     ));
     assert_eq!(
-        e2.lookup_result(LookupResult::NotFound, false).unwrap(),
+        e2.lookup_result(LookupResult::NotFound, false, t(3))
+            .unwrap(),
         AttemptState::LookingUp
     );
 }
@@ -452,24 +455,13 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
     let mut c = checks();
     c.current_holder = d(2);
     c.claim_generation = Generation(2);
-    assert_eq!(
-        restored
-            .record_lookup(
-                LookupResult::Found,
-                Some(Seq(5)),
-                &c,
-                t(2).saturating_add(defaults::DEDUP_RETENTION)
-            )
-            .unwrap_err()
-            .outcome(),
-        Outcome::ExpiredUndelivered
-    );
+    let late = t(2).saturating_add(defaults::DEDUP_RETENTION);
     let found = restored
-        .record_lookup(LookupResult::Found, Some(Seq(5)), &c, t(2))
+        .record_lookup(LookupResult::Found, Some(Seq(5)), &c, late)
         .unwrap();
     let signed = Signed::sign(found, &replacement_key).unwrap();
     let event = restored
-        .record_outcome(signed.clone(), &binding(&replacement_key, d(2)), &c, t(2))
+        .record_outcome(signed.clone(), &binding(&replacement_key, d(2)), &c, late)
         .unwrap();
     restored
         .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
@@ -494,6 +486,158 @@ fn restored_epoch_and_replacement_lookup_outcome_keep_logical_key() {
         RecoveryAction::Complete
     );
 }
+#[test]
+fn e2_negative_lookup_uses_declared_retention_from_the_first_attempt() {
+    for days in [9, 40] {
+        let key = signer(1);
+        let ek = EffectKey::from_bytes([1; 32]);
+        let mut declaration = declaration(EffectClass::E2, E3Stance::AtMostOnce);
+        declaration.external_retention = DurationMs::from_days(days);
+        let contract = classify_operation(Some(declaration)).unwrap();
+        let mut machine = EffectMachine::new(effect(1), r(1), contract).unwrap();
+        let mut records = Vec::new();
+        for (id, now) in [
+            (a(1), t(1)),
+            (a(2), t(1).saturating_add(DurationMs::from_days(1))),
+        ] {
+            if id == a(2) {
+                assert_eq!(
+                    machine
+                        .lookup_result(LookupResult::NotFound, true, now)
+                        .unwrap(),
+                    AttemptState::RetryReady
+                );
+            }
+            let mut record = attempt(&key, id, EffectClass::E2, false, BTreeSet::new())
+                .record()
+                .statement
+                .clone();
+            record.time = now;
+            let signed = Signed::sign(record, &key).unwrap();
+            records.push(signed.clone());
+            let event = machine
+                .prepare(
+                    AttemptEvent::new(signed, None, BTreeSet::new()).unwrap(),
+                    &binding(&key, d(1)),
+                    &ek,
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    &checks(),
+                    now,
+                )
+                .unwrap();
+            machine
+                .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap();
+            machine.start_call(&ek, &checks(), now).unwrap();
+            let outcome = machine
+                .observe(ExternalResult::Ambiguous, Some(Seq(2)), now)
+                .unwrap();
+            let event = machine
+                .record_outcome(
+                    Signed::sign(outcome, &key).unwrap(),
+                    &binding(&key, d(1)),
+                    &checks(),
+                    now,
+                )
+                .unwrap();
+            machine
+                .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap();
+        }
+        let mut restored = EffectMachine::new(effect(1), r(1), contract).unwrap();
+        // The driver replays the complete journal in order, retaining the first attempt's time.
+        for record in records {
+            restored
+                .recover(
+                    record,
+                    None,
+                    &binding(&key, d(1)),
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    true,
+                    &ek,
+                )
+                .unwrap();
+        }
+        let end = t(1).saturating_add(declaration.external_retention);
+        let before_end = t(end.as_millis() - 1);
+        let mut delayed = machine.clone();
+        delayed
+            .lookup_result(LookupResult::NotFound, true, before_end)
+            .unwrap();
+        let event = delayed
+            .prepare(
+                attempt(&key, a(3), EffectClass::E2, false, BTreeSet::new()),
+                &binding(&key, d(1)),
+                &ek,
+                "op",
+                &[1u8],
+                &r(1),
+                &checks(),
+                before_end,
+            )
+            .unwrap();
+        delayed
+            .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        assert_eq!(
+            delayed
+                .start_call(&ek, &checks(), end)
+                .unwrap_err()
+                .outcome(),
+            Outcome::ExpiredUndelivered
+        );
+        for mut m in [machine, restored] {
+            assert_eq!(
+                m.clone()
+                    .lookup_result(LookupResult::NotFound, true, t(end.as_millis() - 1))
+                    .unwrap(),
+                AttemptState::RetryReady
+            );
+            for now in [end, end.saturating_add(DurationMs::from_days(1))] {
+                assert_eq!(
+                    m.lookup_result(LookupResult::NotFound, true, now).unwrap(),
+                    AttemptState::LookingUp
+                );
+                assert!(m.start_call(&ek, &checks(), now).is_err());
+            }
+            let record = m
+                .record_lookup(LookupResult::Found, Some(Seq(3)), &checks(), end)
+                .unwrap();
+            let event = m
+                .record_outcome(
+                    Signed::sign(record, &key).unwrap(),
+                    &binding(&key, d(1)),
+                    &checks(),
+                    end,
+                )
+                .unwrap();
+            assert_eq!(
+                m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                    .unwrap(),
+                AttemptState::Done
+            );
+        }
+    }
+    let ek = EffectKey::from_bytes([1; 32]);
+    let mut missing = EffectMachine::new(
+        effect(1),
+        r(1),
+        contract(EffectClass::E2, E3Stance::AtMostOnce),
+    )
+    .unwrap();
+    missing.mark_evidence_gap(&ek);
+    assert_eq!(
+        missing
+            .lookup_result(LookupResult::NotFound, true, t(3))
+            .unwrap(),
+        AttemptState::LookingUp
+    );
+}
+
 #[test]
 fn decisions_and_evidence_replay_to_identical_canonical_bytes() {
     fn replay() -> Vec<u8> {

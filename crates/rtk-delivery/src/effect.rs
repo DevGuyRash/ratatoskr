@@ -33,6 +33,7 @@ pub struct EffectDeclaration {
 pub struct EffectClassification {
     class: EffectClass,
     stance: E3Stance,
+    external_retention: DurationMs,
 }
 impl EffectClassification {
     pub const fn class(self) -> EffectClass {
@@ -49,6 +50,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
         return Ok(EffectClassification {
             class: EffectClass::E3,
             stance: E3Stance::AtMostOnce,
+            external_retention: DurationMs::ZERO,
         });
     };
     if d.class.is_none() {
@@ -61,6 +63,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
         return Ok(EffectClassification {
             class: EffectClass::E1,
             stance: E3Stance::AtMostOnce,
+            external_retention: DurationMs::ZERO,
         });
     }
     if d.stance == E3Stance::AtLeastOnce && !d.duplicate_tolerant {
@@ -85,6 +88,11 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
     Ok(EffectClassification {
         class,
         stance: d.stance,
+        external_retention: if class == EffectClass::E2 {
+            d.external_retention
+        } else {
+            DurationMs::ZERO
+        },
     })
 }
 /// Other domains' decisions, evaluated afresh by the driver at each boundary.
@@ -384,7 +392,8 @@ impl EffectMachine {
         let next = match event {
             EvidenceEvent::Attempt(a) => {
                 self.used_attempts.insert(a.record().statement.attempt_id);
-                self.first_attempt_at = Some(a.record().statement.time);
+                self.first_attempt_at
+                    .get_or_insert(a.record().statement.time);
                 AttemptState::Journaled
             }
             EvidenceEvent::Outcome(_) => match self
@@ -412,6 +421,7 @@ impl EffectMachine {
                     Resolution::Abandoned => AttemptState::Abandoned,
                     Resolution::ConfirmedNotDone => {
                         self.epoch = r.statement.next_attempt_epoch.ok_or(Outcome::Malformed)?;
+                        self.first_attempt_at = None;
                         AttemptState::RetryReady
                     }
                 }
@@ -450,6 +460,13 @@ impl EffectMachine {
     ) -> Result<CallPermit> {
         if self.state != AttemptState::Journaled || self.contradicted {
             return Err(unknown(self.evidence_gap).into());
+        }
+        if self.contract.class == EffectClass::E2
+            && self.first_attempt_at.is_none_or(|at| {
+                now < at || now.saturating_since(at) >= self.contract.external_retention
+            })
+        {
+            return Err(Outcome::ExpiredUndelivered.into());
         }
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         checks.check(r.executor, r.claim_generation, now)?;
@@ -528,7 +545,9 @@ impl EffectMachine {
         Ok(e)
     }
     /// Recover PB1–PB5 after an executor crash. Signed records are authoritative only when the
-    /// driver obtained them from the complete independent journal. E3 never infers "not called".
+    /// driver obtained them from the complete independent journal. Replay attempts in journal
+    /// order, starting with the first attempt of the restored epoch, to retain its key window.
+    /// E3 never infers "not called".
     #[allow(clippy::too_many_arguments)]
     pub fn recover<A: Serialize + ?Sized, T: Serialize + ?Sized>(
         &mut self,
@@ -596,8 +615,8 @@ impl EffectMachine {
                 .map(|_| DisclosureState::Possible)
         };
         self.used_attempts.insert(record.statement.attempt_id);
+        self.first_attempt_at.get_or_insert(record.statement.time);
         self.record = Some(record);
-        self.first_attempt_at = self.record.as_ref().map(|r| r.statement.time);
         self.pending = None;
         self.observed = None;
         self.evidence_gap = !evidence_complete;
@@ -674,16 +693,23 @@ impl EffectMachine {
         }
     }
     /// An E2 lookup is safe even during an evidence gap; a negative answer only permits execution
-    /// after the independent journal has been reconciled to completeness.
+    /// after the independent journal has been reconciled to completeness and while the external
+    /// key is still retained. An expired or unknown retention origin cannot prove non-execution.
     pub fn lookup_result(
         &mut self,
         result: LookupResult,
         evidence_complete: bool,
+        now: Timestamp,
     ) -> Result<AttemptState> {
         if self.state != AttemptState::LookingUp {
             return Err(Outcome::PolicyDenied.into());
         }
-        if result == LookupResult::NotFound && evidence_complete {
+        if result == LookupResult::NotFound
+            && evidence_complete
+            && self.first_attempt_at.is_some_and(|at| {
+                now >= at && now.saturating_since(at) < self.contract.external_retention
+            })
+        {
             self.evidence_gap = false;
             self.state = AttemptState::RetryReady;
         }
@@ -702,12 +728,6 @@ impl EffectMachine {
         }
         if result != LookupResult::Found {
             return Err(Outcome::HeaderMismatch.into());
-        }
-        if self
-            .first_attempt_at
-            .is_some_and(|at| now.saturating_since(at) >= rtk_types::defaults::DEDUP_RETENTION)
-        {
-            return Err(Outcome::ExpiredUndelivered.into());
         }
         let r = self.record.as_ref().ok_or(Outcome::OutcomeUnknown {
             reason: Some(UnknownReason::EvidenceGap),
