@@ -339,7 +339,7 @@ pub enum ExplainTarget {
     Bound(#[schemars(with = "Via<Param>")] Param),
 }
 /// Reuses the exact execution DTO. No second preflight argument grammar exists.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
 pub enum PreflightAction {
     #[serde(rename = "message.send")]
@@ -362,6 +362,28 @@ pub enum PreflightAction {
     Template(TemplateApplyRequest),
     #[serde(rename = "request.submit")]
     Request(RequestSubmitRequest),
+}
+
+impl<'de> Deserialize<'de> for PreflightAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use crate::{OperationId, registry::RequestEnvelope};
+        let envelope = RequestEnvelope::deserialize(deserializer)?;
+        let arguments = envelope.arguments.get();
+        match envelope.operation {
+            OperationId::MessageSend => serde_json::from_str(arguments).map(Self::Send),
+            OperationId::LinkCreate => serde_json::from_str(arguments).map(Self::Link),
+            OperationId::WebhookRegister => serde_json::from_str(arguments).map(Self::Webhook),
+            OperationId::BridgeAttach => serde_json::from_str(arguments).map(Self::Bridge),
+            OperationId::NotifyAdd => serde_json::from_str(arguments).map(Self::Notify),
+            OperationId::SecretPut => serde_json::from_str(arguments).map(Self::Secret),
+            OperationId::SecretUse => serde_json::from_str(arguments).map(Self::SecretUse),
+            OperationId::SpaceCreate => serde_json::from_str(arguments).map(Self::Space),
+            OperationId::TemplateApply => serde_json::from_str(arguments).map(Self::Template),
+            OperationId::RequestSubmit => serde_json::from_str(arguments).map(Self::Request),
+            _ => return Err(serde::de::Error::custom("unsupported preflight operation")),
+        }
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 /// The stance actually chosen for this attempt, not inferred from its effect class.

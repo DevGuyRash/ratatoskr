@@ -371,6 +371,23 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     bounded(bytes)?;
     serde_json::from_slice(bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
 }
+// Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
+// RawValue also preserves duplicate fields for the operation's decoder to reject.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestEnvelope {
+    pub operation: OperationId,
+    pub arguments: Box<serde_json::value::RawValue>,
+}
+
+impl RequestEnvelope {
+    fn decode(self) -> Result<Request, ApiError> {
+        self.operation
+            .spec()
+            .decode_request(self.arguments.get().as_bytes())
+    }
+}
+
 pub(crate) fn validate_response<T>(
     spec: &OperationSpec,
     response: &Response<T>,
@@ -421,20 +438,18 @@ macro_rules! catalogue {
             type Err = ApiError;
             fn from_str(text: &str) -> Result<Self,Self::Err> { match text { $($id => Ok(Self::$name),)+ _ => Err(ApiError::new(ErrorKind::UnknownOperation)) } }
         }
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
         #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
         pub enum Request { $(#[serde(rename = $id)] $name($req),)+ }
+        impl<'de> Deserialize<'de> for Request {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                RequestEnvelope::deserialize(deserializer)?.decode().map_err(serde::de::Error::custom)
+            }
+        }
         impl Request {
             pub fn operation(&self) -> OperationId { match self { $(Self::$name(_) => OperationId::$name,)+ } }
             pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> {
-                decode(bytes).or_else(|error| {
-                    if let Ok(envelope) = decode::<Value>(bytes)
-                        && let Some(id) = envelope.get("operation").and_then(Value::as_str).and_then(|id| id.parse::<OperationId>().ok())
-                        && let Some(arguments) = envelope.get("arguments") {
-                        id.spec().check_bounds(arguments)?;
-                    }
-                    Err(error)
-                })
+                decode::<RequestEnvelope>(bytes)?.decode()
             }
             /// Encode only the operation's arguments, checking the transport contract.
             pub fn arguments_json(&self) -> Result<Vec<u8>,ApiError> {

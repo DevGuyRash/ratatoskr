@@ -29,7 +29,10 @@ fn inputs(policy: Value) -> Vec<(&'static str, Value)> {
 }
 
 fn check_input(id: &str, args: &Value, valid: bool) {
+    static DOCUMENTS: std::sync::LazyLock<(Value, Vec<rtk_api::McpTool>)> =
+        std::sync::LazyLock::new(|| (rtk_api::openapi(), rtk_api::mcp_tools()));
     let spec = operation(id).unwrap();
+    let envelope = serde_json::to_vec(&json!({"operation":id,"arguments":args})).unwrap();
     assert_eq!(
         spec.decode_request(&serde_json::to_vec(args).unwrap())
             .is_ok(),
@@ -42,12 +45,116 @@ fn check_input(id: &str, args: &Value, valid: bool) {
         "serde {id}: {args}"
     );
     assert_eq!(
-        jsonschema::validator_for(&spec.request_schema())
-            .unwrap()
-            .is_valid(args),
+        serde_json::from_slice::<Request>(&envelope).is_ok(),
         valid,
-        "schema {id}: {args}"
+        "serde bytes {id}: {args}"
     );
+    assert_eq!(
+        Request::from_json(&envelope).is_ok(),
+        valid,
+        "from_json {id}: {args}"
+    );
+    if id == "preflight" {
+        assert_eq!(
+            serde_json::from_value::<rtk_api::dto::PreflightAction>(args["action"].clone()).is_ok(),
+            valid,
+            "preflight action: {args}"
+        );
+    }
+    let (api, tools) = &*DOCUMENTS;
+    let mut http = api["paths"][spec.path()]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"]
+        .clone();
+    http["components"] = api["components"].clone();
+    let mcp = &tools
+        .iter()
+        .find(|tool| tool.name == spec.mcp_name())
+        .unwrap()
+        .input_schema;
+    for schema in [&spec.request_schema(), &http, mcp] {
+        assert_eq!(
+            jsonschema::validator_for(schema).unwrap().is_valid(args),
+            valid,
+            "schema {id}: {args}"
+        );
+    }
+}
+
+#[test]
+fn tagged_policy_variants_require_objects_and_string_tags_on_every_decode_path() {
+    for budget in [
+        json!({"mode":0}),
+        json!({"mode":1,"uses":5}),
+        json!({"mode":2,"uses":5,"slices":[]}),
+        json!([1, 5]),
+        json!(["sequenced", 5]),
+    ] {
+        let mut policy = policy();
+        policy["budget"] = budget;
+        check_policy(policy, false);
+    }
+    for rule in [json!({"kind":3}), json!([3]), json!(["boolean"])] {
+        let mut policy = policy();
+        policy["bound_uses"] = json!([{"adapter":"http","operation":"get-record","parameters":{"id":rule},"charged":true,"twin":null}]);
+        check_policy(policy, false);
+    }
+    for form in [json!({"kind":1}), json!([1]), json!(["http-basic"])] {
+        let mut policy = policy();
+        policy["contained_uses"] = json!([{"form":form,"destination":{"kind":"origin","origin":"https://example.test"},"rate":{"uses":1,"per":60000}}]);
+        check_policy(policy, false);
+    }
+    for destination in [
+        json!({"kind":0,"origin":"https://example.test"}),
+        json!([0, "https://example.test", null, null]),
+        json!(["origin", "https://example.test", null, null]),
+    ] {
+        let mut policy = policy();
+        policy["contained_uses"] = json!([{"form":{"kind":"stdin"},"destination":destination,"rate":{"uses":1,"per":60000}}]);
+        check_policy(policy, false);
+    }
+    for form in [json!({"kind":2}), json!([2]), json!(["stdin"])] {
+        let mut policy = policy();
+        policy["veiled_uses"] =
+            json!([{"form":form,"executable_digest":"01".repeat(32),"arguments":[]}]);
+        check_policy(policy, false);
+    }
+}
+
+#[test]
+fn fieldless_policy_variants_refuse_unknown_members() {
+    for kind in ["http-basic", "stdin"] {
+        let mut policy = policy();
+        policy["contained_uses"] = json!([{"form":{"kind":kind},"destination":{"kind":"origin","origin":"https://example.test"},"rate":{"uses":1,"per":60000}}]);
+        check_policy(policy.clone(), true);
+        policy["contained_uses"][0]["form"]["unexpected"] = json!(true);
+        check_policy(policy, false);
+    }
+    let mut policy = policy();
+    policy["veiled_uses"] =
+        json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":[]}]);
+    check_policy(policy.clone(), true);
+    policy["veiled_uses"][0]["form"]["unexpected"] = json!(true);
+    check_policy(policy, false);
+}
+
+#[test]
+fn dispatch_preserves_duplicate_field_rejection_and_accepts_either_envelope_order() {
+    for (id, args) in inputs(policy()) {
+        let args = serde_json::to_string(&args).unwrap();
+        let envelope = format!(r#"{{"arguments":{args},"operation":"{id}"}}"#);
+        assert!(Request::from_json(envelope.as_bytes()).is_ok());
+        assert!(serde_json::from_str::<Request>(&envelope).is_ok());
+        let args = args.replace(r#""mode":"none""#, r#""mode":"none","mode":"none""#);
+        assert!(
+            operation(id)
+                .unwrap()
+                .decode_request(args.as_bytes())
+                .is_err()
+        );
+        let envelope = format!(r#"{{"arguments":{args},"operation":"{id}"}}"#);
+        assert!(Request::from_json(envelope.as_bytes()).is_err());
+        assert!(serde_json::from_str::<Request>(&envelope).is_err());
+    }
 }
 
 fn check_policy(policy: Value, valid: bool) {

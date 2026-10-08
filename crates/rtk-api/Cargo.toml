@@ -18,7 +18,7 @@ rtk-policy.workspace = true
 rtk-labels.workspace = true
 rtk-delivery.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 schemars.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
