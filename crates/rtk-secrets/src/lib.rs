@@ -9,9 +9,14 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod custody;
+pub mod epoch;
 mod error;
 mod ids;
 pub mod ledger;
+pub mod machine;
+pub mod passport;
+pub mod policy;
 
 pub use error::{Error, Result};
 pub use ids::*;

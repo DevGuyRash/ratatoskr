@@ -1,0 +1,194 @@
+#![allow(dead_code)]
+use rtk_secrets::{budget::*, custody::*, machine::*, policy::*, *};
+use rtk_types::*;
+use std::collections::{BTreeMap, BTreeSet};
+pub fn principal(n: u8) -> PrincipalId {
+    PrincipalId::from_bytes([n; 16])
+}
+pub fn now() -> Timestamp {
+    Timestamp::from_millis(1_000)
+}
+pub fn destination() -> Destination {
+    Destination::Origin {
+        origin: "https://api.example.test".into(),
+        identity_pin: [7; 32],
+    }
+}
+pub fn policy() -> UsePolicy {
+    UsePolicy {
+        handle: SecretHandleId::from_bytes([1; 16]),
+        lineage: LineageId::from_bytes([1; 16]),
+        creator: principal(1),
+        generation: Generation(1),
+        evidence: CapabilityEvidence {
+            kind: SecretKind::Token,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        },
+        recipients: vec![Recipient {
+            principal: principal(2),
+            agent: true,
+            custodian: CustodianId([1; 32]),
+        }],
+        uses: vec![UseClause {
+            name: "bound:acme:get".into(),
+            form: UseForm::Bound {
+                adapter: "acme".into(),
+                operation: "get".into(),
+                domain: "acme".into(),
+            },
+            destination: destination(),
+            class: UseClass::Mediated(MraClass::Mra3),
+            parameters: BTreeMap::new(),
+            effect: EffectClass::E1,
+            charged: false,
+            rate: Some(Rate {
+                count: 10,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: Some(RelayPolicy {
+            targets: vec![rtk_proto::RelayTarget::Principal(principal(3))],
+            maximum_depth: 3,
+        }),
+        depth: 0,
+        budget: BudgetPolicy {
+            mode: BudgetMode::Partitioned,
+            count: Some(100),
+            slices: vec![SliceGrant {
+                id: SliceId([1; 16]),
+                custodian: CustodianId([1; 32]),
+                size: 100,
+            }],
+        },
+        expires: Timestamp::from_millis(3_601_000),
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Default::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    }
+}
+pub fn ledger() -> ledger::LeakageLedger {
+    let mut l = ledger::LeakageLedger::new(LineageId::from_bytes([1; 16]), 128, 80, None).unwrap();
+    l.allocate(SliceId([1; 16]), CustodianId([1; 32]), 48)
+        .unwrap();
+    l
+}
+pub fn adapter() -> AdapterAdmission {
+    AdapterAdmission {
+        reviewed: true,
+        grammar_valid: true,
+        parameters_safe: true,
+        safe_idempotent_read: true,
+        key_bound: false,
+        entire_object_gate_built: true,
+        twin_available: false,
+        issuer_can_mint_twin: false,
+        persistent_twin_mismatch: false,
+        compares_every_call: true,
+        issuer_expiring_credentials: false,
+        whole_value_candidate: false,
+    }
+}
+pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission) -> UseContext<'a> {
+    UseContext {
+        custody: Custody {
+            class: CustodianClass::Sc2,
+            basis: ClassBasis::Declared,
+        },
+        enforcement: EnforcementClass::X1,
+        custodian: CustodianId([1; 32]),
+        destination: dest,
+        network_policy_allowed: true,
+        adapter: Some(a),
+        authority_allowed: true,
+        approvals_satisfied: true,
+        andon_clear: true,
+        journal_acknowledged: true,
+        revocation_as_of: now(),
+        grant: None,
+        veiled_cell_available: true,
+        count_slice: SliceId([1; 16]),
+        register: None,
+        leak_slice: SliceId([1; 16]),
+        release: ReleaseId([1; 16]),
+        response_charge: ledger::Charge::bits(1).unwrap(),
+        gate_minted_lifetime: defaults::GATE_MINTED_AUTHORITY_LIFETIME,
+    }
+}
+pub fn request(
+    p: &UsePolicy,
+    key: &rtk_crypto::SigningKey,
+    nonce: u8,
+) -> rtk_proto::Signed<rtk_proto::UseRequest> {
+    rtk_proto::Signed::sign(
+        rtk_proto::UseRequest {
+            handle: p.handle,
+            use_name: p.uses[0].name.clone(),
+            parameters: rtk_codec::to_vec(&BTreeMap::<String, Parameter>::new()).unwrap(),
+            space: SpaceId::from_bytes([1; 16]),
+            request_id: RequestId::from_bytes([nonce; 16]),
+            effect: rtk_proto::UseEffect::Internal,
+            clause: p.uses[0].name.clone(),
+            nonce: [nonce; 32],
+            cell_key: key.verifying_key(),
+            attestation: vec![1, 2, 3],
+        },
+        key,
+    )
+    .unwrap()
+}
+pub fn attestation(key: &rtk_crypto::SigningKey) -> passport::CellAttestation {
+    passport::CellAttestation {
+        caller: principal(2),
+        key: key.verifying_key(),
+        attestation_digest: rtk_crypto::sha256(&[1, 2, 3]),
+        valid_until: Timestamp::from_millis(100_000),
+        verified: true,
+    }
+}
+pub fn verification(key: &rtk_crypto::SigningKey) -> PolicyVerification<'static> {
+    PolicyVerification {
+        now: now(),
+        caller: principal(2),
+        holder: key.verifying_key().to_bytes(),
+        space: SpaceId::from_bytes([1; 16]),
+        relay: false,
+        revoked: &[],
+        revocation_as_of: now(),
+    }
+}
+pub fn recipient_path() -> RecipientPath {
+    RecipientPath {
+        mode: CarryMode::S2Bound,
+        agent: true,
+        enforcement: EnforcementClass::X1,
+        custody: Custody {
+            class: CustodianClass::Sc2,
+            basis: ClassBasis::Declared,
+        },
+        veiled: false,
+        signed_same_host_ack: false,
+        require_attested: false,
+    }
+}
+pub fn set() -> epoch::VerifierSet {
+    epoch::VerifierSet {
+        id: ConfigId([1; 32]),
+        members: BTreeSet::from([principal(1)]),
+        independent: BTreeSet::new(),
+        threshold: 1,
+        bootstrap: true,
+    }
+}

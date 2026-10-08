@@ -1,0 +1,534 @@
+//! The ordered `secret.use` and relay decisions. No action can occur until the driver
+//! durably records the returned admission, its nonce, its count debit and response reserve.
+use crate::budget::{BudgetMode, CountBudget, RateWindow, SliceGrant, SpendStamp, check_freshness};
+use crate::custody::{CarryMode, Custody, RecipientPath, check_recipient};
+use crate::ledger::{Charge, LeakageLedger};
+use crate::passport::VerifiedPassport;
+use crate::policy::{
+    ControllerGrantKind, Destination, Parameter, UseForm, UsePolicy, VerifiedControllerGrant,
+    VerifiedPolicy,
+};
+use crate::{CustodianId, Error, ReleaseId, Result, SliceId};
+use rtk_proto::{ExternalClass, RelayTarget, UseEffect};
+use rtk_types::{
+    DurationMs, EffectClass, Generation, MraClass, Outcome, Param, PrincipalId, SecretHandleId,
+    Seq, Timestamp, UseClass, defaults,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Immutable adapter-admission metadata plus the driver's per-request grammar result. An
+/// agent cannot supply this record; it comes from the installed, reviewed adapter registry.
+#[derive(Clone, Debug)]
+pub struct AdapterAdmission {
+    pub reviewed: bool,
+    pub grammar_valid: bool,
+    pub parameters_safe: bool,
+    pub safe_idempotent_read: bool,
+    pub key_bound: bool,
+    pub entire_object_gate_built: bool,
+    pub twin_available: bool,
+    pub issuer_can_mint_twin: bool,
+    pub persistent_twin_mismatch: bool,
+    pub compares_every_call: bool,
+    pub issuer_expiring_credentials: bool,
+    pub whole_value_candidate: bool,
+}
+pub struct UseContext<'a> {
+    pub custody: Custody,
+    pub enforcement: rtk_types::EnforcementClass,
+    pub custodian: CustodianId,
+    pub destination: &'a Destination,
+    pub network_policy_allowed: bool,
+    pub adapter: Option<&'a AdapterAdmission>,
+    /// Effective authority, approval and andon decisions from the domain evaluators.
+    pub authority_allowed: bool,
+    pub approvals_satisfied: bool,
+    pub andon_clear: bool,
+    pub journal_acknowledged: bool,
+    pub revocation_as_of: Timestamp,
+    pub grant: Option<&'a VerifiedControllerGrant>,
+    pub veiled_cell_available: bool,
+    pub count_slice: SliceId,
+    pub register: Option<(Option<Seq>, Seq)>,
+    pub leak_slice: SliceId,
+    pub release: ReleaseId,
+    pub response_charge: Charge,
+    pub gate_minted_lifetime: DurationMs,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialAction {
+    UseAtGate,
+    MintExpiring {
+        lifetime: DurationMs,
+        high_value: bool,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedUse {
+    pub handle: SecretHandleId,
+    pub class: UseClass,
+    pub charged: bool,
+    pub count: SpendStamp,
+    pub credential: CredentialAction,
+    pub reveal_equivalent: bool,
+    pub write_residual: bool,
+    pub release: ReleaseId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UseState {
+    handle: SecretHandleId,
+    generation: Generation,
+    revoked: bool,
+    burned: bool,
+    counts: CountBudget,
+    rates: BTreeMap<(CustodianId, String), RateWindow>,
+    revealed_agents: BTreeSet<PrincipalId>,
+    rotate_at_source: bool,
+    used: BTreeSet<([u8; 32], [u8; 32])>,
+}
+impl UseState {
+    pub fn new(policy: &UsePolicy, now: Timestamp) -> Result<Self> {
+        policy.validate(now)?;
+        Ok(Self {
+            handle: policy.handle,
+            generation: policy.generation,
+            revoked: false,
+            burned: false,
+            counts: CountBudget::new(
+                &policy.budget,
+                policy.recipients.iter().map(|r| r.custodian).collect(),
+            )?,
+            rates: BTreeMap::new(),
+            used: BTreeSet::new(),
+            revealed_agents: BTreeSet::new(),
+            rotate_at_source: policy
+                .uses
+                .iter()
+                .any(|u| matches!(u.form, UseForm::Contained { .. }))
+                && policy.recipients.iter().any(|r| r.agent),
+        })
+    }
+    pub fn counts(&self) -> &CountBudget {
+        &self.counts
+    }
+    pub fn revealed_agents(&self) -> &BTreeSet<PrincipalId> {
+        &self.revealed_agents
+    }
+    pub fn rotate_at_source(&self) -> bool {
+        self.rotate_at_source
+    }
+    pub fn record_echo(&mut self) {
+        self.rotate_at_source = true;
+    }
+    pub fn record_s3(&mut self) {
+        self.rotate_at_source = true;
+    }
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+    }
+    pub fn burn(&mut self) {
+        self.burned = true;
+    }
+    pub fn rotate_policy(
+        &mut self,
+        policy: &UsePolicy,
+        carry_counts: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        policy.validate(now)?;
+        if policy.handle != self.handle || policy.generation <= self.generation {
+            return Err(Outcome::EpochStale.into());
+        }
+        let replacement = if carry_counts {
+            None
+        } else {
+            Some(CountBudget::new(
+                &policy.budget,
+                policy.recipients.iter().map(|r| r.custodian).collect(),
+            )?)
+        };
+        if let Some(counts) = replacement {
+            self.counts = counts;
+        }
+        self.generation = policy.generation;
+        self.revealed_agents.clear();
+        self.revoked = false;
+        self.burned = false;
+        Ok(())
+    }
+    fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
+        if policy.handle != self.handle || policy.generation != self.generation {
+            return Err(Outcome::EpochStale.into());
+        }
+        if self.revoked || self.burned || now >= policy.expires {
+            return Err(Error::denied("expired, revoked or burned handle"));
+        }
+        check_freshness(as_of, now, policy.revocation_freshness)
+    }
+    /// All validation precedes counter mutation. On any refusal no count or leakage is spent.
+    /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
+    pub fn admit(
+        &mut self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &mut LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmittedUse> {
+        let p = policy.policy();
+        let request = passport.request();
+        let nonce = (request.cell_key.to_bytes(), request.nonce);
+        if policy.relay
+            || policy.at != now
+            || policy.caller != passport.caller()
+            || policy.holder != request.cell_key.to_bytes()
+            || policy.space != request.space
+            || self.used.contains(&nonce)
+        {
+            return Err(Error::denied(
+                "passport and policy verification binding or replay",
+            ));
+        }
+        if ledger.id() != p.lineage {
+            return Err(Error::denied("wrong lineage ledger"));
+        }
+
+        self.live(p, now, context.revocation_as_of)?;
+        if request.handle != self.handle {
+            return Err(Error::denied("passport names another handle"));
+        }
+        let recipient = p
+            .recipients
+            .iter()
+            .find(|r| r.principal == passport.caller() && r.custodian == context.custodian)
+            .ok_or_else(|| Error::denied("wrong recipient custodian"))?;
+        let clause = p.clause(&request.use_name)?;
+        let mode = if matches!(clause.form, UseForm::Contained { .. }) {
+            CarryMode::S2Contained
+        } else {
+            CarryMode::S2Bound
+        };
+        check_recipient(
+            &p.evidence,
+            RecipientPath {
+                mode,
+                agent: recipient.agent,
+                enforcement: context.enforcement,
+                custody: context.custody,
+                veiled: clause.class == UseClass::Veiled,
+                signed_same_host_ack: p.acknowledgments.same_host_custody,
+                require_attested: p.require_attested,
+            },
+        )?;
+        ledger.ensure_active()?;
+        if &clause.destination != context.destination || !context.network_policy_allowed {
+            return Err(Error::denied("destination or network policy"));
+        }
+        let params: BTreeMap<String, Parameter> = rtk_codec::from_slice_with_limits(
+            &request.parameters,
+            rtk_codec::Limits {
+                max_size: 64 * 1024,
+                max_depth: 12,
+                max_seq_len: 1024,
+            },
+        )
+        .map_err(|_| Error::outside())?;
+        clause.validate_parameters(&params)?;
+        let mut class = clause.class;
+        let mut charged = clause.charged || p.require_charged;
+        let mut credential = CredentialAction::UseAtGate;
+        let mut write_residual = false;
+        let mut candidate = false;
+        match &clause.form {
+            UseForm::Bound { .. } => {
+                let a = context
+                    .adapter
+                    .ok_or_else(|| Error::denied("adapter absent"))?;
+                if !a.reviewed || !a.grammar_valid || !a.parameters_safe {
+                    return Err(Error::outside());
+                }
+                candidate = a.whole_value_candidate;
+                if class == UseClass::Mediated(MraClass::Mra1)
+                    && (!a.key_bound || !a.entire_object_gate_built)
+                {
+                    return Err(Error::denied("raw cryptographic oracle is not MRA-1"));
+                }
+                if class == UseClass::Mediated(MraClass::Mra2)
+                    && (!a.safe_idempotent_read
+                        || !a.twin_available
+                        || !a.compares_every_call
+                        || a.persistent_twin_mismatch)
+                {
+                    class = UseClass::Mediated(MraClass::Mra3);
+                }
+                if p.high_value && !a.key_bound {
+                    if a.safe_idempotent_read
+                        && a.issuer_can_mint_twin
+                        && !a.persistent_twin_mismatch
+                        && class != UseClass::Mediated(MraClass::Mra2)
+                    {
+                        return Err(Error::denied("high-value read requires twin on every call"));
+                    }
+                    charged |= class != UseClass::Mediated(MraClass::Mra2);
+                    if !a.safe_idempotent_read {
+                        if a.issuer_expiring_credentials {
+                            Param::GateMintedAuthorityLifetime
+                                .check(defaults::Value::Duration(context.gate_minted_lifetime))?;
+                            if context.gate_minted_lifetime == DurationMs::ZERO {
+                                return Err(Error::denied("zero minted lifetime"));
+                            }
+                            credential = CredentialAction::MintExpiring {
+                                lifetime: context
+                                    .gate_minted_lifetime
+                                    .min(p.expires.saturating_since(now)),
+                                high_value: true,
+                            };
+                        } else {
+                            if recipient.agent
+                                && !context.grant.is_some_and(|g| {
+                                    g.permits(
+                                        ControllerGrantKind::HighValueWrite,
+                                        p,
+                                        recipient.principal,
+                                        clause,
+                                        now,
+                                    )
+                                })
+                            {
+                                return Err(Outcome::CeremonyRequired.into());
+                            }
+                            write_residual = true;
+                        }
+                    }
+                }
+                if class == UseClass::Mediated(MraClass::Mra3)
+                    && recipient.agent
+                    && !p.acknowledgments.reviewed_not_tested
+                {
+                    return Err(Error::denied(
+                        "fallback requires reviewed-not-tested acknowledgment",
+                    ));
+                }
+                if a.key_bound && !p.require_charged && !clause.charged {
+                    charged = false;
+                }
+            }
+            UseForm::Contained { .. } => {
+                if p.high_value {
+                    return Err(Error::denied("high-value pass-through refused"));
+                }
+                if recipient.agent
+                    && !context.grant.is_some_and(|g| {
+                        g.permits(
+                            ControllerGrantKind::PassThrough,
+                            p,
+                            recipient.principal,
+                            clause,
+                            now,
+                        )
+                    })
+                {
+                    return Err(Outcome::CeremonyRequired.into());
+                }
+            }
+            UseForm::Veiled { .. } => {
+                if !context.veiled_cell_available {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
+                ledger.require_veiled()?;
+                charged = true;
+            }
+        }
+        if !context.authority_allowed || !context.approvals_satisfied || !context.andon_clear {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        match (clause.effect, request.effect) {
+            (EffectClass::E1, UseEffect::Internal) => {}
+            (
+                EffectClass::E2,
+                UseEffect::Journaled {
+                    class: ExternalClass::E2,
+                    ..
+                },
+            )
+            | (
+                EffectClass::E3,
+                UseEffect::Journaled {
+                    class: ExternalClass::E3,
+                    ..
+                },
+            ) if context.journal_acknowledged => {}
+            _ => return Err(Outcome::JournalUnavailable.into()),
+        }
+        let mut counts = self.counts.clone();
+        let mut new_ledger = ledger.clone();
+        let mut window = self
+            .rates
+            .get(&(context.custodian, clause.name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(rate) = clause.rate {
+            window.admit(rate, now)?;
+        } else if candidate {
+            return Err(Error::bound(Param::SecretUseRate));
+        }
+        if candidate {
+            new_ledger.candidate_comparison()?;
+        }
+        if charged {
+            new_ledger
+                .reserve(
+                    context.release,
+                    context.leak_slice,
+                    context.custodian,
+                    context.response_charge,
+                )
+                .map_err(|e| {
+                    if e.outcome
+                        == (Outcome::BoundViolated {
+                            parameter: Param::QL,
+                        })
+                    {
+                        Error::new(
+                            Outcome::SecretBudgetExhausted,
+                            "sealed: charged response capacity exhausted",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+        }
+        let stamp = match counts.mode() {
+            BudgetMode::None | BudgetMode::Partitioned => {
+                counts.spend_partitioned(context.custodian, context.count_slice)?
+            }
+            BudgetMode::Sequenced => {
+                let (expected, at) = context
+                    .register
+                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?;
+                counts.reserve_sequenced(context.custodian, expected, at, 1, true)?
+            }
+        };
+        self.counts = counts;
+        self.used.insert(nonce);
+        *ledger = new_ledger;
+        self.rates
+            .insert((context.custodian, clause.name.clone()), window);
+        let reveal_equivalent = class == UseClass::Mediated(MraClass::Mra4);
+        if reveal_equivalent && recipient.agent {
+            self.revealed_agents.insert(recipient.principal);
+            self.rotate_at_source = true;
+        }
+        Ok(AdmittedUse {
+            handle: self.handle,
+            class,
+            charged,
+            count: stamp,
+            credential,
+            reveal_equivalent,
+            write_residual,
+            release: context.release,
+        })
+    }
+    pub fn relay(
+        &mut self,
+        parent: &VerifiedPolicy<'_>,
+        child: &UsePolicy,
+        input: &RelayContext<'_>,
+        now: Timestamp,
+    ) -> Result<RelayDecision> {
+        let p = parent.policy();
+        if !parent.relay
+            || parent.at != now
+            || !p
+                .recipients
+                .iter()
+                .any(|r| r.principal == parent.caller && r.custodian == input.source_custodian)
+        {
+            return Err(Error::denied("relay authorization binding"));
+        }
+        self.live(p, now, input.revocation_as_of)?;
+        if !input.share_authorized {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let relay = p
+            .relay
+            .as_ref()
+            .ok_or_else(|| Error::denied("not relayable"))?;
+        if !relay.targets.contains(input.target)
+            || p.depth >= relay.maximum_depth
+            || child.depth
+                != p.depth
+                    .checked_add(1)
+                    .ok_or_else(|| Error::denied("relay depth overflow"))?
+        {
+            return Err(Error::denied("relay target or depth"));
+        }
+        if !input.consent {
+            return Err(Outcome::DeclinedByRecipientPolicy.into());
+        }
+        let policy = p.intersect(child, now)?;
+        if policy.recipients.len() != 1 || policy.recipients[0].custodian != input.grant.custodian {
+            return Err(Error::denied("relay recipient mismatch"));
+        }
+        if let RelayTarget::Principal(principal) = input.target
+            && policy.recipients[0].principal != *principal
+        {
+            return Err(Error::denied("relay principal mismatch"));
+        }
+        check_recipient(&p.evidence, input.path)?;
+        if child.budget.mode != BudgetMode::Partitioned
+            || child.budget.count != Some(input.grant.size)
+            || child.budget.slices != vec![input.grant.clone()]
+        {
+            return Err(Error::denied("child requires its transferred partition"));
+        }
+        let mut counts = self.counts.clone();
+        match counts.mode() {
+            BudgetMode::Partitioned => counts.transfer(
+                input.source_custodian,
+                input.source_slice,
+                input.grant.clone(),
+            )?,
+            BudgetMode::Sequenced => {
+                let (expected, at) = input
+                    .register
+                    .ok_or_else(|| Error::from(Outcome::SecretBudgetUnreachable))?;
+                counts.reserve_sequenced(
+                    input.source_custodian,
+                    expected,
+                    at,
+                    input.grant.size,
+                    true,
+                )?;
+            }
+            BudgetMode::None => {
+                return Err(Error::denied(
+                    "uncounted relay must not invent counted allowance",
+                ));
+            }
+        }
+        self.counts = counts;
+        Ok(RelayDecision {
+            policy,
+            transferred: input.grant.size,
+        })
+    }
+}
+pub struct RelayContext<'a> {
+    pub target: &'a RelayTarget,
+    pub share_authorized: bool,
+    pub consent: bool,
+    pub source_custodian: CustodianId,
+    pub source_slice: SliceId,
+    pub grant: SliceGrant,
+    pub register: Option<(Option<Seq>, Seq)>,
+    pub revocation_as_of: Timestamp,
+    pub path: RecipientPath,
+}
+pub struct RelayDecision {
+    pub policy: UsePolicy,
+    pub transferred: u64,
+}
