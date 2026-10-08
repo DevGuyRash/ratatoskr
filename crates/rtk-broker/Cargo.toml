@@ -102,5 +102,9 @@ required-features = ["postgres"]
 name = "serial"
 required-features = ["postgres"]
 
+[[test]]
+name = "timing"
+required-features = ["postgres"]
+
 [lints]
 workspace = true
