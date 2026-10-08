@@ -30,6 +30,7 @@ on_both! {
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
     the_operator_statement_is_signed_and_declares_storage => operator_statement;
+    feeds_exist_only_for_listed_transparent_spaces => feeds;
 }
 
 /// Search the directory over HTTPS; the cards returned.
@@ -510,6 +511,9 @@ async fn join_requests(env: Env) {
     broker.stop().await;
 }
 
+/// A probe: the frame it sends for a space, and what it is.
+type Probe = dyn Fn(SpaceId) -> (Frame, &'static str);
+
 /// No API enumerates spaces, principals or rosters for a non-member (DISC-13.9-NONDISCOVERABLE,
 /// SEC-24-T37): a private space and an unknown identifier get byte-identical refusals on every
 /// operation, both held to the uniform not-found time, and no listing endpoint exists.
@@ -523,7 +527,7 @@ async fn non_discoverability(env: Env) {
 
     let mut prober = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let prober_id = prober.id.clone();
-    let probes: Vec<Box<dyn Fn(SpaceId) -> (Frame, &'static str)>> = vec![
+    let probes: Vec<Box<Probe>> = vec![
         Box::new(|space| {
             (
                 Frame::wrap(
@@ -724,5 +728,167 @@ async fn operator_statement(env: Env) {
         expected.join_request_retention
     );
     assert_eq!(statement.legal_demand_policy, expected.legal_demand_policy);
+    broker.stop().await;
+}
+
+/// A transparent post: the text in the clear with the franking key opening the header's
+/// commitment over it.
+fn post(id: &Identity, space: SpaceId, text: &str) -> rtk_broker::wire::TransparentPost {
+    let franking = rtk_crypto::FrankingKey::from_bytes(random16().repeat(2).try_into().unwrap());
+    let spec = Spec::text();
+    let input = header(id, space, &spec, text.as_bytes())
+        .statement
+        .commitment_input()
+        .unwrap();
+    let commitment = rtk_crypto::commit(&franking, &input, text.as_bytes());
+    rtk_broker::wire::TransparentPost {
+        header: altered_header(id, space, &spec, text.as_bytes(), |h| {
+            h.content_commitment = commitment;
+        }),
+        text: text.into(),
+        franking_key: *franking.expose_secret(),
+    }
+}
+
+/// The URL surface serves Atom and JSON Feed feeds of Listed transparent spaces only (§17.5,
+/// T-S6): posts there are in the clear at the broker, checked against the sender's committed
+/// content, and delivered to members; a sealed space takes no posts and has no feed, an
+/// unlisted transparent space has none either, and both answer like an unknown space.
+async fn feeds(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let forum = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.confidentiality = rtk_types::Confidentiality::Transparent;
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(
+        &alice_id,
+        forum,
+        "Open Forum",
+        "everything in the clear",
+    ));
+    let reply = alice
+        .call(&SpaceCreate {
+            space: forum,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
+    let added = add_members(&mut alice, forum, 0, &[&bob_id]).await;
+    resume(&mut bob, forum, 0).await;
+    items_through(&mut bob, added, WAIT).await;
+
+    for text in ["Hello <world> & friends", "second post\nwith a body"] {
+        let reply = alice.call(&post(&alice_id, forum, text)).await;
+        open_or_refusal::<rtk_proto::SendAccepted>(&reply).unwrap();
+    }
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let frame = bob.next(WAIT).await.expect("posts are delivered");
+        if let Ok(post) = frame.open::<rtk_broker::wire::PostDeliver>() {
+            post.annotation.verify(&broker.key).unwrap();
+            delivered.push(post.text);
+        }
+    }
+    assert_eq!(delivered[0], "Hello <world> & friends");
+
+    let mut forged = post(&alice_id, forum, "what was committed");
+    forged.text = "something else".into();
+    assert_eq!(
+        refused(&alice.call(&forged).await),
+        Outcome::HeaderMismatch,
+        "the text must open the sender's commitment"
+    );
+    let sealed_send = message(&alice_id, forum, 1, &Spec::text(), b"ciphertext");
+    assert_eq!(
+        refused(&alice.call(&sealed_send).await),
+        Outcome::PolicyDenied,
+        "a transparent space takes posts in the clear only"
+    );
+
+    let https = Https::new(broker.addr, &env.ca);
+    let hex = data_encoding::HEXLOWER.encode(forum.as_bytes());
+    let atom = https
+        .request("GET", &format!("/v1/feeds/{hex}.atom"), Vec::new(), &[])
+        .await;
+    assert_eq!(atom.status, 200);
+    let atom = String::from_utf8(atom.body).unwrap();
+    assert!(atom.contains("<title>Open Forum</title>"));
+    assert!(atom.contains("Hello &lt;world&gt; &amp; friends"));
+    assert_eq!(atom.matches("<entry>").count(), 2);
+    let json = https
+        .request("GET", &format!("/v1/feeds/{hex}.json"), Vec::new(), &[])
+        .await;
+    assert_eq!(json.status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&json.body).unwrap();
+    assert_eq!(json["version"], "https://jsonfeed.org/version/1.1");
+    let items = json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0]["content_text"], "second post\nwith a body",
+        "newest first"
+    );
+
+    // A sealed Listed space: no posts, no feed.
+    let sealed = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&alice_id, sealed, "Sealed Club", "members only"));
+    let reply = alice
+        .call(&SpaceCreate {
+            space: sealed,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
+    send_text(&mut alice, sealed, 0, b"sealed words").await;
+    assert_eq!(
+        refused(&alice.call(&post(&alice_id, sealed, "in the clear?")).await),
+        Outcome::PolicyDenied,
+        "a sealed space takes no posts in the clear"
+    );
+    // A transparent space that is not listed.
+    let unlisted = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.confidentiality = rtk_types::Confidentiality::Transparent;
+    let reply = alice
+        .call(&SpaceCreate {
+            space: unlisted,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
+    let unknown = https
+        .request(
+            "GET",
+            &format!(
+                "/v1/feeds/{}.atom",
+                data_encoding::HEXLOWER.encode(&random16())
+            ),
+            Vec::new(),
+            &[],
+        )
+        .await;
+    assert_eq!(unknown.status, 404);
+    for space in [sealed, unlisted] {
+        let hex = data_encoding::HEXLOWER.encode(space.as_bytes());
+        for format in ["atom", "json"] {
+            let reply = https
+                .request("GET", &format!("/v1/feeds/{hex}.{format}"), Vec::new(), &[])
+                .await;
+            assert_eq!(reply.status, 404);
+            assert_eq!(reply.body, unknown.body, "uniform not-found");
+        }
+    }
+    alice.close().await;
+    bob.close().await;
     broker.stop().await;
 }

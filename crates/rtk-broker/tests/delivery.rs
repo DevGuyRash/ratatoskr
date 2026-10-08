@@ -534,7 +534,7 @@ async fn store_once_fan_out(env: Env) {
         .query_count(
             Db::Primary,
             "SELECT count(*) FROM space_log WHERE space_id = $1",
-            &[space_bytes.clone()],
+            std::slice::from_ref(&space_bytes),
         )
         .await;
     assert_eq!(

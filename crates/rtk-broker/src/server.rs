@@ -283,6 +283,7 @@ where
             (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
             (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
             (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+            (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
             _ => not_found(),
         };
     }
@@ -606,6 +607,55 @@ where
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     rtk_net::tls::insert_hsts(headers);
     response
+}
+
+/// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
+async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let name = &path["/v1/feeds/".len()..];
+    let Some((hex, format)) = name.split_once('.') else {
+        return not_found();
+    };
+    let space = data_encoding::HEXLOWER
+        .decode(hex.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(rtk_types::SpaceId::from_bytes);
+    let (Some(space), "atom" | "json") = (space, format) else {
+        return not_found();
+    };
+    let shared = &server.shared;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
+    if crate::space::handle(shared, space)
+        .submit(crate::space::Command::Feed { reply }, retry)
+        .is_err()
+    {
+        return respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let Ok(Ok(feed)) = response.await else {
+        return not_found();
+    };
+    if format == "atom" {
+        respond(
+            StatusCode::OK,
+            "application/atom+xml; charset=utf-8",
+            Bytes::from(crate::feed::atom(space, &feed)),
+        )
+    } else {
+        respond(
+            StatusCode::OK,
+            "application/feed+json",
+            Bytes::from(crate::feed::json_feed(space, &feed)),
+        )
+    }
 }
 
 fn directory<P, J>(

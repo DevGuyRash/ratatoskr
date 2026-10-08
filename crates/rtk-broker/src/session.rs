@@ -73,6 +73,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::JOIN_REQUEST
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
+                | wire::ops::POST
+                | wire::ops::POST_DELIVER
                 | wire::ops::BLOB_PUT
                 | wire::ops::BLOB_SEAL
                 | wire::ops::BLOB_GET
@@ -944,7 +946,50 @@ where
             let accepted = ask(retry, space, |reply| Command::Send {
                 caller,
                 message,
-                envelope,
+                content: crate::space::Content::Sealed(envelope),
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
+            let post: wire::TransparentPost = frame.open()?;
+            if post.text.len() > shared.limits.max_frame_bytes / 2 {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            if post.header.statement.sender_device != caller.device {
+                return Err(BrokerError::refused(Outcome::SignatureInvalid));
+            }
+            // The sender signed the header, and the header commits to exactly this text.
+            let key = caller.key;
+            let checked = post.clone();
+            run_compute(shared, move || {
+                checked
+                    .header
+                    .verify(&key)
+                    .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+                rtk_crypto::verify_opening(
+                    &checked.header.statement.content_commitment,
+                    &rtk_crypto::FrankingKey::from_bytes(checked.franking_key),
+                    &checked.header.statement.commitment_input()?,
+                    checked.text.as_bytes(),
+                )
+                .map_err(|_| BrokerError::refused(Outcome::HeaderMismatch))
+            })
+            .await?;
+            let space = handle(shared, post.header.statement.space);
+            let message = SendMessage {
+                header: post.header,
+                mls: Vec::new(),
+                device_generation: 0,
+            };
+            let accepted = ask(retry, space, |reply| Command::Send {
+                caller,
+                message,
+                content: crate::space::Content::Post {
+                    text: post.text,
+                    franking_key: post.franking_key,
+                },
                 reply,
             })
             .await?;

@@ -70,8 +70,12 @@ pub(crate) enum Command {
     Send {
         caller: Caller,
         message: SendMessage,
-        envelope: Envelope,
+        content: Content,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+    },
+    /// A Listed transparent space's feed source: its recent posts.
+    Feed {
+        reply: oneshot::Sender<BrokerResult<Feed>>,
     },
     Commit {
         caller: Caller,
@@ -124,6 +128,26 @@ pub(crate) enum Command {
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
+
+/// What a sent message carries.
+pub(crate) enum Content {
+    /// MLS ciphertext, with its cleartext framing (a sealed space).
+    Sealed(Envelope),
+    /// A post in the clear with the franking key opening its commitment (a transparent space).
+    Post {
+        text: String,
+        franking_key: [u8; 32],
+    },
+}
+
+/// A feed's source: the space's card and its most recent posts, newest first.
+pub(crate) struct Feed {
+    pub(crate) card: Option<rtk_proto::Signed<rtk_proto::Card>>,
+    pub(crate) posts: Vec<(Seq, Timestamp, rtk_proto::SignedHeader, String)>,
+}
+
+/// The most posts a feed shows.
+const FEED_POSTS: usize = 50;
 
 /// A subscription's starting point: the subscriber's place in the roster.
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +271,7 @@ fn refuse(command: Command, error: BrokerError) {
     match command {
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
+        Command::Feed { reply } => drop(reply.send(Err(error))),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
@@ -459,12 +484,15 @@ where
             Command::Send {
                 caller,
                 message,
-                envelope,
+                content,
                 reply,
             } => {
-                let result = self.send(caller, message, envelope).await;
+                let result = self.send(caller, message, content).await;
                 let result = self.fenced(result);
                 let _ = reply.send(result);
+            }
+            Command::Feed { reply } => {
+                let _ = reply.send(self.feed().await);
             }
             Command::Commit {
                 caller,
@@ -801,7 +829,7 @@ where
         &mut self,
         caller: Caller,
         message: SendMessage,
-        envelope: Envelope,
+        content: Content,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
@@ -827,7 +855,17 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
-        if envelope.epoch != state.epoch {
+        // A transparent space is broker-readable: its messages are posts in the clear, never
+        // ciphertext; a sealed space takes only ciphertext (§6.2).
+        let transparent = self.policy.confidentiality == rtk_types::Confidentiality::Transparent;
+        let (epoch, post) = match content {
+            Content::Sealed(envelope) if !transparent => (envelope.epoch, None),
+            Content::Post { text, franking_key } if transparent => {
+                (state.epoch, Some((text, franking_key)))
+            }
+            _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+        };
+        if epoch != state.epoch {
             return Err(BrokerError::refused(Outcome::EpochStale));
         }
         if header.policy_generation != self.policy.generation {
@@ -897,9 +935,10 @@ where
             header: message.header,
             mls: message.mls,
             accepted_at: now,
-            epoch: envelope.epoch,
+            epoch,
             grants,
             wake,
+            post,
         });
         let item = txn.append_ciphertext(dedup, record.encode()?).await?;
         if item.seq != acceptance.seq {
@@ -977,6 +1016,49 @@ where
             annotation,
             wake,
             deduplicated,
+        })
+    }
+
+    /// A Listed transparent space's most recent posts (§17.5); every other space, existing or
+    /// not, gets the uniform not-found, so a feed never carries sealed content.
+    async fn feed(&self) -> BrokerResult<Feed> {
+        if !self.exists()
+            || self.policy.visibility != Discoverability::Listed
+            || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
+        {
+            return Err(BrokerError::not_found());
+        }
+        let window = self.shared.limits.catch_up_page.max(FEED_POSTS) as u64 * 4;
+        let mut from = Seq(self.state.next_seq.0.saturating_sub(window).max(1));
+        let mut posts = Vec::new();
+        while from < self.state.next_seq {
+            let items = self
+                .shared
+                .journals
+                .primary
+                .read_space_from(self.space, from, self.shared.limits.catch_up_page)
+                .await?;
+            let Some(last) = items.last().map(|item| item.seq) else {
+                break;
+            };
+            for item in items {
+                if let LogRecord::Message(MessageRecord {
+                    header,
+                    accepted_at,
+                    post: Some((text, _)),
+                    ..
+                }) = LogRecord::decode(&item.ciphertext)?
+                {
+                    posts.push((item.seq, accepted_at, header, text));
+                }
+            }
+            from = Seq(last.0 + 1);
+        }
+        posts.reverse();
+        posts.truncate(FEED_POSTS);
+        Ok(Feed {
+            card: self.policy.card.clone(),
+            posts,
         })
     }
 

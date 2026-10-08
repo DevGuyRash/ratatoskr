@@ -16,8 +16,11 @@ use rtk_proto::{Card, CardSubject, Signed};
 /// The most cards one search returns.
 pub const MAX_RESULTS: usize = 50;
 
+/// Where a card sorts: spaces, then principals, each by ID.
+type Order = (u8, [u8; 16]);
+
 /// The order cards are kept in: spaces, then principals, each by ID.
-fn order(subject: CardSubject) -> (u8, [u8; 16]) {
+fn order(subject: CardSubject) -> Order {
     match subject {
         CardSubject::Space(space) => (0, *space.as_bytes()),
         CardSubject::Principal(principal) => (1, *principal.as_bytes()),
@@ -27,7 +30,7 @@ fn order(subject: CardSubject) -> (u8, [u8; 16]) {
 /// Listed cards, by subject.
 #[derive(Default)]
 pub struct Directory {
-    cards: RwLock<BTreeMap<(u8, [u8; 16]), Signed<Card>>>,
+    cards: RwLock<BTreeMap<Order, Signed<Card>>>,
 }
 
 impl Directory {

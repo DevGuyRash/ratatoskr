@@ -54,6 +54,7 @@ toml.workspace = true
 zeroize.workspace = true
 data-encoding.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 rtk-testkit.workspace = true

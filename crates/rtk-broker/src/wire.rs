@@ -12,7 +12,8 @@
 //! The space log stores exactly one record per sequenced item (store-once fan-out, §15.1):
 //!
 //! - [`LogRecord::Message`]: the sender-signed header and MLS ciphertext, with the sequencing
-//!   time, the MLS epoch, and the wake level the broker granted each woken principal;
+//!   time, the MLS epoch, and the wake level the broker granted each woken principal; in a
+//!   transparent space, the post's text and its franking opening instead of ciphertext;
 //! - [`LogRecord::Commit`]: an MLS commit with the broker-visible roster delta (the added
 //!   devices' certificates and the removed device IDs) and the Welcome for the added devices;
 //! - [`LogRecord::Notice`]: an authority event the space's members must see in order (a policy
@@ -74,6 +75,10 @@ pub mod ops {
     pub const CARD_UNLIST: &str = "authority.card-unlist";
     /// [`CardAck`](super::CardAck).
     pub const CARD_ACK: &str = "authority.card-ack";
+    /// [`TransparentPost`](super::TransparentPost).
+    pub const POST: &str = "space.post";
+    /// [`PostDeliver`](super::PostDeliver).
+    pub const POST_DELIVER: &str = "space.post-deliver";
     /// [`BlobPut`](crate::blob::BlobPut).
     pub const BLOB_PUT: &str = "blob.put";
     /// [`BlobSeal`](crate::blob::BlobSeal).
@@ -206,6 +211,33 @@ pub struct JoinRequestSubmit {
     pub sealed: Vec<u8>,
 }
 
+/// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
+/// text in the clear and the franking key that opens the header's content commitment over it
+/// (§9.4), so the broker can check that the text is what the sender committed to. Sequenced like
+/// any message; refused in a sealed space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentPost {
+    /// The sender-signed header.
+    pub header: SignedHeader,
+    /// The text.
+    pub text: String,
+    /// The franking key opening the header's content commitment.
+    pub franking_key: [u8; 32],
+}
+
+/// A transparent post delivered to a member, with the broker's annotation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostDeliver {
+    /// The broker's annotation.
+    pub annotation: SignedAnnotation,
+    /// The sender-signed header.
+    pub header: SignedHeader,
+    /// The text.
+    pub text: String,
+    /// The franking key opening the header's content commitment.
+    pub franking_key: [u8; 32],
+}
+
 /// A generic acknowledgment of a request with no other result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accepted {
@@ -322,6 +354,8 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
+frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
@@ -373,6 +407,8 @@ pub struct MessageRecord {
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
     /// The wake outcome reported to the sender, when a wake was reduced.
     pub wake: Option<Outcome>,
+    /// A transparent post's text and franking key (its `mls` is then empty).
+    pub post: Option<(String, [u8; 32])>,
 }
 
 /// A sequenced MLS commit.
@@ -659,14 +695,25 @@ pub(crate) fn frame(
 ) -> BrokerResult<Option<rtk_proto::Frame>> {
     let frame = match (record, class) {
         (_, ViewClass::Skip) => return Ok(None),
-        (LogRecord::Message(m), ViewClass::Message(wake)) => rtk_proto::Frame::wrap(
-            0,
-            &rtk_proto::Deliver {
-                annotation: signer.annotation(space, seq, generation, record, wake)?,
-                header: m.header.clone(),
-                mls: m.mls.clone(),
-            },
-        )?,
+        (LogRecord::Message(m), ViewClass::Message(wake)) => match &m.post {
+            Some((text, franking_key)) => rtk_proto::Frame::wrap(
+                0,
+                &PostDeliver {
+                    annotation: signer.annotation(space, seq, generation, record, wake)?,
+                    header: m.header.clone(),
+                    text: text.clone(),
+                    franking_key: *franking_key,
+                },
+            )?,
+            None => rtk_proto::Frame::wrap(
+                0,
+                &rtk_proto::Deliver {
+                    annotation: signer.annotation(space, seq, generation, record, wake)?,
+                    header: m.header.clone(),
+                    mls: m.mls.clone(),
+                },
+            )?,
+        },
         (LogRecord::Commit(c), ViewClass::Commit) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {
