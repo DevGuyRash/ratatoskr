@@ -143,7 +143,7 @@ async fn separate_processes_authenticated_key_handoff_and_forwarding() {
                 .control(Control::SetVoice(if i == 0 {
                     Voice::Speaking
                 } else {
-                    Voice::Muted
+                    Voice::Silent
                 }))
                 .await,
             Response::Ack

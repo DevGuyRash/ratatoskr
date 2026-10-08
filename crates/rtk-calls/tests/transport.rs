@@ -200,7 +200,7 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
 }
 
 #[test]
-fn hidden_voice_silent_muted_have_identical_forwarder_traces() {
+fn hidden_speaking_and_silence_have_identical_forwarder_traces() {
     let trace = |voice| {
         let mut h = Harness::new();
         for _ in 0..12_000 {
@@ -211,7 +211,111 @@ fn hidden_voice_silent_muted_have_identical_forwarder_traces() {
     };
     let speaking = trace(Voice::Speaking);
     assert_eq!(speaking, trace(Voice::Silent));
-    assert_eq!(speaking, trace(Voice::Muted));
+}
+
+#[test]
+fn forwarder_refuses_a_fourth_leg_without_changing_existing_legs_or_hidden_mode() {
+    use rtk_calls::Error;
+    use rtk_types::{DeviceId, HasOutcome, Outcome, SpaceId};
+    use str0m::{
+        Rtc,
+        media::{Direction, MediaKind},
+        rtp::{Extension, ExtensionMap},
+    };
+
+    let devices: Vec<_> = (1..=4).map(|n| DeviceId::from_bytes([n; 16])).collect();
+    let authority = |device| Authority {
+        device,
+        start: true,
+        join: true,
+        administer: false,
+    };
+    let mut call = Call::start(
+        BuildGate::for_test(),
+        authority(devices[0]),
+        StartCall {
+            id: CallId([4; 16]),
+            space: SpaceId::from_bytes([4; 16]),
+            roster: devices.iter().copied().collect(),
+            epoch: 0,
+            bandwidth: Bandwidth {
+                downlink_bps: 160_000,
+                stream_bps: 80_000,
+            },
+            mode: SpeakingMode::Hidden,
+        },
+    )
+    .unwrap();
+    let now = Instant::now();
+    let mut forwarder = Forwarder::new(
+        BuildGate::for_test(),
+        &call,
+        "127.0.0.1:48000".parse().unwrap(),
+        now,
+    )
+    .unwrap();
+    for (index, device) in devices.iter().copied().enumerate() {
+        if index == 3 {
+            // The daemon has authorized a replacement, but its SyncCall has not
+            // yet removed the old transport leg. The SFU must still enforce cap 3.
+            call.leave(devices[0]).unwrap();
+        }
+        let mut extensions = ExtensionMap::empty();
+        extensions.set(4, Extension::RtpMid);
+        let mut rtc = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .set_extension_map(extensions)
+            .build(now);
+        let mut change = rtc.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        for _ in 1..3 {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        }
+        let (offer, _) = change.apply().unwrap();
+        let offer: String = offer
+            .to_sdp_string()
+            .lines()
+            .map(|line| {
+                if line.starts_with("a=fmtp:") {
+                    format!("{line};cbr=1;usedtx=0\r\n")
+                } else {
+                    format!("{line}\r\n")
+                }
+            })
+            .collect();
+        call.join(
+            BuildGate::for_test(),
+            authority(device),
+            validate_offer(&offer, 3, SpeakingMode::Hidden)
+                .map(|_| SendProfile::HIDDEN_AUDIO)
+                .unwrap(),
+        )
+        .unwrap();
+        let result = forwarder.join(&call, device, &offer, now);
+        if index < 3 {
+            assert!(result.is_ok());
+            assert_eq!(forwarder.participant_count(), index + 1);
+        } else {
+            let Err(error) = result else {
+                panic!("fourth transport leg was admitted");
+            };
+            assert!(matches!(error, Error::ParticipantCap));
+            assert_eq!(error.outcome(), Outcome::Overloaded);
+            assert_eq!(forwarder.participant_count(), 3);
+            assert_eq!(call.mode(), SpeakingMode::Hidden);
+            assert_eq!(forwarder.sync_call(&call).unwrap(), vec![devices[0]]);
+            assert_eq!(forwarder.participant_count(), 2);
+            let nonconforming =
+                format!("{offer}a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n");
+            assert!(matches!(
+                forwarder.join(&call, device, &nonconforming, now),
+                Err(Error::Nonconforming)
+            ));
+            forwarder.join(&call, device, &offer, now).unwrap();
+            assert_eq!(forwarder.participant_count(), 3);
+        }
+    }
 }
 
 #[test]

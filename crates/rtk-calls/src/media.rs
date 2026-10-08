@@ -40,7 +40,6 @@ pub enum Voice {
     Speaking,
     #[default]
     Silent,
-    Muted,
 }
 impl Voice {
     pub fn frame(self) -> [u8; FRAME_BYTES] {
