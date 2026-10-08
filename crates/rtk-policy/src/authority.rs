@@ -55,10 +55,7 @@ impl Right {
         granted
             .strip_suffix(":*")
             .is_some_and(|prefix| required.starts_with(&format!("{prefix}:")))
-            || required
-                .strip_suffix(":*")
-                .is_some_and(|prefix| granted.starts_with(&format!("{prefix}:")))
-            || granted.starts_with(&format!("{required}:"))
+            || (!required.ends_with(":*") && granted.starts_with(&format!("{required}:")))
     }
 }
 
