@@ -396,3 +396,71 @@ fn a_shorter_allow_does_not_lapse_a_concurrent_deny_early() {
         );
     }
 }
+
+/// The dead-end lookahead keeps the preferred (unchanged) copy for the first of two identical
+/// rules; ignoring that preference makes the merge non-associative. Found by the reviewer fuzz.
+#[test]
+fn lookahead_preference_keeps_merges_associative() {
+    let contact = |subject, ceiling, scope, reveal| {
+        ConsentRule::new(
+            subject,
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            ceiling,
+            scope,
+            Some(Timestamp::from_millis(150)),
+            reveal,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let s1 = SpaceId::from_bytes([1; 16]);
+    let p1 = ConsentSubject::Principal(PrincipalId::from_bytes([1; 16]));
+    let anyone = contact(ConsentSubject::Anyone, None, ConsentScope::Global, true);
+    let capped = |reveal| {
+        contact(
+            ConsentSubject::Anyone,
+            Some(WakeLevel::Urgent),
+            ConsentScope::Space(s1),
+            reveal,
+        )
+    };
+    let thread = ConsentScope::Thread(s1, ThreadId::from_bytes([1; 16]));
+    let base = manifest(1, vec![anyone.clone(), anyone.clone(), capped(true)]);
+    let left = manifest(
+        2,
+        vec![
+            anyone.clone(),
+            contact(p1.clone(), None, thread, false),
+            capped(true),
+        ],
+    );
+    let right = manifest(
+        2,
+        vec![
+            capped(true),
+            contact(p1, None, ConsentScope::Global, false),
+            anyone.clone(),
+        ],
+    );
+    let third = manifest(2, vec![anyone.clone(), anyone, capped(false)]);
+    let grouped_left = merge_narrowings(
+        &base,
+        &merge_narrowings(&base, &left, &right).unwrap(),
+        &third,
+    )
+    .unwrap();
+    let grouped_right = merge_narrowings(
+        &base,
+        &left,
+        &merge_narrowings(&base, &right, &third).unwrap(),
+    )
+    .unwrap();
+    let sorted = |m: &ConsentManifest| {
+        let mut rules: Vec<String> = m.rules.iter().map(|rule| format!("{rule:?}")).collect();
+        rules.sort();
+        rules
+    };
+    assert_eq!(sorted(&grouped_left), sorted(&grouped_right));
+}
