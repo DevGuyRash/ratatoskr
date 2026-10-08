@@ -13,6 +13,84 @@ use ConsentSubject::*;
 fn principal(n: u8) -> PrincipalId {
     PrincipalId::from_bytes([n; 16])
 }
+
+// Spec 10 §3.8 permits a replacement per old rule, not splitting one allow into
+// both an ask and a narrower allow. This requires reassigning a multi-step pairing path.
+#[test]
+fn one_allow_cannot_be_split_into_an_ask_and_a_narrower_allow() {
+    let base = manifest(
+        1,
+        None,
+        vec![
+            rule(Anyone, Wake, Allow, None, Global, Some(200), false),
+            rule(
+                Principal(principal(1)),
+                Wake,
+                Ask,
+                None,
+                Global,
+                Some(200),
+                false,
+            ),
+            rule(
+                Principal(principal(1)),
+                Wake,
+                Ask,
+                None,
+                Global,
+                Some(200),
+                false,
+            ),
+        ],
+    );
+    let new = manifest(
+        2,
+        Some(1),
+        vec![
+            rule(
+                Principal(principal(1)),
+                Wake,
+                Deny,
+                None,
+                Global,
+                Some(200),
+                false,
+            ),
+            rule(
+                Principal(principal(1)),
+                Wake,
+                Ask,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(200),
+                false,
+            ),
+            rule(
+                Anyone,
+                Wake,
+                Ask,
+                Some(WakeLevel::Normal),
+                Global,
+                Some(200),
+                false,
+            ),
+            rule(
+                Principal(principal(1)),
+                Wake,
+                Allow,
+                Some(WakeLevel::Normal),
+                Space(SpaceId::from_bytes([1; 16])),
+                Some(200),
+                false,
+            ),
+            rule(Anyone, Wake, Deny, None, Global, Some(100), false),
+        ],
+    );
+    assert_eq!(
+        validate_narrowing(&base, &new),
+        Err(PolicyError::NonMonotoneConsent)
+    );
+}
 fn manifest(version: u64, base: Option<u64>, rules: Vec<ConsentRule>) -> ConsentManifest {
     ConsentManifest {
         principal: principal(9),
