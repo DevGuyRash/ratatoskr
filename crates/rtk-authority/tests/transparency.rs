@@ -252,8 +252,14 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
         }
     };
     let writer = async {
-        for certificate in writes {
-            a.publish_custodian(certificate).await.unwrap();
+        for certificate in writes.iter().take(5) {
+            a.publish_custodian(certificate.clone()).await.unwrap();
+            f.clock.advance(DurationMs::from_millis(60_000));
+        }
+    };
+    let second_writer = async {
+        for certificate in writes.iter().skip(5) {
+            a.publish_custodian(certificate.clone()).await.unwrap();
             f.clock.advance(DurationMs::from_millis(60_000));
         }
     };
@@ -278,7 +284,7 @@ async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
         );
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(writer, readers);
+        tokio::join!(writer, second_writer, readers);
     })
     .await
     .unwrap();

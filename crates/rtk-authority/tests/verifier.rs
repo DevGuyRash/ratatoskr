@@ -1140,12 +1140,9 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
     }
     let cmd = members[0].0.command(());
     let state = members[0].1.verifier_handover_state(cmd).await.unwrap();
-    for i in 1..3 {
-        let cmd = members[i].0.command(());
-        assert_eq!(
-            members[i].1.verifier_handover_state(cmd).await.unwrap(),
-            state
-        );
+    for (fixture, authority, ..) in members.iter_mut().skip(1) {
+        let cmd = fixture.command(());
+        assert_eq!(authority.verifier_handover_state(cmd).await.unwrap(), state);
     }
     let digest = CustodianTransitionDigest {
         device: members[0].2.certificate.statement.device,
