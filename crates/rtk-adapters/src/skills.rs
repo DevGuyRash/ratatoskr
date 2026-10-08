@@ -26,7 +26,14 @@ pub fn install_tier_e_skill(skills_directory: impl AsRef<Path>) -> Result<PathBu
             fs::File::open(&directory)?.sync_all()?;
         }
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let file = fs::File::open(&path)?;
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+            }
+            let file = options.open(&path)?;
             if !file.metadata()?.is_file() {
                 return Err(AdapterError::InvalidConfiguration(
                     "skill path is not a file",

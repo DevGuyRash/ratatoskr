@@ -90,6 +90,14 @@ impl FileDrop {
     }
 
     /// Writes one verified message atomically with a restrictive, agent-readable file mode.
+    /// An unvalidated broker delivery cannot enter this writer:
+    ///
+    /// ```compile_fail
+    /// use rtk_adapters::file_drop::FileDrop;
+    /// fn write_unvalidated(drop: &FileDrop, message: &rtk_proto::UnvalidatedMessage) {
+    ///     drop.write(message, rtk_wake::NotificationFlags::default()).unwrap();
+    /// }
+    /// ```
     pub fn write(
         &self,
         message: &DispatchableMessage,
@@ -138,7 +146,11 @@ impl FileDrop {
         temporary.write_all(&framed)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // 0750 alone does not make new files inherit the directory's agent group.
+            let group = nix::unistd::Gid::from_raw(fs::symlink_metadata(&self.root)?.gid());
+            nix::unistd::fchown(temporary.as_file(), None, Some(group))
+                .map_err(|error| AdapterError::Io(error.into()))?;
             temporary
                 .as_file()
                 .set_permissions(fs::Permissions::from_mode(0o440))?;

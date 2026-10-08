@@ -77,7 +77,7 @@ fn secret_file_bytes_contain_only_the_handle() {
 #[cfg(unix)]
 #[test]
 fn sidecar_ownership_read_group_and_ancestors_are_checked() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
     let drop = FileDrop::open(dir.path()).unwrap();
@@ -90,6 +90,10 @@ fn sidecar_ownership_read_group_and_ancestors_are_checked() {
     assert_eq!(
         fs::metadata(&written.path).unwrap().permissions().mode() & 0o777,
         0o440
+    );
+    assert_eq!(
+        fs::metadata(&written.path).unwrap().gid(),
+        fs::metadata(dir.path()).unwrap().gid()
     );
     let link = dir.path().join("link");
     symlink(dir.path(), &link).unwrap();

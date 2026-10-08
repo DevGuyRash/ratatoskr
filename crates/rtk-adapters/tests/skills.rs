@@ -12,3 +12,13 @@ fn skill_install_is_atomic_idempotent_and_preserves_user_edits() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "user instructions");
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn existing_fifo_is_refused_without_opening_a_blocking_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join("ratatoskr-inbox");
+    fs::create_dir(&skill).unwrap();
+    nix::unistd::mkfifo(&skill.join("SKILL.md"), nix::sys::stat::Mode::S_IRUSR).unwrap();
+    assert!(install_tier_e_skill(dir.path()).is_err());
+}

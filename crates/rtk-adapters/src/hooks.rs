@@ -144,7 +144,14 @@ fn is_our_hook(hook: &Value) -> bool {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, AdapterError> {
-    let file = match File::open(path) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A dangling symlink is not an absent configuration file.

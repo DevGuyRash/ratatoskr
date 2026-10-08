@@ -90,3 +90,16 @@ fn malformed_configuration_is_not_rewritten() {
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn fifo_configuration_is_refused_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".claude")).unwrap();
+    nix::unistd::mkfifo(
+        &dir.path().join(".claude/settings.json"),
+        nix::sys::stat::Mode::S_IRUSR,
+    )
+    .unwrap();
+    assert!(uninstall_claude_hooks(dir.path()).is_err());
+}
