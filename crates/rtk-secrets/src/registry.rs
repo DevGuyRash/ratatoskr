@@ -7,7 +7,7 @@ use crate::{Error, Result, VersionId};
 use rtk_proto::IngestOrigin;
 use rtk_types::{LineageId, Outcome, Param, PrincipalId, SecretHandleId, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 /// Not printable or serializable. The register stores the keyed comparison index only in
 /// its encrypted snapshot. No decision receives the value from which it was computed.
@@ -33,7 +33,7 @@ pub struct Registration {
     pub creator_authenticated: bool,
     pub accept_unevidenced_recovery: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Death {
     Live,
     ClaimedRevoked,
@@ -64,7 +64,7 @@ pub struct VersionRecord {
 pub struct LineageRegistry {
     fingerprints: BTreeMap<(Option<PrincipalId>, [u8; 32]), LineageId>,
     versions: BTreeMap<VersionId, VersionRecord>,
-    current: BTreeMap<(SecretHandleId, PrincipalId), VersionId>,
+    current: BTreeMap<SecretHandleId, VersionId>,
     ledgers: BTreeMap<LineageId, LeakageLedger>,
     pending: BTreeMap<VersionId, Registration>,
     margin: u32,
@@ -193,7 +193,7 @@ impl LineageRegistry {
         }
         let old = r
             .replaces
-            .or_else(|| self.current.get(&(r.slot, r.principal)).copied())
+            .or_else(|| self.current.get(&r.slot).copied())
             .map(|id| {
                 self.versions
                     .get(&id)
@@ -207,7 +207,7 @@ impl LineageRegistry {
         {
             return Err(Error::denied("replacement slot or creator mismatch"));
         }
-        if let Some(current) = self.current.get(&(r.slot, r.principal))
+        if let Some(current) = self.current.get(&r.slot)
             && old.as_ref().is_some_and(|old| {
                 self.versions
                     .get(current)
@@ -282,7 +282,7 @@ impl LineageRegistry {
             }
         }
         self.fingerprints.entry(key).or_insert(lineage);
-        self.current.insert((r.slot, r.principal), r.version);
+        self.current.insert(r.slot, r.version);
         self.versions.insert(
             r.version,
             VersionRecord {
@@ -411,15 +411,20 @@ impl LineageRegistry {
         Ok(())
     }
     pub fn recovery(&self, slot: SecretHandleId, now: Timestamp) -> Recovery {
-        let mut terms = vec![];
+        let mut terms: Vec<(VersionId, f64, Death)> = vec![];
         let mut guarantee_available = true;
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeMap<LineageId, usize> = BTreeMap::new();
         for r in self.versions.values().filter(|r| {
             r.slot == slot && !r.death.retired() && !r.issuer_expires.is_some_and(|e| now >= e)
         }) {
             if let Some(l) = self.ledgers.get(&r.lineage) {
                 guarantee_available &= l.guarantee_available();
-                if seen.insert(r.lineage) {
+                if let Some(index) = seen.get(&r.lineage) {
+                    if r.death < terms[*index].2 {
+                        terms[*index] = (r.version, l.recovery_probability(), r.death);
+                    }
+                } else {
+                    seen.insert(r.lineage, terms.len());
                     terms.push((r.version, l.recovery_probability(), r.death));
                 }
             } else {

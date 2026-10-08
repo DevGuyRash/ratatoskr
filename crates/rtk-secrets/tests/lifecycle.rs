@@ -175,6 +175,7 @@ fn imports_are_uniform_bounded_isolated_and_need_second_ceremony() {
         entry.origin = rtk_proto::IngestOrigin::Import;
         entry.estimated_entropy = Some(12);
         entry.principal = principal(n);
+        entry.slot = SecretHandleId::from_bytes([n; 16]);
         let fp = Fingerprint::from_hmac([9; 32]);
         let command = low
             .registration_command(&entry, &fp, verifier.epoch())
@@ -854,4 +855,40 @@ fn authenticated_leakage_statements_detect_spend_entropy_and_cap_rollback() {
         }
         assert!(next.verify_successor(&signed.statement).is_err());
     }
+}
+
+#[test]
+fn occupied_slot_cannot_change_creator_to_escape_rotation_rules() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let mut other = registration(2);
+    other.principal = principal(2);
+    assert!(register(&mut r, &mut v, other, 2).is_err());
+    assert_eq!(r.ledgers().len(), 1);
+}
+
+#[test]
+fn grouped_recovery_term_keeps_the_weakest_live_death_evidence() {
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    register(&mut r, &mut v, registration(1), 1).unwrap();
+    let mut next = registration(2);
+    next.independent = false;
+    register(&mut r, &mut v, next, 2).unwrap();
+    let evidence = DeathEvidence::Probes {
+        authenticated: true,
+        all_pins: true,
+        propagation_elapsed: true,
+    };
+    r.record_death(VersionId([1; 16]), evidence, now()).unwrap();
+    assert_eq!(
+        r.recovery(registration(1).slot, now()).terms[0].2,
+        Death::Live
+    );
+    r.record_death(VersionId([2; 16]), evidence, now()).unwrap();
+    assert_eq!(
+        r.recovery(registration(1).slot, now()).terms[0].2,
+        Death::ProbeEvidenced
+    );
 }
