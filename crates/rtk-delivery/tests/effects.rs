@@ -682,6 +682,12 @@ fn e2_negative_lookup_uses_declared_retention_from_the_first_attempt() {
         delayed
             .journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
             .unwrap();
+        let mut stale = checks();
+        stale.claim_generation = Generation(2);
+        assert_eq!(
+            delayed.start_call(&ek, &stale, end).unwrap_err().outcome(),
+            Outcome::Fenced
+        );
         assert_eq!(
             delayed
                 .start_call(&ek, &checks(), end)

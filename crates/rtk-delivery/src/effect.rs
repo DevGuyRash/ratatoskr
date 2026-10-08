@@ -462,6 +462,8 @@ impl EffectMachine {
         if self.state != AttemptState::Journaled || self.contradicted {
             return Err(unknown(self.evidence_gap).into());
         }
+        let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
+        checks.check(r.executor, r.claim_generation, now)?;
         if self.contract.class == EffectClass::E2
             && self.first_attempt_at.is_none_or(|at| {
                 now < at || now.saturating_since(at) >= self.contract.external_retention
@@ -469,8 +471,6 @@ impl EffectMachine {
         {
             return Err(Outcome::ExpiredUndelivered.into());
         }
-        let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
-        checks.check(r.executor, r.claim_generation, now)?;
         let permit = CallPermit {
             attempt_id: r.attempt_id,
             ext_key: self.external_key(key),
