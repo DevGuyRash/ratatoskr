@@ -189,13 +189,29 @@
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkOY29uc2VudC1sb29zZW4FBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQMJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QBQZs8IsK3uRvIycDgx9lK3NbRC58ktpDSfP94o8JwVvPvBbtQkkTuQXyRmrPKfBcJQpQXqEJY/9mnwxycbMxw0="
   },
   "consent.narrow": {
-    "narrowing": "AglzaWduYXR1cmVAzwgahToScd0E7rCHUungIVAeBgOIHQrVZhVPlwr5hxfPPgcm1RYz13+krETn+nT2nqx5VR3UBIQR4aK5ji4FCAlzdGF0ZW1lbnQFBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQM="
+    "base_version": 1,
+    "changes": [
+      {
+        "kind": "lower-ceiling",
+        "rule": 0,
+        "ceiling": "none"
+      }
+    ]
   },
   "consent.replace": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkPY29uc2VudC1yZXBsYWNlBQVydWxlcwIJBXNjb3BlBXNwYWNlIHNwYWNlOmFlYXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlBmFjdGlvbgR3YWtlBmJyaWRnZQAGZXhwaXJ5AYCQ28uMNAZyZXZlYWwAB2NlaWxpbmcBBm5vcm1hbAdzdWJqZWN0BmFueW9uZQhkZWNpc2lvbgVhbGxvdwpkZXJpdmF0aXZlAAkFc2NvcGUGZ2xvYmFsBmFjdGlvbgdjb250YWN0BmJyaWRnZQEIcGxhdGZvcm0CCG9wZXJhdG9yBGFjbWUIcGxhdGZvcm0Fc2xhY2sGZXhwaXJ5AAZyZXZlYWwBB2NlaWxpbmcAB3N1YmplY3QKdmlhLWJyaWRnZQhkZWNpc2lvbgRkZW55CmRlcml2YXRpdmUAB3ZlcnNpb24ECWlzc3VlZF9hdPCGwqKMNAlwcmluY2lwYWwkcHJpbmNpcGFsOmF1Y3FrYmlmYXVjcWtiaWZhdWNxa2JpZmF1DGJhc2VfdmVyc2lvbgEDCXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUJc2lnbmVkX2F08IbCoow0CnNpZ25hdHVyZXMBDLvjiH+AbzgwZejv5s2mXO+m9MonQKCA5LVdjH6wF2MHZWQyNTUxOUDSuyOCzy/lJ2blmCyzPSWHnK+E71DlD0VbKV2G4MKayckrZujMuxDbWwU0gJogA7zFqjG5O2SqCB0O8iaQQqML"
   },
   "consent.withdraw": {
-    "narrowing": "AglzaWduYXR1cmVAzwgahToScd0E7rCHUungIVAeBgOIHQrVZhVPlwr5hxfPPgcm1RYz13+krETn+nT2nqx5VR3UBIQR4aK5ji4FCAlzdGF0ZW1lbnQFBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQM="
+    "base_version": 1,
+    "changes": [
+      {
+        "kind": "withdraw-bridge",
+        "target": {
+          "attachment": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "scope": "global"
+      }
+    ]
   },
   "controller.change": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkRY29udHJvbGxlci1jaGFuZ2UDBmNoYW5nZQ5zZXQtdGhyZXNob2xkcwINdXNlX3RocmVzaG9sZAEQY2hhbmdlX3RocmVzaG9sZAILcHJvcG9zZWRfYXTwhsKijDQMYmFzZV92ZXJzaW9uAQlwcmluY2lwYWwkcHJpbmNpcGFsOmF1Y3FrYmlmYXVjcWtiaWZhdWNxa2JpZmF1CXNpZ25lZF9hdPCGwqKMNApzaWduYXR1cmVzAQy744h/gG84MGXo7+bNplzvpvTKJ0CggOS1XYx+sBdjB2VkMjU1MTlAseS3pCqU+askhDG8AIa5tWTPtBQredeHa+JGlKqpwkcwHMvTYdjUYtSofClXjH7dpWrd05St6pm+WE8qA9XtDg=="
@@ -347,9 +363,9 @@
     "text": ""
   },
   "join": {
-    "consent": "AglzaWduYXR1cmVAUAEdPv1Kyn0u153yrkoZFz3fZzmFtmBFFHKqCG6jIocnbe8IpRRbw4qnlQAkJ8usDuLpvvnyfDC5RSQliuOeCwlzdGF0ZW1lbnQEBXNwYWNlIHNwYWNlOmFlYXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlBmV4cGlyecCn5qKMNA9rZXlfcGFja2FnZV9yZWYwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMBFpbnZpdGVyX3ByaW5jaXBhbCRwcmluY2lwYWw6YXlkYW1icWdheWRhbWJxZ2F5ZGFtYnFnYXk=",
     "introduction": null,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "note": "Please admit me"
   },
   "join.approve": {
     "approve": false,
@@ -553,7 +569,9 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "reconcile": {
-    "record": "AglzaWduYXR1cmVACHWjVaINRNiKzLdUiL0Mxv5RcgVwyo+/y7jPvjLKJrQiWyrJzRAY3MXMnpv8c+bXxhlkMF5s+qq/2MSwO339DglzdGF0ZW1lbnQHBHRpbWWg98GijDQJZWZmZWN0X2lkO2VmZmVjdDpiaWZhdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhCmF0dGVtcHRfaWQiYXR0ZW1wdDpiZWVxc2NpamJlZXFzY2lqYmVlcXNjaWpiZQpyZWNvbmNpbGVyIWRldmljZTphcWNhaWJhZWFxY2FpYmFlYXFjYWliYWVhcQpyZXF1ZXN0X2lkInJlcXVlc3Q6YTRkcW9ieWhhNGRxb2J5aGE0ZHFvYnloYTQKcmVzb2x1dGlvbhJjb25maXJtZWQtbm90LWRvbmUSbmV4dF9hdHRlbXB0X2Vwb2NoAQE="
+    "attempt": "attempt:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "resolution": "confirmed-done",
+    "note": "Verified receipt"
   },
   "recover": {
     "lost_devices": [],
@@ -686,7 +704,23 @@
       "display_name": "",
       "kind": "token",
       "origin": "generate",
-      "policy": "",
+      "policy": {
+        "bound_uses": [],
+        "contained_uses": [],
+        "veiled_uses": [],
+        "relay_to": [],
+        "max_relay_depth": 0,
+        "budget": {
+          "mode": "partitioned",
+          "uses": 5
+        },
+        "expiry": 1000,
+        "reveal": "never",
+        "acknowledgments": [],
+        "adapter_domain": null,
+        "require_charged": true,
+        "q_l": 16
+      },
       "recipients": [],
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
       "value_len": 0
@@ -695,7 +729,7 @@
   "secret.relay": {
     "relay": {
       "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "narrowing": "",
+      "narrowing": null,
       "request_id": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
       "to": {
         "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"

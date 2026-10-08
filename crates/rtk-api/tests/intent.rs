@@ -66,6 +66,59 @@ fn authored_intent_uses_json_objects_instead_of_rce() {
 }
 
 #[test]
+fn endpoint_signed_operations_accept_unsigned_intent() {
+    let space = SpaceId::from_bytes([1; 16]);
+    check(
+        "join",
+        json!({"space":space,"note":"Please admit me","introduction":null}),
+    );
+    for resolution in ["confirmed-done", "confirmed-not-done", "abandoned"] {
+        check(
+            "reconcile",
+            json!({"attempt":rtk_types::AttemptId::from_bytes([2;16]),"resolution":resolution,"note":"Checked with the recipient"}),
+        );
+    }
+    let changes = json!([
+        {"kind":"add-deny","subject":"anyone","action":"wake","scope":{"space":space},"bridge":null},
+        {"kind":"change-decision","rule":0,"decision":"ask"},
+        {"kind":"lower-ceiling","rule":1,"ceiling":"none"},
+        {"kind":"shorten-expiry","rule":2,"expiry":1000},
+        {"kind":"restrict-allow","rule":3,"subject":{"principal":PrincipalId::from_bytes([3;16])},"scope":null}
+    ]);
+    check(
+        "consent.narrow",
+        json!({"base_version":7,"changes":changes}),
+    );
+    check(
+        "consent.withdraw",
+        json!({"base_version":7,"changes":[{"kind":"withdraw-bridge","target":{"attachment":rtk_types::RegistrationId::from_bytes([4;16])},"scope":"global"}]}),
+    );
+    for change in [
+        json!({"kind":"change-decision","rule":0,"decision":"allow"}),
+        json!({"kind":"remove-deny","rule":0}),
+    ] {
+        assert!(
+            operation("consent.narrow")
+                .unwrap()
+                .decode_request(
+                    &serde_json::to_vec(&json!({"base_version":7,"changes":[change]})).unwrap()
+                )
+                .is_err()
+        );
+    }
+    let policy = json!({"bound_uses":[{"adapter":"http","operation":"get-record","parameters":{"id":{"const":"123"}},"charged":true,"twin":null}],
+        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":{"const":["inspect"]}}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"q_l":16});
+    check(
+        "secret.put",
+        json!({"metadata":{"space":space,"display_name":"service","kind":"token","origin":"import","declared_entropy_bits":128,"policy":policy,"recipients":[],"value_len":32}}),
+    );
+    check(
+        "secret.relay",
+        json!({"relay":{"handle":rtk_types::SecretHandleId::from_bytes([5;16]),"to":{"principal":PrincipalId::from_bytes([6;16])},"uses":2,"narrowing":policy,"request_id":RequestId::from_bytes([7;16])}}),
+    );
+}
+
+#[test]
 fn signed_artifacts_remain_canonical_bounded_base64() {
     use rtk_api::dto::{MAX_BINARY_BYTES, Rce};
     let record = Rce::new(&rtk_proto::Locator {

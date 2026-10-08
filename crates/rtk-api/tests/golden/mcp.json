@@ -3796,7 +3796,7 @@
   },
   {
     "name": "join",
-    "description": "Request admission with signed join consent.",
+    "description": "Request admission; the endpoint creates the KeyPackage and signs consent after approval.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -3804,11 +3804,9 @@
           "type": "string"
         },
         "JoinRequest": {
-          "description": "Request space admission, including signed consent; no bearer in a URL.",
+          "additionalProperties": false,
+          "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
           "properties": {
-            "consent": {
-              "$ref": "#/$defs/Rce"
-            },
             "introduction": {
               "anyOf": [
                 {
@@ -3819,13 +3817,16 @@
                 }
               ]
             },
+            "note": {
+              "type": "string"
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
           },
           "required": [
             "space",
-            "consent"
+            "note"
           ],
           "type": "object"
         },
@@ -3848,13 +3849,6 @@
           ],
           "type": "object"
         },
-        "Rce": {
-          "contentEncoding": "base64",
-          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
-          "maxLength": 5592408,
-          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
-          "type": "string"
-        },
         "Seq": {
           "format": "uint64",
           "minimum": 0,
@@ -3865,13 +3859,11 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join/1:request",
+      "$id": "urn:ratatoskr:cli.json.join/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "Request space admission, including signed consent; no bearer in a URL.",
+      "additionalProperties": false,
+      "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
       "properties": {
-        "consent": {
-          "$ref": "#/$defs/Rce"
-        },
         "introduction": {
           "anyOf": [
             {
@@ -3882,13 +3874,16 @@
             }
           ]
         },
+        "note": {
+          "type": "string"
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
         }
       },
       "required": [
         "space",
-        "consent"
+        "note"
       ],
       "type": "object"
     },
@@ -6984,38 +6979,58 @@
     "description": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
     "inputSchema": {
       "$defs": {
-        "Rce": {
-          "contentEncoding": "base64",
-          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
-          "maxLength": 5592408,
-          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        "AttemptId": {
+          "pattern": "^attempt:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "ReconcileRequest": {
           "additionalProperties": false,
-          "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
+          "description": "Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,\ndevice and timestamp from authenticated state and signs the reconciliation record.",
           "properties": {
-            "record": {
-              "$ref": "#/$defs/Rce"
+            "attempt": {
+              "$ref": "#/$defs/AttemptId"
+            },
+            "note": {
+              "type": "string"
+            },
+            "resolution": {
+              "$ref": "#/$defs/Resolution"
             }
           },
           "required": [
-            "record"
+            "attempt",
+            "resolution",
+            "note"
           ],
           "type": "object"
+        },
+        "Resolution": {
+          "enum": [
+            "confirmed-done",
+            "confirmed-not-done",
+            "abandoned"
+          ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reconcile/1:request",
+      "$id": "urn:ratatoskr:cli.json.reconcile/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
+      "description": "Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,\ndevice and timestamp from authenticated state and signs the reconciliation record.",
       "properties": {
-        "record": {
-          "$ref": "#/$defs/Rce"
+        "attempt": {
+          "$ref": "#/$defs/AttemptId"
+        },
+        "note": {
+          "type": "string"
+        },
+        "resolution": {
+          "$ref": "#/$defs/Resolution"
         }
       },
       "required": [
-        "record"
+        "attempt",
+        "resolution",
+        "note"
       ],
       "type": "object"
     },
@@ -7747,6 +7762,40 @@
             }
           ]
         },
+        "BoundUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "adapter": {
+              "type": "string"
+            },
+            "charged": {
+              "type": "boolean"
+            },
+            "operation": {
+              "type": "string"
+            },
+            "parameters": {
+              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+            },
+            "twin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "adapter",
+            "operation",
+            "parameters",
+            "charged"
+          ],
+          "type": "object"
+        },
         "BridgeAttachRequest": {
           "additionalProperties": false,
           "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -7898,6 +7947,125 @@
             "transparent"
           ],
           "type": "string"
+        },
+        "ContainedForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-header",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-basic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "form-fill",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "field"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ContainedUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "$ref": "#/$defs/SecretDestination"
+            },
+            "form": {
+              "$ref": "#/$defs/ContainedForm"
+            },
+            "rate": {
+              "$ref": "#/$defs/SecretUseRate",
+              "description": "Mandatory rate for every contained use, checked against §3.9 by the custodian."
+            }
+          },
+          "required": [
+            "form",
+            "destination",
+            "rate"
+          ],
+          "type": "object"
         },
         "ControllerKeyId": {
           "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
@@ -8701,6 +8869,46 @@
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
         },
+        "RelayTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "role": {
+                      "type": "string"
+                    },
+                    "space": {
+                      "$ref": "#/$defs/SpaceId"
+                    }
+                  },
+                  "required": [
+                    "space",
+                    "role"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -8804,6 +9012,97 @@
           "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
+        "SecretAcknowledgment": {
+          "enum": [
+            "acknowledged: reveal-equivalent",
+            "acknowledged: reviewed-not-tested",
+            "accept-unevidenced-recovery"
+          ],
+          "type": "string"
+        },
+        "SecretBudgetInput": {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/SecretBudgetMode"
+            },
+            "uses": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        "SecretBudgetMode": {
+          "enum": [
+            "none",
+            "partitioned",
+            "sequenced"
+          ],
+          "type": "string"
+        },
+        "SecretDestination": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "origin",
+                  "type": "string"
+                },
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "origin": {
+                  "type": "string"
+                },
+                "path_prefix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "origin"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "JSON Schema restrictions on the executable's argument array."
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "executable",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "digest",
+                "arguments"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -8844,11 +9143,8 @@
               "$ref": "#/$defs/IngestOrigin"
             },
             "policy": {
-              "contentEncoding": "base64",
-              "description": "Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.",
-              "maxLength": 5592408,
-              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
-              "type": "string"
+              "$ref": "#/$defs/SecretPolicyInput",
+              "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
             },
             "recipients": {
               "items": {
@@ -8876,6 +9172,88 @@
           ],
           "type": "object"
         },
+        "SecretPolicyInput": {
+          "additionalProperties": false,
+          "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
+          "properties": {
+            "acknowledgments": {
+              "items": {
+                "$ref": "#/$defs/SecretAcknowledgment"
+              },
+              "type": "array"
+            },
+            "adapter_domain": {
+              "description": "Exactly one registered adapter domain for a key secret.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bound_uses": {
+              "items": {
+                "$ref": "#/$defs/BoundUseInput"
+              },
+              "type": "array"
+            },
+            "budget": {
+              "$ref": "#/$defs/SecretBudgetInput"
+            },
+            "contained_uses": {
+              "items": {
+                "$ref": "#/$defs/ContainedUseInput"
+              },
+              "type": "array"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "max_relay_depth": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "q_l": {
+              "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "relay_to": {
+              "items": {
+                "$ref": "#/$defs/RelayTarget"
+              },
+              "type": "array"
+            },
+            "require_charged": {
+              "type": "boolean"
+            },
+            "reveal": {
+              "$ref": "#/$defs/SecretRevealPolicy",
+              "default": "never"
+            },
+            "veiled_uses": {
+              "items": {
+                "$ref": "#/$defs/VeiledUseInput"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "bound_uses",
+            "contained_uses",
+            "veiled_uses",
+            "relay_to",
+            "max_relay_depth",
+            "budget",
+            "expiry",
+            "acknowledgments",
+            "require_charged"
+          ],
+          "type": "object"
+        },
         "SecretPutRequest": {
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -8886,6 +9264,32 @@
           },
           "required": [
             "metadata"
+          ],
+          "type": "object"
+        },
+        "SecretRevealPolicy": {
+          "enum": [
+            "never",
+            "controller",
+            "human-recipient"
+          ],
+          "type": "string"
+        },
+        "SecretUseRate": {
+          "additionalProperties": false,
+          "properties": {
+            "per": {
+              "$ref": "#/$defs/DurationMs"
+            },
+            "uses": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "uses",
+            "per"
           ],
           "type": "object"
         },
@@ -9223,6 +9627,78 @@
           "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         },
+        "VeiledForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "VeiledUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "arguments": {
+              "description": "JSON Schema restrictions on the executable's argument array."
+            },
+            "executable_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "form": {
+              "$ref": "#/$defs/VeiledForm"
+            }
+          },
+          "required": [
+            "form",
+            "executable_digest",
+            "arguments"
+          ],
+          "type": "object"
+        },
         "WakeLevel": {
           "enum": [
             "none",
@@ -9407,7 +9883,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/2:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -10341,41 +10817,420 @@
   },
   {
     "name": "consent_narrow",
-    "description": "Apply a device-signed consent narrowing.",
+    "description": "Ask the endpoint to sign and apply a monotone consent narrowing.",
     "inputSchema": {
       "$defs": {
+        "BridgeTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "attachment": {
+                  "$ref": "#/$defs/RegistrationId"
+                }
+              },
+              "required": [
+                "attachment"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "platform": {
+                  "properties": {
+                    "operator": {
+                      "type": "string"
+                    },
+                    "platform": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "platform",
+                    "operator"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "platform"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ConsentAction": {
+          "enum": [
+            "contact",
+            "admission",
+            "wake",
+            "mention",
+            "reply-notification",
+            "dispatch",
+            "secrets",
+            "derivatives",
+            "observation",
+            "space-posture"
+          ]
+        },
+        "ConsentNarrowChange": {
+          "description": "The closed device-authorized change set of §12.9, including bridge withdrawal.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "$ref": "#/$defs/ConsentAction"
+                },
+                "bridge": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/BridgeTarget"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kind": {
+                  "const": "add-deny",
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ConsentScope"
+                },
+                "subject": {
+                  "$ref": "#/$defs/ConsentSubject"
+                }
+              },
+              "required": [
+                "kind",
+                "subject",
+                "action",
+                "scope"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "decision": {
+                  "$ref": "#/$defs/NarrowDecision"
+                },
+                "kind": {
+                  "const": "change-decision",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "decision"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ceiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                },
+                "kind": {
+                  "const": "lower-ceiling",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "ceiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "expiry": {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                "kind": {
+                  "const": "shorten-expiry",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "expiry"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "restrict-allow",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ConsentScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "subject": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ConsentSubject"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "rule"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "withdraw-bridge",
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ConsentScope"
+                },
+                "target": {
+                  "$ref": "#/$defs/BridgeTarget"
+                }
+              },
+              "required": [
+                "kind",
+                "target",
+                "scope"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ConsentNarrowRequest": {
           "additionalProperties": false,
-          "description": "Device-signed narrowing; cannot loosen controller policy.",
+          "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
           "properties": {
-            "narrowing": {
-              "$ref": "#/$defs/Rce"
+            "base_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "changes": {
+              "items": {
+                "$ref": "#/$defs/ConsentNarrowChange"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "narrowing"
+            "base_version",
+            "changes"
           ],
           "type": "object"
         },
-        "Rce": {
-          "contentEncoding": "base64",
-          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
-          "maxLength": 5592408,
-          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        "ConsentScope": {
+          "oneOf": [
+            {
+              "enum": [
+                "global"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "thread"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ConsentSubject": {
+          "oneOf": [
+            {
+              "enum": [
+                "anyone",
+                "via-bridge",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "role": {
+                      "type": "string"
+                    },
+                    "space": {
+                      "$ref": "#/$defs/SpaceId"
+                    }
+                  },
+                  "required": [
+                    "space",
+                    "role"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "org": {
+                  "$ref": "#/$defs/OrgId"
+                }
+              },
+              "required": [
+                "org"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "NarrowDecision": {
+          "enum": [
+            "ask",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "OrgId": {
+          "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RegistrationId": {
+          "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.narrow/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.narrow/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Device-signed narrowing; cannot loosen controller policy.",
+      "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
       "properties": {
-        "narrowing": {
-          "$ref": "#/$defs/Rce"
+        "base_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/ConsentNarrowChange"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "narrowing"
+        "base_version",
+        "changes"
       ],
       "type": "object"
     },
@@ -10520,38 +11375,417 @@
     "description": "Withdraw future consent without claiming recall of previous disclosures.",
     "inputSchema": {
       "$defs": {
+        "BridgeTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "attachment": {
+                  "$ref": "#/$defs/RegistrationId"
+                }
+              },
+              "required": [
+                "attachment"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "platform": {
+                  "properties": {
+                    "operator": {
+                      "type": "string"
+                    },
+                    "platform": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "platform",
+                    "operator"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "platform"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ConsentAction": {
+          "enum": [
+            "contact",
+            "admission",
+            "wake",
+            "mention",
+            "reply-notification",
+            "dispatch",
+            "secrets",
+            "derivatives",
+            "observation",
+            "space-posture"
+          ]
+        },
+        "ConsentNarrowChange": {
+          "description": "The closed device-authorized change set of §12.9, including bridge withdrawal.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "$ref": "#/$defs/ConsentAction"
+                },
+                "bridge": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/BridgeTarget"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kind": {
+                  "const": "add-deny",
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ConsentScope"
+                },
+                "subject": {
+                  "$ref": "#/$defs/ConsentSubject"
+                }
+              },
+              "required": [
+                "kind",
+                "subject",
+                "action",
+                "scope"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "decision": {
+                  "$ref": "#/$defs/NarrowDecision"
+                },
+                "kind": {
+                  "const": "change-decision",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "decision"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ceiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                },
+                "kind": {
+                  "const": "lower-ceiling",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "ceiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "expiry": {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                "kind": {
+                  "const": "shorten-expiry",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "rule",
+                "expiry"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "restrict-allow",
+                  "type": "string"
+                },
+                "rule": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ConsentScope"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "subject": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ConsentSubject"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "rule"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "withdraw-bridge",
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/$defs/ConsentScope"
+                },
+                "target": {
+                  "$ref": "#/$defs/BridgeTarget"
+                }
+              },
+              "required": [
+                "kind",
+                "target",
+                "scope"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ConsentNarrowRequest": {
           "additionalProperties": false,
-          "description": "Device-signed narrowing; cannot loosen controller policy.",
+          "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
           "properties": {
-            "narrowing": {
-              "$ref": "#/$defs/Rce"
+            "base_version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "changes": {
+              "items": {
+                "$ref": "#/$defs/ConsentNarrowChange"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "narrowing"
+            "base_version",
+            "changes"
           ],
           "type": "object"
         },
-        "Rce": {
-          "contentEncoding": "base64",
-          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
-          "maxLength": 5592408,
-          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+        "ConsentScope": {
+          "oneOf": [
+            {
+              "enum": [
+                "global"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "thread"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ConsentSubject": {
+          "oneOf": [
+            {
+              "enum": [
+                "anyone",
+                "via-bridge",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "role": {
+                      "type": "string"
+                    },
+                    "space": {
+                      "$ref": "#/$defs/SpaceId"
+                    }
+                  },
+                  "required": [
+                    "space",
+                    "role"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "org": {
+                  "$ref": "#/$defs/OrgId"
+                }
+              },
+              "required": [
+                "org"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "NarrowDecision": {
+          "enum": [
+            "ask",
+            "deny"
+          ],
+          "type": "string"
+        },
+        "OrgId": {
+          "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RegistrationId": {
+          "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.withdraw/1:request",
+      "$id": "urn:ratatoskr:cli.json.consent.withdraw/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Device-signed narrowing; cannot loosen controller policy.",
+      "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
       "properties": {
-        "narrowing": {
-          "$ref": "#/$defs/Rce"
+        "base_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/ConsentNarrowChange"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "narrowing"
+        "base_version",
+        "changes"
       ],
       "type": "object"
     },
@@ -12132,6 +13366,164 @@
     "description": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
     "inputSchema": {
       "$defs": {
+        "BoundUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "adapter": {
+              "type": "string"
+            },
+            "charged": {
+              "type": "boolean"
+            },
+            "operation": {
+              "type": "string"
+            },
+            "parameters": {
+              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+            },
+            "twin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "adapter",
+            "operation",
+            "parameters",
+            "charged"
+          ],
+          "type": "object"
+        },
+        "ContainedForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-header",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-basic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "form-fill",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "field"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ContainedUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "$ref": "#/$defs/SecretDestination"
+            },
+            "form": {
+              "$ref": "#/$defs/ContainedForm"
+            },
+            "rate": {
+              "$ref": "#/$defs/SecretUseRate",
+              "description": "Mandatory rate for every contained use, checked against §3.9 by the custodian."
+            }
+          },
+          "required": [
+            "form",
+            "destination",
+            "rate"
+          ],
+          "type": "object"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "IngestOrigin": {
           "enum": [
             "generate",
@@ -12143,6 +13535,141 @@
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RelayTarget": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "role": {
+                  "properties": {
+                    "role": {
+                      "type": "string"
+                    },
+                    "space": {
+                      "$ref": "#/$defs/SpaceId"
+                    }
+                  },
+                  "required": [
+                    "space",
+                    "role"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "role"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretAcknowledgment": {
+          "enum": [
+            "acknowledged: reveal-equivalent",
+            "acknowledged: reviewed-not-tested",
+            "accept-unevidenced-recovery"
+          ],
+          "type": "string"
+        },
+        "SecretBudgetInput": {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/SecretBudgetMode"
+            },
+            "uses": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        "SecretBudgetMode": {
+          "enum": [
+            "none",
+            "partitioned",
+            "sequenced"
+          ],
+          "type": "string"
+        },
+        "SecretDestination": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "origin",
+                  "type": "string"
+                },
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "origin": {
+                  "type": "string"
+                },
+                "path_prefix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "origin"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "JSON Schema restrictions on the executable's argument array."
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "executable",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "digest",
+                "arguments"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "SecretKind": {
@@ -12181,11 +13708,8 @@
               "$ref": "#/$defs/IngestOrigin"
             },
             "policy": {
-              "contentEncoding": "base64",
-              "description": "Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.",
-              "maxLength": 5592408,
-              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
-              "type": "string"
+              "$ref": "#/$defs/SecretPolicyInput",
+              "description": "Creator intent; the custodian validates the clauses and mints the signed Biscuit policy."
             },
             "recipients": {
               "items": {
@@ -12213,6 +13737,88 @@
           ],
           "type": "object"
         },
+        "SecretPolicyInput": {
+          "additionalProperties": false,
+          "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
+          "properties": {
+            "acknowledgments": {
+              "items": {
+                "$ref": "#/$defs/SecretAcknowledgment"
+              },
+              "type": "array"
+            },
+            "adapter_domain": {
+              "description": "Exactly one registered adapter domain for a key secret.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bound_uses": {
+              "items": {
+                "$ref": "#/$defs/BoundUseInput"
+              },
+              "type": "array"
+            },
+            "budget": {
+              "$ref": "#/$defs/SecretBudgetInput"
+            },
+            "contained_uses": {
+              "items": {
+                "$ref": "#/$defs/ContainedUseInput"
+              },
+              "type": "array"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "max_relay_depth": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "q_l": {
+              "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "relay_to": {
+              "items": {
+                "$ref": "#/$defs/RelayTarget"
+              },
+              "type": "array"
+            },
+            "require_charged": {
+              "type": "boolean"
+            },
+            "reveal": {
+              "$ref": "#/$defs/SecretRevealPolicy",
+              "default": "never"
+            },
+            "veiled_uses": {
+              "items": {
+                "$ref": "#/$defs/VeiledUseInput"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "bound_uses",
+            "contained_uses",
+            "veiled_uses",
+            "relay_to",
+            "max_relay_depth",
+            "budget",
+            "expiry",
+            "acknowledgments",
+            "require_charged"
+          ],
+          "type": "object"
+        },
         "SecretPutRequest": {
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -12226,12 +13832,115 @@
           ],
           "type": "object"
         },
+        "SecretRevealPolicy": {
+          "enum": [
+            "never",
+            "controller",
+            "human-recipient"
+          ],
+          "type": "string"
+        },
+        "SecretUseRate": {
+          "additionalProperties": false,
+          "properties": {
+            "per": {
+              "$ref": "#/$defs/DurationMs"
+            },
+            "uses": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "uses",
+            "per"
+          ],
+          "type": "object"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "VeiledForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "VeiledUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "arguments": {
+              "description": "JSON Schema restrictions on the executable's argument array."
+            },
+            "executable_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "form": {
+              "$ref": "#/$defs/VeiledForm"
+            }
+          },
+          "required": [
+            "form",
+            "executable_digest",
+            "arguments"
+          ],
+          "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -12462,6 +14171,164 @@
     "description": "Relay a handle with policy intersection and budget transfer.",
     "inputSchema": {
       "$defs": {
+        "BoundUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "adapter": {
+              "type": "string"
+            },
+            "charged": {
+              "type": "boolean"
+            },
+            "operation": {
+              "type": "string"
+            },
+            "parameters": {
+              "description": "JSON Schema restrictions on the registered adapter's typed parameters."
+            },
+            "twin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "adapter",
+            "operation",
+            "parameters",
+            "charged"
+          ],
+          "type": "object"
+        },
+        "ContainedForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-header",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "http-basic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "form-fill",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "field"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ContainedUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "destination": {
+              "$ref": "#/$defs/SecretDestination"
+            },
+            "form": {
+              "$ref": "#/$defs/ContainedForm"
+            },
+            "rate": {
+              "$ref": "#/$defs/SecretUseRate",
+              "description": "Mandatory rate for every contained use, checked against §3.9 by the custodian."
+            }
+          },
+          "required": [
+            "form",
+            "destination",
+            "rate"
+          ],
+          "type": "object"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -12473,11 +14340,15 @@
               "$ref": "#/$defs/SecretHandleId"
             },
             "narrowing": {
-              "contentEncoding": "base64",
-              "description": "Existing Biscuit attenuation block, in padded RFC 4648 base64.",
-              "maxLength": 5592408,
-              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
-              "type": "string"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretPolicyInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional policy ceiling, intersected with the original by the relaying custodian."
             },
             "request_id": {
               "$ref": "#/$defs/RequestId"
@@ -12497,7 +14368,6 @@
           "required": [
             "handle",
             "to",
-            "narrowing",
             "request_id"
           ],
           "type": "object"
@@ -12546,9 +14416,182 @@
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "SecretAcknowledgment": {
+          "enum": [
+            "acknowledged: reveal-equivalent",
+            "acknowledged: reviewed-not-tested",
+            "accept-unevidenced-recovery"
+          ],
+          "type": "string"
+        },
+        "SecretBudgetInput": {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/SecretBudgetMode"
+            },
+            "uses": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        "SecretBudgetMode": {
+          "enum": [
+            "none",
+            "partitioned",
+            "sequenced"
+          ],
+          "type": "string"
+        },
+        "SecretDestination": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "origin",
+                  "type": "string"
+                },
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "origin": {
+                  "type": "string"
+                },
+                "path_prefix": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "origin"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "description": "JSON Schema restrictions on the executable's argument array."
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "executable",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "digest",
+                "arguments"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "SecretPolicyInput": {
+          "additionalProperties": false,
+          "description": "The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value\nis supplied by a surface. Custodians validate destinations, rates, recipient classes,\nbudgets, acknowledgments and attenuation before minting or signing any policy.",
+          "properties": {
+            "acknowledgments": {
+              "items": {
+                "$ref": "#/$defs/SecretAcknowledgment"
+              },
+              "type": "array"
+            },
+            "adapter_domain": {
+              "description": "Exactly one registered adapter domain for a key secret.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bound_uses": {
+              "items": {
+                "$ref": "#/$defs/BoundUseInput"
+              },
+              "type": "array"
+            },
+            "budget": {
+              "$ref": "#/$defs/SecretBudgetInput"
+            },
+            "contained_uses": {
+              "items": {
+                "$ref": "#/$defs/ContainedUseInput"
+              },
+              "type": "array"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "max_relay_depth": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "q_l": {
+              "description": "Optional lower lifetime leakage ceiling; cannot mint budget.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "relay_to": {
+              "items": {
+                "$ref": "#/$defs/RelayTarget"
+              },
+              "type": "array"
+            },
+            "require_charged": {
+              "type": "boolean"
+            },
+            "reveal": {
+              "$ref": "#/$defs/SecretRevealPolicy",
+              "default": "never"
+            },
+            "veiled_uses": {
+              "items": {
+                "$ref": "#/$defs/VeiledUseInput"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "bound_uses",
+            "contained_uses",
+            "veiled_uses",
+            "relay_to",
+            "max_relay_depth",
+            "budget",
+            "expiry",
+            "acknowledgments",
+            "require_charged"
+          ],
+          "type": "object"
         },
         "SecretRelayRequest": {
           "additionalProperties": false,
@@ -12563,12 +14606,115 @@
           ],
           "type": "object"
         },
+        "SecretRevealPolicy": {
+          "enum": [
+            "never",
+            "controller",
+            "human-recipient"
+          ],
+          "type": "string"
+        },
+        "SecretUseRate": {
+          "additionalProperties": false,
+          "properties": {
+            "per": {
+              "$ref": "#/$defs/DurationMs"
+            },
+            "uses": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "uses",
+            "per"
+          ],
+          "type": "object"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "VeiledForm": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "VeiledUseInput": {
+          "additionalProperties": false,
+          "properties": {
+            "arguments": {
+              "description": "JSON Schema restrictions on the executable's argument array."
+            },
+            "executable_digest": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "form": {
+              "$ref": "#/$defs/VeiledForm"
+            }
+          },
+          "required": [
+            "form",
+            "executable_digest",
+            "arguments"
+          ],
+          "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/1:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",

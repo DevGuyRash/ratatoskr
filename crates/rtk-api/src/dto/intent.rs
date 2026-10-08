@@ -62,10 +62,8 @@ pub struct SecretMetadataInput {
     #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
     pub origin: rtk_proto::IngestOrigin,
     pub declared_entropy_bits: Option<u32>,
-    /// Existing creator-signed Biscuit policy, in padded RFC 4648 base64. Never a value.
-    #[serde(with = "base64_bytes")]
-    #[schemars(schema_with = "base64_bytes::schema")]
-    pub policy: Vec<u8>,
+    /// Creator intent; the custodian validates the clauses and mints the signed Biscuit policy.
+    pub policy: SecretPolicyInput,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub recipients: Vec<PrincipalId>,
     pub value_len: u64,
@@ -79,12 +77,137 @@ pub struct RelayInput {
     #[schemars(with = "Via<rtk_proto::RelayTarget>")]
     pub to: rtk_proto::RelayTarget,
     pub uses: Option<u32>,
-    /// Existing Biscuit attenuation block, in padded RFC 4648 base64.
-    #[serde(with = "base64_bytes")]
-    #[schemars(schema_with = "base64_bytes::schema")]
-    pub narrowing: Vec<u8>,
+    /// Optional policy ceiling, intersected with the original by the relaying custodian.
+    pub narrowing: Option<SecretPolicyInput>,
     #[schemars(with = "Via<RequestId>")]
     pub request_id: RequestId,
+}
+
+/// The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value
+/// is supplied by a surface. Custodians validate destinations, rates, recipient classes,
+/// budgets, acknowledgments and attenuation before minting or signing any policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPolicyInput {
+    pub bound_uses: Vec<BoundUseInput>,
+    pub contained_uses: Vec<ContainedUseInput>,
+    pub veiled_uses: Vec<VeiledUseInput>,
+    #[schemars(with = "Vec<Via<rtk_proto::RelayTarget>>")]
+    pub relay_to: Vec<rtk_proto::RelayTarget>,
+    pub max_relay_depth: u32,
+    pub budget: SecretBudgetInput,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[serde(default)]
+    pub reveal: SecretRevealPolicy,
+    pub acknowledgments: Vec<SecretAcknowledgment>,
+    /// Exactly one registered adapter domain for a key secret.
+    pub adapter_domain: Option<String>,
+    pub require_charged: bool,
+    /// Optional lower lifetime leakage ceiling; cannot mint budget.
+    pub q_l: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoundUseInput {
+    pub adapter: String,
+    pub operation: String,
+    /// JSON Schema restrictions on the registered adapter's typed parameters.
+    pub parameters: serde_json::Value,
+    pub charged: bool,
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub twin: Option<SecretHandleId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContainedUseInput {
+    pub form: ContainedForm,
+    pub destination: SecretDestination,
+    /// Mandatory rate for every contained use, checked against §3.9 by the custodian.
+    pub rate: SecretUseRate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ContainedForm {
+    HttpHeader { name: String },
+    HttpBasic,
+    FormFill { field: String },
+    Env { name: String },
+    File { path: String },
+    Stdin,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretDestination {
+    Origin {
+        origin: String,
+        method: Option<String>,
+        path_prefix: Option<String>,
+    },
+    Executable {
+        #[serde(with = "hex32")]
+        #[schemars(schema_with = "hex32::schema")]
+        digest: [u8; 32],
+        /// JSON Schema restrictions on the executable's argument array.
+        arguments: serde_json::Value,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VeiledUseInput {
+    pub form: VeiledForm,
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub executable_digest: [u8; 32],
+    /// JSON Schema restrictions on the executable's argument array.
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum VeiledForm {
+    Env { name: String },
+    File { path: String },
+    Stdin,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUseRate {
+    pub uses: u32,
+    #[schemars(with = "Via<DurationMs>")]
+    pub per: DurationMs,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBudgetInput {
+    pub mode: SecretBudgetMode,
+    pub uses: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRevealPolicy {
+    #[default]
+    Never,
+    Controller,
+    HumanRecipient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum SecretAcknowledgment {
+    #[serde(rename = "acknowledged: reveal-equivalent")]
+    RevealEquivalent,
+    #[serde(rename = "acknowledged: reviewed-not-tested")]
+    ReviewedNotTested,
+    #[serde(rename = "accept-unevidenced-recovery")]
+    AcceptUnevidencedRecovery,
 }
 
 /// Lowercase hexadecimal text for the protocol's 16-byte RevocationId.

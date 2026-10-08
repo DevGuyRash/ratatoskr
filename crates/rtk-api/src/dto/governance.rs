@@ -94,12 +94,14 @@ pub struct TemplateApplyRequest {
     pub create: SpaceCreateRequest,
 }
 
-/// Request space admission, including signed consent; no bearer in a URL.
+/// Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,
+/// then signs join consent only after approval and the admission checks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JoinRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    pub consent: Rce<rtk_proto::Signed<rtk_proto::JoinConsent>>,
+    pub note: String,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub introduction: Option<MessageRef>,
 }
@@ -234,11 +236,63 @@ pub struct ConsentRequest {
     pub space: Option<SpaceId>,
 }
 
-/// Device-signed narrowing; cannot loosen controller policy.
+/// Intent for the authenticated principal's endpoint to sign. Rule indices refer to
+/// `base_version`; the endpoint merges concurrent narrowings and checks monotonicity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentNarrowRequest {
-    pub narrowing: Rce<rtk_proto::DeviceNarrowing>,
+    pub base_version: u64,
+    pub changes: Vec<ConsentNarrowChange>,
+}
+
+/// The closed device-authorized change set of §12.9, including bridge withdrawal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ConsentNarrowChange {
+    AddDeny {
+        #[schemars(with = "Via<rtk_proto::ConsentSubject>")]
+        subject: rtk_proto::ConsentSubject,
+        #[schemars(with = "Via<rtk_proto::ConsentAction>")]
+        action: rtk_proto::ConsentAction,
+        #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+        scope: rtk_proto::ConsentScope,
+        #[schemars(with = "Option<Via<rtk_proto::BridgeTarget>>")]
+        bridge: Option<rtk_proto::BridgeTarget>,
+    },
+    ChangeDecision {
+        rule: u32,
+        decision: NarrowDecision,
+    },
+    LowerCeiling {
+        rule: u32,
+        #[schemars(with = "Via<WakeLevel>")]
+        ceiling: WakeLevel,
+    },
+    ShortenExpiry {
+        rule: u32,
+        #[schemars(with = "Via<Timestamp>")]
+        expiry: Timestamp,
+    },
+    RestrictAllow {
+        rule: u32,
+        #[schemars(with = "Option<Via<rtk_proto::ConsentSubject>>")]
+        subject: Option<rtk_proto::ConsentSubject>,
+        #[schemars(with = "Option<Via<rtk_proto::ConsentScope>>")]
+        scope: Option<rtk_proto::ConsentScope>,
+    },
+    WithdrawBridge {
+        #[schemars(with = "Via<rtk_proto::BridgeTarget>")]
+        target: rtk_proto::BridgeTarget,
+        #[schemars(with = "Via<rtk_proto::ConsentScope>")]
+        scope: rtk_proto::ConsentScope,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NarrowDecision {
+    Ask,
+    Deny,
 }
 
 /// Reference an existing controller/public key; no raw signing or decryption operation exists.

@@ -689,3 +689,56 @@ impl WireSchema for rtk_labels::evidence::EvidenceManifest {
         EvidenceManifestSchema::json_schema(g)
     }
 }
+
+serde_enums!(rtk_proto::Resolution; rtk_proto::Resolution::ConfirmedDone, rtk_proto::Resolution::ConfirmedNotDone, rtk_proto::Resolution::Abandoned);
+serde_enums!(rtk_proto::ConsentAction; rtk_proto::ConsentAction::Contact, rtk_proto::ConsentAction::Admission, rtk_proto::ConsentAction::Wake, rtk_proto::ConsentAction::Mention, rtk_proto::ConsentAction::ReplyNotification, rtk_proto::ConsentAction::Dispatch, rtk_proto::ConsentAction::Secrets, rtk_proto::ConsentAction::Derivatives, rtk_proto::ConsentAction::Observation, rtk_proto::ConsentAction::SpacePosture);
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "ConsentSubject")]
+#[serde(rename_all = "kebab-case")]
+enum ConsentSubjectSchema {
+    Principal(Via<PrincipalId>),
+    Role { space: Via<SpaceId>, role: String },
+    Org(Via<OrgId>),
+    Anyone,
+    ViaBridge,
+    Unknown,
+}
+impl WireSchema for rtk_proto::ConsentSubject {
+    const NAME: &'static str = "ConsentSubject";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ConsentSubjectSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "ConsentScope")]
+#[serde(rename_all = "kebab-case")]
+enum ConsentScopeSchema {
+    Global,
+    Space(Via<SpaceId>),
+    Thread(Via<SpaceId>, Via<ThreadId>),
+}
+impl WireSchema for rtk_proto::ConsentScope {
+    const NAME: &'static str = "ConsentScope";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ConsentScopeSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[schemars(rename = "BridgeTarget")]
+#[serde(rename_all = "kebab-case")]
+enum BridgeTargetSchema {
+    Attachment(Via<RegistrationId>),
+    Platform { platform: String, operator: String },
+}
+impl WireSchema for rtk_proto::BridgeTarget {
+    const NAME: &'static str = "BridgeTarget";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        BridgeTargetSchema::json_schema(g)
+    }
+}

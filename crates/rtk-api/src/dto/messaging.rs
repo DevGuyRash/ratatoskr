@@ -418,11 +418,16 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
-/// Resolve an ambiguous attempt through the canonical signed reconciliation record.
+/// Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,
+/// device and timestamp from authenticated state and signs the reconciliation record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileRequest {
-    pub record: Rce<rtk_proto::Signed<rtk_proto::ReconciliationRecord>>,
+    #[schemars(with = "Via<AttemptId>")]
+    pub attempt: AttemptId,
+    #[schemars(with = "Via<rtk_proto::Resolution>")]
+    pub resolution: rtk_proto::Resolution,
+    pub note: String,
 }
 
 /// Canonical reaction; never carries operation authority.
