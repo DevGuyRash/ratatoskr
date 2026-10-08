@@ -291,7 +291,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
-- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses it directly only in tests.
+- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies and the dev-only `rtk-testkit` for controlled-time tests with real I/O. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses it directly only in tests.
 
 ### `tokio-util`
 
