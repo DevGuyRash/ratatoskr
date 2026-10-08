@@ -725,7 +725,7 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     .unwrap();
     let event = m
         .reconcile(
-            resolution,
+            resolution.clone(),
             &binding(&key, d(1)),
             ReconcilerDecision::Authorized,
             t(4),
@@ -736,5 +736,49 @@ fn reconciled_not_done_keeps_ledger_not_occurred_until_new_attempt() {
     assert_eq!(
         m.disclosure_state(),
         Some(rtk_proto::DisclosureState::NotOccurred)
+    );
+    let snapshot = m.snapshot().unwrap();
+    assert!(
+        OutboundMachine::restore(&snapshot).is_err(),
+        "a checkpoint alone cannot restore epoch 1"
+    );
+    let proof = EpochResolution {
+        record: resolution.clone(),
+        binding: binding(&key, d(1)),
+        decision: ReconcilerDecision::Authorized,
+    };
+    let restored =
+        OutboundMachine::restore_with_epochs(&snapshot, std::slice::from_ref(&proof)).unwrap();
+    assert_eq!(restored.effect().attempt_epoch(), 1);
+    assert_eq!(
+        restored.effect().external_key(&ek),
+        m.effect().external_key(&ek)
+    );
+    assert_eq!(restored.disclosure_state(), m.disclosure_state());
+    let mut denied = proof.clone();
+    denied.decision = ReconcilerDecision::NotAuthorized;
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[denied])
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut other = resolution.statement.clone();
+    other.request_id = r(2);
+    let mut wrong = proof.clone();
+    wrong.record = Signed::sign(other, &key).unwrap();
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[wrong])
+            .unwrap_err()
+            .outcome(),
+        Outcome::HeaderMismatch
+    );
+    let mut forged = proof;
+    forged.record = Signed::sign(resolution.statement, &signer(2)).unwrap();
+    assert_eq!(
+        OutboundMachine::restore_with_epochs(&snapshot, &[forged])
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
     );
 }

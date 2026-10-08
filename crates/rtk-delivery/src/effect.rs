@@ -696,8 +696,8 @@ impl EffectMachine {
     }
     /// Replay epoch increments from committed reconciliations, then call `recover` for every
     /// attempt in the restored epoch in journal order, starting with its first attempt. Recovering
-    /// only the latest attempt would incorrectly restart the E2 key-retention window. This is the
-    /// only restoration path to a nonzero epoch; arbitrary setters are absent.
+    /// only the latest attempt would incorrectly restart the E2 key-retention window. Both fresh
+    /// recovery and trusted checkpoint restoration validate their epoch chain through this path.
     pub fn restore_epochs(&mut self, records: &[EpochResolution]) -> Result<()> {
         if self.state != AttemptState::NoAttempt || self.record.is_some() || self.epoch != 0 {
             return Err(Outcome::PolicyDenied.into());
@@ -722,6 +722,14 @@ impl EffectMachine {
             }
         }
         self.epoch = epoch;
+        Ok(())
+    }
+    pub(crate) fn validate_checkpoint_epoch(&self, records: &[EpochResolution]) -> Result<()> {
+        let mut replay = Self::new(self.effect, self.request, self.contract)?;
+        replay.restore_epochs(records)?;
+        if replay.epoch != self.epoch {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         Ok(())
     }
     /// Restore with no usable attempt record still marks the request, never executes it.

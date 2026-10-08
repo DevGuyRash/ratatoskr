@@ -221,10 +221,17 @@ impl OutboundMachine {
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         rtk_codec::to_vec(self).map_err(|_| Outcome::Malformed.into())
     }
-    /// Restore a trusted local checkpoint. Replay any newer independent evidence before acting.
-    /// In-flight states remain non-callable until `recover` resolves the crash boundary.
+    /// Restore an epoch-zero trusted checkpoint. Nonzero epochs require `restore_with_epochs`.
+    /// Replay any newer independent evidence before acting, using `recover` and, for newer
+    /// reconciliations, `reconcile` followed by their durable `journal_result`.
     pub fn restore(bytes: &[u8]) -> Result<Self> {
-        rtk_codec::from_slice_with_limits(
+        Self::restore_with_epochs(bytes, &[])
+    }
+    /// Restore trusted local state and clocks, validating the complete committed
+    /// confirmed-not-done chain through the checkpoint's epoch. Bindings and authorization
+    /// decisions must come from the authority projection, never from checkpoint bytes.
+    pub fn restore_with_epochs(bytes: &[u8], epochs: &[crate::EpochResolution]) -> Result<Self> {
+        let machine: Self = rtk_codec::from_slice_with_limits(
             bytes,
             rtk_codec::Limits {
                 max_size: 4 * 1024 * 1024,
@@ -232,7 +239,9 @@ impl OutboundMachine {
                 max_seq_len: 100_000,
             },
         )
-        .map_err(|_| Outcome::Malformed.into())
+        .map_err(|_| Outcome::Malformed)?;
+        machine.effect.validate_checkpoint_epoch(epochs)?;
+        Ok(machine)
     }
     pub const fn dead_lettered_at(&self) -> Option<Timestamp> {
         self.dead_lettered_at
