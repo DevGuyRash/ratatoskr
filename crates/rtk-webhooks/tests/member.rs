@@ -170,3 +170,80 @@ fn worker_limits_and_cancellation_keep_sink_failure_isolated() {
     probe.complete(true, later);
     assert!(!workers.breaker_open(&a, later).unwrap());
 }
+
+#[tokio::test]
+async fn session_expiry_while_signing_is_queued_prevents_member_delivery() {
+    use std::{
+        future::{Future, poll_fn},
+        num::NonZeroUsize,
+        sync::Arc,
+        task::Poll,
+    };
+    let f = Fixture::new().await;
+    let reg = f.registration(registration::Kind::MemberDelivery, 1).await;
+    let key = Arc::new(SigningKey::generate(
+        &mut SeededRng::from_u64(8),
+        KeyClass::Session,
+    ));
+    let batch = Signed::sign(
+        FrameBatch {
+            session: SessionId([1; 16]),
+            batch: 1,
+            frames: vec![],
+        },
+        &key,
+    )
+    .unwrap();
+    let delivery = MemberDelivery::new(
+        &reg,
+        batch,
+        SessionBinding {
+            principal: principal(),
+            device: device(),
+            session: SessionId([1; 16]),
+            key: key.verifying_key(),
+            expires: f.clock.now().saturating_add(DurationMs::from_secs(1)),
+        },
+        Seq(10),
+        f.clock.now().saturating_add(DurationMs::from_days(1)),
+    )
+    .unwrap();
+    let pool =
+        rtk_crypto::ComputePool::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(4).unwrap())
+            .unwrap();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocker = pool
+        .submit(move || {
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+        })
+        .unwrap();
+    waiting.await.unwrap();
+    let send = delivery.send(
+        &reg,
+        &f.dispatcher.network,
+        &f.dispatcher.workers,
+        &key,
+        Seq(0),
+        false,
+        Ok(()),
+        f.clock.as_ref(),
+        &pool,
+        [1; 16],
+    );
+    tokio::pin!(send);
+    poll_fn(|cx| {
+        assert!(send.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    f.clock.advance(DurationMs::from_secs(2));
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    assert_eq!(
+        send.await.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    assert!(f.origin.sink.deliveries().is_empty());
+}
