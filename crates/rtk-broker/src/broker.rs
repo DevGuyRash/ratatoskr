@@ -482,6 +482,21 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// The durable head to checkpoint or mirror through `rtk-kt`. The witness driver retains
+    /// the resulting `WitnessedJournalHead` outside this primary and supplies it through
+    /// `BrokerBuilder::witnessed_heads` when starting a restored broker.
+    pub async fn journal_head(
+        &self,
+        kind: rtk_store::JournalKind,
+        scope: rtk_proto::Scope,
+    ) -> BrokerResult<rtk_proto::JournalHead> {
+        let journal = match kind {
+            rtk_store::JournalKind::Authority => &self.shared.journals.authority,
+            rtk_store::JournalKind::Evidence => &self.shared.journals.evidence,
+        };
+        Ok(journal.head(scope).await?)
+    }
+
     /// The address it listens on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr

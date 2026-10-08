@@ -112,22 +112,40 @@ impl WitnessedHeads {
             JournalKind::Authority => &self.authority,
             JournalKind::Evidence => &self.evidence,
         };
-        heads
-            .iter()
-            .map(|witnessed| {
-                let head = witnessed.journal_head;
-                let verified = rtk_kt::check_journal_mirror(
-                    witnessed,
-                    &head,
-                    &self.policy,
-                    &self.origin,
-                    &self.log_key,
-                    now,
-                )
-                .is_ok();
-                (head.scope, verified.then_some(head))
-            })
-            .collect()
+        let mut verified_heads =
+            std::collections::BTreeMap::<Scope, Option<rtk_proto::JournalHead>>::new();
+        for witnessed in heads {
+            let head = witnessed.journal_head;
+            let verified = rtk_kt::check_journal_mirror(
+                witnessed,
+                &head,
+                &self.policy,
+                &self.origin,
+                &self.log_key,
+                now,
+            )
+            .is_ok();
+            let candidate = verified.then_some(head);
+            verified_heads
+                .entry(head.scope)
+                .and_modify(|previous| {
+                    *previous = match (*previous, candidate) {
+                        (Some(old), Some(new))
+                            if old.position == new.position && old.hash != new.hash =>
+                        {
+                            None
+                        }
+                        (Some(old), Some(new)) => Some(if old.position >= new.position {
+                            old
+                        } else {
+                            new
+                        }),
+                        _ => None,
+                    };
+                })
+                .or_insert(candidate);
+        }
+        verified_heads
     }
 }
 
@@ -586,6 +604,15 @@ where
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
+            // A restored independent journal needs independently retained completeness
+            // evidence. An explicitly supplied but incomplete anchor bundle cannot silently
+            // downgrade to the local-only exception of §5.1.
+            let anchors_required = restored
+                && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
+            if anchors_required && heads.is_empty() {
+                failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
+                healths.push((kind, JournalHealth::unavailable()));
+            }
             // A scope with a witnessed head is inspected even when neither the journal nor
             // the (possibly older) primary names it any more.
             let mut scopes: BTreeSet<Scope> = registry
@@ -611,6 +638,11 @@ where
                         continue;
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
+                    None if anchors_required => {
+                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        healths.push((kind, JournalHealth::unavailable()));
+                        continue;
+                    }
                     None => self.repair_scope(kind, scope, None).await,
                 };
                 for failure in health.failures() {

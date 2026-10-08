@@ -657,6 +657,32 @@ async fn behind_witness(env: Env) {
     phone.close().await;
     broker.stop().await;
 
+    // Ordering duplicate anchors must not replace a stronger, independently witnessed head
+    // by genesis and make this consistently rolled-back journal look complete.
+    let duplicates = witnessed(&[head, rtk_proto::JournalHead::genesis(scope)], &log);
+    let broker = env.start(with(&duplicates)).await;
+    assert_eq!(
+        broker.mode,
+        ServingMode::FailClosed,
+        "the strongest verified anchor wins"
+    );
+    assert!(behind(&broker.report));
+    broker.stop().await;
+    let mut missing = heads.clone();
+    missing.authority.clear();
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..with(&missing)
+        })
+        .await;
+    assert_eq!(
+        broker.mode,
+        ServingMode::FailClosed,
+        "an incomplete supplied restore anchor bundle is not local-only recovery"
+    );
+    broker.stop().await;
+
     let broker = env.start(with(&heads)).await;
     assert_eq!(
         broker.mode,
