@@ -645,7 +645,10 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     rtk_env::failpoints::set("journal.after_append", rtk_env::failpoints::Action::Error);
     let revoked = store.revoke(id(8), true, false).await;
     rtk_env::failpoints::remove("journal.after_append");
-    assert!(revoked.is_err());
+    assert_eq!(
+        revoked.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
     assert_eq!(
         journal.head(Scope::Space(space())).await.unwrap().position,
         prior.position + 1
