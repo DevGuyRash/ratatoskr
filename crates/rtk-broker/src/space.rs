@@ -91,6 +91,11 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
+    /// A member's rights under the space's policy (a non-member gets the uniform not-found).
+    Rights {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<BTreeSet<rtk_policy::Right>>>,
+    },
     Receipts {
         caller: Caller,
         receipts: Vec<Signed<Receipt>>,
@@ -244,6 +249,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
+        Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. } | Command::Burn { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
@@ -489,6 +495,12 @@ where
                     principal: entry.principal,
                     joined_at: entry.joined_at,
                 }));
+            }
+            Command::Rights { caller, reply } => {
+                let _ = reply.send(
+                    self.member(&caller)
+                        .map(|_| self.policy.rights_of(caller.principal)),
+                );
             }
             Command::Receipts {
                 caller,

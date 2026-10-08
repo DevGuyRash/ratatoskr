@@ -250,6 +250,8 @@ pub struct Limits {
     pub wake_recipient_budget: u32,
     /// The wake budget window.
     pub wake_budget_window_ms: u64,
+    /// The most ciphertext chunks one attachment may have (each at most a frame).
+    pub max_blob_chunks: u32,
 }
 
 impl Default for Limits {
@@ -279,6 +281,7 @@ impl Default for Limits {
             wake_sender_budget: 120,
             wake_recipient_budget: 60,
             wake_budget_window_ms: 60_000,
+            max_blob_chunks: 16_384,
         }
     }
 }
@@ -305,6 +308,7 @@ impl Limits {
             || self.replay_window_ms == 0
             || self.claim_lease_ms == 0
             || self.wake_budget_window_ms == 0
+            || self.max_blob_chunks == 0
         {
             return Err(BrokerError::Config("every limit must be positive".into()));
         }

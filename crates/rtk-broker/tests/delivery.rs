@@ -7,6 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use rtk_broker::blob::{BlobChunk, BlobDelete, BlobGet, BlobPut, BlobSeal};
 use rtk_broker::config::Limits;
 use rtk_broker::wire::{Accepted, AuthorityAck, BurnSubmit};
 use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed};
@@ -20,6 +21,7 @@ on_both! {
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
     concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
     a_message_to_a_large_space_is_stored_once => store_once_fan_out;
+    attachments_move_as_encrypted_chunks => attachments;
 }
 
 /// Two authenticated clients interleave sends; both see one order, the broker's, with every
@@ -559,5 +561,155 @@ async fn store_once_fan_out(env: Env) {
 
     member.close().await;
     owner.close().await;
+    broker.stop().await;
+}
+
+/// Attachments move as encrypted chunks (TRN-5-HTTPS, §7.9): the sender seals a file under its
+/// own key and uploads the chunks over WSS, a member downloads them over HTTPS and opens them,
+/// and the broker's storage holds only ciphertext. A blob is served only once sealed and only
+/// if its chunks hash to its name; a chunk is written once and only by the blob's owner; a
+/// non-member gets the uniform not-found; and deleting takes the owner or `burn`.
+async fn attachments(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut file = b"PLAINTEXT-MARKER ".repeat(13_000);
+    file.extend_from_slice(b"end of file");
+    let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, &file).unwrap();
+    assert!(chunks.len() > 2);
+    let blob = sealed.ciphertext_hash;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        let reply = alice
+            .call(&BlobPut {
+                space,
+                blob,
+                index: index as u32,
+                chunk: chunk.clone(),
+            })
+            .await;
+        open_or_refusal::<Accepted>(&reply).unwrap();
+    }
+    let get = BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    assert_eq!(
+        refused(&bob.call(&get).await),
+        Outcome::NotFound,
+        "not served unsealed"
+    );
+    let reply = bob
+        .call(&BlobPut {
+            space,
+            blob,
+            index: 99,
+            chunk: vec![1; 16],
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied, "the owner's blob");
+    let reply = alice
+        .call(&BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: vec![0; 32],
+        })
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::CasConflict,
+        "a chunk is written once"
+    );
+    let reply = alice
+        .call(&BlobSeal {
+            space,
+            blob,
+            chunks: chunks.len() as u32 - 1,
+        })
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::HeaderMismatch,
+        "the chunks must hash to the name"
+    );
+    let reply = alice
+        .call(&BlobSeal {
+            space,
+            blob,
+            chunks: chunks.len() as u32,
+        })
+        .await;
+    open_or_refusal::<Accepted>(&reply).unwrap();
+
+    // Bob downloads over HTTPS request/response.
+    bob.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    let mut downloaded = Vec::new();
+    for index in 0..chunks.len() as u32 {
+        let replies = https
+            .frames(vec![
+                rtk_proto::Frame::wrap(index.into(), &BlobGet { space, blob, index }).unwrap(),
+            ])
+            .await;
+        let chunk: BlobChunk = open_or_refusal(&replies[0]).unwrap();
+        assert_eq!(chunk.chunks, chunks.len() as u32);
+        downloaded.push(chunk.chunk);
+    }
+    let opened =
+        rtk_crypto::open_attachment(&sealed.key, sealed.ciphertext_hash, &downloaded).unwrap();
+    assert_eq!(opened, file);
+
+    let mut stored = Vec::new();
+    let mut pending = vec![env.path("state").join("blobs")];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                stored.extend(std::fs::read(path).unwrap());
+            }
+        }
+    }
+    assert!(stored.len() >= file.len(), "the chunks are stored");
+    assert!(
+        !stored
+            .windows(b"PLAINTEXT-MARKER".len())
+            .any(|window| window == b"PLAINTEXT-MARKER"),
+        "the broker stores only ciphertext"
+    );
+
+    let mut outsider = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    assert_eq!(refused(&outsider.call(&get).await), Outcome::NotFound);
+    let unknown = BlobGet {
+        space,
+        blob: [9; 32],
+        index: 0,
+    };
+    assert_eq!(refused(&alice.call(&unknown).await), Outcome::NotFound);
+    let delete = BlobDelete { space, blob };
+    let replies = https
+        .frames(vec![rtk_proto::Frame::wrap(1, &delete).unwrap()])
+        .await;
+    assert_eq!(
+        refused(&replies[0]),
+        Outcome::PolicyDenied,
+        "a member without burn cannot delete another's blob"
+    );
+    open_or_refusal::<Accepted>(&alice.call(&delete).await).unwrap();
+    assert_eq!(
+        refused(&alice.call(&get).await),
+        Outcome::NotFound,
+        "deleted"
+    );
+
+    outsider.close().await;
+    alice.close().await;
     broker.stop().await;
 }

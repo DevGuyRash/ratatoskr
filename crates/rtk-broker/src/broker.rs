@@ -48,7 +48,7 @@ pub struct BrokerBuilder<P, J> {
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
     router: Router,
-    kt_path: PathBuf,
+    state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
     postgres: bool,
@@ -60,7 +60,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    /// A builder over `primary` and the two journals (which must be separate stores).
+    /// A builder over `primary` and the two journals (which must be separate stores), keeping
+    /// its KT log and attachment chunks under `state_dir`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         primary: P,
@@ -73,7 +74,7 @@ where
         listen: SocketAddr,
         operator: OperatorStatement,
         push: Arc<dyn PushDispatcher>,
-        kt_path: PathBuf,
+        state_dir: PathBuf,
     ) -> Self {
         Self {
             primary,
@@ -91,7 +92,7 @@ where
             allowed_origins: Vec::new(),
             push,
             router: Router::default(),
-            kt_path,
+            state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
             postgres: false,
@@ -176,7 +177,15 @@ where
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
         }
         tracing::info!(mode = ?report.mode, "journals checked");
-        let kt = crate::kt::KtLog::open(&self.kt_path, &self.kt_origin, self.keys.kt_vrf())?;
+        std::fs::create_dir_all(&self.state_dir).map_err(|e| {
+            BrokerError::Config(format!("cannot create {}: {e}", self.state_dir.display()))
+        })?;
+        let kt = crate::kt::KtLog::open(
+            &self.state_dir.join("kt.db"),
+            &self.kt_origin,
+            self.keys.kt_vrf(),
+        )?;
+        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
@@ -203,6 +212,7 @@ where
             scope_locks: Default::default(),
             spaces: Default::default(),
             kt,
+            blobs,
             postgres: self.postgres,
         });
         rebuild_directory(&shared).await;

@@ -63,6 +63,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) kt: crate::kt::KtLog,
+    pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) postgres: bool,
 }
 

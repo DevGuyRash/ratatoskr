@@ -172,7 +172,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `sha2`
 
 - **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
-- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), and `rtk-net`'s SPKI and OHTTP configuration hashes.
+- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), `rtk-net`'s SPKI and OHTTP configuration hashes, and `rtk-broker`'s streaming check that an attachment's stored chunks hash to its name (§7.9).
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; none (the default `alloc` and `oid` are unused).

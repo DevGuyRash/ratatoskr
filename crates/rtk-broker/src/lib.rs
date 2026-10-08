@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod authority;
+pub mod blob;
 mod broker;
 pub mod config;
 mod context;

@@ -73,6 +73,11 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::JOIN_REQUEST
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
+                | wire::ops::BLOB_PUT
+                | wire::ops::BLOB_SEAL
+                | wire::ops::BLOB_GET
+                | wire::ops::BLOB_CHUNK
+                | wire::ops::BLOB_DELETE
         ),
         caps::EVIDENCE_JOURNAL => matches!(op, core_ops::ATTEMPT_APPEND | core_ops::ATTEMPT_ACK),
         caps::TYPED_OUTCOMES => true,
@@ -1055,6 +1060,45 @@ where
                 .insert(caller.device, register.platform);
             Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_PUT) => {
+            let put: crate::blob::BlobPut = frame.open()?;
+            member_of(shared, &caller, put.space).await?;
+            shared
+                .blobs
+                .put(caller.device, &put, shared.limits.max_blob_chunks)
+                .await?;
+            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_SEAL) => {
+            let seal: crate::blob::BlobSeal = frame.open()?;
+            member_of(shared, &caller, seal.space).await?;
+            shared
+                .blobs
+                .seal(caller.device, &seal, shared.limits.max_blob_chunks)
+                .await?;
+            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
+            let get: crate::blob::BlobGet = frame.open()?;
+            member_of(shared, &caller, get.space).await?;
+            let chunk = shared.blobs.get(&get).await?;
+            Ok(vec![Frame::wrap(0, &chunk)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
+            let delete: crate::blob::BlobDelete = frame.open()?;
+            let rights = member_of(shared, &caller, delete.space).await?;
+            let owner = shared.blobs.owner_of(delete.space, &delete.blob).await?;
+            if owner.is_none() {
+                return Err(BrokerError::not_found());
+            }
+            if owner != Some(caller.device)
+                && !crate::policy::holds(&rights, crate::policy::rights::BURN)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            shared.blobs.delete(delete.space, &delete.blob).await?;
+            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+        }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             let append: AttemptAppend = frame.open()?;
             let space = handle(shared, append.space);
@@ -1115,6 +1159,25 @@ where
             }
         }
     }
+}
+
+/// The caller's rights in `space`, refusing a non-member with the uniform not-found.
+async fn member_of<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<BTreeSet<rtk_policy::Right>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
+    let caller_owned = caller.clone();
+    ask(retry, handle(shared, space), |reply| Command::Rights {
+        caller: caller_owned,
+        reply,
+    })
+    .await
 }
 
 /// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by

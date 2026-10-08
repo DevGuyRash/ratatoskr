@@ -74,6 +74,16 @@ pub mod ops {
     pub const CARD_UNLIST: &str = "authority.card-unlist";
     /// [`CardAck`](super::CardAck).
     pub const CARD_ACK: &str = "authority.card-ack";
+    /// [`BlobPut`](crate::blob::BlobPut).
+    pub const BLOB_PUT: &str = "blob.put";
+    /// [`BlobSeal`](crate::blob::BlobSeal).
+    pub const BLOB_SEAL: &str = "blob.seal";
+    /// [`BlobGet`](crate::blob::BlobGet).
+    pub const BLOB_GET: &str = "blob.get";
+    /// [`BlobChunk`](crate::blob::BlobChunk).
+    pub const BLOB_CHUNK: &str = "blob.chunk";
+    /// [`BlobDelete`](crate::blob::BlobDelete).
+    pub const BLOB_DELETE: &str = "blob.delete";
 }
 
 /// The capability authority submissions travel under.

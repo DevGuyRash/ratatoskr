@@ -252,7 +252,7 @@ where
         config.server.listen,
         operator_statement(&config.operator),
         push,
-        config.state.dir.join("kt.db"),
+        config.state.dir.clone(),
     )
     .limits(config.limits)
     .rates(config.rate)

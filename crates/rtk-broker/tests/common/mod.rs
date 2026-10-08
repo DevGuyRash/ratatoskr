@@ -484,7 +484,7 @@ impl Env {
             "127.0.0.1:0".parse().unwrap(),
             rtk_broker::operator_statement(&operator()),
             push,
-            self.path("kt.db"),
+            self.path("state"),
         )
         .limits(options.limits)
         .rates(options.rates)
