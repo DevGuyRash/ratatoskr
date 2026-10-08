@@ -240,27 +240,73 @@ fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
 }
 
 #[test]
-fn descriptor_approval_ceremony_and_effect_class_are_enforced() {
+fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
     for verb in [
         LinkVerb::View,
         LinkVerb::Post,
         LinkVerb::JoinGuest,
         LinkVerb::Enroll,
     ] {
-        let s = spec(75, LinkLevel::L1, verb);
-        let mut auth = authority();
-        auth.approved_scope = None;
-        assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
-        auth = authority();
-        auth.confirmed_scope = None;
-        assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
-        let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
-        assert_eq!(plan.operation().effect_class, EffectClass::E2);
-        let event = plan
-            .disclosure_event(attempt(75), &effect_key(), &signer())
-            .unwrap();
-        assert_eq!(event.record().statement.effect_class, EffectClass::E2);
+        for level in [LinkLevel::L1, LinkLevel::L2] {
+            let mut auth = authority();
+            auth.approval_required = true;
+            auth.approved_scope = None;
+            auth.confirmed_scope = None;
+            let plan = prepare(spec(75, level, verb), &auth, NOW, &registry()).unwrap();
+            assert!(!plan.operation().approval_required);
+            assert!(!plan.operation().ceremony_required);
+            let event = plan
+                .disclosure_event(attempt(75), &effect_key(), &signer())
+                .unwrap();
+            assert_eq!(event.record().statement.effect_class, EffectClass::E2);
+        }
     }
+    let mut s = spec(75, LinkLevel::L3, LinkVerb::View);
+    s.sources.push(source(1));
+    let mut auth = authority_for(&s);
+    auth.approved_scope = None;
+    auth.confirmed_scope = None;
+    let plan = prepare(s.clone(), &auth, NOW, &registry()).unwrap();
+    assert!(!plan.operation().approval_required);
+    assert!(!plan.operation().ceremony_required);
+    auth.approval_required = true;
+    let missing = prepare(s.clone(), &auth, NOW, &registry()).err().unwrap();
+    assert_eq!(missing.outcome(), Outcome::CeremonyRequired);
+    let proposal = missing.proposal.unwrap();
+    assert_eq!(
+        prepare(s.clone(), &auth, NOW, &registry())
+            .err()
+            .unwrap()
+            .proposal,
+        Some(proposal)
+    );
+    let mut changed = s.clone();
+    changed.sources.push(source(2));
+    assert_ne!(
+        prepare(changed, &auth, NOW, &registry())
+            .err()
+            .unwrap()
+            .proposal,
+        Some(proposal)
+    );
+    auth.confirmed_scope = Some([55; 32]);
+    assert_eq!(
+        prepare(s.clone(), &auth, NOW, &registry())
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    auth.confirmed_scope = authority_for(&s).confirmed_scope;
+    assert_eq!(
+        prepare(s.clone(), &auth, NOW, &registry())
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    auth.approved_scope = auth.confirmed_scope;
+    assert!(prepare(s, &auth, NOW, &registry()).is_ok());
 }
 
 #[test]

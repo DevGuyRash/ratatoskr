@@ -87,6 +87,7 @@ pub struct CreationAuthority {
     pub ceiling_at: Option<Timestamp>,
     pub locked: bool,
     pub gateway_accepted: bool,
+    /// Space-policy approval requirement for L3 creation (§13.8).
     pub approval_required: bool,
     /// Verified approval over the exact immutable scope. The runner consumes it atomically
     /// at the creation commit; prepare/preflight never consumes an approval.
@@ -250,7 +251,11 @@ pub fn prepare(
     if !registry.contains(&name) {
         return Err(Error::denied());
     }
-    let operation = registry.resolve(&name);
+    let mut operation = registry.resolve(&name);
+    // The core descriptors describe approval-capable operations. §13.8 makes this
+    // gate conditional on the space's L3 policy, not on every L1/L2 disclosure.
+    operation.approval_required = spec.level == LinkLevel::L3 && authority.approval_required;
+    operation.ceremony_required &= operation.approval_required;
     let disclosure = spec.level != LinkLevel::L0 && spec.verb == LinkVerb::View;
     // Effective, scope-filtered rights must name the actual operation. A right for an
     // unrelated narrower namespace cannot satisfy the unqualified required right.
@@ -386,12 +391,16 @@ pub fn prepare(
     }
     let scope = ApprovalScope::Resolved(scope);
     let scope_digest = scope.digest()?;
-    if (authority.approval_required || operation.approval_required)
-        && authority.approved_scope != Some(scope_digest)
-    {
-        return Err(Error::denied());
-    }
     if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
+        let digest = rtk_proto::tagged_digest(
+            "ratatoskr.link.create-proposal/1",
+            &(spec.id, spec.space, spec.creator, spec.device, scope_digest),
+        )?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        return Err(Error::ceremony(ProposalId::from_bytes(id)));
+    }
+    if operation.approval_required && authority.approved_scope != Some(scope_digest) {
         return Err(Error::denied());
     }
     let request = LinkRequest {

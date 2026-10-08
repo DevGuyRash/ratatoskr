@@ -68,13 +68,7 @@ pub async fn prepare<N: PasteNotes>(
         LinkLevel::L1
     };
     // Check rights and bounds before the first persistent operation.
-    let preliminary = CreationAuthority {
-        approval_required: false,
-        approved_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest()?),
-        confirmed_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest()?),
-        ..authority.clone()
-    };
-    crate::machine::prepare(spec.clone(), &preliminary, now, registry)?;
+    crate::machine::prepare(spec.clone(), authority, now, registry)?;
     let note = notes.store_note(spec.creator, content.clone()).await?;
     let message = note.message;
     if message.space != spec.space || !note.derivative_allowed {

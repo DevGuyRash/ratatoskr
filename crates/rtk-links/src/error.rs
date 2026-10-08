@@ -20,7 +20,7 @@ impl Error {
     pub(crate) fn ceremony(id: rtk_types::ProposalId) -> Self {
         Self {
             outcome: Outcome::CeremonyRequired,
-            reason: "admission ceremony",
+            reason: "human ceremony required",
             proposal: Some(id),
         }
     }

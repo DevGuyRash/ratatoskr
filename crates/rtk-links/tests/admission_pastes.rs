@@ -533,12 +533,8 @@ async fn paste_stores_attributed_note_and_ledgers_before_exposing_url() {
         urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
     let mut auth = authority();
     auth.approval_required = true;
-    auth.approved_scope = Some(
-        rtk_proto::ApprovalScope::Resolved(vec![(Seq(1), HeaderDigest::from_bytes([1; 32]))])
-            .digest()
-            .unwrap(),
-    );
-    auth.confirmed_scope = auth.approved_scope;
+    auth.approved_scope = None;
+    auth.confirmed_scope = None;
     assert!(
         paste::prepare(
             &notes,
