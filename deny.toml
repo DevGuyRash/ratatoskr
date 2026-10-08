@@ -144,6 +144,7 @@ skip = [
     { crate = "bitflags@1.3.2", reason = "portable-pty 0.9 fixes bitflags 1, while the workspace's nix and storage graph uses bitflags 2" },
     { crate = "cfg_aliases@0.1.1", reason = "portable-pty 0.9's nix 0.28 build script fixes cfg_aliases 0.1, while Ratatoskr's nix 0.30 uses cfg_aliases 0.2" },
     # Biscuit 6 fixes these older parser, crypto and proc-macro dependencies.
+    { crate = "itertools@0.10.5", reason = "build-time only: prost-derive 0.10 (biscuit-auth 6.0.0's protobuf codec) uses itertools 0.10; bindgen 0.72 (a build dependency under libcrux-secrets) uses 0.13" },
     { crate = "base64@0.13.1", reason = "biscuit-auth 6.0.0's URL-safe token codec; the workspace's HTTP/PEM surfaces use newer base64 versions" },
     { crate = "block-buffer@0.9.0", reason = "biscuit-auth 6.0.0's sha2 0.9 dependency; the workspace crypto stack uses block-buffer 0.10/0.12" },
     { crate = "der@0.6.1", reason = "biscuit-auth 6.0.0's pkcs8 0.9/P-256 compatibility tree; the workspace's current RustCrypto tree uses der 0.7" },
