@@ -672,7 +672,8 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .map_err(sqlite_error)?;
     let connection = &transaction;
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
+        "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
+         CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
          CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
          INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
          CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);

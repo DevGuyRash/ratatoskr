@@ -273,3 +273,33 @@ async fn missing_relocation_destination_is_never_recreated_as_empty_state() {
     assert!(router.route(space).await.is_err());
     assert!(!to.exists());
 }
+
+#[tokio::test]
+async fn changed_initial_shard_layout_is_refused_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = SqlitePrimaryStore::open(dir.path().join("a.db")).unwrap();
+    let b = SqlitePrimaryStore::open(dir.path().join("b.db")).unwrap();
+    let space = SpaceId::from_bytes([11; 16]);
+    let router = SqliteShardRouter::new(vec![a.clone(), b.clone()]).unwrap();
+    router.route(space).await.unwrap();
+    drop(router);
+    assert!(
+        SqliteShardRouter::new(vec![b.clone(), a.clone()])
+            .unwrap()
+            .route(space)
+            .await
+            .is_err()
+    );
+    assert!(
+        SqliteShardRouter::new(vec![a.clone()])
+            .unwrap()
+            .route(space)
+            .await
+            .is_err()
+    );
+    SqliteShardRouter::new(vec![a, b])
+        .unwrap()
+        .route(space)
+        .await
+        .unwrap();
+}

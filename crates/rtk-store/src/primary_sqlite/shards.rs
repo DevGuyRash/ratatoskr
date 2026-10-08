@@ -6,6 +6,7 @@ use super::*;
 #[derive(Clone)]
 pub struct SqliteShardRouter {
     initial: Arc<Vec<SqlitePrimaryStore>>,
+    layout_checked: Arc<tokio::sync::OnceCell<()>>,
     opened: Arc<tokio::sync::Mutex<BTreeMap<PathBuf, SqlitePrimaryStore>>>,
 }
 impl SqliteShardRouter {
@@ -24,10 +25,57 @@ impl SqliteShardRouter {
         }
         Ok(Self {
             initial: Arc::new(shards),
+            layout_checked: Arc::default(),
             opened: Arc::new(tokio::sync::Mutex::new(opened)),
         })
     }
+    async fn check_layout(&self) -> StoreResult<()> {
+        self.layout_checked
+            .get_or_try_init(|| async {
+                let paths = self
+                    .initial
+                    .iter()
+                    .map(|s| {
+                        s.file_path()?
+                            .to_str()
+                            .ok_or_else(|| StoreError::Invalid("SQLite path is not UTF-8".into()))
+                    })
+                    .collect::<StoreResult<Vec<_>>>()?;
+                let encoded =
+                    rtk_codec::to_vec(&paths).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                let fingerprint = rtk_crypto::sha256(&encoded);
+                for shard in self.initial.iter() {
+                    shard
+                        .database
+                        .write_isolated(Scope::Deployment, move |db| {
+                            db.execute(
+                                "INSERT INTO shard_layout VALUES(1,?1) ON CONFLICT DO NOTHING",
+                                [fingerprint],
+                            )
+                            .map_err(sqlite_error)?;
+                            let recorded: Vec<u8> = db
+                                .query_row(
+                                    "SELECT fingerprint FROM shard_layout WHERE id=1",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .map_err(sqlite_error)?;
+                            if recorded != fingerprint {
+                                return Err(StoreError::Invalid(
+                                    "configured SQLite shard count or order changed".into(),
+                                ));
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Ok(())
+            })
+            .await
+            .copied()
+    }
     pub async fn route(&self, space: SpaceId) -> StoreResult<SqlitePrimaryStore> {
+        self.check_layout().await?;
         let hash = rtk_crypto::sha256(space.as_bytes());
         let bucket = hash.iter().fold(0usize, |n, b| {
             ((n as u128 * 256 + u128::from(*b)) % self.initial.len() as u128) as usize
