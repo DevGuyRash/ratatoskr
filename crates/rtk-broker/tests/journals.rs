@@ -19,6 +19,7 @@ on_both! {
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
+    a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -564,6 +565,123 @@ async fn local_restore(env: Env) {
     alice.close().await;
     bob.close().await;
     broker.stop().await;
+}
+
+/// A journal is complete only if its chain is unbroken and its head is at or beyond the last
+/// witnessed head (§19, AT-RST-5). A journal rolled back consistently with the primary (as a
+/// restore from an older backup can leave them) looks complete on its own: started without
+/// its witnessed head, the broker serves and the lost revocation is simply gone. Checked
+/// against the head the witnesses co-signed, the broker starts fail-closed, naming the scope; a
+/// journal at its witnessed head serves; witness evidence that does not verify (another log's
+/// key) cannot show completeness either.
+async fn behind_witness(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    open_or_refusal::<AuthorityAck>(&laptop.call(&revoke).await).unwrap();
+    laptop.close().await;
+    broker.stop().await;
+
+    let scope = Scope::Principal(laptop_id.principal);
+    let head = env.journal_head(Db::Authority, scope).await;
+    assert_eq!(head.position, 1);
+    let log = log_key(7);
+    let heads = witnessed(&[head], &log);
+    let with = |witnessed: &rtk_broker::WitnessedHeads| Start {
+        witnessed: Some(witnessed.clone()),
+        ..Start::default()
+    };
+    let behind = |report: &rtk_broker::RestoreReport| {
+        report.failures.iter().any(|(kind, failed, failure)| {
+            *kind == rtk_store::JournalKind::Authority
+                && *failed == scope
+                && *failure == rtk_store::RestoreFailure::BehindWitness
+        })
+    };
+
+    let broker = env.start(with(&heads)).await;
+    assert_eq!(broker.mode, ServingMode::Serving, "at its witnessed head");
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &phone_id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
+    broker.stop().await;
+    let mut forged = witnessed(&[head], &log_key(8));
+    forged.log_key = log.public_key();
+    let broker = env.start(with(&forged)).await;
+    assert_eq!(
+        broker.mode,
+        ServingMode::FailClosed,
+        "evidence that does not verify"
+    );
+    assert!(behind(&broker.report), "{:?}", broker.report.failures);
+    broker.stop().await;
+
+    // The journal and the primary roll back together: the revocation never happened, as far
+    // as either can tell.
+    let scope_param = scope_bytes(scope);
+    for (db, sql) in [
+        (
+            Db::Authority,
+            "DELETE FROM journal_entries WHERE scope = $1",
+        ),
+        (Db::Authority, "DELETE FROM journal_heads WHERE scope = $1"),
+        (
+            Db::Primary,
+            "DELETE FROM journal_progress WHERE kind = 'authority' AND scope = $1",
+        ),
+        (
+            Db::Primary,
+            "DELETE FROM journal_state WHERE kind = 'authority' AND scope = $1",
+        ),
+    ] {
+        env.execute(db, sql, std::slice::from_ref(&scope_param))
+            .await;
+    }
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, ServingMode::Serving, "the loss is invisible");
+    let phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    phone.close().await;
+    broker.stop().await;
+
+    let broker = env.start(with(&heads)).await;
+    assert_eq!(
+        broker.mode,
+        ServingMode::FailClosed,
+        "behind its witnessed head"
+    );
+    assert!(behind(&broker.report), "{:?}", broker.report.failures);
+    assert_eq!(
+        refused(
+            &Client::connect(broker.addr, &env.ca, &laptop_id)
+                .await
+                .call(&revoke)
+                .await
+        ),
+        Outcome::JournalUnavailable
+    );
+    broker.stop().await;
+
+    // The broker process takes the witnessed heads from its configuration.
+    let state = env.path("broker");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("heads.rce"), rtk_codec::to_vec(&heads).unwrap()).unwrap();
+    let config = write_config(&env, &state, "[journal]\nwitnessed_heads = \"heads.rce\"\n");
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "FailClosed");
+    process.stop().await;
 }
 
 /// A broker whose journal store cannot be reached refuses to start; a running broker whose

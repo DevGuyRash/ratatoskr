@@ -73,7 +73,7 @@ pub use config::BrokerConfig;
 pub use context::Caller;
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
-pub use journal::{RestoreReport, ServingMode};
+pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
 pub use launch::{launch, operator_statement};

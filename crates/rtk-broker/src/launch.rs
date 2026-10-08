@@ -332,6 +332,10 @@ where
     .kt_origin(KT_ORIGIN)
     .restored(restored)
     .postgres(postgres);
+    let broker = match &config.journal.witnessed_heads {
+        Some(path) => broker.witnessed_heads(decode(&read(&config.state_path(path))?)?),
+        None => broker,
+    };
     let broker = match federation(config)? {
         Some(settings) => broker.federation(settings),
         None => broker,

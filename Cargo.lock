@@ -4502,6 +4502,7 @@ name = "rtk-broker"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ct-merkle",
  "data-encoding",
  "deadpool-postgres",
  "futures",

@@ -381,6 +381,8 @@ pub struct Start {
     )>,
     /// Where the broker listens (any free loopback port when `None`).
     pub listen: Option<SocketAddr>,
+    /// The journals' last witnessed heads to check at start.
+    pub witnessed: Option<rtk_broker::WitnessedHeads>,
 }
 
 impl Default for Start {
@@ -398,6 +400,7 @@ impl Default for Start {
             links: None,
             services: Vec::new(),
             listen: None,
+            witnessed: None,
         }
     }
 }
@@ -687,6 +690,9 @@ impl Env {
         for (cap, op, service) in options.services {
             broker = broker.service(cap, op, service).unwrap();
         }
+        if let Some(witnessed) = options.witnessed {
+            broker = broker.witnessed_heads(witnessed);
+        }
         let broker = match federation {
             Some(settings) => broker.federation(settings),
             None => broker,
@@ -933,6 +939,127 @@ fn pg_values(params: &[SqlParam]) -> Vec<Box<dyn tokio_postgres::types::ToSql + 
             },
         )
         .collect()
+}
+
+impl Env {
+    /// The current head of `scope` in one of this world's journals (the broker stopped).
+    pub async fn journal_head(&self, db: Db, scope: rtk_proto::Scope) -> rtk_proto::JournalHead {
+        match self.backend {
+            Backend::Sqlite => {
+                let journal =
+                    rtk_store::SqliteJournalStore::open(self.path(Self::sqlite_file(db))).unwrap();
+                rtk_store::JournalStore::head(&journal, scope)
+                    .await
+                    .unwrap()
+            }
+            Backend::Postgres => {
+                let pg = self.pg.as_ref().unwrap();
+                let primary =
+                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+                        .await
+                        .unwrap();
+                let journal = rtk_store_pg::PostgresJournalStore::from_pool(
+                    pg.pool(&self.pg_db(db), 2),
+                    &primary,
+                )
+                .await
+                .unwrap();
+                rtk_store::JournalStore::head(&journal, scope)
+                    .await
+                    .unwrap()
+            }
+        }
+    }
+}
+
+/// A witness's key and its pinned record, independent of every other witness made here.
+fn witness(seed: u8) -> (rtk_kt::TransparencySigningKey, rtk_kt::WitnessRecord) {
+    let key = rtk_kt::TransparencySigningKey::from_seed(
+        format!("w{seed}"),
+        rtk_kt::NoteRole::Witness,
+        &[seed; 32],
+    )
+    .unwrap();
+    let declaration = SigningKey::generate(&mut OsRng, KeyClass::Witness);
+    let record = rtk_kt::WitnessRecord {
+        name: format!("w{seed}"),
+        public_key: key.public_key(),
+        declared_operator: format!("operator {seed}"),
+        declared_infrastructure: format!("infrastructure {seed}"),
+        cosigning_endpoint: format!("https://w{seed}.example"),
+        independence: rtk_kt::IndependenceStatement {
+            controlling_entity: format!("entity {seed}"),
+            administrators: vec![format!("admin {seed}")],
+            hosting_account: format!("hosting {seed}"),
+            state_backend: format!("state {seed}"),
+            infrastructure: vec![format!("infrastructure {seed}")],
+        },
+        declaration_key: declaration.verifying_key(),
+        declaration_signature: None,
+    }
+    .sign_declaration(&declaration)
+    .unwrap();
+    (key, record)
+}
+
+/// The authority journal `heads` checkpointed in a log signed by `log_key` and co-signed by two
+/// of three independent witnesses (the policy asks for two).
+pub fn witnessed(
+    heads: &[rtk_proto::JournalHead],
+    log_key: &rtk_kt::TransparencySigningKey,
+) -> rtk_broker::WitnessedHeads {
+    let origin = "rtk.test/journal-heads";
+    let mut tree = ct_merkle::mem_backed_tree::MemoryBackedTree::<sha2::Sha256, Vec<u8>>::new();
+    for head in heads {
+        tree.push(rtk_kt::encode_journal_head(head).unwrap());
+    }
+    let mut root = [0u8; 32];
+    root.copy_from_slice(tree.root().as_bytes());
+    let mut note = rtk_kt::CheckpointNote::sign(
+        rtk_kt::LogHead {
+            origin: origin.into(),
+            size: heads.len() as u64,
+            root,
+        },
+        log_key,
+    )
+    .unwrap();
+    let witnesses: Vec<_> = (1..=3).map(witness).collect();
+    for (key, _) in &witnesses[..2] {
+        let cosignature = rtk_kt::Cosignature::sign(key, &note, now())
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        note = note.with_signature(cosignature).unwrap();
+    }
+    let host = witness(90).1.independence;
+    let policy = rtk_kt::WitnessPolicy::new(
+        2,
+        witnesses.into_iter().map(|(_, record)| record).collect(),
+        host,
+    )
+    .unwrap();
+    rtk_broker::WitnessedHeads {
+        policy,
+        origin: origin.into(),
+        log_key: log_key.public_key(),
+        authority: heads
+            .iter()
+            .enumerate()
+            .map(|(index, head)| rtk_kt::WitnessedJournalHead {
+                journal_head: *head,
+                checkpoint: note.clone(),
+                kt_index: index as u64,
+                inclusion_proof: tree.prove_inclusion(index).as_bytes().to_vec(),
+            })
+            .collect(),
+        evidence: Vec::new(),
+    }
+}
+
+/// A key a log signs its checkpoints with.
+pub fn log_key(seed: u8) -> rtk_kt::TransparencySigningKey {
+    rtk_kt::TransparencySigningKey::from_seed("rtk.test/log", rtk_kt::NoteRole::Log, &[seed; 32])
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------------------------

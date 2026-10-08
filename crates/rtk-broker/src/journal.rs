@@ -60,6 +60,56 @@ pub enum ServingMode {
     FailClosed,
 }
 
+/// The last journal heads the witnesses co-signed (§19: "the journal is complete" means its
+/// hash chain is unbroken and its head is at or beyond the last witnessed head). Checkpointing
+/// journal heads with the witnesses is `rtk-kt`'s; a start (a restore above all) takes the
+/// heads kept apart from the broker, from the witnesses or a peer's mirror, and fails closed
+/// over a journal behind one of them, or when one does not verify.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessedHeads {
+    /// The witnesses and how many independent ones must co-sign a checkpoint.
+    pub policy: rtk_kt::WitnessPolicy,
+    /// The origin of the log the journal heads are checkpointed in.
+    pub origin: String,
+    /// That log's key.
+    pub log_key: rtk_kt::TransparencyPublicKey,
+    /// The authority journal's last witnessed head of each scope.
+    pub authority: Vec<rtk_kt::WitnessedJournalHead>,
+    /// The execution-evidence journal's.
+    pub evidence: Vec<rtk_kt::WitnessedJournalHead>,
+}
+
+impl WitnessedHeads {
+    /// The heads of `kind`'s journal by scope: verified (the checkpoint signed by the log key,
+    /// co-signed by enough independent witnesses, and including the head), or not.
+    fn verified(
+        &self,
+        kind: JournalKind,
+        now: Timestamp,
+    ) -> std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>> {
+        let heads = match kind {
+            JournalKind::Authority => &self.authority,
+            JournalKind::Evidence => &self.evidence,
+        };
+        heads
+            .iter()
+            .map(|witnessed| {
+                let head = witnessed.journal_head;
+                let verified = rtk_kt::check_journal_mirror(
+                    witnessed,
+                    &head,
+                    &self.policy,
+                    &self.origin,
+                    &self.log_key,
+                    now,
+                )
+                .is_ok();
+                (head.scope, verified.then_some(head))
+            })
+            .collect()
+    }
+}
+
 /// What a startup found and decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -447,17 +497,28 @@ where
                 .is_some())
     }
 
-    /// Startup: repair every scope, inspect both journals, and decide the serving mode.
-    pub(crate) async fn restore(&self, restored: bool) -> RestoreReport {
+    /// Startup: repair every scope, inspect both journals against their last witnessed heads
+    /// (when given), and decide the serving mode.
+    pub(crate) async fn restore(
+        &self,
+        restored: bool,
+        witnessed: Option<&WitnessedHeads>,
+        now: Timestamp,
+    ) -> RestoreReport {
         let registry = self.registry().await.unwrap_or_default();
         let mut failures = Vec::new();
         let mut healths = Vec::new();
+        let mut evidence_heads = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
+            let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
+            // A scope with a witnessed head is inspected even when neither the journal nor
+            // the (possibly older) primary names it any more.
             let mut scopes: BTreeSet<Scope> = registry
                 .iter()
                 .filter(|(tag, _)| *tag == kind_tag(kind))
                 .map(|(_, scope)| *scope)
+                .chain(heads.keys().copied())
                 .collect();
             match journal.scopes().await {
                 Ok(listed) => scopes.extend(listed),
@@ -468,11 +529,23 @@ where
                 }
             }
             for scope in scopes {
-                let health = self.repair_scope(kind, scope).await;
+                let health = match heads.get(&scope) {
+                    // Witness evidence that does not verify cannot show completeness.
+                    Some(None) => {
+                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        healths.push((kind, JournalHealth::unavailable()));
+                        continue;
+                    }
+                    Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
+                    None => self.repair_scope(kind, scope, None).await,
+                };
                 for failure in health.failures() {
                     failures.push((kind, scope, failure.clone()));
                 }
                 healths.push((kind, health));
+            }
+            if kind == JournalKind::Evidence {
+                evidence_heads = heads;
             }
             self.registered
                 .lock()
@@ -556,7 +629,7 @@ where
         };
         let mut evidence_gaps = Vec::new();
         if evidence_incomplete {
-            evidence_gaps = self.mark_gaps().await;
+            evidence_gaps = self.mark_gaps(&evidence_heads).await;
         }
         self.set_mode(mode);
         RestoreReport {
@@ -566,8 +639,14 @@ where
         }
     }
 
-    /// Replay one scope past `applied_through` and inspect its chain.
-    async fn repair_scope(&self, kind: JournalKind, scope: Scope) -> JournalHealth {
+    /// Replay one scope past `applied_through` and inspect its chain, against its last
+    /// witnessed head when there is one.
+    async fn repair_scope(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        witnessed: Option<rtk_proto::JournalHead>,
+    ) -> JournalHealth {
         let journal = self.journal(kind);
         let replayed = match kind {
             JournalKind::Authority => {
@@ -595,14 +674,14 @@ where
             Ok(head) => head.position,
             Err(_) => return JournalHealth::unavailable(),
         };
-        let health = inspect_journal(journal, scope, applied, None).await;
+        let health = inspect_journal(journal, scope, applied, witnessed).await;
         match replayed {
             Ok(()) => health,
             Err(StoreError::Unavailable) => JournalHealth::unavailable(),
             Err(_) if health.complete() => {
                 // Replay refused a suffix the inspection could not see (for example a primary
                 // ahead of the journal): never treat that as complete.
-                inspect_journal(journal, scope, u64::MAX, None).await
+                inspect_journal(journal, scope, u64::MAX, witnessed).await
             }
             Err(_) => health,
         }
@@ -611,19 +690,23 @@ where
     /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
     /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
     /// configured, so the window starts at the epoch.
-    async fn mark_gaps(&self) -> Vec<(SpaceId, EvidenceGap)> {
+    async fn mark_gaps(
+        &self,
+        witnessed: &std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>>,
+    ) -> Vec<(SpaceId, EvidenceGap)> {
         let mut spaces = BTreeSet::new();
         if let Ok(claims) = self.primary.claims_since(Timestamp::UNIX_EPOCH).await {
             spaces.extend(claims.into_iter().map(|(space, _)| space));
         }
         let mut gaps = Vec::new();
         for space in spaces {
+            let witness = witnessed.get(&Scope::Space(space)).copied().flatten();
             if let Ok(marked) = mark_evidence_gaps(
                 &self.primary,
                 &self.evidence,
                 space,
                 Timestamp::UNIX_EPOCH,
-                None,
+                witness,
             )
             .await
             {

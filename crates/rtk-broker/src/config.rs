@@ -157,6 +157,10 @@ pub struct JournalConfig {
     pub authority: JournalTarget,
     /// The execution-evidence journal (§10.3).
     pub evidence: JournalTarget,
+    /// The journals' last witnessed heads (an RCE-encoded [`crate::WitnessedHeads`]), kept apart
+    /// from the broker, to check the journals against at start (§19).
+    #[serde(default)]
+    pub witnessed_heads: Option<PathBuf>,
 }
 
 /// One journal store.

@@ -64,6 +64,7 @@ tempfile.workspace = true
 rusqlite.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 rcgen.workspace = true
+ct-merkle.workspace = true
 
 # The scenario tests run every case on SQLite and on PostgreSQL.
 [[test]]

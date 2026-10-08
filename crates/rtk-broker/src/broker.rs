@@ -55,6 +55,7 @@ pub struct BrokerBuilder<P, J> {
     behind_proxy: bool,
     federation: Option<crate::federation::FederationSettings>,
     links: Option<Arc<dyn crate::router::LinkService>>,
+    witnessed: Option<crate::journal::WitnessedHeads>,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -101,7 +102,15 @@ where
             behind_proxy: false,
             federation: None,
             links: None,
+            witnessed: None,
         }
+    }
+
+    /// Check the journals against their last witnessed heads at start (§19): a journal behind
+    /// one (or a head that does not verify) starts the broker fail-closed.
+    pub fn witnessed_heads(mut self, heads: crate::journal::WitnessedHeads) -> Self {
+        self.witnessed = Some(heads);
+        self
     }
 
     /// Serve link fetches on `/l/<id>` through `service` (§13.4); without one every link
@@ -188,7 +197,9 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals.restore(self.restored).await;
+        let report = journals
+            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
+            .await;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
