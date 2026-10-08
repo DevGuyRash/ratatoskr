@@ -505,6 +505,12 @@ where
             Bytes::from_static(b"malformed"),
         );
     }
+    // The responses are held until the batch ends, so their total is bounded too: once a
+    // response body's worth is collected, the remaining requests are not run and are answered
+    // `overloaded` (the client sends them again), never amplified into an unbounded response.
+    let budget = server.shared.limits.max_body_bytes;
+    let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
+    let mut size = 0usize;
     let mut responses = Vec::new();
     for frame in requests {
         // A request in the batch after the session ended (a `session.close` earlier in the
@@ -513,16 +519,24 @@ where
             responses.extend(close_frame(reason));
             break;
         }
-        responses.extend(
-            dispatch(
-                &server.shared,
-                &server.sessions,
-                &server.router,
-                &session,
-                frame,
-            )
-            .await,
-        );
+        if size >= budget {
+            let mut answer = refusal(&BrokerError::Overloaded { retry_after });
+            answer.corr = frame.corr;
+            responses.push(answer);
+            continue;
+        }
+        for response in dispatch(
+            &server.shared,
+            &server.sessions,
+            &server.router,
+            &session,
+            frame,
+        )
+        .await
+        {
+            size = size.saturating_add(response.body.len());
+            responses.push(response);
+        }
     }
     frames_response(&responses)
 }

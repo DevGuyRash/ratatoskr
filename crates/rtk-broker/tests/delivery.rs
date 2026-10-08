@@ -17,6 +17,7 @@ on_both! {
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
     a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
+    a_batch_of_reads_cannot_amplify_its_response => response_budget;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
     a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
@@ -232,6 +233,94 @@ async fn cursor_domain(env: Env) {
         );
         ahead.close().await;
     }
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// Small requests cannot amplify into an unbounded response: a cursor read answers at most a
+/// response body's worth of records (the reader continues from its `through`), and an HTTPS
+/// batch stops running requests once a body's worth of responses is collected, answering the
+/// rest `overloaded` so the client sends them again.
+async fn response_budget(env: Env) {
+    let budget = 256 * 1024;
+    let broker = env
+        .start(Start {
+            limits: Limits {
+                max_body_bytes: budget,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut last = 0;
+    for i in 0..10u8 {
+        last = send_text(&mut alice, space, 1, &vec![i; 60 * 1024])
+            .await
+            .annotation
+            .statement
+            .seq
+            .0;
+    }
+
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    let read = |corr: u64, after: u64| {
+        Frame::wrap(
+            corr,
+            &rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 128,
+            },
+        )
+        .unwrap()
+    };
+    let reply = https
+        .authed(
+            "POST",
+            "/v1/frames",
+            rtk_codec::to_vec(&(1..=64).map(|corr| read(corr, added)).collect::<Vec<_>>()).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.len() < 2 * budget + 64 * 1024,
+        "the batch's response is bounded: {} bytes",
+        reply.body.len()
+    );
+    let answers: Vec<Frame> = rtk_codec::from_slice(&reply.body).unwrap();
+    let first: Vec<&Frame> = answers.iter().filter(|frame| frame.corr == 1).collect();
+    let end: rtk_proto::CursorEnd = first.last().unwrap().open().unwrap();
+    assert!(
+        end.through.0 > added && end.through.0 < last,
+        "one read stops at a body's worth: through {} of {last}",
+        end.through.0
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|frame| frame.corr == 64 && refused(frame) == Outcome::Overloaded),
+        "requests past the response budget are not run"
+    );
+
+    // Reading on from `through` delivers the rest.
+    let mut after = end.through.0;
+    let mut seen = first.len() - 1;
+    while after < last {
+        let answers = https.frames(vec![read(1, after)]).await;
+        let end: rtk_proto::CursorEnd = answers.last().unwrap().open().unwrap();
+        assert!(end.through.0 > after, "progress");
+        seen += answers.len() - 1;
+        after = end.through.0;
+    }
+    assert_eq!(seen, 10, "every message once across the reads");
     alice.close().await;
     broker.stop().await;
 }

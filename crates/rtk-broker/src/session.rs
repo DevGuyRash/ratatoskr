@@ -893,7 +893,17 @@ impl Outbox {
                 self.catch_up_page(shared, space).await?;
             }
         }
-        let n = self.ready.len().min(max);
+        // At most `max` frames and, past the first, a response body's worth of bytes.
+        let budget = shared.limits.max_body_bytes;
+        let mut size = 0usize;
+        let mut n = 0;
+        for frame in self.ready.iter().take(max) {
+            if n > 0 && size.saturating_add(frame.body.len()) > budget {
+                break;
+            }
+            size = size.saturating_add(frame.body.len());
+            n += 1;
+        }
         Ok(self.ready.drain(..n).collect())
     }
 
@@ -1679,9 +1689,18 @@ where
         .primary
         .read_space_from(read.space, from, max)
         .await?;
-    let through = items.last().map_or(read.after, |item| item.seq);
+    // One read answers at most a response body's worth of records (always at least one); the
+    // reader continues from `through`, so a read never amplifies into an unbounded response.
+    let budget = shared.limits.max_body_bytes;
+    let mut through = read.after;
+    let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
+        if size >= budget {
+            break;
+        }
+        size = size.saturating_add(item.ciphertext.len());
+        through = item.seq;
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
