@@ -403,7 +403,10 @@ const fn catalog_entry(
             "at every action boundary",
             "actions by an uncontrolled X0 endpoint",
             "not applicable",
-            NO_BOUNDS,
+            &[
+                Param::CapabilityTokenLifetime,
+                Param::CapabilityTokenLifetimeSensitive,
+            ],
             &["core.typed-outcomes"],
         ),
         7 => (
@@ -420,7 +423,7 @@ const fn catalog_entry(
             "at delivery and effect dispatch",
             "what another endpoint does after receiving plaintext",
             "not applicable",
-            &[Param::ConsentFreshness],
+            &[Param::ConsentFreshness, Param::ControllerObjectionWindow],
             &["consent.manifest", "consent.bridge-opt-in"],
         ),
         8 => (
@@ -597,7 +600,7 @@ const fn catalog_entry(
             "at append and restore",
             "the external system's own transaction semantics",
             "not applicable",
-            NO_BOUNDS,
+            &[Param::DedupRetention],
             &["journal.evidence"],
         ),
         20 => (
@@ -624,7 +627,7 @@ const fn catalog_entry(
             "verify receipt signature, kind, subject, and issuer",
             "on receipt ingestion",
             "what the issuer did not observe",
-            "not applicable",
+            "no bound",
             NO_BOUNDS,
             NONE,
         ),
@@ -949,7 +952,7 @@ fn condition_id(name: &str) -> ConditionId {
     }
 }
 
-/// A bound failure always wins over evidence and never degrades to a weaker label.
+/// A condition or bound failure wins over evidence and never degrades to a weaker label.
 pub fn evaluate(
     id: &str,
     bounds: &Bounds,
@@ -990,18 +993,6 @@ pub fn evaluate(
         detection_does_not_cover: Some(def.detection_does_not_cover.into()),
         maximum_overshoot: Some(def.maximum_overshoot.into()),
     };
-    if let Some(p) = bounds.violated.iter().find(|p| dependencies.contains(p)) {
-        return Ok(GuaranteeView {
-            record,
-            assurance: None,
-            unavailable: Some(UnavailableReason {
-                reason: format!("bound-violated:{p}"),
-                outcome: Some(Outcome::BoundViolated { parameter: *p }),
-            }),
-            evidence: EvidenceStatus::ImplementedUnproven,
-            evidence_label: "unavailable".into(),
-        });
-    }
     let required = requirement(def.assurance);
     let (evidence, proven) = if required == EvidenceRequirement::None {
         (EvidenceStatus::ImplementedUnproven, true)
@@ -1023,6 +1014,46 @@ pub fn evaluate(
             }
         })
     };
+    if let Some(p) = bounds.violated.iter().find(|p| dependencies.contains(p)) {
+        return Ok(GuaranteeView {
+            record,
+            assurance: None,
+            unavailable: Some(UnavailableReason {
+                reason: format!("bound-violated:{p}"),
+                outcome: Some(Outcome::BoundViolated { parameter: *p }),
+            }),
+            evidence,
+            evidence_label: "unavailable".into(),
+        });
+    }
+    let unmet = record
+        .conditions
+        .iter()
+        .find(|condition| !condition.holds)
+        .map(|condition| condition.name.clone())
+        .or_else(|| {
+            unmet_conditions
+                .iter()
+                .find_map(|condition| match condition {
+                    ConditionId::Parameter(parameter) if dependencies.contains(parameter) => {
+                        Some(parameter.to_string())
+                    }
+                    _ => None,
+                })
+        });
+    if let Some(condition) = unmet {
+        let unavailable = UnavailableReason {
+            reason: format!("condition unmet: {condition}"),
+            outcome: (id == "human-ceremonies").then_some(Outcome::CeremonyRequired),
+        };
+        return Ok(GuaranteeView {
+            record,
+            assurance: None,
+            unavailable: Some(unavailable),
+            evidence,
+            evidence_label: "unavailable".into(),
+        });
+    }
     if matches!(
         def.assurance,
         AssuranceLevel::Unavailable | AssuranceLevel::NotProvided

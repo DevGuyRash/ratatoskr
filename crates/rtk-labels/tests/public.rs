@@ -922,6 +922,67 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     let conditions = &host_view.record.conditions;
+    assert!(host_view.is_unavailable());
+    assert!(host_view.assurance.is_none());
+    assert_eq!(
+        host_view.unavailable.as_ref().unwrap().reason,
+        "condition unmet: k independent witnesses"
+    );
+    for (id, condition, outcome) in [
+        (
+            "secrets-opacity-veiled",
+            guarantees::ConditionId::Parameter(Param::VQuorum),
+            None,
+        ),
+        (
+            "secrets-budgets",
+            guarantees::ConditionId::named(
+                "the independent V quorum or hardware counter is available",
+            ),
+            None,
+        ),
+        (
+            "human-ceremonies",
+            guarantees::ConditionId::named(
+                "the confirmation channel is outside the agent's control",
+            ),
+            Some(rtk_types::Outcome::CeremonyRequired),
+        ),
+    ] {
+        let view = guarantees::evaluate(
+            id,
+            &Bounds::ok(),
+            &BTreeSet::from([condition]),
+            Some(&verified),
+        )
+        .unwrap();
+        assert!(view.is_unavailable(), "{id}");
+        assert!(view.assurance.is_none(), "{id}");
+        assert_eq!(view.unavailable.unwrap().outcome, outcome);
+    }
+    for (id, parameter) in [
+        ("authority", Param::CapabilityTokenLifetime),
+        ("authority", Param::CapabilityTokenLifetimeSensitive),
+        ("consent", Param::ControllerObjectionWindow),
+        ("effects", Param::DedupRetention),
+    ] {
+        let view = guarantees::evaluate(
+            id,
+            &Bounds::violated([parameter]),
+            &BTreeSet::new(),
+            Some(&verified),
+        )
+        .unwrap();
+        assert!(view.assurance.is_none(), "{id}: {parameter}");
+        assert_eq!(
+            view.unavailable.unwrap().outcome,
+            Some(rtk_types::Outcome::BoundViolated { parameter })
+        );
+    }
+    assert_eq!(
+        guarantees::lookup("receipts").unwrap().maximum_overshoot,
+        "no bound"
+    );
     assert!(
         conditions
             .iter()
