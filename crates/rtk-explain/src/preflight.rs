@@ -340,11 +340,26 @@ fn authority(
     operation: &OperationRequest,
     consent: Option<&ConsentResult>,
 ) -> Decision {
+    let mut operation = operation.clone();
+    if let ActionKind::Send(request) = &action.kind {
+        operation.wake_requested = request.wake_requested();
+        if action
+            .operation
+            .target
+            .is_some_and(|id| !action.recipients.contains_key(&id))
+            || request
+                .wake_targets()
+                .iter()
+                .any(|id| !action.recipients.contains_key(id))
+        {
+            return Decision::Refused(Outcome::HeaderMismatch);
+        }
+    }
     let a = &snapshot.authority;
     let d = rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
         registry: &snapshot.registry,
         principal: a.principal,
-        operation,
+        operation: &operation,
         role_rights: &a.role_rights,
         grants: &a.grants,
         token: a.token.as_ref(),

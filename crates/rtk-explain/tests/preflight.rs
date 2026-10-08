@@ -52,7 +52,7 @@ proptest! {
     }
 
     #[test]
-    fn wake_parity_and_nonconsumption(capacity in 0u32..8, quiet in 0usize..4, ceiling in 0usize..4, requested in 1usize..4, consent_ceiling in 0usize..4) {
+    fn wake_parity_and_nonconsumption(capacity in 0u32..8, quiet in 0usize..4, ceiling in 0usize..4, requested in 1usize..4, consent_ceiling in 0usize..4, inherited_ceiling in 0usize..4) {
         let levels = [WakeLevel::None, WakeLevel::Normal, WakeLevel::Urgent, WakeLevel::Interrupt];
         let mut s = snapshot();
         let mut a = action();
@@ -62,6 +62,7 @@ proptest! {
         s.recipients.get_mut(&principal(2)).unwrap().quiet_hours_ceiling = levels[quiet];
         let request = rtk_wake::WakeRequest::new(levels[requested], [principal(2)]).unwrap();
         a.kind = ActionKind::Send(request.clone());
+        s.authority.inherited = InheritedConstraints::new([Constraint::WakeCeiling(levels[inherited_ceiling])].into());
         let before = format!("{s:?}").into_bytes();
         let mut budgets = s.wake.budgets.clone();
         let mut coalescer = s.wake.coalescer.clone();
@@ -70,10 +71,64 @@ proptest! {
             quiet_hours_ceiling: levels[quiet], budgets: &mut budgets, coalescer: &mut coalescer,
             group: s.wake.group, role: s.wake.role.as_ref(), message_seq: s.wake.message_seq, cycles: &s.wake.cycles }).unwrap();
         let r = evaluate(&s, &a);
-        prop_assert_eq!(r.recipients[0].wake.as_ref(), Some(&execution));
+        if levels[requested] > levels[inherited_ceiling] {
+            prop_assert_eq!(&r.decision, &Decision::Refused(Outcome::PolicyDenied));
+            prop_assert!(r.recipients[0].wake.is_none());
+        } else {
+            prop_assert_eq!(r.recipients[0].wake.as_ref(), Some(&execution));
+        }
         prop_assert_eq!(&before, &format!("{s:?}").into_bytes());
         prop_assert_eq!(rtk_codec::to_vec(&r).unwrap(), rtk_codec::to_vec(&evaluate(&s, &a)).unwrap());
     }
+}
+
+#[test]
+fn send_binds_authority_to_wake_and_each_recipient() {
+    let mut s = snapshot();
+    let mut a = action();
+    s.authority.inherited =
+        InheritedConstraints::new([Constraint::WakeCeiling(WakeLevel::Normal)].into());
+    a.kind =
+        ActionKind::Send(rtk_wake::WakeRequest::new(WakeLevel::Interrupt, [principal(2)]).unwrap());
+    for declared in [WakeLevel::None, WakeLevel::Normal, WakeLevel::Interrupt] {
+        a.operation.wake_requested = declared;
+        assert_eq!(
+            evaluate(&s, &a).decision,
+            Decision::Refused(Outcome::PolicyDenied)
+        );
+    }
+    a.kind = ActionKind::Send(rtk_wake::WakeRequest::none());
+    s.authority.inherited = InheritedConstraints::new([Constraint::Target(principal(2))].into());
+    a.operation.target = Some(principal(2));
+    s.recipients
+        .insert(principal(3), s.recipients[&principal(2)].clone());
+    a.recipients
+        .insert(principal(3), a.recipients[&principal(2)].clone());
+    let report = evaluate(&s, &a);
+    assert_eq!(report.recipients[0].decision, Decision::Allowed);
+    assert_eq!(
+        report.recipients[1].decision,
+        Decision::Refused(Outcome::PolicyDenied)
+    );
+    assert_eq!(report.decision, Decision::Refused(Outcome::PolicyDenied));
+}
+
+#[test]
+fn send_rejects_targets_missing_from_recipient_inputs() {
+    let s = snapshot();
+    let mut a = action();
+    a.operation.target = Some(principal(3));
+    assert_eq!(
+        evaluate(&s, &a).decision,
+        Decision::Refused(Outcome::HeaderMismatch)
+    );
+    a.operation.target = None;
+    a.kind =
+        ActionKind::Send(rtk_wake::WakeRequest::new(WakeLevel::Normal, [principal(3)]).unwrap());
+    assert_eq!(
+        evaluate(&s, &a).decision,
+        Decision::Refused(Outcome::HeaderMismatch)
+    );
 }
 
 #[test]
