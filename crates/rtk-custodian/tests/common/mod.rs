@@ -807,9 +807,28 @@ pub async fn run_child() {
     let mut config = child_config(&dir, clock.clone());
     config.network = Some(network_with_root(root, &[origin.as_str()], clock));
     let custodian = Custodian::open(config).await.unwrap();
-    let call: UseCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
-    let answer = custodian.use_secret(call).await;
-    std::fs::write(dir.join("answer"), rtk_codec::to_vec(&answer).unwrap()).unwrap();
+    let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
+    let answer = match call {
+        ChildCall::Use(call) => rtk_codec::to_vec(&custodian.use_secret(*call).await),
+        ChildCall::Exchange(call) => {
+            let (creator, request, spec) = *call;
+            rtk_codec::to_vec(&custodian.exchange(&creator, request, spec).await)
+        }
+    };
+    std::fs::write(dir.join("answer"), answer.unwrap()).unwrap();
+}
+
+/// What a crash test's child process runs.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum ChildCall {
+    Use(Box<UseCall>),
+    Exchange(
+        Box<(
+            CreatorContext,
+            IngestRequest,
+            rtk_custodian::protocol::ExchangeSpec,
+        )>,
+    ),
 }
 
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
@@ -839,7 +858,7 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
 pub async fn crash_in_child(
     dir: &std::path::Path,
     test_name: &str,
-    call: &UseCall,
+    call: &ChildCall,
     failpoint: &str,
 ) {
     std::fs::write(dir.join("call"), rtk_codec::to_vec(call).unwrap()).unwrap();

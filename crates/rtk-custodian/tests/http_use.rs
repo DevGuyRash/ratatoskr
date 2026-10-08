@@ -585,7 +585,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     crash_in_child(
         dir.path(),
         "crash_child",
-        &attempt(effect),
+        &ChildCall::Use(Box::new(attempt(effect))),
         "custodian.use.after_admit",
     )
     .await;
@@ -607,7 +607,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     crash_in_child(
         dir.path(),
         "crash_child",
-        &attempt(effect),
+        &ChildCall::Use(Box::new(attempt(effect))),
         "custodian.use.after_calling",
     )
     .await;
@@ -624,7 +624,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     crash_in_child(
         dir.path(),
         "crash_child",
-        &attempt(effect),
+        &ChildCall::Use(Box::new(attempt(effect))),
         "custodian.use.after_call",
     )
     .await;
@@ -635,9 +635,24 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
         Outcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(orders(), 2, "the call is never made again");
-    // Three effects, three spends: no retry spent again.
+    drop(custodian);
+
+    // Killed before the admission's commit reached the store: nothing happened, so even the
+    // same passport is admitted, once, on retry.
+    let first_try = attempt(journaled());
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(first_try.clone())),
+        "custodian.store.before_commit",
+    )
+    .await;
+    let custodian = open().await;
+    done(&custodian.use_secret(first_try).await);
+    assert_eq!(orders(), 3);
+    // Four effects, four spends: no retry spent again.
     let explanation = custodian.explain(policy.handle).await.unwrap();
-    assert_eq!(explanation.handle.budget_remaining(), Some(7));
+    assert_eq!(explanation.handle.budget_remaining(), Some(6));
 }
 
 /// The child process of the crash tests in this file.
@@ -1167,7 +1182,7 @@ async fn a_crash_inside_a_charged_release_over_charges_and_never_recomputes() {
     crash_in_child(
         dir.path(),
         "crash_child",
-        &reserved,
+        &ChildCall::Use(Box::new(reserved.clone())),
         "custodian.release.after_reserve",
     )
     .await;
@@ -1191,7 +1206,7 @@ async fn a_crash_inside_a_charged_release_over_charges_and_never_recomputes() {
     crash_in_child(
         dir.path(),
         "crash_child",
-        &committed,
+        &ChildCall::Use(Box::new(committed.clone())),
         "custodian.release.after_commit",
     )
     .await;
@@ -1444,5 +1459,236 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
             .unwrap_err()
             .outcome,
         Outcome::EpochStale
+    );
+}
+
+/// MED-10.6-SECRET, SEC-7.11-CREATE-GEN-EXCH: an exchange is an E3 effect. It is bound to the
+/// endpoint's journaled key before the issuer is called; killed after binding, the retry under
+/// that key is `outcome-unknown` and the code is never redeemed by the custodian again. A new
+/// effect epoch, after reconciliation, redeems once.
+#[tokio::test]
+async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    state.lock().unwrap().issued = vec![format!(
+        "acme_{}",
+        data_encoding::HEXLOWER.encode(&random16())
+    )];
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, acme(state.clone())).await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let key = custodian.identity().custodian_key;
+    drop(custodian);
+    let policy = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        Some(3),
+        START,
+    );
+    let request = creator.request(&policy, IngestOrigin::Exchange, key, 0, START);
+    let spec = |ext_key: [u8; 32]| ExchangeSpec {
+        token_url: format!("{}/token", fake.origin),
+        client_id: "ratatoskr".into(),
+        code: "c1".into(),
+        redirect_uri: "https://localhost/callback".into(),
+        code_verifier: None,
+        twin: None,
+        attempt_id: AttemptId::from_bytes(random16()),
+        ext_key: ExtKey(ext_key),
+    };
+    let tokens = || fake.seen().iter().filter(|s| s.path == "/token").count();
+    let first = random32();
+    crash_in_child(
+        dir.path(),
+        "crash_child",
+        &ChildCall::Exchange(Box::new((creator.context(), request.clone(), spec(first)))),
+        "custodian.exchange.after_bind",
+    )
+    .await;
+    assert_eq!(tokens(), 0);
+    let custodian = open().await;
+    assert_eq!(
+        custodian
+            .exchange(&creator.context(), request.clone(), spec(first))
+            .await,
+        IngestAnswer::Refused(Outcome::OutcomeUnknown { reason: None })
+    );
+    assert_eq!(
+        tokens(),
+        0,
+        "never redeemed under a key that may have been sent"
+    );
+    let answer = custodian
+        .exchange(&creator.context(), request, spec(random32()))
+        .await;
+    assert!(matches!(answer, IngestAnswer::Sealed { .. }), "{answer:?}");
+    assert_eq!(tokens(), 1);
+}
+
+/// SEC-7.11-ADAPTER-REVIEW (reflection-declaration harness, AT-G8): run against a fake of the
+/// destination under two test credentials, the harness reports every projected field through
+/// which the destination returns a function of the credential, and names the broken condition.
+#[tokio::test]
+async fn the_reflection_harness_reports_fields_that_reflect_the_credential() {
+    let adapter = rtk_custodian::adapter::harness::compiled("acme-http").unwrap();
+    let clause = create_order(Destination::Origin {
+        origin: "https://api.acme.test".into(),
+        identity_pin: [0; 32],
+    });
+    let honest = rtk_custodian::adapter::harness::check_reflection(
+        adapter.as_ref(),
+        "create_order",
+        &order(1),
+        &clause,
+        [b"first-test-credential", b"second-test-credential"],
+        |_| rtk_custodian::adapter::harness::FakeResponse {
+            status: 201,
+            body: br#"{"outcome":"created","id":"ord-7"}"#.to_vec(),
+        },
+    )
+    .unwrap();
+    assert!(honest.broken.is_empty());
+    assert_eq!(honest.condition(), None);
+    // A reflecting variant puts a function of the credential in the order id.
+    let reflecting = rtk_custodian::adapter::harness::check_reflection(
+        adapter.as_ref(),
+        "create_order",
+        &order(1),
+        &clause,
+        [b"first-test-credential", b"second-test-credential"],
+        |request| {
+            let credential = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.len())
+                .unwrap_or_default();
+            rtk_custodian::adapter::harness::FakeResponse {
+                status: 201,
+                body: format!(r#"{{"outcome":"created","id":"ord-{credential}"}}"#).into_bytes(),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(reflecting.broken, vec!["id".to_owned()]);
+    assert!(
+        reflecting
+            .condition()
+            .unwrap()
+            .contains("opacity fails for this adapter")
+    );
+}
+
+/// SEC-24-T35-SECRET-OPACITY-CLASSES, SEC-22.8-TYPED-ADAPTERS: an unreviewed adapter's use is
+/// admitted only as reveal-equivalent MRA-4 and only with the creator's controller grant from a
+/// completed ceremony; an operation the adapter's schema does not define is refused.
+#[tokio::test]
+async fn an_unreviewed_adapter_use_needs_the_creator_reveal_equivalent_grant() {
+    let world = World::start(false).await;
+    let mut pass_through = create_order(world.fake.destination());
+    pass_through.class = rtk_types::UseClass::Mediated(MraClass::Mra4);
+    let mut undefined = create_order(world.fake.destination());
+    undefined.name = "bound:acme-http:delete_order".into();
+    undefined.form = rtk_secrets::policy::UseForm::Bound {
+        adapter: "acme-http".into(),
+        operation: "delete_order".into(),
+        domain: "acme".into(),
+    };
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let now = world.env.now();
+    let mut policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![pass_through.clone(), undefined],
+        Some(5),
+        now,
+    );
+    policy.acknowledgments.reveal_equivalent = true;
+    import(&world.custodian, &world.creator, &policy, &value, now).await;
+    let cell = Cell::register(&world.custodian, now).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            now,
+        )
+    };
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call()).await),
+        Outcome::CeremonyRequired
+    );
+    let controller = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::rand_core::OsRng,
+        rtk_crypto::KeyClass::Controller,
+    );
+    let grant = rtk_proto::Signed::sign(
+        rtk_secrets::policy::ControllerGrant {
+            kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+            creator: world.creator.principal,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient: principal(AGENT),
+            destination: pass_through.destination.clone(),
+            use_name: pass_through.name.clone(),
+            expires: now
+                .checked_add(rtk_types::DurationMs::from_mins(60))
+                .unwrap(),
+            acknowledgment: "acknowledged: reveal-equivalent".into(),
+        },
+        &controller,
+    )
+    .unwrap();
+    let mut granted = call();
+    granted.facts.grant = Some(rtk_custodian::protocol::GrantFacts {
+        grant,
+        key: controller.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: true,
+    });
+    let answer = world.custodian.use_secret(granted).await;
+    done(&answer);
+    assert!(
+        answer.ledger.unwrap().statement.reveal_equivalent,
+        "a pass-through-class use is labeled reveal-equivalent"
+    );
+    // The schema has no `delete_order`: the operation is outside the adapter.
+    let call = cell.call(
+        &world.creator,
+        &policy,
+        "bound:acme-http:delete_order",
+        &order(1),
+        journaled(),
+        None,
+        now,
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(call).await),
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+        }
     );
 }
