@@ -136,7 +136,8 @@ fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
     );
     p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
     p.uses[0].twin = Some(VersionId([2; 16]));
-    a.twin_available = true;
+    let paired = twin_gate(false);
+    a.twin = Some(&paired);
     let c = context(&d, &a);
     assert!(
         !run(
@@ -150,7 +151,8 @@ fn high_value_twin_charged_fallback_and_expiring_write_decisions() {
         .unwrap()
         .charged()
     );
-    a.persistent_twin_mismatch = true;
+    let reflected = twin_gate(true);
+    a.twin = Some(&reflected);
     let c = context(&d, &a);
     let result = run(
         &p,
@@ -521,7 +523,8 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let mut rng = SeededRng::from_u64(80);
     let key = SigningKey::generate(&mut rng, KeyClass::Session);
     let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
-    let p = policy();
+    let mut p = policy();
+    p.revocation_freshness = DurationMs::from_millis(1);
     let c = PolicyCredential::mint(
         p.clone(),
         &issuer,
@@ -575,7 +578,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     assert_eq!(s.counts().remaining(CustodianId([1; 32])), Some(98));
     assert_eq!(l.slice_cap(SliceId([1; 16])), Some(36));
     assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
-    for failure in 0..5 {
+    for failure in 0..6 {
         let mut s = UseState::new(&p, now()).unwrap();
         let mut l = ledger();
         let mut wider = child.clone();
@@ -587,9 +590,13 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
                 input.consent = true;
                 input.share_authorized = false;
             }
-            _ => {
+            4 => {
                 input.share_authorized = true;
                 input.path.enforcement = EnforcementClass::X0;
+            }
+            _ => {
+                input.path.enforcement = EnforcementClass::X1;
+                input.revocation_as_of = Timestamp::from_millis(998);
             }
         }
         assert!(s.relay(&v, &wider, &input, &mut l, now()).is_err());
@@ -638,14 +645,16 @@ fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppre
         .is_err()
     );
     a.reviewed = true;
-    a.quarantined = true;
+    let quarantined = reflection_quarantine();
+    a.reflection = &quarantined;
     let c = context(&d, &a);
     let mut state = UseState::new(&p, now()).unwrap();
     let denied = run(&p, &mut state, &mut ledger(), &c, 1, now()).unwrap_err();
     assert_eq!(denied.outcome(), Outcome::SecretUseDenied { reason: None });
     assert_eq!(denied.reason, "orp-reflection-detected");
     assert_eq!(state.counts().remaining(c.custodian), Some(100));
-    a.quarantined = false;
+    let clean = twin::ReflectionBook::default();
+    a.reflection = &clean;
     a.reviewed = false;
     p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
     p.acknowledgments.reveal_equivalent = true;
@@ -1142,7 +1151,8 @@ fn sampled_twin_comparison_downgrades_every_uncovered_use() {
     p.uses[0].twin = Some(VersionId([2; 16]));
     let d = destination();
     let mut a = adapter();
-    a.twin_available = true;
+    let paired = twin_gate(false);
+    a.twin = Some(&paired);
     a.compares_every_call = false;
     let c = context(&d, &a);
     assert_eq!(
@@ -1320,4 +1330,105 @@ fn high_value_write_residual_is_shown_at_grant_before_any_use() {
             .iter()
             .any(|s| s == labels::WRITE_RESIDUAL)
     );
+}
+
+#[test]
+fn twin_gate_must_match_the_signed_version_lineage_operation_and_owner() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+    p.uses[0].twin = Some(VersionId([2; 16]));
+    let paired = twin_gate(false);
+    let mut a = adapter();
+    a.twin = Some(&paired);
+    assert_eq!(
+        a.effective_class(&p.uses[0], p.lineage, p.creator),
+        UseClass::Mediated(MraClass::Mra2)
+    );
+    let mut wrong = p.uses[0].clone();
+    wrong.twin = Some(VersionId([3; 16]));
+    assert_eq!(
+        a.effective_class(&wrong, p.lineage, p.creator),
+        UseClass::Mediated(MraClass::Mra3)
+    );
+    assert_eq!(
+        a.effective_class(&p.uses[0], LineageId::from_bytes([9; 16]), p.creator),
+        UseClass::Mediated(MraClass::Mra3)
+    );
+    assert_eq!(
+        a.effective_class(&p.uses[0], p.lineage, principal(9)),
+        UseClass::Mediated(MraClass::Mra3)
+    );
+    if let UseForm::Bound { operation, .. } = &mut wrong.form {
+        *operation = "other".into();
+    }
+    wrong.twin = p.uses[0].twin;
+    assert_eq!(
+        a.effective_class(&wrong, p.lineage, p.creator),
+        UseClass::Mediated(MraClass::Mra3)
+    );
+}
+
+#[test]
+fn maximum_relay_depth_applies_even_when_child_disables_further_relay() {
+    let mut p = policy();
+    p.depth = 3;
+    let mut rng = SeededRng::from_u64(82);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let cred = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.relay = true;
+    let verified = cred.verify(issuer.root().unwrap(), &check).unwrap();
+    let grant = SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 1,
+    };
+    let mut child = p.clone();
+    child.relay = None;
+    child.depth = 4;
+    child.recipients = vec![Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: grant.custodian,
+    }];
+    child.budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(1),
+        slices: vec![grant.clone()],
+    };
+    child.validate(now()).unwrap();
+    let input = RelayContext {
+        observed_capabilities: &OBSERVED,
+        leakage: LeakTransfer {
+            source: SliceId([1; 16]),
+            child: SliceId([2; 16]),
+            bits: 1,
+        },
+        role_membership_verified: false,
+        target: &rtk_proto::RelayTarget::Principal(principal(3)),
+        share_authorized: true,
+        consent: true,
+        source_custodian: CustodianId([1; 32]),
+        source_slice: SliceId([1; 16]),
+        grant,
+        register: None,
+        revocation_as_of: now(),
+        path: recipient_path(),
+    };
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert!(
+        state
+            .relay(&verified, &child, &input, &mut ledger(), now())
+            .is_err()
+    );
+    assert_eq!(state.counts().total_remaining(), Some(100));
 }

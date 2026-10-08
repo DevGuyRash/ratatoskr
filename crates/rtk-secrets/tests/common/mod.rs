@@ -86,10 +86,10 @@ pub fn ledger() -> ledger::LeakageLedger {
         .unwrap();
     l
 }
-pub fn adapter() -> AdapterAdmission {
+pub fn adapter<'a>() -> AdapterAdmission<'a> {
     AdapterAdmission {
         reviewed: true,
-        quarantined: false,
+        reflection: &EMPTY_REFLECTION,
         grammar_valid: true,
         parameters_safe: true,
         safe_idempotent_read: true,
@@ -98,9 +98,8 @@ pub fn adapter() -> AdapterAdmission {
         signing_authority: Some(("git commits".into(), "build account".into())),
         reads_own_verifier: false,
         entire_object_gate_built: true,
-        twin_available: false,
+        twin: None,
         issuer_can_mint_twin: false,
-        persistent_twin_mismatch: false,
         compares_every_call: true,
         issuer_expiring_credentials: false,
         whole_value_candidate: false,
@@ -108,7 +107,7 @@ pub fn adapter() -> AdapterAdmission {
 }
 pub static OBSERVED: std::sync::LazyLock<CapabilityEvidence> =
     std::sync::LazyLock::new(|| policy().evidence);
-pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission) -> UseContext<'a> {
+pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission<'a>) -> UseContext<'a> {
     UseContext {
         observed_capabilities: &OBSERVED,
         operation_effect: EffectClass::E1,
@@ -252,4 +251,97 @@ pub fn anchor_snapshot(
             )
             .is_err()
     );
+}
+
+static EMPTY_REFLECTION: std::sync::LazyLock<twin::ReflectionBook> =
+    std::sync::LazyLock::new(twin::ReflectionBook::default);
+pub fn twin_gate(mismatch: bool) -> twin::TwinGate {
+    use twin::*;
+    let mut gate = TwinGate::arm(
+        TwinMetadata {
+            primary: policy().lineage,
+            twin: LineageId::from_bytes([2; 16]),
+            twin_version: VersionId([2; 16]),
+            same_principal: true,
+            same_issuer_scope: true,
+            distinct_fingerprints: true,
+            independent_minting: true,
+        },
+        "acme".into(),
+        "get".into(),
+        policy().creator,
+        ProjectionSchema {
+            fields: BTreeMap::from([(
+                "status".into(),
+                FieldRule::Compared {
+                    bound: CollisionBound::NearUniform { bits: 1 },
+                },
+            )]),
+            max_field_bytes: 16,
+        },
+    )
+    .unwrap();
+    if mismatch {
+        let mut second =
+            ledger::LeakageLedger::new(LineageId::from_bytes([2; 16]), 128, 80, None).unwrap();
+        second
+            .allocate(SliceId([2; 16]), CustodianId([1; 32]), 48)
+            .unwrap();
+        let mut ledgers = BTreeMap::from([(policy().lineage, ledger()), (second.id(), second)]);
+        let charge = TwinCharge {
+            release: ReleaseId([1; 16]),
+            primary_slice: SliceId([1; 16]),
+            twin_slice: SliceId([2; 16]),
+            custodian: CustodianId([1; 32]),
+        };
+        gate.prepare(&charge, &mut ledgers).unwrap();
+        let primary = Projection {
+            fields: BTreeMap::from([("status".into(), b"yes".as_slice())]),
+        };
+        let twin = Projection {
+            fields: BTreeMap::from([("status".into(), b"no".as_slice())]),
+        };
+        let mut reflection = ReflectionBook::default();
+        assert_eq!(
+            gate.compare(
+                &primary,
+                &twin,
+                &BTreeMap::new(),
+                &charge,
+                &mut ledgers,
+                &mut reflection
+            )
+            .unwrap(),
+            TwinDecision::Reissue
+        );
+        assert!(matches!(
+            gate.compare(
+                &primary,
+                &twin,
+                &BTreeMap::new(),
+                &charge,
+                &mut ledgers,
+                &mut reflection
+            )
+            .unwrap(),
+            TwinDecision::Quarantined { .. }
+        ));
+    }
+    gate
+}
+pub fn reflection_quarantine() -> twin::ReflectionBook {
+    let mut book = twin::ReflectionBook::default();
+    book.record_suspected("acme", "status", principal(1));
+    book.record_suspected("acme", "status", principal(2));
+    assert_eq!(
+        book.review(
+            "acme",
+            "status",
+            twin::Baseline::ValueRotationChanged,
+            true,
+            &BTreeSet::from([principal(1), principal(2)])
+        ),
+        twin::Escalation::AdapterQuarantined
+    );
+    book
 }

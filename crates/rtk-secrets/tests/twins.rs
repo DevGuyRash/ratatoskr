@@ -13,6 +13,7 @@ fn setup() -> (TwinGate, BTreeMap<LineageId, LeakageLedger>, TwinCharge) {
     let pair = TwinMetadata {
         primary: first.id(),
         twin: second.id(),
+        twin_version: VersionId([2; 16]),
         same_principal: true,
         same_issuer_scope: true,
         distinct_fingerprints: true,
@@ -151,6 +152,7 @@ fn twin_arming_and_identifier_scheme_refusals() {
     let mut pair = TwinMetadata {
         primary: first,
         twin: first,
+        twin_version: VersionId([2; 16]),
         same_principal: true,
         same_issuer_scope: true,
         distinct_fingerprints: true,
@@ -231,9 +233,6 @@ fn twin_arming_and_identifier_scheme_refusals() {
 }
 proptest! {
  #[test]
- fn appendix_h_false_pass_matches_collision_bound(outputs in prop::collection::vec(0u8..5,1..40)){let mut counts=[0u32;5];for v in &outputs{counts[*v as usize]+=1;}let bound=CollisionBound::histogram(&counts).unwrap();let matches=outputs.iter().flat_map(|a|outputs.iter().map(move |b|(a==b) as u64)).sum::<u64>();let expected=matches as f64/(outputs.len()*outputs.len()) as f64;prop_assert!((bound.probability()-expected).abs()<1e-12);prop_assert!(bound.successive(2)<=bound.probability());}
-
- #[test]
  fn identifier_parser_releases_only_canonical_declared_values(
      bytes in prop_oneof![prop::collection::vec(any::<u8>(), 0..140), (0u64..2000).prop_map(|n| n.to_string().into_bytes())],
      scheme in 0u8..3,
@@ -252,7 +251,7 @@ proptest! {
          max_field_bytes: 128,
      };
      let mut gate = TwinGate::arm(TwinMetadata {
-         primary: LineageId::from_bytes([1; 16]), twin: LineageId::from_bytes([2; 16]),
+         primary: LineageId::from_bytes([1; 16]), twin: LineageId::from_bytes([2; 16]), twin_version: VersionId([2; 16]),
          same_principal: true, same_issuer_scope: true, distinct_fingerprints: true, independent_minting: true,
      }, "acme".into(), "get".into(), principal(2), schema).unwrap();
      gate.prepare(&charge, &mut ledgers).unwrap();
@@ -420,4 +419,120 @@ fn twin_alarm_debit_and_quarantine_share_the_v_authorized_snapshot() {
         rtk_codec::from_slice(&bytes).unwrap();
     assert!(restored.fallback());
     assert!(charged.values().all(|l| l.spent_bits() == 1.0));
+}
+
+#[test]
+fn appendix_h_adaptive_bit_queries_stop_at_the_first_real_twin_mismatch() {
+    let mut survivors = [0u32; 4];
+    for primary in 0u8..16 {
+        for twin in 0u8..16 {
+            let (mut gate, mut ledgers, mut charge) = setup();
+            let mut reflection = ReflectionBook::default();
+            let mut positions = vec![0, 1, 2, 3];
+            let mut last = 0;
+            for (step, survived) in survivors.iter_mut().enumerate() {
+                // The next requested bit depends on the released transcript. Each f
+                // is deterministic in the request and the one credential it sees.
+                let index = if last == 0 { 0 } else { positions.len() - 1 };
+                let position = positions.remove(index);
+                let a = [(primary >> position) & 1];
+                let b = [(twin >> position) & 1];
+                charge.release = ReleaseId([(step + 1) as u8; 16]);
+                gate.prepare(&charge, &mut ledgers).unwrap();
+                match gate
+                    .compare(
+                        &projection(&a),
+                        &projection(&b),
+                        &BTreeMap::new(),
+                        &charge,
+                        &mut ledgers,
+                        &mut reflection,
+                    )
+                    .unwrap()
+                {
+                    TwinDecision::Release { fields, .. } => {
+                        assert!(fields.contains("status"));
+                        assert_eq!(a, b);
+                        *survived += 1;
+                        last = a[0];
+                    }
+                    TwinDecision::Reissue => {
+                        assert!(matches!(
+                            gate.compare(
+                                &projection(&a),
+                                &projection(&b),
+                                &BTreeMap::new(),
+                                &charge,
+                                &mut ledgers,
+                                &mut reflection
+                            )
+                            .unwrap(),
+                            TwinDecision::Quarantined { .. }
+                        ));
+                        assert!(gate.fallback());
+                        break;
+                    }
+                    _ => panic!("unexpected first comparison decision"),
+                }
+            }
+        }
+    }
+    for (step, survivors) in survivors.into_iter().enumerate() {
+        assert_eq!(
+            f64::from(survivors) / 256.0,
+            CollisionBound::NearUniform { bits: 1 }.successive((step + 1) as u32)
+        );
+    }
+}
+
+#[test]
+fn biased_deterministic_projection_uses_worst_field_probability_not_uniform_headline() {
+    let biased = CollisionBound::histogram(&[4, 12]).unwrap();
+    let schema = ProjectionSchema {
+        max_field_bytes: 16,
+        fields: BTreeMap::from([
+            (
+                "status".into(),
+                FieldRule::Compared {
+                    bound: biased.clone(),
+                },
+            ),
+            (
+                "uniform".into(),
+                FieldRule::Compared {
+                    bound: CollisionBound::NearUniform { bits: 2 },
+                },
+            ),
+        ]),
+    };
+    assert_eq!(schema.worst_bound(), Some(biased.clone()));
+    assert!(matches!(
+        schema.worst_bound(),
+        Some(CollisionBound::Probability { .. })
+    ));
+    let mut released = 0u32;
+    for primary in 0u8..16 {
+        for twin in 0u8..16 {
+            let (mut gate, mut ledgers, charge) = setup();
+            let a = [u8::from(primary < 4)];
+            let b = [u8::from(twin < 4)];
+            gate.prepare(&charge, &mut ledgers).unwrap();
+            if let TwinDecision::Release { fields, .. } = gate
+                .compare(
+                    &projection(&a),
+                    &projection(&b),
+                    &BTreeMap::new(),
+                    &charge,
+                    &mut ledgers,
+                    &mut ReflectionBook::default(),
+                )
+                .unwrap()
+            {
+                assert!(fields.contains("status"));
+                released += 1;
+            }
+        }
+    }
+    assert_eq!(f64::from(released) / 256.0, biased.probability());
+    assert_eq!(biased.probability(), 0.625);
 }

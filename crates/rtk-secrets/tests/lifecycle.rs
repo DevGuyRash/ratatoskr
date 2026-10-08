@@ -439,10 +439,14 @@ fn handle_panel_uses_current_twin_and_adapter_quarantine_evidence() {
     let l = ledger();
     let path = recipient_path();
     let mut a = adapter();
-    a.twin_available = true;
+    let paired = twin_gate(false);
+    let reflected = twin_gate(true);
+    let quarantine = reflection_quarantine();
+    let clean = twin::ReflectionBook::default();
+    a.twin = Some(&paired);
     for status in 0..4 {
-        a.persistent_twin_mismatch = status >= 1;
-        a.quarantined = status == 2;
+        a.twin = Some(if status >= 1 { &reflected } else { &paired });
+        a.reflection = if status == 2 { &quarantine } else { &clean };
         let adapters = std::collections::BTreeMap::from([(p.uses[0].name.clone(), a.clone())]);
         let evidence = HandleEvidence {
             adapters: (status != 3).then_some(&adapters),

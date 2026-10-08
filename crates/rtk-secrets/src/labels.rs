@@ -119,7 +119,8 @@ pub struct HandlePanel {
 pub struct HandleEvidence<'a> {
     /// Current adapter evidence keyed by policy use name. Supply this for bound uses so
     /// reflection quarantine and twin fallback replace the original admission claim.
-    pub adapters: Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission>>,
+    pub adapters:
+        Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission<'a>>>,
     /// Select the custodian's last-known slice balance; None shows the complete snapshot.
     pub custodian: Option<crate::CustodianId>,
     pub recovery: Option<&'a crate::registry::Recovery>,
@@ -183,7 +184,7 @@ pub fn handle_panel(
         evidence
             .adapters
             .and_then(|a| a.get(&u.name))
-            .map_or(u.class, |a| a.effective_class(u.class))
+            .map_or(u.class, |a| a.effective_class(u, p.lineage, p.creator))
     };
     if let Some(bound) = evidence.twin_bound
         && !colluding
@@ -192,7 +193,7 @@ pub fn handle_panel(
                 && evidence
                     .adapters
                     .and_then(|a| a.get(&u.name))
-                    .is_some_and(|a| a.reviewed && !a.quarantined)
+                    .is_some_and(|a| a.reviewed && !a.quarantined(u))
         })
     {
         labels.push(format!(
@@ -238,7 +239,7 @@ pub fn handle_panel(
                 "{}: Unavailable: current adapter evidence missing",
                 u.name
             ));
-        } else if adapter.is_some_and(|a| a.quarantined) {
+        } else if adapter.is_some_and(|a| a.quarantined(u)) {
             labels.push(format!(
                 "{}: Unavailable: adapter quarantined (orp-reflection-detected)",
                 u.name
@@ -260,7 +261,7 @@ pub fn handle_panel(
         }
         if class == UseClass::Mediated(MraClass::Mra3)
             && !charged
-            && adapter.is_some_and(|a| !a.quarantined && a.reviewed)
+            && adapter.is_some_and(|a| !a.quarantined(u) && a.reviewed)
         {
             labels.push(MRA3_CONDITION.into());
         }

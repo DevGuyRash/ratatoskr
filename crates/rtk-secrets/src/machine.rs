@@ -23,10 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Immutable adapter-admission metadata plus the driver's per-request grammar result. An
 /// agent cannot supply this record; it comes from the installed, reviewed adapter registry.
 #[derive(Clone, Debug)]
-pub struct AdapterAdmission {
+pub struct AdapterAdmission<'a> {
     pub reviewed: bool,
     /// Current anchored adapter-wide reflection quarantine.
-    pub quarantined: bool,
+    pub reflection: &'a crate::twin::ReflectionBook,
     pub grammar_valid: bool,
     pub parameters_safe: bool,
     pub safe_idempotent_read: bool,
@@ -37,26 +37,33 @@ pub struct AdapterAdmission {
     pub signing_authority: Option<(String, String)>,
     pub reads_own_verifier: bool,
     pub entire_object_gate_built: bool,
-    pub twin_available: bool,
+    pub twin: Option<&'a crate::twin::TwinGate>,
     pub issuer_can_mint_twin: bool,
-    pub persistent_twin_mismatch: bool,
     pub compares_every_call: bool,
     pub issuer_expiring_credentials: bool,
     pub whole_value_candidate: bool,
 }
-impl AdapterAdmission {
+impl AdapterAdmission<'_> {
     /// The current class after twin availability, coverage and persistent-mismatch checks.
     /// The handle and admission path use the same rule; this never upgrades an admission.
-    pub fn effective_class(&self, admitted: UseClass) -> UseClass {
-        if admitted == UseClass::Mediated(MraClass::Mra2)
-            && (!self.safe_idempotent_read
-                || !self.twin_available
-                || !self.compares_every_call
-                || self.persistent_twin_mismatch)
+    pub fn quarantined(&self, clause: &crate::policy::UseClause) -> bool {
+        matches!(&clause.form, UseForm::Bound { adapter, .. } if self.reflection.is_quarantined(adapter))
+    }
+    pub fn effective_class(
+        &self,
+        clause: &crate::policy::UseClause,
+        primary: rtk_types::LineageId,
+        owner: PrincipalId,
+    ) -> UseClass {
+        let paired = self
+            .twin
+            .is_some_and(|g| g.matches(clause, primary, owner) && !g.fallback());
+        if clause.class == UseClass::Mediated(MraClass::Mra2)
+            && (!self.safe_idempotent_read || !paired || !self.compares_every_call)
         {
             UseClass::Mediated(MraClass::Mra3)
         } else {
-            admitted
+            clause.class
         }
     }
 }
@@ -79,7 +86,7 @@ pub struct UseContext<'a> {
     pub custodian: CustodianId,
     pub destination: &'a Destination,
     pub network_policy_allowed: bool,
-    pub adapter: Option<&'a AdapterAdmission>,
+    pub adapter: Option<&'a AdapterAdmission<'a>>,
     pub contained: Option<ContainedRequest<'a>>,
     /// Custodian decryption result: format, authenticated integrity, accepted provenance.
     pub decryption: Option<(crate::custody::DecryptionFormat, bool, bool)>,
@@ -358,7 +365,7 @@ impl UseState {
                 let a = context
                     .adapter
                     .ok_or_else(|| Error::denied("adapter absent"))?;
-                if a.quarantined {
+                if a.quarantined(clause) {
                     return Err(Error::denied("orp-reflection-detected"));
                 }
                 if (!a.reviewed && class != UseClass::Mediated(MraClass::Mra4))
@@ -390,11 +397,11 @@ impl UseState {
                 {
                     return Err(Error::denied("raw cryptographic oracle is not MRA-1"));
                 }
-                class = a.effective_class(class);
+                class = a.effective_class(clause, p.lineage, p.creator);
                 if p.high_value && !a.key_bound {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
-                        && !a.persistent_twin_mismatch
+                        && !a.twin.is_some_and(|g| g.fallback())
                         && class != UseClass::Mediated(MraClass::Mra2)
                     {
                         return Err(Error::denied("high-value read requires twin on every call"));

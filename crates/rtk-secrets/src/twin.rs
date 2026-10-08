@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct TwinMetadata {
     pub primary: LineageId,
     pub twin: LineageId,
+    pub twin_version: crate::VersionId,
     pub same_principal: bool,
     pub same_issuer_scope: bool,
     pub distinct_fingerprints: bool,
@@ -304,6 +305,17 @@ impl TwinGate {
             pending: None,
             completed: BTreeSet::new(),
         })
+    }
+    pub fn matches(
+        &self,
+        clause: &crate::policy::UseClause,
+        primary: LineageId,
+        owner: PrincipalId,
+    ) -> bool {
+        self.pair.primary == primary
+            && clause.twin == Some(self.pair.twin_version)
+            && self.principal == owner
+            && matches!(&clause.form, crate::policy::UseForm::Bound { adapter, operation, .. } if *adapter == self.adapter && *operation == self.operation)
     }
     pub fn fallback(&self) -> bool {
         self.quarantined
