@@ -97,27 +97,27 @@ impl Briefing {
                 message.message.space, message.message.seq.0, message.message.header_digest
             ));
             output.push_str(": ");
-            output.push_str(&message.summary);
+            push_briefing_text(&mut output, &message.summary);
             output.push('\n');
         }
         output.push_str("Active notices:\n");
         for notice in &self.active_notices {
             output.push_str("- ");
-            output.push_str(notice);
+            push_briefing_text(&mut output, notice);
             output.push('\n');
         }
         output.push_str("Open requests:\n");
         for request in &self.open_requests {
             output.push_str("- ");
-            output.push_str(request);
+            push_briefing_text(&mut output, request);
             output.push('\n');
         }
         output.push_str("Followed registers:\n");
         for register in &self.followed_registers {
             output.push_str("- ");
-            output.push_str(&register.name);
+            output.push_str(&crate::pty::strip_terminal_controls(&register.name));
             output.push_str(" = ");
-            output.push_str(&register.value);
+            push_briefing_text(&mut output, &register.value);
             output.push('\n');
         }
         output.push_str("Secret handles:\n");
@@ -131,7 +131,7 @@ impl Briefing {
         output.push_str("Inherited constraints:\n");
         for constraint in &self.inherited_constraints {
             output.push_str("- ");
-            output.push_str(constraint);
+            push_briefing_text(&mut output, constraint);
             output.push('\n');
         }
         output.push_str(&format!(
@@ -139,6 +139,16 @@ impl Briefing {
             self.flags.mentioned, self.flags.replied_to
         ));
         Ok(output)
+    }
+}
+
+fn push_briefing_text(output: &mut String, value: &str) {
+    let clean = crate::pty::strip_terminal_controls(value);
+    for (index, line) in clean.split('\n').enumerate() {
+        if index != 0 {
+            output.push_str("\n  | ");
+        }
+        output.push_str(line);
     }
 }
 
