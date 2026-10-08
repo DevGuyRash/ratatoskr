@@ -143,16 +143,18 @@ where
     let _ = tcp.set_nodelay(true);
     let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
     let acceptor = tokio_rustls::TlsAcceptor::from(server.tls.clone());
-    let tls = tokio::time::timeout(deadline, acceptor.accept(tcp))
-        .await
-        .map_err(|_| BrokerError::Failed("TLS handshake deadline"))?
-        .map_err(|_| BrokerError::Failed("TLS handshake"))?;
+    let shared = server.shared.clone();
+    let tls = tokio::select! {
+        tls = tokio::time::timeout(deadline, acceptor.accept(tcp)) => tls
+            .map_err(|_| BrokerError::Failed("TLS handshake deadline"))?
+            .map_err(|_| BrokerError::Failed("TLS handshake"))?,
+        () = shared.cancel.cancelled() => return Ok(()),
+    };
     let mut exporter = [0u8; 32];
     tls.get_ref()
         .1
         .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
         .map_err(|_| BrokerError::Failed("TLS exporter"))?;
-    let shared = server.shared.clone();
     let conn = Conn {
         ip: peer.ip(),
         exporter,
@@ -163,13 +165,20 @@ where
         let conn = conn.clone();
         async move { Ok::<_, Infallible>(route(server, request, conn).await) }
     });
+    let server_limits = shared.limits;
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(deadline)
         .keep_alive(true)
         .max_buf_size(64 * 1024);
     let connection = http
-        .serve_connection(TokioIo::new(tls), service)
+        .serve_connection(
+            TokioIo::new(WriteDeadline::new(
+                tls,
+                Duration::from_millis(server_limits.write_timeout_ms),
+            )),
+            service,
+        )
         .with_upgrades();
     tokio::pin!(connection);
     tokio::select! {
@@ -182,6 +191,107 @@ where
         }
     }
     Ok(())
+}
+
+/// A connection whose writes must make progress within a deadline: a reader that stops reading
+/// fails the pending write (`TimedOut`), which ends the connection, instead of holding it and
+/// its task forever. It covers every response body (long-polls, event streams) and the
+/// WebSocket an upgrade hands on.
+struct WriteDeadline<T> {
+    io: T,
+    deadline: Duration,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> WriteDeadline<T> {
+    fn new(io: T, deadline: Duration) -> Self {
+        Self {
+            io,
+            deadline,
+            stalled: None,
+        }
+    }
+
+    /// A write is pending: fail it once it has been pending for the whole deadline.
+    fn stall<R>(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<R>> {
+        let deadline = self.deadline;
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(deadline)));
+        match timer.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the reader stopped reading",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    /// Run one write-side poll, timing a pending one against the deadline.
+    fn write_side<R>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: impl FnOnce(&mut T, &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<R>>,
+    ) -> std::task::Poll<std::io::Result<R>> {
+        match poll(&mut self.io, cx) {
+            std::task::Poll::Ready(result) => {
+                self.stalled = None;
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => self.stall(cx),
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteDeadline<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut().write_side(cx, |io, cx| {
+            std::pin::Pin::new(io).poll_write_vectored(cx, bufs)
+        })
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_shutdown(cx))
+    }
 }
 
 fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Body> {
@@ -242,12 +352,62 @@ fn frame_response(frame: &Frame) -> Response<Body> {
     }
 }
 
-async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
-    Limited::new(body, limit)
-        .collect()
-        .await
-        .ok()
-        .map(|collected| collected.to_bytes())
+/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
+/// deadline) or the broker is shutting down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyRefused {
+    TooLarge,
+    Stalled,
+}
+
+impl BodyRefused {
+    /// The answer: `413 malformed` or `408 timed-out`. The connection then closes, since the
+    /// rest of the body was never read.
+    fn response(self) -> Response<Body> {
+        let (status, body): (StatusCode, &'static [u8]) = match self {
+            BodyRefused::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, b"malformed"),
+            BodyRefused::Stalled => (StatusCode::REQUEST_TIMEOUT, b"timed-out"),
+        };
+        closing(respond(status, "text/plain", Bytes::from_static(body)))
+    }
+}
+
+/// `response`, closing the connection after it.
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// Read a request body of at most `limit` bytes, each part arriving within the idle deadline of
+/// the one before: a client that declares a body and withholds it holds its connection no
+/// longer than that, and never past shutdown.
+async fn read_body<P, J>(
+    shared: &Shared<P, J>,
+    body: Incoming,
+    limit: usize,
+) -> Result<Bytes, BodyRefused> {
+    let idle = Duration::from_millis(shared.limits.idle_timeout_ms);
+    let mut body = Limited::new(body, limit);
+    let mut collected = bytes::BytesMut::new();
+    loop {
+        let frame = tokio::select! {
+            frame = tokio::time::timeout(idle, body.frame()) => {
+                frame.map_err(|_| BodyRefused::Stalled)?
+            }
+            () = shared.cancel.cancelled() => return Err(BodyRefused::Stalled),
+        };
+        match frame {
+            None => return Ok(collected.freeze()),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    collected.extend_from_slice(&data);
+                }
+            }
+            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+        }
+    }
 }
 
 async fn route<P, J>(
@@ -371,12 +531,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let limit = server.shared.limits.max_frame_bytes;
-    let Some(body) = read_body(request.into_body(), limit).await else {
-        return respond(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "text/plain",
-            Bytes::from_static(b"malformed"),
-        );
+    let body = match read_body(&server.shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
     };
     let result = decode_frame(&body, limit)
         .and_then(|frame| Ok(frame.open::<ClientHello>()?))
@@ -398,12 +555,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let limit = server.shared.limits.max_frame_bytes;
-    let Some(body) = read_body(request.into_body(), limit).await else {
-        return respond(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "text/plain",
-            Bytes::from_static(b"malformed"),
-        );
+    let body = match read_body(&server.shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
     };
     let prove = match decode_frame(&body, limit).and_then(|frame| Ok(frame.open::<SessionProve>()?))
     {
@@ -491,12 +645,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (parts, body) = request.into_parts();
-    let Some(body) = read_body(body, server.shared.limits.max_body_bytes).await else {
-        return respond(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "text/plain",
-            Bytes::from_static(b"malformed"),
-        );
+    let body = match read_body(&server.shared, body, server.shared.limits.max_body_bytes).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
     };
     let session = match authenticate(&server, &parts, &body) {
         Ok(session) => session,
@@ -626,6 +777,27 @@ where
         let shared = pump_shared;
         let page = shared.limits.catch_up_page;
         let keepalive = Duration::from_secs(15);
+        let write = Duration::from_millis(shared.limits.write_timeout_ms);
+        // A reader that stops reading fills the stream's channel: past the write deadline it is
+        // dropped like any slow client, and shutdown never waits on it.
+        let push = |chunk: Bytes| {
+            let tx = &tx;
+            let cancel = &shared.cancel;
+            async move {
+                tokio::select! {
+                    sent = tokio::time::timeout(write, tx.send(chunk)) => matches!(sent, Ok(Ok(()))),
+                    () = cancel.cancelled() => false,
+                }
+            }
+        };
+        let event = |frame: &Frame| {
+            frame.encode().ok().map(|bytes| {
+                Bytes::from(format!(
+                    "data: {}\n\n",
+                    data_encoding::BASE64URL_NOPAD.encode(&bytes)
+                ))
+            })
+        };
         let _open = session.liveness.stream();
         loop {
             let frames = match session.ready_frames(&shared, page).await {
@@ -633,24 +805,14 @@ where
                 Err(error) => vec![refusal(&error)],
             };
             for frame in &frames {
-                let Ok(bytes) = frame.encode() else { continue };
-                let event = format!(
-                    "data: {}\n\n",
-                    data_encoding::BASE64URL_NOPAD.encode(&bytes)
-                );
-                if tx.send(Bytes::from(event)).await.is_err() {
+                let Some(chunk) = event(frame) else { continue };
+                if !push(chunk).await {
                     return;
                 }
             }
             if let Some(reason) = session.closer.reason() {
-                if let Some(frame) = close_frame(reason)
-                    && let Ok(bytes) = frame.encode()
-                {
-                    let event = format!(
-                        "data: {}\n\n",
-                        data_encoding::BASE64URL_NOPAD.encode(&bytes)
-                    );
-                    let _ = tx.send(Bytes::from(event)).await;
+                if let Some(chunk) = close_frame(reason).as_ref().and_then(event) {
+                    push(chunk).await;
                 }
                 return;
             }
@@ -663,7 +825,7 @@ where
                     None => return,
                 },
                 () = tokio::time::sleep(keepalive) => {
-                    if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                    if !push(Bytes::from_static(b": keep-alive\n\n")).await {
                         return;
                     }
                 }
@@ -825,8 +987,8 @@ where
             Bytes::from_static(b"overloaded"),
         );
     }
-    let Some(body) = read_body(request.into_body(), 4_096).await else {
-        return not_found();
+    let Ok(body) = read_body(&shared, request.into_body(), 4_096).await else {
+        return closing(not_found());
     };
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
@@ -948,9 +1110,9 @@ where
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let body = if post {
-        match read_body(request.into_body(), shared.limits.max_body_bytes).await {
-            Some(body) => body,
-            None => return not_found(),
+        match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
+            Ok(body) => body,
+            Err(_) => return closing(not_found()),
         }
     } else {
         Bytes::new()
@@ -961,11 +1123,15 @@ where
         accept,
         body,
     };
-    let answer = shared
+    let served = shared
         .pools
         .get(crate::pool::PoolClass::Links)
-        .run(id.as_bytes(), service.serve(fetch))
-        .await;
+        .run(id.as_bytes(), service.serve(fetch));
+    // A stalled link service never holds the request past shutdown.
+    let answer = tokio::select! {
+        answer = served => answer,
+        () = shared.cancel.cancelled() => return closing(not_found()),
+    };
     match answer {
         Ok(Some(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
@@ -1071,7 +1237,12 @@ where
     let shared = server.shared.clone();
     shared.tracker.spawn(async move {
         let _permit = permit;
-        let Ok(upgraded) = upgraded.await else {
+        let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
+        let upgraded = tokio::select! {
+            upgraded = tokio::time::timeout(deadline, upgraded) => upgraded,
+            () = server.shared.cancel.cancelled() => return,
+        };
+        let Ok(Ok(upgraded)) = upgraded else {
             return;
         };
         let limits = server.shared.limits;
@@ -1131,7 +1302,7 @@ where
     let (probes, mut probe_rx) = tokio::sync::mpsc::channel(4);
     // Establishment: hello and prove within the handshake deadline.
     let handshake = Duration::from_millis(limits.handshake_timeout_ms);
-    let session = tokio::time::timeout(handshake, async {
+    let establish = tokio::time::timeout(handshake, async {
         loop {
             let Some(Ok(message)) = ws.next().await else {
                 return Err(BrokerError::Failed("closed during establishment"));
@@ -1178,9 +1349,12 @@ where
                 _ => return Err(BrokerError::refused(Outcome::Malformed)),
             }
         }
-    })
-    .await
-    .map_err(|_| BrokerError::Failed("session establishment deadline"))??;
+    });
+    let session = tokio::select! {
+        session = establish => session
+            .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
+        () = shared.cancel.cancelled() => return Ok(()),
+    };
     drop(probes);
     let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
     server.sessions.end(&shared, &session);

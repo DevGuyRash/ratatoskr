@@ -1461,13 +1461,20 @@ where
                 || session.selection.contains(&frame.cap);
             let service = router.route(&frame.cap, &op);
             match service {
-                Some(service) if selected => Ok(service
-                    .handle(ServiceRequest {
+                Some(service) if selected => {
+                    let handled = service.handle(ServiceRequest {
                         caller,
                         selection: session.selection.clone(),
                         frame,
-                    })
-                    .await),
+                    });
+                    // A service never holds a request past shutdown.
+                    tokio::select! {
+                        frames = handled => Ok(frames),
+                        () = shared.cancel.cancelled() => {
+                            Err(BrokerError::refused(Outcome::TargetUnavailable))
+                        }
+                    }
+                }
                 _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
             }
         }

@@ -297,6 +297,8 @@ pub struct Start {
         &'static str,
         Arc<dyn rtk_broker::FrameService>,
     )>,
+    /// Where the broker listens (any free loopback port when `None`).
+    pub listen: Option<SocketAddr>,
 }
 
 impl Default for Start {
@@ -313,6 +315,7 @@ impl Default for Start {
             clock: None,
             links: None,
             services: Vec::new(),
+            listen: None,
         }
     }
 }
@@ -466,6 +469,12 @@ impl Env {
         self.start_with(&stores, self.seed, options, None).await
     }
 
+    /// Try to start a broker over this world's stores; its refusal when it does not start.
+    pub async fn try_start(&self, options: Start) -> Result<TestBroker, rtk_broker::BrokerError> {
+        let stores = Stores::main(self);
+        self.try_start_with(&stores, self.seed, options, None).await
+    }
+
     /// Start a broker over `stores` with `seed`, peering as `federation` says.
     pub async fn start_with(
         &self,
@@ -474,6 +483,18 @@ impl Env {
         options: Start,
         federation: Option<rtk_broker::federation::FederationSettings>,
     ) -> TestBroker {
+        self.try_start_with(stores, seed, options, federation)
+            .await
+            .unwrap()
+    }
+
+    async fn try_start_with(
+        &self,
+        stores: &Stores,
+        seed: [u8; 32],
+        options: Start,
+        federation: Option<rtk_broker::federation::FederationSettings>,
+    ) -> Result<TestBroker, rtk_broker::BrokerError> {
         match self.backend {
             Backend::Sqlite => {
                 let primary =
@@ -538,7 +559,7 @@ impl Env {
         seed: [u8; 32],
         state: &str,
         federation: Option<rtk_broker::federation::FederationSettings>,
-    ) -> TestBroker
+    ) -> Result<TestBroker, rtk_broker::BrokerError>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
@@ -560,7 +581,9 @@ impl Env {
                 None => Arc::new(rtk_env::SystemClock),
             },
             self.tls(),
-            "127.0.0.1:0".parse().unwrap(),
+            options
+                .listen
+                .unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()),
             rtk_broker::operator_statement(&operator()),
             push,
             self.path(state),
@@ -587,9 +610,8 @@ impl Env {
             None => broker,
         }
         .start()
-        .await
-        .unwrap();
-        TestBroker {
+        .await?;
+        Ok(TestBroker {
             federation_addr: broker.federation_addr(),
             addr: broker.local_addr(),
             id: broker.broker_id(),
@@ -599,7 +621,7 @@ impl Env {
             report: broker.restore_report().clone(),
             mode: broker.serving_mode(),
             running: Box::new(broker),
-        }
+        })
     }
 }
 

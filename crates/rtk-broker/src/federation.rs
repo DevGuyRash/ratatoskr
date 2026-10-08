@@ -754,28 +754,35 @@ fn link_limits() -> rtk_net::Limits {
     }
 }
 
-/// Start the peer listener and the dialers (this broker dials each peer with a higher ID).
-pub(crate) async fn start<P, J>(shared: &Arc<Shared<P, J>>) -> BrokerResult<Option<SocketAddr>>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let Some(federation) = shared.federation.clone() else {
-        return Ok(None);
-    };
+/// Bind the peer listener (before any broker task starts).
+pub(crate) async fn bind(
+    federation: &Federation,
+) -> BrokerResult<(tokio::net::TcpListener, SocketAddr)> {
     let listener = tokio::net::TcpListener::bind(federation.listen)
         .await
         .map_err(|e| BrokerError::Config(format!("cannot listen for peers: {e}")))?;
     let local = listener
         .local_addr()
         .map_err(|e| BrokerError::Config(e.to_string()))?;
+    Ok((listener, local))
+}
+
+/// Serve the peer listener and start the dialers (this broker dials each peer with a higher
+/// ID).
+pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = shared.federation.clone() else {
+        return;
+    };
     shared.tracker.spawn(accept(shared.clone(), listener));
     for peer in federation.peers.keys() {
         if federation.id < *peer {
             shared.tracker.spawn(dial(shared.clone(), *peer));
         }
     }
-    Ok(Some(local))
 }
 
 /// Inbound connections the peer listener holds at once for each pinned peer: its link, plus
@@ -826,9 +833,11 @@ where
     };
     let deadline = Duration::from_millis(shared.limits.handshake_timeout_ms);
     let acceptor = tokio_rustls::TlsAcceptor::from(federation.server.clone());
-    let tls = tokio::time::timeout(deadline, acceptor.accept(tcp))
-        .await
-        .map_err(|_| BrokerError::Failed("peer TLS deadline"))?
+    // Everything before the link runs is bounded by the handshake deadline and ends at
+    // shutdown.
+    let cancel = &shared.cancel;
+    let tls = within(cancel, deadline, "peer TLS deadline", acceptor.accept(tcp))
+        .await?
         .map_err(|_| BrokerError::Failed("peer TLS handshake"))?;
     let mut exporter = [0u8; 32];
     tls.get_ref()
@@ -887,12 +896,20 @@ where
     let connection = hyper::server::conn::http1::Builder::new()
         .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
         .with_upgrades();
-    let serving = shared.tracker.spawn(connection);
-    let upgraded = tokio::time::timeout(deadline, upgraded_rx)
-        .await
-        .map_err(|_| BrokerError::Failed("peer upgrade deadline"))?
-        .map_err(|_| BrokerError::Failed("peer upgrade"))?
-        .await
+    let serving = shared.tracker.spawn({
+        let cancel = shared.cancel.clone();
+        async move {
+            tokio::select! {
+                _ = connection => {}
+                () = cancel.cancelled() => {}
+            }
+        }
+    });
+    let upgrade = within(cancel, deadline, "peer upgrade deadline", upgraded_rx)
+        .await?
+        .map_err(|_| BrokerError::Failed("peer upgrade"))?;
+    let upgraded = within(cancel, deadline, "peer upgrade deadline", upgrade)
+        .await?
         .map_err(|_| BrokerError::Failed("peer upgrade"))?;
     drop(serving);
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -905,9 +922,7 @@ where
     )
     .await;
     let mut wire = Wire::In(Box::new(ws));
-    let hello = tokio::time::timeout(deadline, wire.recv())
-        .await
-        .map_err(|_| BrokerError::Failed("peer hello deadline"))?;
+    let hello = within(cancel, deadline, "peer hello deadline", wire.recv()).await?;
     let Some(PeerMessage::Hello(hello)) = hello else {
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     };
@@ -917,6 +932,19 @@ where
         .await?;
     run_link(shared, peer, wire).await;
     Ok(())
+}
+
+/// Run one handshake step within `deadline`, ending it at shutdown.
+async fn within<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline: Duration,
+    what: &'static str,
+    step: impl Future<Output = T>,
+) -> BrokerResult<T> {
+    tokio::select! {
+        done = tokio::time::timeout(deadline, step) => done.map_err(|_| BrokerError::Failed(what)),
+        () = cancel.cancelled() => Err(BrokerError::Failed("shutting down")),
+    }
 }
 
 fn sign_hello<P, J>(

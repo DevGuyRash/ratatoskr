@@ -221,6 +221,18 @@ where
             )?)),
             None => None,
         };
+        // Every fallible step comes before the first task starts, so a start that fails leaves
+        // nothing running.
+        let listener = TcpListener::bind(self.listen)
+            .await
+            .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let peer_listener = match &federation {
+            Some(federation) => Some(crate::federation::bind(federation).await?),
+            None => None,
+        };
         let shared = Arc::new(Shared {
             journals,
             keys: self.keys,
@@ -279,12 +291,6 @@ where
                 }
             });
         }
-        let listener = TcpListener::bind(self.listen)
-            .await
-            .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| BrokerError::Config(e.to_string()))?;
         let server = Arc::new(Server {
             shared: shared.clone(),
             sessions: sessions.clone(),
@@ -296,7 +302,13 @@ where
             statement,
         });
         shared.tracker.spawn(serve(server, listener));
-        let federation_addr = crate::federation::start(&shared).await?;
+        let federation_addr = match peer_listener {
+            Some((peer_listener, addr)) => {
+                crate::federation::start(&shared, peer_listener);
+                Some(addr)
+            }
+            None => None,
+        };
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,
@@ -471,15 +483,24 @@ where
         self.shared.keys.kt_vrf().public_key()
     }
 
-    /// Stop accepting work, cancel every task, and wait for them to end.
+    /// Stop accepting work, cancel every task, and wait for them to end. Every task ends on
+    /// cancellation (each wait it makes is cancellable or bounded), so this returns only once
+    /// none is left; a task still running after each ten seconds is reported.
     pub async fn shutdown(&self) {
         self.shared.cancel.cancel();
         self.shared.tracker.close();
-        let _ = tokio::time::timeout(
+        while tokio::time::timeout(
             std::time::Duration::from_secs(10),
             self.shared.tracker.wait(),
         )
-        .await;
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                tasks = self.shared.tracker.len(),
+                "broker tasks are still ending"
+            );
+        }
     }
 
     /// The number of broker tasks still running (none after [`Broker::shutdown`]).

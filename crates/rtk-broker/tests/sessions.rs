@@ -27,6 +27,7 @@ on_both! {
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
     an_established_websocket_keeps_its_place_under_the_connection_bound => connection_bound;
+    stalled_and_slow_http_ends_within_its_deadlines_and_at_shutdown => stalls;
     nothing_runs_on_a_session_after_it_ends => ended_sessions;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
@@ -620,6 +621,137 @@ async fn connection_bound(env: Env) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     broker.stop().await;
+}
+
+/// Bounded waits on every HTTP path (ID-4.9-EDGE): a request that declares a body and withholds
+/// it is answered `408` and its connection closed within the idle deadline; an event-stream
+/// reader that stops reading is dropped after the write deadline; at shutdown nothing waits on a
+/// silent connection, a stalled handshake, request or body, or an unestablished WebSocket, and
+/// no broker task is left; and a start that fails (its address is taken) leaves no task behind.
+async fn stalls(env: Env) {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = alive();
+    let refused = env
+        .try_start(Start {
+            listen: Some(occupied.local_addr().unwrap()),
+            ..Start::default()
+        })
+        .await;
+    assert!(refused.is_err(), "the address is taken");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while alive() > before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a failed start left {} tasks running",
+            alive() - before
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(occupied);
+
+    let broker = env
+        .start(Start {
+            limits: Limits {
+                idle_timeout_ms: 1_000,
+                write_timeout_ms: 1_000,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let mut withheld = tls_connect(broker.addr, &env.ca).await;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut withheld,
+        b"POST /v1/frames HTTP/1.1\r\nhost: localhost\r\ncontent-length: 1000\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), withheld.read_to_end(&mut response))
+        .await
+        .expect("the stalled request's connection closes")
+        .ok();
+    assert!(
+        response.starts_with(b"HTTP/1.1 408"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+
+    // An event-stream reader that stops reading.
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    https
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![rtk_proto::Cursor {
+                        space,
+                        after: rtk_types::Seq(0),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    let mut stream = tls_connect_buffered(broker.addr, &env.ca, Some(4_096)).await;
+    let proof = https.proof("GET", "/v1/events", &[], now(), random16());
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stream,
+        format!("GET /v1/events HTTP/1.1\r\nhost: localhost\r\n{PROOF_HEADER}: {proof}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    for i in 0..200u32 {
+        let mut body = vec![5u8; 32 * 1024];
+        body[..4].copy_from_slice(&i.to_be_bytes());
+        send_text(&mut alice, space, 1, &body).await;
+    }
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    let mut drained = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut drained))
+        .await
+        .expect("the broker dropped the reader that stopped reading")
+        .ok();
+    alice.close().await;
+    broker.stop().await;
+
+    // Shutdown with every kind of stalled connection open.
+    let broker = env.start(Start::default()).await;
+    let _silent = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+    let _no_request = tls_connect(broker.addr, &env.ca).await;
+    let mut no_body = tls_connect(broker.addr, &env.ca).await;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut no_body,
+        b"POST /v1/session/hello HTTP/1.1\r\nhost: localhost\r\ncontent-length: 64\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let tls = tls_connect(broker.addr, &env.ca).await;
+    let (_unestablished, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = tokio::time::Instant::now();
+    broker.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown waited {:?} on stalled connections",
+        started.elapsed()
+    );
 }
 
 /// A session's requests run only while it lasts (§4.9): in an HTTPS batch, a request after a
