@@ -34,7 +34,7 @@ fn run(
         .principal;
     verification.caller = caller;
     verification.now = at;
-    verification.revocation_as_of = c.revocation_as_of;
+    verification.revocation_as_of = at;
     let verified = cred.verify(issuer.root().unwrap(), &verification)?;
     let mut req = request(p, &key, n).statement;
     if p.uses[0].effect != EffectClass::E1 {
@@ -942,3 +942,131 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     );
 }
 
+#[test]
+fn rotations_preserve_terminal_revocation_and_disclosure_history() {
+    let p = policy();
+    let mut next = p.clone();
+    next.generation = Generation(2);
+    for burned in [false, true] {
+        let mut s = UseState::new(&p, now()).unwrap();
+        if burned {
+            s.burn();
+        } else {
+            s.revoke();
+        }
+        assert!(s.rotate_policy(&next, false, now()).is_err());
+    }
+    let mut s = UseState::new(&p, now()).unwrap();
+    s.record_echo();
+    s.rotate_policy(&next, false, now()).unwrap();
+    assert!(s.rotate_at_source());
+}
+
+#[test]
+fn recipient_class_refusal_precedes_handle_liveness() {
+    let p = policy();
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    c.enforcement = EnforcementClass::X0;
+    let mut s = UseState::new(&p, now()).unwrap();
+    s.revoke();
+    assert_eq!(
+        run(&p, &mut s, &mut ledger(), &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    assert_eq!(s.counts().remaining(c.custodian), Some(100));
+}
+
+#[test]
+fn admit_rechecks_feed_freshness_and_effect_class_without_spending() {
+    let p = policy();
+    let d = destination();
+    let a = adapter();
+    let at = Timestamp::from_millis(302_000);
+    let mut c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    assert_eq!(
+        run(&p, &mut state, &mut ledger(), &c, 1, at)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    c.revocation_as_of = at;
+    c.operation_effect = EffectClass::E2;
+    assert_eq!(
+        run(&p, &mut state, &mut ledger(), &c, 2, at)
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(state.counts().remaining(c.custodian), Some(100));
+    c.operation_effect = EffectClass::E1;
+    run(&p, &mut state, &mut ledger(), &c, 3, at).unwrap();
+}
+
+#[test]
+fn high_value_minted_lifetime_and_gate_built_object_are_admission_constraints() {
+    let mut p = policy();
+    p.high_value = true;
+    let d = destination();
+    let mut a = adapter();
+    a.safe_idempotent_read = false;
+    a.issuer_expiring_credentials = true;
+    let mut c = context(&d, &a);
+    c.gate_minted_lifetime = DurationMs::from_days(8);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .is_err()
+    );
+    p.high_value = false;
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra1);
+    a.key_bound = true;
+    a.entire_object_gate_built = false;
+    let c = context(&d, &a);
+    assert!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            2,
+            now()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn sampled_twin_comparison_downgrades_every_uncovered_use() {
+    let mut p = policy();
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra2);
+    p.uses[0].twin = Some(VersionId([2; 16]));
+    let d = destination();
+    let mut a = adapter();
+    a.twin_available = true;
+    a.compares_every_call = false;
+    let c = context(&d, &a);
+    assert_eq!(
+        run(
+            &p,
+            &mut UseState::new(&p, now()).unwrap(),
+            &mut ledger(),
+            &c,
+            1,
+            now()
+        )
+        .unwrap()
+        .class,
+        UseClass::Mediated(MraClass::Mra3)
+    );
+}

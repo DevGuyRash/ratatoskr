@@ -190,6 +190,9 @@ impl UseState {
         now: Timestamp,
     ) -> Result<()> {
         policy.validate(now)?;
+        if self.revoked || self.burned {
+            return Err(Error::denied("revoked or burned handle cannot rotate"));
+        }
         if policy.handle != self.handle || policy.generation <= self.generation {
             return Err(Outcome::EpochStale.into());
         }
@@ -206,14 +209,12 @@ impl UseState {
         }
         self.generation = policy.generation;
         self.write_residual = false;
-        self.rotate_at_source = policy
+        self.rotate_at_source |= policy
             .uses
             .iter()
             .any(|u| matches!(u.form, UseForm::Contained { .. }))
             && policy.recipients.iter().any(|r| r.agent);
         self.revealed_agents.clear();
-        self.revoked = false;
-        self.burned = false;
         Ok(())
     }
     fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
@@ -254,7 +255,6 @@ impl UseState {
             return Err(Error::denied("wrong lineage ledger"));
         }
 
-        self.live(p, now, context.revocation_as_of)?;
         if request.handle != self.handle {
             return Err(Error::denied("passport names another handle"));
         }
@@ -282,6 +282,7 @@ impl UseState {
                 require_attested: p.require_attested,
             },
         )?;
+        self.live(p, now, context.revocation_as_of)?;
         if ledger.status() == crate::ledger::LedgerStatus::Frozen {
             return Err(Error::denied("lineage frozen"));
         }
