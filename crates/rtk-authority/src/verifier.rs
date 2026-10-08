@@ -635,7 +635,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let state = self.verifier_state().await?;
         let a = &request.statement.authorization;
         request.verify(&self.active_device(a.device).await?)?;
-        self.check_commit(&request, &state).await?;
+        let mut cell = self.check_commit(&request, &state).await?;
         let rk = key("verifier-release", &a.release)?;
         if let Some(existing) = self.db.read::<Signed<CommitReceipt>>(rk).await? {
             if existing.statement.authorization != *a {
@@ -656,7 +656,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if granted.statement != *a {
             return Err(denied());
         }
-        let mut cell = self.check_commit(&request, &state).await?;
         cell.head = a.commitment;
         let receipt = self
             .verifier_sign(CommitReceipt {
@@ -690,6 +689,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let _guard = self.verifier_guard.lock().await;
         self.db.sync().await?;
         let state = self.load_verifier_state().await?;
+        if state.halted {
+            return Err(Error::Refused(Outcome::Fenced));
+        }
         let a = &request.statement.authorization;
         request.verify(&self.active_device(a.device).await?)?;
         let configuration = state.configuration.clone();

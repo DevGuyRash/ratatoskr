@@ -841,12 +841,46 @@ async fn conflicting_witnessed_freezes_halt_persistently() {
     )
     .await;
     assert_ne!(first.evidence.entry.head(), second.evidence.entry.head());
+    let VerifierReleaseState::Redeemed(durable) = &first.evidence.transition.state.releases[0]
+    else {
+        panic!("expected a committed release");
+    };
+    let request = Signed::sign(
+        CommitRequest {
+            authorization: durable.authorization.clone(),
+        },
+        &first.device,
+    )
+    .unwrap();
+    let receipt = Signed::sign(
+        VerifierRedemptionReceipt {
+            authorization: durable.authorization.clone(),
+            anchor: durable.anchor,
+        },
+        &first.f.keys.signing_key(VERIFIER_KEY).unwrap().unwrap(),
+    )
+    .unwrap();
+    first
+        .a
+        .redeem_commit_with_receipts(request.clone(), vec![receipt.clone()])
+        .await
+        .unwrap();
     first
         .a
         .observe_verifier_equivocation(first.evidence.clone(), second.evidence)
         .await
         .unwrap();
     first.a = first.f.open(p, j).await;
+    assert_eq!(
+        first
+            .a
+            .redeem_commit_with_receipts(request, vec![receipt])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+
     assert_eq!(
         first.a.verifier_epoch().await.unwrap_err().outcome(),
         Outcome::Fenced
