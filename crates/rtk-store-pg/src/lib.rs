@@ -251,6 +251,14 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
 ").await.map_err(pg_error)?;
+        client.batch_execute("CREATE OR REPLACE FUNCTION reject_label_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'append-only label record'; END $$").await.map_err(pg_error)?;
+        for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
+            let name = table.name();
+            client.batch_execute(&format!("
+                CREATE TABLE IF NOT EXISTS {name}(space_id BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,position BIGINT NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
+                CREATE OR REPLACE TRIGGER {name}_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON {name} FOR EACH STATEMENT EXECUTE FUNCTION reject_label_mutation();
+            ")).await.map_err(pg_error)?;
+        }
         client.commit().await
     }
 
@@ -471,7 +479,7 @@ impl SequencedTxn for PgSequencedTxn {
     }
     async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        let result=async { client.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()), &[&space_bytes(self.space),&key.0.as_slice(),&value]).await.map_err(pg_error)?; Ok(()) }.await;
+        let result = write_state(&client, self.space, table, key, &value).await;
         client.finish(&mut self.client, result)
     }
     async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
@@ -1002,7 +1010,9 @@ impl ApplyTxn for PgApplyTxn {
         value: Vec<u8>,
     ) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        let result=async {let space=space_scope(self.head.scope)?;client.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;Ok(())}.await;
+        let result =
+            async { write_state(&client, space_scope(self.head.scope)?, table, key, &value).await }
+                .await;
         client.finish(&mut self.client, result)
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
@@ -1242,4 +1252,53 @@ fn journal_failure(error: StoreError) -> StoreError {
         StoreError::Backend(_) => StoreError::Unavailable,
         other => other,
     }
+}
+
+impl rtk_store::LabelRecordStore for PostgresPrimaryStore {
+    async fn label_records(
+        &self,
+        space: SpaceId,
+        kind: rtk_store::LabelRecordKind,
+        from: u64,
+        max: usize,
+    ) -> StoreResult<Vec<rtk_store::LabelRecord>> {
+        let client = self.client().await?;
+        let table = StateTable::from(kind).name();
+        client.query(&format!("SELECT position,key,value FROM {table} WHERE space_id=$1 AND position>=$2 ORDER BY position LIMIT $3"), &[&space_bytes(space),&u64_i64(from,"label position")?,&i64::try_from(max).unwrap_or(i64::MAX)]).await.map_err(pg_error)?.into_iter().map(|row| {
+            let key:Vec<u8>=row.get(1);
+            Ok(rtk_store::LabelRecord { position:i64_u64(row.get(0),"label position")?, key:DedupKey(key.try_into().map_err(|_|StoreError::Invalid("label key length".into()))?), value:row.get(2) })
+        }).collect()
+    }
+}
+async fn write_state(
+    client: &TransactionClient,
+    space: SpaceId,
+    table: StateTable,
+    key: DedupKey,
+    value: &[u8],
+) -> StoreResult<()> {
+    let name = table.name();
+    if table.append_only() {
+        if let Some(row) = client
+            .query_opt(
+                &format!("SELECT value FROM {name} WHERE space_id=$1 AND key=$2"),
+                &[&space_bytes(space), &key.0.as_slice()],
+            )
+            .await
+            .map_err(pg_error)?
+        {
+            let prior: Vec<u8> = row.get(0);
+            return if prior == value {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid(
+                    "append-only label record differs".into(),
+                ))
+            };
+        }
+        client.execute(&format!("INSERT INTO {name}(space_id,key,value,position) SELECT $1,$2,$3,COALESCE(MAX(position),0)+1 FROM {name} WHERE space_id=$1"), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;
+    } else {
+        client.execute(&format!("INSERT INTO {name} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;
+    }
+    Ok(())
 }

@@ -280,7 +280,9 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
     async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
         let s = self.space;
-        self.session.call(move |db| { db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![s.as_bytes(),key.0,value]).map_err(sqlite_error)?; Ok(()) }).await
+        self.session
+            .call(move |db| write_state(db, s, table, key, &value))
+            .await
     }
     async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         let s = self.space;
@@ -502,7 +504,9 @@ impl ApplyTxn for SqliteApplyTxn {
         value: Vec<u8>,
     ) -> StoreResult<()> {
         let scope = self.head.scope;
-        self.session.call(move |db| {let space=space_scope(scope)?;db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;Ok(())}).await
+        self.session
+            .call(move |db| write_state(db, space_scope(scope)?, table, key, &value))
+            .await
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let scope = self.head.scope;
@@ -669,6 +673,15 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .execute_batch("ALTER TABLE space_log ADD COLUMN burned INTEGER NOT NULL DEFAULT 0")
             .map_err(sqlite_error)?;
     }
+    for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
+        let name = table.name();
+        connection.execute_batch(&format!("
+            CREATE TABLE IF NOT EXISTS {name}(space_id BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,position INTEGER NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
+            CREATE TRIGGER IF NOT EXISTS {name}_no_update BEFORE UPDATE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_delete BEFORE DELETE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_replace BEFORE INSERT ON {name} WHEN EXISTS(SELECT 1 FROM {name} WHERE space_id=NEW.space_id AND (key=NEW.key OR position=NEW.position)) BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+        ")).map_err(sqlite_error)?;
+    }
     transaction.commit().map_err(sqlite_error)
 }
 
@@ -705,4 +718,54 @@ fn write_claim(db: &Connection, space: SpaceId, claim: &SeqClaim) -> StoreResult
     } else {
         Ok(())
     }
+}
+
+impl crate::LabelRecordStore for SqlitePrimaryStore {
+    async fn label_records(
+        &self,
+        space: SpaceId,
+        kind: crate::LabelRecordKind,
+        from: u64,
+        max: usize,
+    ) -> StoreResult<Vec<crate::LabelRecord>> {
+        self.database.read(move |db| {
+            let table = StateTable::from(kind).name();
+            let mut query = db.prepare(&format!("SELECT position,key,value FROM {table} WHERE space_id=?1 AND position>=?2 ORDER BY position LIMIT ?3")).map_err(sqlite_error)?;
+            let rows = query.query_map(params![space.as_bytes(), u64_i64(from,"label position")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(sqlite_error)?;
+            rows.map(|row| { let (position,key,value)=row.map_err(sqlite_error)?; Ok(crate::LabelRecord { position:i64_u64(position,"label position")?, key:DedupKey(key.try_into().map_err(|_|StoreError::Invalid("label key length".into()))?), value }) }).collect()
+        }).await
+    }
+}
+
+fn write_state(
+    db: &Connection,
+    space: SpaceId,
+    table: StateTable,
+    key: DedupKey,
+    value: &[u8],
+) -> StoreResult<()> {
+    let name = table.name();
+    if table.append_only() {
+        let prior: Option<Vec<u8>> = db
+            .query_row(
+                &format!("SELECT value FROM {name} WHERE space_id=?1 AND key=?2"),
+                params![space.as_bytes(), key.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        if let Some(prior) = prior {
+            return if prior == value {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid(
+                    "append-only label record differs".into(),
+                ))
+            };
+        }
+        db.execute(&format!("INSERT INTO {name}(space_id,key,value,position) SELECT ?1,?2,?3,COALESCE(MAX(position),0)+1 FROM {name} WHERE space_id=?1"),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;
+    } else {
+        db.execute(&format!("INSERT INTO {name} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;
+    }
+    Ok(())
 }

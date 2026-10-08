@@ -18,6 +18,7 @@ use thiserror::Error;
 
 mod endpoint;
 mod journal_sqlite;
+mod label_records;
 #[cfg(feature = "object-journal")]
 mod object_journal;
 mod primary_sqlite;
@@ -26,6 +27,7 @@ mod sqlite;
 
 pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
+pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
 pub use object_journal::ObjectJournalStore;
 pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
@@ -403,12 +405,16 @@ impl Default for DedupRetention {
     }
 }
 
-/// The three opaque domain tables sequenced with claims, cursors and ciphertexts.
+/// Opaque domain tables sequenced with claims, cursors and ciphertexts.
 #[derive(Clone, Copy, Debug)]
 pub enum StateTable {
     Receipts,
     LedgerSlices,
     Registers,
+    /// Append-only RCE label history events. A repeated key must carry identical bytes.
+    LabelHistory,
+    /// Append-only exposure events, including later reconciliation; never replace a mark.
+    ExposureMarks,
 }
 impl StateTable {
     /// Fixed SQL identifier; callers cannot supply arbitrary SQL identifiers.
@@ -417,7 +423,12 @@ impl StateTable {
             Self::Receipts => "receipts",
             Self::LedgerSlices => "ledger_slices",
             Self::Registers => "registers",
+            Self::LabelHistory => "label_history",
+            Self::ExposureMarks => "exposure_marks",
         }
+    }
+    pub const fn append_only(self) -> bool {
+        matches!(self, Self::LabelHistory | Self::ExposureMarks)
     }
 }
 
