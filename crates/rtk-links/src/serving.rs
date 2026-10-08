@@ -262,10 +262,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 .ok_or_else(Error::hidden)?,
         )?;
         gate.check(facts, now)?;
-        // GET for once links and R0 are intentionally metadata-only. A repeatable L3
-        // read must reject a bad header before decoding its potentially large scope.
-        if request.method == Method::Post || gate.mode == RetrievalMode::Repeatable {
-            gate.authorize_header(request.authorization, request.gateway)?;
+        // L3 bearer authentication and instructions belong to the named gateway. The
+        // broker accepts only its signed device claims, never reader credentials.
+        if gate.level == LinkLevel::L3 {
+            return Err(Error::hidden());
         }
         let bytes = tx
             .get_sequenced(StateTable::Registers, row_key(request.link))
@@ -286,12 +286,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let descriptor_acquisition = ticket_acquisition || deposit_descriptor;
         if row.declaration.verb != LinkVerb::View && !descriptor_acquisition {
             return Ok(instructions(&row));
-        }
-        // Authentication already passed on the small projection above. The same storage
-        // fence protects that projection and this row throughout the response transaction.
-        // This is the broker surface. L3 plaintext exists only in GatewayStore.
-        if row.declaration.level == LinkLevel::L3 {
-            return Err(Error::hidden());
         }
         let ciphertext = tx
             .get(box_key(request.link))

@@ -740,7 +740,7 @@ impl LinkRecord {
 /// Small serving projection: hidden responses never parse an unbounded snapshot scope.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ServingGate {
-    level: LinkLevel,
+    pub(crate) level: LinkLevel,
     pub(crate) mode: RetrievalMode,
     created_at: Timestamp,
     expiry: Timestamp,

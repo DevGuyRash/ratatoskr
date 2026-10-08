@@ -429,7 +429,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await
             .unwrap()
             .status(),
-        200
+        404
     );
     assert_eq!(
         store
