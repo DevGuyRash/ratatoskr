@@ -32,6 +32,12 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
         }
     }
     let no_burn = BurnClass::none();
+    let duration_burn = BurnClass::new([BurnTrigger::AfterDuration {
+        after: DurationMs::from_hours(1),
+    }]);
+    let mut missing_hint = make(Content::Text("burn-classed"), &duration_burn);
+    missing_hint.burn_by = None;
+    assert!(FrozenEvent::egress(missing_hint, None).is_err());
     let event = FrozenEvent::egress(
         make(
             Content::Secret(SecretHandleId::from_bytes([1; 16])),

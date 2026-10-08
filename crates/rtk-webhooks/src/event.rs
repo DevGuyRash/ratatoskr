@@ -119,6 +119,9 @@ impl FrozenEvent {
         {
             return Err(Error::prohibited("PC-65"));
         }
+        if !input.burn.is_none() && input.burn_by.is_none() {
+            return Err(Error::policy("burn-classed egress requires burn-by"));
+        }
         let text = match input.content {
             Content::Text(text) => {
                 if text.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
