@@ -535,8 +535,10 @@ fn exhausted_instance_can_swap_with_separate_maintenance_budget() {
 #[test]
 fn grants_scale_prune_expiry_and_preserve_request_binding() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_types::Timestamp::UNIX_EPOCH));
-    let mut budgets = Budgets::default();
-    budgets.grants = 300;
+    let budgets = Budgets {
+        grants: 300,
+        ..Budgets::default()
+    };
     let host = WasmiHost::new();
     let i = ExtensionInstance::install(
         RegistrationId::from_bytes([4; 16]),
