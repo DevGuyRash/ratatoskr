@@ -316,7 +316,9 @@ impl OperationSpec {
     /// Decode untrusted arguments, checking framing size, closed DTO fields and native IDs.
     pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
         bounded(bytes)?;
-        (self.decode)(bytes)
+        let request = (self.decode)(bytes)?;
+        request.check_bounds()?;
+        Ok(request)
     }
     /// Check a complete server/CLI/MCP response against the same typed contract.
     pub fn validate_response(&self, bytes: &[u8]) -> Result<(), ApiError> {
@@ -390,7 +392,18 @@ macro_rules! catalogue {
         pub enum Request { $(#[serde(rename = $id)] $name($req),)+ }
         impl Request {
             pub fn operation(&self) -> OperationId { match self { $(Self::$name(_) => OperationId::$name,)+ } }
-            pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> { decode(bytes) }
+            pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> {
+                let request: Self = decode(bytes)?;
+                request.check_bounds()?;
+                Ok(request)
+            }
+            fn check_bounds(&self) -> Result<(), ApiError> {
+                if let Self::BundleImport(args) = self
+                    && !(1..=rtk_types::defaults::BUNDLE_MAX_QR_PARTS as usize).contains(&args.uploads.len()) {
+                    return Err(ApiError::new(ErrorKind::BoundViolated(rtk_types::Param::BundleMaxQrParts)));
+                }
+                Ok(())
+            }
             /// Encode only the operation's arguments, checking the transport contract.
             pub fn arguments_json(&self) -> Result<Vec<u8>,ApiError> {
                 let bytes = match self { $(Self::$name(args) => serde_json::to_vec(args),)+ }
@@ -474,7 +487,7 @@ catalogue! {
     Pair: "pair", 1, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 1, JoinRequest => RequestView, Identity, false, "Request admission with signed join consent.";
     JoinApprove: "join.approve", 1, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 1, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
+    MessageSend: "message.send", 2, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 1, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
     MessageEdit: "message.edit", 1, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 1, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
@@ -501,7 +514,7 @@ catalogue! {
     ReactionSend: "reaction.send", 1, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 1, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 1, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 1, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 2, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 1, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 1, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 1, RoleRequest => RoleView, Read, false, "Read a role and version.";
@@ -572,11 +585,11 @@ catalogue! {
     CallEnd: "call.end", 1, CallRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
     CallMute: "call.mute", 1, CallControlRequest => CallView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
     CallRecord: "call.record", 1, CallRecordRequest => ProposalView, Write, false, "Execute the call operation; media assurance is unproven until reviewed.";
-    BlobWrite: "blob.write", 1, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
-    BlobRead: "blob.read", 1, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
-    BlobRemove: "blob.remove", 1, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
-    BundleExport: "bundle.export", 1, BundleExportRequest => BlobStatus, Bundle, false, "Export signed numbered bundles with freshness stamps.";
-    BundleImport: "bundle.import", 1, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
+    BlobWrite: "blob.write", 2, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
+    BlobRead: "blob.read", 2, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
+    BlobRemove: "blob.remove", 2, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
+    BundleExport: "bundle.export", 2, BundleExportRequest => Vec<BlobStatus>, Bundle, false, "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.";
+    BundleImport: "bundle.import", 2, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
     NoticePost: "notice.post", 1, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeList: "notice.list", 1, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 1, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";

@@ -275,7 +275,7 @@
                 "type": "string"
               },
               "upload": {
-                "$ref": "#/components/schemas/RequestId"
+                "$ref": "#/components/schemas/TransferId"
               }
             },
             "required": [
@@ -350,7 +350,7 @@
             "type": "integer"
           },
           "upload": {
-            "$ref": "#/components/schemas/RequestId"
+            "$ref": "#/components/schemas/TransferId"
           }
         },
         "required": [
@@ -364,7 +364,7 @@
         "additionalProperties": false,
         "properties": {
           "upload": {
-            "$ref": "#/components/schemas/RequestId"
+            "$ref": "#/components/schemas/TransferId"
           }
         },
         "required": [
@@ -383,7 +383,7 @@
             "type": "integer"
           },
           "upload": {
-            "$ref": "#/components/schemas/RequestId"
+            "$ref": "#/components/schemas/TransferId"
           }
         },
         "required": [
@@ -412,7 +412,7 @@
             "type": "integer"
           },
           "upload": {
-            "$ref": "#/components/schemas/RequestId"
+            "$ref": "#/components/schemas/TransferId"
           }
         },
         "required": [
@@ -581,6 +581,11 @@
           "include_outbox": {
             "type": "boolean"
           },
+          "qr": {
+            "default": false,
+            "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
+            "type": "boolean"
+          },
           "spaces": {
             "items": {
               "$ref": "#/components/schemas/SpaceId"
@@ -596,14 +601,19 @@
       },
       "BundleImportRequest": {
         "additionalProperties": false,
-        "description": "Import caller-uploaded bytes through the normal validation pipeline.",
+        "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
         "properties": {
-          "upload": {
-            "$ref": "#/components/schemas/RequestId"
+          "uploads": {
+            "items": {
+              "$ref": "#/components/schemas/TransferId"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "required": [
-          "upload"
+          "uploads"
         ],
         "type": "object"
       },
@@ -9023,6 +9033,81 @@
           {
             "properties": {
               "result": {
+                "items": {
+                  "$ref": "#/components/schemas/BlobStatus"
+                },
+                "type": "array"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "items": {
+                  "$ref": "#/components/schemas/BlobStatus"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply54": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
                 "$ref": "#/components/schemas/BundleResult"
               },
               "status": {
@@ -9090,7 +9175,7 @@
           }
         ]
       },
-      "Reply54": {
+      "Reply55": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -9163,7 +9248,7 @@
           }
         ]
       },
-      "Reply55": {
+      "Reply56": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -9236,7 +9321,7 @@
           }
         ]
       },
-      "Reply56": {
+      "Reply57": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -9309,7 +9394,7 @@
           }
         ]
       },
-      "Reply57": {
+      "Reply58": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -9382,7 +9467,7 @@
           }
         ]
       },
-      "Reply58": {
+      "Reply59": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
@@ -9426,79 +9511,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page15"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "retry_after": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DurationMs"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "status": {
-                "const": "reported",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "outcome"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "Reply59": {
-        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
-        "oneOf": [
-          {
-            "properties": {
-              "result": {
-                "$ref": "#/components/schemas/Page16"
-              },
-              "status": {
-                "const": "completed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "result"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "outcome": {
-                "$ref": "#/components/schemas/Outcome"
-              },
-              "proposal_id": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProposalId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "result": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Page16"
                   },
                   {
                     "type": "null"
@@ -9572,6 +9584,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/HandleResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply60": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page16"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page16"
                   },
                   {
                     "type": "null"
@@ -11183,6 +11268,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply6"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response60": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply60"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -12845,6 +12950,11 @@
         ],
         "type": "object"
       },
+      "TransferId": {
+        "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
       "UnavailableGuarantee": {
         "description": "Name the bound or condition behind each unavailable guarantee.",
         "properties": {
@@ -14313,7 +14423,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.read/1"
+                          "const": "cli.json.blob.read/2"
                         }
                       }
                     }
@@ -14338,7 +14448,7 @@
         },
         "summary": "Read a bounded range of the caller's staged export; an ID is never authority across callers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.read/1",
+        "x-rtk-json-capability": "cli.json.blob.read/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14458,7 +14568,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.remove/1"
+                          "const": "cli.json.blob.remove/2"
                         }
                       }
                     }
@@ -14483,7 +14593,7 @@
         },
         "summary": "Discard the caller's staged transfer; the daemon also expires abandoned transfers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.remove/1",
+        "x-rtk-json-capability": "cli.json.blob.remove/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14607,7 +14717,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.write/1"
+                          "const": "cli.json.blob.write/2"
                         }
                       }
                     }
@@ -14632,7 +14742,7 @@
         },
         "summary": "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.write/1",
+        "x-rtk-json-capability": "cli.json.blob.write/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -15435,7 +15545,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response52"
+                      "$ref": "#/components/schemas/Response53"
                     },
                     {
                       "properties": {
@@ -15507,7 +15617,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.export/1"
+                          "const": "cli.json.bundle.export/2"
                         }
                       }
                     }
@@ -15530,9 +15640,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Export signed numbered bundles with freshness stamps.",
+        "summary": "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.export/1",
+        "x-rtk-json-capability": "cli.json.bundle.export/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
@@ -15588,7 +15698,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response53"
+                      "$ref": "#/components/schemas/Response54"
                     },
                     {
                       "properties": {
@@ -15660,7 +15770,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.import/1"
+                          "const": "cli.json.bundle.import/2"
                         }
                       }
                     }
@@ -15685,7 +15795,7 @@
         },
         "summary": "Import bounded bundles idempotently through the normal validators.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.import/1",
+        "x-rtk-json-capability": "cli.json.bundle.import/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
@@ -16954,7 +17064,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response54"
+                      "$ref": "#/components/schemas/Response55"
                     },
                     {
                       "properties": {
@@ -20387,7 +20497,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response57"
+                      "$ref": "#/components/schemas/Response58"
                     },
                     {
                       "properties": {
@@ -20532,7 +20642,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response56"
+                      "$ref": "#/components/schemas/Response57"
                     },
                     {
                       "properties": {
@@ -20830,7 +20940,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response55"
+                      "$ref": "#/components/schemas/Response56"
                     },
                     {
                       "properties": {
@@ -20983,7 +21093,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response59"
+                      "$ref": "#/components/schemas/Response60"
                     },
                     {
                       "properties": {
@@ -21281,7 +21391,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response55"
+                      "$ref": "#/components/schemas/Response56"
                     },
                     {
                       "properties": {
@@ -24325,7 +24435,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response58"
+                      "$ref": "#/components/schemas/Response59"
                     },
                     {
                       "properties": {
@@ -26680,7 +26790,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/1"
+                          "const": "cli.json.message.send/2"
                         }
                       }
                     }
@@ -26705,7 +26815,7 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/1",
+        "x-rtk-json-capability": "cli.json.message.send/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -27847,7 +27957,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/1"
+                          "const": "cli.json.preflight/2"
                         }
                       }
                     }
@@ -27872,7 +27982,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/1",
+        "x-rtk-json-capability": "cli.json.preflight/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

@@ -4026,7 +4026,7 @@
                   "type": "string"
                 },
                 "upload": {
-                  "$ref": "#/$defs/RequestId"
+                  "$ref": "#/$defs/TransferId"
                 }
               },
               "required": [
@@ -4482,6 +4482,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
         "WakeLevel": {
           "enum": [
             "none",
@@ -4492,7 +4497,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -7708,7 +7713,7 @@
                   "type": "string"
                 },
                 "upload": {
-                  "$ref": "#/$defs/RequestId"
+                  "$ref": "#/$defs/TransferId"
                 }
               },
               "required": [
@@ -9213,6 +9218,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
         "WakeLevel": {
           "enum": [
             "none",
@@ -9397,7 +9407,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/1:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -11493,7 +11503,7 @@
                   "type": "string"
                 },
                 "upload": {
-                  "$ref": "#/$defs/RequestId"
+                  "$ref": "#/$defs/TransferId"
                 }
               },
               "required": [
@@ -11585,10 +11595,6 @@
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
         "Seq": {
           "format": "uint64",
           "minimum": 0,
@@ -11602,6 +11608,11 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.paste/1:request",
@@ -14907,7 +14918,7 @@
               "type": "integer"
             },
             "upload": {
-              "$ref": "#/$defs/RequestId"
+              "$ref": "#/$defs/TransferId"
             }
           },
           "required": [
@@ -14918,12 +14929,13 @@
           ],
           "type": "object"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.write/1:request",
+      "$id": "urn:ratatoskr:cli.json.blob.write/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The ID is caller-chosen for idempotency, scoped to authenticated peer and client token.\nThe daemon accepts contiguous chunks, checks quotas, seals on `complete`, and expires\nabandoned transfers. It never interprets a transfer ID or payload as a filesystem path.",
@@ -14943,7 +14955,7 @@
           "type": "integer"
         },
         "upload": {
-          "$ref": "#/$defs/RequestId"
+          "$ref": "#/$defs/TransferId"
         }
       },
       "required": [
@@ -14978,7 +14990,7 @@
               "type": "integer"
             },
             "upload": {
-              "$ref": "#/$defs/RequestId"
+              "$ref": "#/$defs/TransferId"
             }
           },
           "required": [
@@ -14988,12 +15000,13 @@
           ],
           "type": "object"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.read/1:request",
+      "$id": "urn:ratatoskr:cli.json.blob.read/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15009,7 +15022,7 @@
           "type": "integer"
         },
         "upload": {
-          "$ref": "#/$defs/RequestId"
+          "$ref": "#/$defs/TransferId"
         }
       },
       "required": [
@@ -15032,7 +15045,7 @@
           "additionalProperties": false,
           "properties": {
             "upload": {
-              "$ref": "#/$defs/RequestId"
+              "$ref": "#/$defs/TransferId"
             }
           },
           "required": [
@@ -15040,17 +15053,18 @@
           ],
           "type": "object"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.remove/1:request",
+      "$id": "urn:ratatoskr:cli.json.blob.remove/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "upload": {
-          "$ref": "#/$defs/RequestId"
+          "$ref": "#/$defs/TransferId"
         }
       },
       "required": [
@@ -15064,7 +15078,7 @@
   },
   {
     "name": "bundle_export",
-    "description": "Export signed numbered bundles with freshness stamps.",
+    "description": "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.",
     "inputSchema": {
       "$defs": {
         "BundleExportRequest": {
@@ -15082,6 +15096,11 @@
               ]
             },
             "include_outbox": {
+              "type": "boolean"
+            },
+            "qr": {
+              "default": false,
+              "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
               "type": "boolean"
             },
             "spaces": {
@@ -15107,7 +15126,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export/1:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -15123,6 +15142,11 @@
           ]
         },
         "include_outbox": {
+          "type": "boolean"
+        },
+        "qr": {
+          "default": false,
+          "description": "Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.",
           "type": "boolean"
         },
         "spaces": {
@@ -15149,33 +15173,44 @@
       "$defs": {
         "BundleImportRequest": {
           "additionalProperties": false,
-          "description": "Import caller-uploaded bytes through the normal validation pipeline.",
+          "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
           "properties": {
-            "upload": {
-              "$ref": "#/$defs/RequestId"
+            "uploads": {
+              "items": {
+                "$ref": "#/$defs/TransferId"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array"
             }
           },
           "required": [
-            "upload"
+            "uploads"
           ],
           "type": "object"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.import/1:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.import/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Import caller-uploaded bytes through the normal validation pipeline.",
+      "description": "Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.\nThe executor uses staging receipt times for the ten-minute reassembly timeout and\nvalidates part metadata, byte/item limits and completeness before applying anything.",
       "properties": {
-        "upload": {
-          "$ref": "#/$defs/RequestId"
+        "uploads": {
+          "items": {
+            "$ref": "#/$defs/TransferId"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
         }
       },
       "required": [
-        "upload"
+        "uploads"
       ],
       "type": "object"
     },

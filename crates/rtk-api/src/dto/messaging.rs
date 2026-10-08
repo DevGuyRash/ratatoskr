@@ -141,8 +141,7 @@ pub enum AttachmentSource {
         data: Vec<u8>,
     },
     Staged {
-        #[schemars(with = "Via<RequestId>")]
-        upload: RequestId,
+        upload: TransferId,
     },
     Stored {
         #[schemars(with = "Via<MessageRef>")]
@@ -571,14 +570,19 @@ pub struct BundleExportRequest {
     #[schemars(with = "Option<Via<Seq>>")]
     pub after: Option<Seq>,
     pub include_outbox: bool,
+    /// Stage encoded QR parts instead of bundle files. Each part retains its sequence metadata.
+    #[serde(default)]
+    pub qr: bool,
 }
 
-/// Import caller-uploaded bytes through the normal validation pipeline.
+/// Import ordered bundle files or the encoded parts of one QR sequence, never caller-reassembled bytes.
+/// The executor uses staging receipt times for the ten-minute reassembly timeout and
+/// validates part metadata, byte/item limits and completeness before applying anything.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleImportRequest {
-    #[schemars(with = "Via<RequestId>")]
-    pub upload: RequestId,
+    #[schemars(length(min = 1, max = 256))]
+    pub uploads: Vec<TransferId>,
 }
 
 /// Bundle progress and exact per-item outcomes, including stale history.
@@ -642,8 +646,7 @@ impl From<rtk_delivery::RequestState> for RequestStateView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlobWriteRequest {
-    #[schemars(with = "Via<RequestId>")]
-    pub upload: RequestId,
+    pub upload: TransferId,
     pub offset: u64,
     #[serde(with = "base64_bytes")]
     #[schemars(schema_with = "base64_bytes::schema")]
@@ -654,15 +657,13 @@ pub struct BlobWriteRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlobRequest {
-    #[schemars(with = "Via<RequestId>")]
-    pub upload: RequestId,
+    pub upload: TransferId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlobReadRequest {
-    #[schemars(with = "Via<RequestId>")]
-    pub upload: RequestId,
+    pub upload: TransferId,
     pub offset: u64,
     #[serde(deserialize_with = "blob_length")]
     #[schemars(range(min = 1, max = 4194304))]
@@ -679,8 +680,7 @@ fn blob_length<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> 
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BlobStatus {
-    #[schemars(with = "Via<RequestId>")]
-    pub upload: RequestId,
+    pub upload: TransferId,
     pub size: u64,
     pub complete: bool,
 }

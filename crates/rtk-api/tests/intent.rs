@@ -118,17 +118,25 @@ fn file_paths_are_never_daemon_arguments() {
 
 #[test]
 fn staged_transfers_and_exports_are_bounded_and_path_free() {
-    let id = RequestId::from_bytes([9; 16]);
+    let id = rtk_api::dto::TransferId([9; 16]);
     check(
         "blob.write",
         json!({"upload":id,"offset":0,"data":"AAH/","complete":true}),
     );
     check("blob.read", json!({"upload":id,"offset":0,"length":3}));
     check("blob.remove", json!({"upload":id}));
-    check("bundle.import", json!({"upload":id}));
+    assert!(
+        operation("blob.remove")
+            .unwrap()
+            .decode_request(
+                &serde_json::to_vec(&json!({"upload":RequestId::from_bytes([9;16])})).unwrap()
+            )
+            .is_err()
+    );
+    check("bundle.import", json!({"uploads":[id]}));
     check(
         "bundle.export",
-        json!({"spaces":[],"after":null,"include_outbox":false}),
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":false}),
     );
     for length in [0, rtk_api::dto::MAX_BINARY_BYTES + 1] {
         assert!(
@@ -138,6 +146,65 @@ fn staged_transfers_and_exports_are_bounded_and_path_free() {
                     &serde_json::to_vec(&json!({"upload":id,"offset":0,"length":length})).unwrap()
                 )
                 .is_err()
+        );
+    }
+}
+
+#[test]
+fn bundle_exports_preserve_numbering_and_qr_imports_are_bounded() {
+    use rtk_types::{HasOutcome, Outcome, Param};
+    let export = operation("bundle.export").unwrap();
+    check(
+        "bundle.export",
+        json!({"spaces":[],"after":null,"include_outbox":false,"qr":true}),
+    );
+    let response = json!({"operation":export.id,"schema":export.schema_id(),"reply":{"status":"completed","result":[
+        {"upload":"01".repeat(16),"size":100,"complete":true},
+        {"upload":"02".repeat(16),"size":100,"complete":true},
+        {"upload":"03".repeat(16),"size":50,"complete":true}
+    ]}});
+    export
+        .validate_response(&serde_json::to_vec(&response).unwrap())
+        .unwrap();
+    assert!(
+        jsonschema::validator_for(&export.response_schema())
+            .unwrap()
+            .is_valid(&response)
+    );
+    let import = operation("bundle.import").unwrap();
+    for count in [1, 256] {
+        let args = json!({"uploads":vec!["01".repeat(16);count]});
+        import
+            .decode_request(&serde_json::to_vec(&args).unwrap())
+            .unwrap();
+        assert!(
+            jsonschema::validator_for(&import.request_schema())
+                .unwrap()
+                .is_valid(&args)
+        );
+    }
+    for count in [0, 257] {
+        let args = json!({"uploads":vec!["01".repeat(16);count]});
+        let bytes = serde_json::to_vec(&args).unwrap();
+        assert_eq!(
+            import.decode_request(&bytes).unwrap_err().outcome(),
+            Outcome::BoundViolated {
+                parameter: Param::BundleMaxQrParts
+            }
+        );
+        assert!(
+            !jsonschema::validator_for(&import.request_schema())
+                .unwrap()
+                .is_valid(&args)
+        );
+        let envelope = json!({"operation":"bundle.import","arguments":args});
+        assert_eq!(
+            rtk_api::Request::from_json(&serde_json::to_vec(&envelope).unwrap())
+                .unwrap_err()
+                .outcome(),
+            Outcome::BoundViolated {
+                parameter: Param::BundleMaxQrParts
+            }
         );
     }
 }

@@ -7,6 +7,8 @@ pub enum ErrorKind {
     InvalidInput,
     #[error("local API size limit exceeded")]
     SizeLimit,
+    #[error("local API bound violated: {0}")]
+    BoundViolated(rtk_types::Param),
     #[error("unknown local API operation")]
     UnknownOperation,
     #[error("local API connection unavailable")]
@@ -27,6 +29,9 @@ impl HasOutcome for ErrorKind {
     fn outcome(&self) -> Outcome {
         match self {
             Self::InvalidInput | Self::SizeLimit => Outcome::Malformed,
+            Self::BoundViolated(parameter) => Outcome::BoundViolated {
+                parameter: *parameter,
+            },
             Self::UnknownOperation => Outcome::CapabilityAbsent,
             Self::Connect => Outcome::TargetUnavailable,
             Self::Authentication => Outcome::PolicyDenied,

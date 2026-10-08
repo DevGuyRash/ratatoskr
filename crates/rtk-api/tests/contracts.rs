@@ -326,7 +326,13 @@ fn calls_are_executor_decisions_and_pair_arguments_reach_the_build_refusal() {
 #[test]
 fn schema_ids_have_revisions_and_collections_accept_pages() {
     for spec in operations() {
-        assert!(spec.schema_id().as_str().ends_with("/1"), "{}", spec.id);
+        assert!(
+            spec.schema_id()
+                .as_str()
+                .ends_with(&format!("/{}", spec.schema_revision)),
+            "{}",
+            spec.id
+        );
     }
     for id in [
         OperationId::TemplateList,

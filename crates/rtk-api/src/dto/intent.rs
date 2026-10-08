@@ -144,6 +144,15 @@ impl From<LedgerId> for rtk_proto::LedgerId {
     }
 }
 
+/// Caller-owned staging transfer, distinct from a message request's idempotency key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct TransferId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
 mod hex16 {
     use serde::Deserialize;
     pub fn serialize<S: serde::Serializer>(bytes: &[u8; 16], s: S) -> Result<S::Ok, S::Error> {
