@@ -257,6 +257,6 @@ where
         local_addr,
         broker_id,
         report,
-        stop: Box::new(move || Box::pin(broker.shutdown())),
+        stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
     })
 }

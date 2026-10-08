@@ -318,7 +318,7 @@ where
     }
 
     /// Stop accepting work, cancel every task, and wait for them to end.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         self.shared.cancel.cancel();
         self.shared.tracker.close();
         let _ = tokio::time::timeout(
