@@ -22,6 +22,8 @@ pub enum Error {
     Quiescing,
     #[error("extension state changed concurrently")]
     StateConflict,
+    #[error("first-party interpreter gate missing: spec-suite pass, completed differential-fuzzing campaign, independent review, named owner accepting maintenance obligations")]
+    InterpreterGate,
     #[error("extension host failed")]
     Host,
 }
@@ -55,6 +57,7 @@ impl HasOutcome for Error {
             Self::Invalid(_) => Outcome::Malformed,
             Self::StaleHandle => Outcome::Fenced,
             Self::Reentrancy => Outcome::PolicyDenied,
+            Self::InterpreterGate => Outcome::CapabilityAbsent,
             Self::Quiescing | Self::StateConflict => Outcome::Overloaded,
             Self::Cancelled | Self::QuiesceTimeout => Outcome::TimedOut,
             Self::Trap | Self::Host => Outcome::Failed,

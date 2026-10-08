@@ -416,6 +416,7 @@ impl ExtensionHost for WasmtimeHost {
 pub fn select_runtime(name: &str) -> Result<Box<dyn ExtensionHost>> {
     match name {
         "wasmi" => Ok(Box::new(WasmiHost::new())),
+        "homemade" | "first-party" => Err(Error::InterpreterGate),
         #[cfg(feature = "wasmtime")]
         "wasmtime" => Ok(Box::new(WasmtimeHost::new()?)),
         _ => Err(Error::Refused(Outcome::CapabilityAbsent)),

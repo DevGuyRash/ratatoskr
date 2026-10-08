@@ -259,6 +259,12 @@ proptest! {
 
 #[test]
 fn unknown_or_unbuilt_runtime_is_absent() {
+    let error = select_runtime("first-party").err().unwrap();
+    assert_eq!(error, Error::InterpreterGate);
+    for condition in ["spec-suite", "differential-fuzzing", "independent review", "named owner"] {
+        assert!(error.to_string().contains(condition));
+    }
+    assert_eq!(select_runtime("unknown").err().unwrap().outcome(), Outcome::CapabilityAbsent);
     assert_eq!(
         select_runtime("homemade").err().unwrap().outcome(),
         Outcome::CapabilityAbsent
