@@ -122,6 +122,32 @@ pub(crate) fn plan(
     op: &str,
     args: &[u8],
 ) -> Result<BTreeSet<ApprovalDigest>> {
+    evaluate(ctx, record, held, op, args, None)
+}
+
+/// Recheck the actual selected approvals at the journal and external-call boundaries. A
+/// consumed approval counts here only for the request which consumed it.
+pub(crate) fn recheck(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    held: &RequestRecord,
+    args: &[u8],
+    selected: &BTreeSet<ApprovalDigest>,
+) -> Result<()> {
+    if evaluate(ctx, record, held, &held.op, args, Some(selected))? != *selected {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+fn evaluate(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    held: &RequestRecord,
+    op: &str,
+    args: &[u8],
+    selected: Option<&BTreeSet<ApprovalDigest>>,
+) -> Result<BTreeSet<ApprovalDigest>> {
     let descriptor = ctx.inner.registry.resolve(op);
     if !required(record, &descriptor) {
         return Ok(BTreeSet::new());
@@ -143,7 +169,14 @@ pub(crate) fn plan(
         let Ok(digest) = approval.approval.digest() else {
             continue;
         };
-        if consumed(ctx.tx, &digest)? {
+        if selected.is_some_and(|set| !set.contains(&digest)) {
+            continue;
+        }
+        if let Some(owner) = ctx
+            .tx
+            .get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
+            && (selected.is_none() || owner != (held.space, held.request_id()))
+        {
             continue;
         }
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {

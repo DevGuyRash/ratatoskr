@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use rtk_crypto::EffectKey;
@@ -118,6 +118,8 @@ pub enum LookupAnswer {
 /// use request carries `attempt` and `ext_key` exactly as given here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectPermit {
+    /// The classified external boundary.
+    pub class: rtk_proto::ExternalClass,
     /// The space.
     pub space: SpaceId,
     /// The request the effect serves.
@@ -134,6 +136,18 @@ pub struct EffectPermit {
     pub executor: DeviceId,
     /// The disclosure-ledger entry this attempt's intent made, for a disclosure.
     pub disclosure: Option<LedgerId>,
+}
+
+impl EffectPermit {
+    /// The exact journal evidence expected by the custodian's use protocol. The use adapter
+    /// forwards this with its handle and passport; no secret value passes through the SDK.
+    pub fn custodian_effect(&self) -> rtk_proto::UseEffect {
+        rtk_proto::UseEffect::Journaled {
+            class: self.class,
+            attempt_id: self.attempt,
+            ext_key: self.ext_key,
+        }
+    }
 }
 
 /// A disclosure an effect makes (§7.10): its intent is journaled in the attempt's own append,
@@ -336,6 +350,8 @@ impl EffectOutcome {
 /// The persisted local attempt log of one effect (§10.3 additional copies).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttemptLog {
+    /// Compare-and-swap version for every persisted lifecycle transition.
+    revision: u64,
     space: SpaceId,
     request: RequestId,
     thread: ThreadId,
@@ -384,10 +400,28 @@ fn log_key(space: SpaceId, request: RequestId) -> Vec<u8> {
     crate::request::key(space, request)
 }
 
+fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
+    let tx = ctx.tx;
+    let key = log_key(log.space, log.request);
+    let old: AttemptLog = tx
+        .get(kind::ATTEMPT, &key)?
+        .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    if old.revision != log.revision {
+        return Err(Outcome::CasConflict.into());
+    }
+    log.revision = log
+        .revision
+        .checked_add(1)
+        .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    tx.put(kind::ATTEMPT, &key, log)?;
+    ctx.next_generation()?;
+    Ok(())
+}
+
 /// The per-request execution lock: every runner and clone of one endpoint shares it, so one
 /// effect is driven by at most one caller at a time.
 pub(crate) type EffectLocks =
-    std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Arc<tokio::sync::Mutex<()>>>>;
+    std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
 
 /// What a reconciler sends into the space with its journaled resolution, so executors learn it.
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
@@ -406,10 +440,14 @@ impl EffectRunner {
                 .effect_locks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            locks
-                .entry((space, request))
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(lock) = locks.get(&(space, request)).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert((space, request), Arc::downgrade(&lock));
+                lock
+            }
         };
         lock.lock_owned().await
     }
@@ -435,24 +473,31 @@ impl EffectRunner {
             .claim(space, thread, request, generation)
             .await?;
         client.wait_accepted(id, WAIT).await?;
-        let now = self.endpoint.now();
         let effect = rtk_crypto::effect_id(&space, &request, b"");
         self.endpoint
             .run(move |ctx| {
+                let claim = crate::request::require(ctx.tx, space, request)?
+                    .claim
+                    .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                if claim.device != ctx.inner.device || claim.generation != generation {
+                    return Err(Outcome::Fenced.into());
+                }
+                let lease_expires = claim.at.saturating_add(CLAIM_LEASE);
                 let key = log_key(space, request);
-                let log = match ctx.tx.get::<AttemptLog>(kind::ATTEMPT, &key)? {
+                let mut log = match ctx.tx.get::<AttemptLog>(kind::ATTEMPT, &key)? {
                     Some(mut log) => {
                         log.claim_generation = generation;
-                        log.lease_expires = now.saturating_add(CLAIM_LEASE);
+                        log.lease_expires = lease_expires;
                         log
                     }
                     None => AttemptLog {
+                        revision: 0,
                         space,
                         request,
                         thread,
                         effect,
                         claim_generation: generation,
-                        lease_expires: now.saturating_add(CLAIM_LEASE),
+                        lease_expires,
                         record: None,
                         disclosure: None,
                         approvals: BTreeSet::new(),
@@ -469,6 +514,10 @@ impl EffectRunner {
                         resolutions: Vec::new(),
                     },
                 };
+                log.revision = log
+                    .revision
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 ctx.tx.put(kind::ATTEMPT, &key, &log)
             })
             .await
@@ -490,14 +539,16 @@ impl EffectRunner {
             .await
     }
 
-    async fn save(&self, log: &AttemptLog) -> Result<()> {
-        let log = log.clone();
-        self.endpoint
+    async fn save(&self, log: &mut AttemptLog) -> Result<()> {
+        let mut saved = log.clone();
+        log.revision = self
+            .endpoint
             .run(move |ctx| {
-                ctx.tx
-                    .put(kind::ATTEMPT, &log_key(log.space, log.request), &log)
+                persist_log(ctx, &mut saved)?;
+                Ok(saved.revision)
             })
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn effect_key(&self, space: SpaceId, request: RequestId) -> Result<EffectKey> {
@@ -552,6 +603,7 @@ impl EffectRunner {
     /// claim fence and lease, the deadline, the restore and regression state.
     async fn checks(&self, held: &RequestRecord, log: &AttemptLog) -> Result<EffectChecks> {
         let message = held.message();
+        let request_id = held.request_id();
         let decided = self
             .endpoint
             .run(move |ctx| {
@@ -564,10 +616,12 @@ impl EffectRunner {
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
                     || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?.engaged();
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
-                Ok((burn, authority, paused, resync))
+                let request = crate::request::require(ctx.tx, message.space, request_id)?;
+                let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                Ok((burn, authority, paused, resync, claim))
             })
             .await?;
-        let (burn, authority, paused, resync) = decided;
+        let (burn, authority, paused, resync, claim) = decided;
         let authority = match authority {
             Err(Outcome::TargetBurned | Outcome::NotVisible) => Err(Outcome::BurnedBeforeDelivery),
             other => other,
@@ -582,9 +636,9 @@ impl EffectRunner {
             budget: Ok(()),
             burn,
             consent: Ok(()),
-            current_holder: self.endpoint.device(),
-            claim_generation: log.claim_generation,
-            lease_expires: log.lease_expires,
+            current_holder: claim.device,
+            claim_generation: claim.generation,
+            lease_expires: claim.at.saturating_add(CLAIM_LEASE),
             deadline: held.deadline,
             evidence_complete: !resync && !log.evidence_gap,
             broker_regressed: self.endpoint.broker_regressed(),
@@ -701,8 +755,15 @@ impl EffectRunner {
                         log.record_acked = true;
                         log.outcome = Some(outcome.clone());
                         log.outcome_acked = true;
-                        self.save(&log).await?;
-                        return Ok(EffectOutcome::Recovered { record: outcome });
+                        self.save(&mut log).await?;
+                        let operational = self
+                            .endpoint
+                            .run(move |ctx| Ok(space::load(ctx.tx, space)?.is_operational()))
+                            .await?;
+                        if !operational {
+                            return Ok(EffectOutcome::Recovered { record: outcome });
+                        }
+                        break;
                     }
                 }
             }
@@ -748,7 +809,7 @@ impl EffectRunner {
                     log.call_started = None;
                     log.not_sent = None;
                     log.evidence_gap = false;
-                    self.save(&log).await?;
+                    self.save(&mut log).await?;
                     return run.attempt(log, machine).await;
                 }
             }
@@ -768,7 +829,7 @@ impl EffectRunner {
                     }
                 }
                 log.outcome_acked = true;
-                self.save(&log).await?;
+                self.save(&mut log).await?;
             }
             return match outcome.statement.status {
                 OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
@@ -830,7 +891,7 @@ impl EffectRunner {
             log.record = copies.last().cloned();
             log.record_acked = true;
             log.evidence_gap = !complete;
-            self.save(&log).await?;
+            self.save(&mut log).await?;
             return run.recovered(log, machine, action).await;
         }
         if (log.claim_generation > Generation(1) && !complete) || log.evidence_gap {
@@ -838,7 +899,7 @@ impl EffectRunner {
             // otherwise: missing copies are not evidence of no attempt (§10.4).
             tracing::warn!(target: "rtk_sdk", "effect evidence incomplete; no re-execution");
             log.evidence_gap = true;
-            self.save(&log).await?;
+            self.save(&mut log).await?;
             let action = machine.mark_evidence_gap(&run.effect_key);
             return run.recovered(log, machine, action).await;
         }
@@ -1088,14 +1149,14 @@ pub(crate) fn record_attempt_copy(ctx: &Ctx<'_>, attempt: &Signed<AttemptRecord>
 pub(crate) fn mark_evidence_gaps(ctx: &Ctx<'_>) -> Result<usize> {
     let logs: Vec<(Vec<u8>, AttemptLog)> = ctx.tx.scan(kind::ATTEMPT, &[])?;
     let mut marked = 0;
-    for (key, mut log) in logs {
+    for (_, mut log) in logs {
         let finished = log
             .outcome
             .as_ref()
             .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown);
         if !finished && !log.evidence_gap {
             log.evidence_gap = true;
-            ctx.tx.put(kind::ATTEMPT, &key, &log)?;
+            persist_log(ctx, &mut log)?;
             marked += 1;
         }
     }
@@ -1115,6 +1176,19 @@ struct Run<'a, S> {
 impl<S: ExternalSystem> Run<'_, S> {
     fn endpoint(&self) -> &Endpoint {
         &self.runner.endpoint
+    }
+
+    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<()> {
+        let held = self.held.clone();
+        let selected = log.approvals.clone();
+        self.endpoint()
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, held.space)?;
+                let args = crate::request::args(ctx.tx, held.space, held.request_id())?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+                crate::approval::recheck(ctx, &record, &held, &args, &selected)
+            })
+            .await
     }
 
     /// PB1: everything an attempt needs is decided now, the record signed and logged, then
@@ -1200,7 +1274,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.call_started = None;
         log.not_sent = None;
         log.attempts.push(attempt_id);
-        self.runner.save(&log).await?;
+        self.runner.save(&mut log).await?;
         rtk_env::failpoint!("executor.pb1")?;
         self.journal(log, machine, event).await
     }
@@ -1244,6 +1318,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         event: EvidenceEvent,
     ) -> Result<EffectOutcome> {
+        self.recheck_approvals(&log).await?;
         let record = log
             .record
             .clone()
@@ -1254,11 +1329,13 @@ impl<S: ExternalSystem> Run<'_, S> {
         // The commit point: the approvals the append carried are consumed with it.
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
         log.record_acked = true;
-        let saved = log.clone();
-        self.endpoint()
+        let mut saved = log.clone();
+        log.revision = self
+            .endpoint()
             .run(move |ctx| {
+                persist_log(ctx, &mut saved)?;
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
-                ctx.tx.put(kind::ATTEMPT, &log_key(space, request), &saved)
+                Ok(saved.revision)
             })
             .await?;
         self.emit_attempt_copy(&log, record).await?;
@@ -1288,6 +1365,11 @@ impl<S: ExternalSystem> Run<'_, S> {
             .as_ref()
             .ok_or(SdkError::Invalid("permit without an attempt"))?;
         Ok(EffectPermit {
+            class: match record.statement.effect_class {
+                EffectClass::E2 => rtk_proto::ExternalClass::E2,
+                EffectClass::E3 => rtk_proto::ExternalClass::E3,
+                _ => return Err(Outcome::PolicyDenied.into()),
+            },
             space: log.space,
             request: log.request,
             effect: log.effect,
@@ -1305,6 +1387,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut log: AttemptLog,
         mut machine: EffectMachine,
     ) -> Result<EffectOutcome> {
+        self.recheck_approvals(&log).await?;
         let checks = self.runner.checks(&self.held, &log).await?;
         let permit = machine.start_call(&self.effect_key, &checks, self.endpoint().now())?;
         let attempt = permit.attempt_id;
@@ -1320,11 +1403,14 @@ impl<S: ExternalSystem> Run<'_, S> {
                     .get(kind::ATTEMPT, &key)?
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
-                if current != Some(attempt) || stored.call_started == Some(attempt) {
+                if stored.revision != log.revision
+                    || current != Some(attempt)
+                    || stored.call_started == Some(attempt)
+                {
                     return Err(SdkError::Outcome(Outcome::CasConflict));
                 }
                 stored.call_started = Some(attempt);
-                ctx.tx.put(kind::ATTEMPT, &key, &stored)?;
+                persist_log(ctx, &mut stored)?;
                 Ok(stored)
             })
             .await?;
@@ -1340,7 +1426,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 // Provably before the call: not ambiguous. The next run makes a new attempt
                 // under the same key.
                 log.not_sent = Some(attempt);
-                self.runner.save(&log).await?;
+                self.runner.save(&mut log).await?;
                 Err(SdkError::Outcome(Outcome::TargetUnavailable))
             }
             CallResult::Done(response) => {
@@ -1426,7 +1512,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.outcome = Some(signed.clone());
         log.outcome_acked = false;
         log.response = Some(response);
-        self.runner.save(&log).await?;
+        self.runner.save(&mut log).await?;
         let dedup = event.dedup_key()?;
         let journaled = self.runner.append(self.client, log.space, event).await?;
         let state = machine.journal_result(dedup, journaled)?;
@@ -1434,7 +1520,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.duplicates = log
             .duplicates
             .max(machine.duplicate_count() + machine.observed_duplicate_count());
-        self.runner.save(&log).await?;
+        self.runner.save(&mut log).await?;
         rtk_env::failpoint!("executor.pb4")?;
         match state {
             AttemptState::Done => self.finish(log, ResultStatus::Completed).await,
@@ -1541,6 +1627,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let permit = match log.record.as_ref() {
             Some(_) => self.permit(&log, ext_key)?,
             None => EffectPermit {
+                class: rtk_proto::ExternalClass::E2,
                 space: log.space,
                 request: log.request,
                 effect: log.effect,
@@ -1603,7 +1690,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     )
                     .await?;
                 log.result = Some(id);
-                self.runner.save(&log).await?;
+                self.runner.save(&mut log).await?;
                 id
             }
         };

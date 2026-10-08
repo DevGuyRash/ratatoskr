@@ -237,10 +237,7 @@ impl Endpoint {
                     }
                 }
             };
-            *ctx.inner
-                .startup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+            ctx.startup_change.set(Some(state));
             ctx.tx.delete(kind::SINGLETON, CHALLENGE)?;
             Ok(state)
         })

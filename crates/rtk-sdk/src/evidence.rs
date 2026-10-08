@@ -44,6 +44,13 @@ fn gap() -> SdkError {
         reason: Some(UnknownReason::EvidenceGap),
     })
 }
+/// A restarted process must read the journal again; persisted completeness cannot prove that
+/// no work happened after a whole-machine snapshot.
+pub(crate) fn resume(tx: &crate::store::Tx<'_>) -> Result<()> {
+    tx.delete_prefix(COMPLETE, &[])?;
+    tx.delete_prefix(NONCE, &[])?;
+    tx.delete_prefix(PENDING, &[])
+}
 pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| head.at >= since && head.at <= ctx.now))

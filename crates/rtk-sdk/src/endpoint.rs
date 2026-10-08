@@ -131,6 +131,8 @@ pub(crate) struct Ctx<'a> {
     pub rng: &'a mut dyn Rng,
     /// The generation this transaction advanced to, for the key store's counter to follow.
     pub advanced: std::cell::Cell<Option<u64>>,
+    /// Publish a startup transition only after its corresponding database transaction commits.
+    pub startup_change: std::cell::Cell<Option<StartupState>>,
 }
 
 impl Ctx<'_> {
@@ -604,6 +606,7 @@ impl Inner {
         let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         let advanced = std::cell::Cell::new(None);
+        let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {
             let mut ctx = Ctx {
                 inner: self,
@@ -611,9 +614,11 @@ impl Inner {
                 now,
                 rng: &mut **rng,
                 advanced: std::cell::Cell::new(None),
+                startup_change: std::cell::Cell::new(None),
             };
             let value = apply(&mut ctx);
             advanced.set(ctx.advanced.get());
+            startup_change.set(ctx.startup_change.get());
             value
         });
         drop(rng);
@@ -621,6 +626,11 @@ impl Inner {
             && let Some(generation) = advanced.get()
         {
             catch_up_counter(self.keystore.as_ref(), generation)?;
+        }
+        if result.is_ok()
+            && let Some(state) = startup_change.get()
+        {
+            *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
         }
         result
     }

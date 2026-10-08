@@ -93,6 +93,10 @@ pub(crate) fn startup(
         SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
             crate::dispatch::recover_claims(tx)?;
             facts::resume_burn_feeds(tx)?;
+            crate::evidence::resume(tx)?;
+            let mut state = rejoin_state(tx)?;
+            state.resync_pending = true;
+            tx.put(kind::SINGLETON, REJOIN, &state)?;
             Ok(StartupState::Synchronizing)
         }
         SafeRejoinDecision::Restored | SafeRejoinDecision::ReadmissionRequired => {
@@ -146,10 +150,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
             resync_pending: true,
         },
     )?;
-    *ctx.inner
-        .startup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = StartupState::Restored;
+    ctx.startup_change.set(Some(StartupState::Restored));
     Ok(())
 }
 
@@ -157,6 +158,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
 /// rejoining, and return prepared outbox entries to the queue so nothing sealed under the old
 /// ratchet is ever sent.
 fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
+    crate::evidence::resume(tx)?;
     tx.discard_mls_state()?;
     // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
     // viewed after the snapshot: none of them is ever dispatched again (§8.4).
