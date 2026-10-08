@@ -208,7 +208,7 @@ fn validate_steps(
     // Step 3: header honesty, including the quote rules: a quote names a target in this space
     // and carries its excerpt's own digest, and never weakens the target's class.
     let header = opened.header().statement.clone();
-    check_quote(record, &opened).map_err(|outcome| (3, outcome))?;
+    check_quote(ctx, record, &opened).map_err(|outcome| (3, outcome))?;
     let registry = match &opened.body().payload {
         Payload::Request(request) => {
             let descriptor = ctx.inner.registry.resolve(&request.op);
@@ -278,7 +278,11 @@ fn validate_steps(
 
 /// Step 3's quote shape (§6.7): a quote rides on a reply to a message of the same space, and its
 /// digest is its own excerpt's (redaction markers are keyed by it).
-fn check_quote(record: &SpaceRecord, opened: &Opened) -> std::result::Result<(), Outcome> {
+fn check_quote(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: &Opened,
+) -> std::result::Result<(), Outcome> {
     let body = opened.body();
     if let Some(target) = body.reply_to
         && target.space != record.space
@@ -293,6 +297,57 @@ fn check_quote(record: &SpaceRecord, opened: &Opened) -> std::result::Result<(),
             rtk_retention::derivatives::excerpt_digest(&quote.excerpt).map_err(|e| e.outcome())?;
         if digest != quote.excerpt_digest {
             return Err(Outcome::QuoteNotInTarget);
+        }
+        if let Some(target) = body.reply_to {
+            let held = message(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
+            let plaintext =
+                message_body(ctx.tx, target.space, target.seq).map_err(|e| e.outcome())?;
+            let target_body = plaintext
+                .as_ref()
+                .map(|p| rtk_proto::SealedBody::from_plaintext(p))
+                .transpose()
+                .map_err(|e| e.outcome())?;
+            if let (Some(held), Some(target_body)) = (&held, &target_body) {
+                if held.reference() != target {
+                    return Err(Outcome::TargetMismatch);
+                }
+                let feed = ctx
+                    .tx
+                    .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())
+                    .map_err(|e| e.outcome())?
+                    .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(record.space));
+                let roster = crate::dispatch::roster(ctx.tx, ctx.now).map_err(|e| e.outcome())?;
+                let source = rtk_retention::derivatives::SourceClass {
+                    source: opened.annotation().statement.message_ref(),
+                    sequenced_at: opened.annotation().statement.delivered_at,
+                    burn: opened.header().statement.burn_class.clone(),
+                    retention: opened.header().statement.retention_class,
+                };
+                // Rendering and validation share the same membership/digest/retention checks.
+                // A stale burn feed can hide a valid quote but cannot make a fabricated one valid.
+                rtk_retention::derivatives::render_quote(
+                    rtk_retention::derivatives::QuoteContext {
+                        reply: &source,
+                        target,
+                        quote: Some(quote),
+                        held: Some(rtk_retention::derivatives::HeldTarget {
+                            message: rtk_retention::integrity::SequencedHeader {
+                                header: &held.header,
+                                annotation: &held.annotation,
+                            },
+                            body: target_body,
+                            local_copy: None,
+                        }),
+                        feed: &feed,
+                        managed: &rtk_retention::derivatives::ManagedQuotes::default(),
+                        max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+                        devices: &roster,
+                        broker_key: &ctx.inner.trust.broker,
+                    },
+                    ctx.now,
+                )
+                .map_err(|e| e.outcome())?;
+            }
         }
     }
     Ok(())

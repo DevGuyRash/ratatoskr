@@ -110,6 +110,37 @@ impl Pair {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fabricated_quote_is_refused_before_a_validated_receipt() {
+    let p = Pair::direct(3401).await;
+    let target = p.text(&p.alice, &p.bob, "actual words").await;
+    let excerpt = rtk_proto::Excerpt::Text("fabricated words".into());
+    let mut compose = rtk_sdk::Compose::new(
+        p.space,
+        p.thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "reply".into(),
+            supersedes: None,
+        }),
+    );
+    compose.reply_to = Some(target);
+    compose.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_retention::derivatives::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let id = p.bob.endpoint.send(compose).await.unwrap();
+    let message = p.delivered(&p.bob, id, &p.alice).await;
+    let refusal = p.alice.endpoint.refusal(message).await.unwrap();
+    assert_eq!(
+        refusal,
+        Some(rtk_sdk::Refusal {
+            step: 3,
+            outcome: Outcome::QuoteNotInTarget
+        })
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to_flag() {
     let p = Pair::direct(181).await;
     let original = p.text(&p.alice, &p.bob, "the quick brown fox").await;
