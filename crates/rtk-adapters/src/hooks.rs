@@ -66,25 +66,35 @@ fn install_json_hooks(path: PathBuf) -> Result<HookChange, AdapterError> {
             }
         };
 
+        let mut installed = 0;
         for entry in entries.iter() {
-            if let Some(handlers) = entry.get("hooks") {
-                let handlers = handlers
-                    .as_array()
-                    .ok_or(AdapterError::InvalidConfiguration(
-                        "lifecycle hook group must contain an array",
-                    ))?;
-                for hook in handlers {
-                    if hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND)
-                        && hook.get("type").and_then(Value::as_str) != Some("command")
+            let handlers = entry.get("hooks").and_then(Value::as_array).ok_or(
+                AdapterError::InvalidConfiguration("lifecycle hook group must contain an array"),
+            )?;
+            for hook in handlers {
+                if !hook.is_object() {
+                    return Err(AdapterError::InvalidConfiguration(
+                        "lifecycle handler must be an object",
+                    ));
+                }
+                if hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND) {
+                    if !is_our_hook(hook)
+                        || !entry
+                            .get("matcher")
+                            .is_none_or(|matcher| matches!(matcher.as_str(), Some("" | "*")))
                     {
                         return Err(AdapterError::InvalidConfiguration(
-                            "lifecycle hook command already has a foreign handler",
+                            "existing inbox hook conflicts with the synchronous context hook",
                         ));
                     }
+                    installed += 1;
                 }
             }
         }
-        if entries.iter().any(entry_has_our_hook) {
+        if installed > 1 {
+            return Err(AdapterError::InvalidConfiguration("duplicate inbox hooks"));
+        }
+        if installed == 1 {
             continue;
         }
         entries.push(json!({
@@ -95,22 +105,81 @@ fn install_json_hooks(path: PathBuf) -> Result<HookChange, AdapterError> {
 
     if changed {
         let bytes =
-            serde_json::to_vec_pretty(&settings).map_err(AdapterError::InvalidClaudeSettings)?;
+            serde_json::to_vec_pretty(&settings).map_err(AdapterError::InvalidHookSettings)?;
         write_atomic(&path, &bytes)?;
     }
     Ok(HookChange { path, changed })
 }
 
-fn entry_has_our_hook(entry: &Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|handlers| {
-            handlers.iter().any(|hook| {
-                hook.get("type").and_then(Value::as_str) == Some("command")
-                    && hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND)
-            })
-        })
+/// Removes only the plain context handlers this build installs; Stop and legacy JSON hooks
+/// are not owned by this installer and remain untouched.
+pub fn uninstall_claude_hooks(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
+    uninstall_json_hooks(home.as_ref().join(".claude/settings.json"))
+}
+
+/// Removes this build's context handlers, leaving Codex `config.toml` and notifications intact.
+pub fn uninstall_codex_hooks(home: impl AsRef<Path>) -> Result<HookChange, AdapterError> {
+    uninstall_json_hooks(home.as_ref().join(".codex/hooks.json"))
+}
+
+fn uninstall_json_hooks(path: PathBuf) -> Result<HookChange, AdapterError> {
+    let mut settings = read_json_object(&path)?;
+    let mut changed = false;
+    if let Some(hooks) = settings.get_mut("hooks") {
+        let hooks = hooks
+            .as_object_mut()
+            .ok_or(AdapterError::InvalidConfiguration(
+                "lifecycle hooks must be an object",
+            ))?;
+        for event in LIFECYCLE_EVENTS {
+            let Some(entries) = hooks.get_mut(*event) else {
+                continue;
+            };
+            let entries = entries
+                .as_array_mut()
+                .ok_or(AdapterError::InvalidConfiguration(
+                    "lifecycle hook list must be an array",
+                ))?;
+            let mut removed = false;
+            for entry in entries.iter() {
+                if !entry.get("hooks").is_some_and(Value::is_array) {
+                    return Err(AdapterError::InvalidConfiguration(
+                        "lifecycle hook group must contain an array",
+                    ));
+                }
+            }
+            entries.retain_mut(|entry| {
+                let has_metadata = entry.as_object().is_some_and(|group| group.len() > 1);
+                let Some(handlers) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                let before = handlers.len();
+                handlers.retain(|hook| !is_our_hook(hook));
+                let removed_here = before != handlers.len();
+                removed |= removed_here;
+                !removed_here || !handlers.is_empty() || has_metadata
+            });
+            changed |= removed;
+            if removed && entries.is_empty() {
+                hooks.shift_remove(*event);
+            }
+        }
+        if changed && hooks.is_empty() {
+            settings.shift_remove("hooks");
+        }
+    }
+    if changed {
+        let bytes =
+            serde_json::to_vec_pretty(&settings).map_err(AdapterError::InvalidHookSettings)?;
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(HookChange { path, changed })
+}
+
+fn is_our_hook(hook: &Value) -> bool {
+    hook.as_object().is_some_and(|handler| handler.len() == 2)
+        && hook.get("type").and_then(Value::as_str) == Some("command")
+        && hook.get("command").and_then(Value::as_str) == Some(INBOX_HOOK_COMMAND)
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, AdapterError> {
@@ -148,8 +217,7 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, AdapterError> {
     if bytes.is_empty() && !path.exists() {
         return Ok(Map::new());
     }
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(AdapterError::InvalidClaudeSettings)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(AdapterError::InvalidHookSettings)?;
     value
         .as_object()
         .cloned()
@@ -175,7 +243,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AdapterError> {
         }
         Err(error) => return Err(error.into()),
     };
-    let target_metadata = fs::metadata(&target).ok();
+    let target_metadata = match fs::metadata(&target) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let target_parent = target.parent().ok_or(AdapterError::InvalidConfiguration(
         "hook path has no parent",
     ))?;

@@ -11,9 +11,9 @@ pub enum AdapterError {
     /// A local file operation failed.
     #[error("adapter I/O failed")]
     Io(#[source] io::Error),
-    /// A Claude settings document was not valid JSON.
-    #[error("invalid Claude Code settings")]
-    InvalidClaudeSettings(#[source] serde_json::Error),
+    /// A lifecycle-hook settings document was not valid JSON.
+    #[error("invalid lifecycle-hook settings")]
+    InvalidHookSettings(#[source] serde_json::Error),
     /// A bounded adapter record could not be encoded or decoded.
     #[error("invalid adapter record")]
     Codec(#[from] rtk_codec::Error),
@@ -66,7 +66,7 @@ impl HasOutcome for AdapterError {
             Self::Pty => Outcome::Failed,
             #[cfg(feature = "pty")]
             Self::PtyWriteUncertain => Outcome::OutcomeUnknown { reason: None },
-            Self::InvalidClaudeSettings(_)
+            Self::InvalidHookSettings(_)
             | Self::Codec(_)
             | Self::InvalidInput(_)
             | Self::InvalidConfiguration(_)

@@ -151,3 +151,105 @@ fn registered_commands_run_through_a_stub_rtk_and_emit_context() {
         }
     }
 }
+
+#[test]
+fn a_restricted_or_asynchronous_inbox_hook_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".codex")).unwrap();
+    let path = dir.path().join(".codex/hooks.json");
+    for group in [
+        json!({"matcher":"resume", "hooks":[{"type":"command", "command":INBOX_HOOK_COMMAND}]}),
+        json!({"hooks":[{"type":"command", "command":INBOX_HOOK_COMMAND, "async":true}]}),
+        json!({"hooks":[{"type":"command", "command":INBOX_HOOK_COMMAND, "commandWindows":"elsewhere"}]}),
+    ] {
+        let original = serde_json::to_vec(&json!({"hooks":{"SessionStart":[group]}})).unwrap();
+        fs::write(&path, &original).unwrap();
+        assert!(matches!(
+            install_codex_hooks(dir.path()),
+            Err(rtk_adapters::AdapterError::InvalidConfiguration(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn removal_only_owns_the_handlers_this_build_installs() {
+    let home = tempfile::tempdir().unwrap();
+    for codex in [false, true] {
+        let change = if codex {
+            install_codex_hooks(home.path()).unwrap()
+        } else {
+            install_claude_hooks(home.path()).unwrap()
+        };
+        let uninstall = || {
+            if codex {
+                uninstall_codex_hooks(home.path())
+            } else {
+                uninstall_claude_hooks(home.path())
+            }
+        };
+        let mut document = read(&change.path);
+        document["hooks"]["SessionStart"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"command","command":"user-hook"}));
+        document["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"matcher":"mine","hooks":[]}));
+        document["hooks"]["Stop"] =
+            json!([{"hooks":[{"type":"command","command":INBOX_HOOK_COMMAND}]}]);
+        document["hooks"]["UserPromptSubmit"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks":[{"type":"command","command":"rtk inbox --json"}]}));
+        fs::write(&change.path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(uninstall().unwrap().changed);
+        let after = read(&change.path);
+        assert_eq!(
+            after["hooks"]["SessionStart"],
+            json!([
+                {"hooks":[{"type":"command","command":"user-hook"}]},
+                {"matcher":"mine","hooks":[]}
+            ])
+        );
+        assert_eq!(after["hooks"]["Stop"], document["hooks"]["Stop"]);
+        assert_eq!(
+            after["hooks"]["UserPromptSubmit"],
+            json!([{"hooks":[{"type":"command","command":"rtk inbox --json"}]}])
+        );
+        let bytes = fs::read(&change.path).unwrap();
+        assert!(!uninstall().unwrap().changed);
+        assert_eq!(fs::read(&change.path).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_remove_preserve_dotfile_symlinks_and_refuse_fifos() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".codex")).unwrap();
+    let path = home.path().join(".codex/hooks.json");
+    let target = home.path().join("dotfile");
+    let original = json!({"zSetting":1, "aSetting":2});
+    fs::write(&target, serde_json::to_vec(&original).unwrap()).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(install_codex_hooks(home.path()).unwrap().changed);
+    assert!(uninstall_codex_hooks(home.path()).unwrap().changed);
+    assert_eq!(read(&target), original);
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    fs::remove_file(&path).unwrap();
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    assert!(install_codex_hooks(home.path()).is_err());
+    assert!(uninstall_codex_hooks(home.path()).is_err());
+    assert!(
+        fs::symlink_metadata(&path).unwrap().file_type()
+            != fs::metadata(&target).unwrap().file_type()
+    );
+}
