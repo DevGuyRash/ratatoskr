@@ -169,4 +169,17 @@ fn checkpoint_failure_after_commit_is_definite_and_names_the_committed_write() {
         matches!(result, Err(StoreError::Backend(message)) if message.starts_with("committed; endpoint WAL checkpoint"))
     );
     reader.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        store
+            .with_txn(|tx| {
+                tx.query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [b"seed"],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .map_err(sql)
+            })
+            .unwrap(),
+        b"next"
+    );
 }

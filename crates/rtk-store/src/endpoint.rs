@@ -73,8 +73,10 @@ impl EndpointStore {
     }
 
     /// Runs the entire read/decision/write sequence under BEGIN IMMEDIATE. An error or
-    /// unwind before commit rolls it back. An uncertain commit or post-commit failure is
-    /// `outcome-unknown`. Call this synchronous API on the SDK's blocking/MLS thread.
+    /// unwind before commit rolls it back. A lost commit acknowledgment is `outcome-unknown`.
+    /// Cleanup failure after a known commit reports `committed; endpoint WAL checkpoint ...`;
+    /// the caller must retry cleanup, not assume the write rolled back.
+    /// Call this synchronous API on the SDK's blocking/MLS thread.
     /// Providers use &Transaction, matching OpenMLS's shared-reference storage methods.
     pub fn with_txn<T>(
         &self,
