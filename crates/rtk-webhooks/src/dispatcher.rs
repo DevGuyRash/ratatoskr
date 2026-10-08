@@ -595,6 +595,8 @@ impl Dispatcher {
         let now = self.clock.now();
         if observation.first_byte_written {
             job.machine.first_byte_written(now)?;
+            rtk_env::failpoint!("webhook.after_first_byte")
+                .map_err(|_| Error::unknown("after first byte failpoint"))?;
         }
         if let Some(status) = observation.status {
             permit.complete((200..300).contains(&status), now);
