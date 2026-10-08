@@ -1,74 +1,47 @@
-//! Tier E skill and MCP tool descriptions. These are data, not an implicit wake mechanism.
+//! Tier E is an installed skill for explicit CLI polling. MCP schemas belong to rtk-api/rtk-mcp.
+//! The skill has no wake or enforcement-class claim. Its live CLI path is unavailable until
+//! those surfaces are implemented; installation alone is not evidence of working delivery.
 
-use rtk_types::{EnforcementClass, WakeTier};
+use crate::AdapterError;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-/// A static skill definition that can be rendered into an agent card or local configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SkillDefinition {
-    /// Stable skill name.
-    pub name: &'static str,
-    /// Human-readable, untrusted instructions for the agent.
-    pub description: &'static str,
-    /// Commands the skill teaches the agent to run.
-    pub commands: &'static [&'static str],
-    /// The tier and enforcement facts the skill claims.
-    pub wake_tier: WakeTier,
-    /// Tier E never claims a wake.
-    pub enforcement_class: EnforcementClass,
-}
+pub const TIER_E_SKILL: &str = include_str!("../skills/ratatoskr-inbox/SKILL.md");
 
-/// An MCP tool definition. The daemon or MCP surface turns this data into its wire schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct McpToolDefinition {
-    /// Stable tool name.
-    pub name: &'static str,
-    /// Tool description.
-    pub description: &'static str,
-    /// JSON Schema for the arguments.
-    pub input_schema: &'static str,
-    /// Whether invoking it can itself request a wake. Tier E is always false.
-    pub can_wake: bool,
-}
-
-const COMMANDS: &[&str] = &["rtk inbox --json", "rtk send --json", "rtk ack --json"];
-
-/// The universal Tier E skill definition.
-pub const TIER_E_SKILL: SkillDefinition = SkillDefinition {
-    name: "ratatoskr-inbox",
-    description: "Poll the Ratatoskr local API with rtk inbox, send and acknowledge messages.",
-    commands: COMMANDS,
-    wake_tier: WakeTier::E,
-    enforcement_class: EnforcementClass::X0,
-};
-
-/// The Tier E tool list. Polling is explicit; no tool causes unattended delivery progress.
-pub const TIER_E_MCP_TOOLS: &[McpToolDefinition] = &[
-    McpToolDefinition {
-        name: "rtk_inbox",
-        description: "Fetch pending messages. Delivery advances only when this tool is called.",
-        input_schema: r#"{"type":"object","properties":{"json":{"type":"boolean"}},"additionalProperties":false}"#,
-        can_wake: false,
-    },
-    McpToolDefinition {
-        name: "rtk_send",
-        description: "Send a message through the local Ratatoskr API.",
-        input_schema: r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"}},"additionalProperties":false}"#,
-        can_wake: false,
-    },
-    McpToolDefinition {
-        name: "rtk_ack",
-        description: "Acknowledge a message already fetched by this agent.",
-        input_schema: r#"{"type":"object","required":["message"],"properties":{"message":{"type":"string"}},"additionalProperties":false}"#,
-        can_wake: false,
-    },
-];
-
-/// Returns a copy of the static Tier E skill descriptor.
-pub const fn tier_e_skill() -> SkillDefinition {
-    TIER_E_SKILL
-}
-
-/// Returns the static Tier E MCP descriptors.
-pub const fn tier_e_mcp_tools() -> &'static [McpToolDefinition] {
-    TIER_E_MCP_TOOLS
+/// Installs the bundled skill below a harness's skill directory. Existing identical content is
+/// a no-op; conflicting user content is left untouched. Does not configure a polling loop.
+pub fn install_tier_e_skill(skills_directory: impl AsRef<Path>) -> Result<PathBuf, AdapterError> {
+    let directory = skills_directory.as_ref().join("ratatoskr-inbox");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join("SKILL.md");
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".rtk-skill-")
+        .tempfile_in(&directory)?;
+    temporary.write_all(TIER_E_SKILL.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(&path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            fs::File::open(&directory)?.sync_all()?;
+        }
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = fs::File::open(&path)?;
+            if !file.metadata()?.is_file() {
+                return Err(AdapterError::InvalidConfiguration(
+                    "skill path is not a file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(TIER_E_SKILL.len() as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes != TIER_E_SKILL.as_bytes() {
+                return Err(AdapterError::InvalidConfiguration(
+                    "Ratatoskr skill already contains different instructions",
+                ));
+            }
+        }
+        Err(error) => return Err(AdapterError::Io(error.error)),
+    }
+    Ok(path)
 }

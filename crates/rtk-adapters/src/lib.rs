@@ -1,12 +1,10 @@
 //! Services: member adapter tiers B-F.
 //!
-//! PRD: §11.6, §11.7, §17.1, §17.2, and decision A1/E2.
+//! PRD: §11.6, §11.7, §17.1, §17.2 and decision E2.
 //!
-//! The crate owns the adapter edges around an already validated Ratatoskr endpoint. Tier B
-//! writes only the documented local hook/notify configuration, Tier C is available only from a
-//! signed digest-and-envelope listing, Tier D launches validated dormant runs through a daemon
-//! seam, Tier E publishes polling tool data, and Tier F writes verified messages to a sidecar
-//! owned drop. The core wake and classification decisions remain in `rtk-wake` and `rtk-types`.
+//! File drop and activation consume the endpoint's dispatch typestate. Tier B installation is
+//! gated on the CLI hook-output path; Tier C is gated on release-log qualification. Tier E
+//! installs a polling skill without wake claims. See the crate README for owned-row status.
 #![forbid(unsafe_code)]
 
 pub mod activation;

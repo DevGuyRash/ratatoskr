@@ -1,0 +1,26 @@
+# Adapter support on this branch
+
+This crate implements adapter mechanisms around the endpoint's protocol pipeline. A `DispatchableMessage` carries that pipeline's signature, admission, header-honesty and dispatch-gate evidence. The endpoint still owns durable inboxes, flag computation/deletion, dispatch-attempt records and signed receipts; writing a file or terminal does not prove agent acknowledgment.
+
+| Owned row | Implemented mechanism and remaining integration boundary |
+|---|---|
+| WAK-11.6-INBOX-FILEDROP | Dispatchable-message input, handle-only secret rendering, sidecar-owned Unix directory, bounded atomic files. A separate agent UID and a readable agent group are required for write isolation. |
+| WAK-11.7-ACTIVATION | Normal/urgent wake evidence addressed to an agent starts a real argv process with all seven briefing sections on stdin; per-agent tracking and a global cap; one-use completion reaps the child. |
+| ADP-17.1-PROFILE | Independent fields supplied by the runtime classifier. No inferred SC/X classes or A1 classification authority. The member-status command is owned by the surface crates. |
+| ADP-17.1-TIER-B | **Unavailable:** installation returns `capability-absent` until the local CLI has a validated, event-specific briefing-output path. Legacy hook removal is safe and idempotent. |
+| ADP-17.1-TIER-C | **Unavailable:** public construction requires release-log qualification that `rtk-kt` does not yet implement. The internal runtime uses a fixed emulator screen, pinned argv/locale, paste-mode and quiescence checks. |
+| ADP-17.1-TIER-D | Real process activation as above. Confinement, process supervision across daemon restarts, credential provisioning and class reporting belong to `rtkd-core`. |
+| ADP-17.1-TIER-E | Bundled `SKILL.md` with an idempotent installer. MCP schemas are owned by `rtk-api`/`rtk-mcp`. End-to-end delivery is **unproven in this build**: `rtk-cli`, `rtk-api` and `rtk-mcp` are skeletons. The instruction text has not been evaluated in model trials. |
+| ADP-17.1-TIER-F | File writes return `DropWritten`; only the endpoint's explicit agent acknowledgment path can issue `acknowledged-by-agent`. |
+| SEC-24-T13-TIER-C-PTY | Internal fake-TUI tests cover real redraws, partial input, permission/confirmation prompts, update banners, streaming, prompt imitation, disabled paste, stale screens, terminal controls and split UTF-8. No live-harness support is claimed. |
+| DEC-E2-TIERC-LISTING | Distinct external release pins and threshold, future-date rejection, canonical absolute artifact path and streaming digest. **Gated** on release-log inclusion; no record enables the public wrapper without it. |
+
+The test-only unlogged Tier C fixture is compiled into the library test target to exercise the private qualification boundary and public runtime methods with a real PTY. It cannot be constructed by library consumers. It is not evidence of a qualified release listing or a live Claude/Codex harness pass. The exact argv replaces the previous unbound authentication/configuration labels; real harness-specific configuration envelopes still need release qualification. Digest checking and path-based spawn retain a replacement race, so the executable and its ancestors must be protected from writes by the agent. PTY I/O is nonblocking and bounded; its direct child is killed/reaped on drop without joining a reader held open by descendants.
+
+For file drop, provision a directory owned by the sidecar with mode 0750 and the agent's read group; use a setgid directory when the group must be inherited by newly written files. Files are created 0600 and published 0440. Ancestors must be trusted and not group/other writable, except a root-owned sticky temporary directory. The sidecar creates new private directories as 0700. Same-UID processes and privileged users can change these permissions; this construction does not isolate them. Non-Unix file-drop setup returns `capability-absent`. Files are limited to 1 MiB per frame, 256 directory entries and 64 MiB in total; a full queue returns `overloaded` and leaves the message in the endpoint's durable inbox.
+
+# Lifecycle-hook contract notes
+
+The official [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks) was checked on 2026-10-07. It documents `hooks.json` or inline TOML lifecycle hooks, with additional context for `SessionStart`/`UserPromptSubmit` and a JSON `decision: "block"` plus `reason` for a `Stop` continuation. The [configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference#configtoml) describes `notify` as a callback receiving a JSON payload. The previous `notify = ["rtk", "inbox", "--json"]` does not implement that context-injection contract. New installation therefore refuses rather than replacing the user's callback. Removal uses `toml_edit` to retain comments and formatting.
+
+The same fetch-only command previously registered for Claude `Stop` does not produce an event-specific continuation result. This branch has no CLI implementation to render such output or respect repeated-stop input. Both built-in installers remain gated until that path exists and is exercised through a scripted harness. These notes live under the assigned crate rather than modifying another crate or expanding the repository documentation scope.
