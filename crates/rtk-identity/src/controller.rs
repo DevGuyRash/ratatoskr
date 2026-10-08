@@ -477,6 +477,15 @@ pub fn apply_controller_change(
             {
                 return Err(IdentityError::PolicyDenied);
             }
+            let new_id = new
+                .id()
+                .map_err(|_| IdentityError::Invalid("controller key"))?;
+            if keys
+                .iter()
+                .any(|key| key.id().is_ok_and(|id| id == new_id && id != *old))
+            {
+                return Err(IdentityError::DeviceSetConflict);
+            }
             let Some(slot) = keys
                 .iter_mut()
                 .find(|key| key.id().ok().as_ref() == Some(old))

@@ -2,7 +2,9 @@
 use rtk_crypto::SeededRng;
 use rtk_identity::*;
 use rtk_proto::ControllerStatementBody;
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, PrincipalId, Timestamp,
+};
 
 fn at(ms: u64) -> Timestamp {
     Timestamp::from_millis(ms)
@@ -544,6 +546,66 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
             ),
             expected
         );
+    }
+}
+
+#[test]
+fn replacing_a_controller_cannot_duplicate_another_member_key() {
+    let f = Fixture::new();
+    let set = f.set(2, 1, 2);
+    let old = set.keys()[0].id().unwrap();
+    let before = set.clone();
+    for (signers, now) in [(2, 100), (1, END)] {
+        let evaluate = |new: KeyMaterial| {
+            let proposal = SignedControllerStatement::sign_ed25519(
+                ControllerStatement {
+                    principal: f.principal,
+                    signed_at: at(100),
+                    body: ControllerStatementBody::ControllerChange {
+                        base_version: set.version(),
+                        proposed_at: at(100),
+                        change: ControllerSetChange::ReplaceKey { old, new },
+                    },
+                },
+                &f.controllers[..signers].iter().collect::<Vec<_>>(),
+            )
+            .unwrap();
+            evaluate_controller_change(
+                &set,
+                &proposal,
+                f.principal,
+                at(now),
+                at(100),
+                WINDOW,
+                &[],
+                None,
+                None,
+                None,
+                &f.devices,
+                &[],
+                &[],
+                at(now),
+                DurationMs::from_hours(1),
+                None,
+            )
+        };
+        for duplicate in [
+            set.keys()[1].clone(),
+            KeyMaterial::ExternalEd25519(f.controllers[1].verifying_key()),
+        ] {
+            assert_eq!(
+                evaluate(duplicate).unwrap_err().outcome().to_string(),
+                "not-admitted"
+            );
+            assert_eq!(set, before);
+        }
+        let new = KeyMaterial::Ed25519(f.controllers[2].verifying_key());
+        let ControllerEvaluation::Applied(next) = evaluate(new.clone()).unwrap() else {
+            panic!("a distinct replacement must apply")
+        };
+        assert_eq!(next.keys(), &[new, set.keys()[1].clone()]);
+        assert_eq!(next.change_threshold(), 2);
+        assert!(!next.is_single_key());
     }
 }
 
