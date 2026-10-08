@@ -336,10 +336,42 @@ async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
     })
     .await;
     assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .unwrap(),
+        LocatorResolution::Superseded {
+            original: first,
+            latest: edit
+        }
+    );
+    // An edit of the edit: the locator follows the chain to its end.
+    let id = p
+        .alice
+        .endpoint
+        .edit(edit, p.thread, "draft three".into())
+        .await
+        .unwrap();
+    let third = p.delivered(&p.alice, id, &p.bob).await;
+    assert_eq!(
+        p.bob
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .unwrap(),
+        LocatorResolution::Superseded {
+            original: first,
+            latest: third
+        }
+    );
+    // A version burned here is passed over: the latest valid one opens.
+    p.bob.endpoint.burn_local(third).await.unwrap();
+    assert_eq!(
         p.bob.endpoint.resolve_locator(locator).await.unwrap(),
         LocatorResolution::Superseded {
             original: first,
-            latest: edit.seq
+            latest: edit
         }
     );
     p.close().await;

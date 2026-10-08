@@ -1745,8 +1745,8 @@ pub enum LocatorResolution {
     Superseded {
         /// The located message.
         original: MessageRef,
-        /// The latest version's sequence number.
-        latest: Seq,
+        /// The latest valid version: the end of its edit chain.
+        latest: MessageRef,
     },
 }
 
@@ -1874,13 +1874,43 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     if held.has_content() {
         crate::dispatch::retention_gate(ctx, held.reference())?.map_err(SdkError::Outcome)?;
     }
-    Ok(match held.superseded_by {
+    Ok(match latest_version(ctx, &held)? {
         Some(latest) => LocatorResolution::Superseded {
             original: held.reference(),
             latest,
         },
         None => LocatorResolution::Resolved(held.reference()),
     })
+}
+
+/// Edit chains followed at most this far (each step is one keyed read).
+const MAX_EDIT_CHAIN: usize = 10_000;
+
+/// The latest valid version of an edited message (§6.10, §6.12): its supersede chain followed
+/// to the end, passing over versions burned or hidden here (their metadata rows keep the
+/// chain). None when no later version is valid.
+fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option<MessageRef>> {
+    let space = held.reference().space;
+    let mut latest = None;
+    let mut next = held.superseded_by;
+    for _ in 0..MAX_EDIT_CHAIN {
+        let Some(seq) = next else {
+            break;
+        };
+        let Some(version) = receive::message(ctx.tx, space, seq)? else {
+            break;
+        };
+        if version.sender != held.sender {
+            break;
+        }
+        if version.has_content()
+            && crate::dispatch::retention_gate(ctx, version.reference())?.is_ok()
+        {
+            latest = Some(version.reference());
+        }
+        next = version.superseded_by;
+    }
+    Ok(latest)
 }
 
 pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
