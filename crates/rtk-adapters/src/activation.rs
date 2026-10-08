@@ -213,6 +213,14 @@ pub struct ActivationRequest {
 }
 
 /// A single-use completion token owned by the caller. It cannot be cloned or fabricated.
+///
+/// ```compile_fail
+/// use rtk_adapters::activation::{Activation, ActivationAdapter};
+/// fn finish_twice(adapter: &mut ActivationAdapter, run: Activation) {
+///     adapter.finish(run).unwrap();
+///     adapter.finish(run).unwrap(); // the completion token was consumed
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Activation {
     agent: PrincipalId,

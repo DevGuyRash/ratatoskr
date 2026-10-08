@@ -20,9 +20,6 @@ pub enum AdapterError {
     /// A bounded adapter record could not be encoded or decoded.
     #[error("invalid adapter record")]
     Codec(#[from] rtk_codec::Error),
-    /// An adopted cryptographic operation failed.
-    #[error("adapter cryptographic operation failed")]
-    Crypto(#[from] rtk_crypto::CryptoError),
     /// A caller supplied an invalid bounded value.
     #[error("invalid adapter input: {0}")]
     InvalidInput(&'static str),
@@ -51,7 +48,7 @@ pub enum AdapterError {
     #[error("adapter is overloaded")]
     Overloaded,
     /// A semantic activation was requested without a validated message.
-    #[error("activation requires a validated message")]
+    #[error("activation requires an authorized wake for this agent")]
     NotValidated,
     /// A bounded file-drop record was too large.
     #[error("file-drop record is too large")]
@@ -81,7 +78,6 @@ impl HasOutcome for AdapterError {
             | Self::InvalidInput(_)
             | Self::InvalidConfiguration(_)
             | Self::RecordTooLarge => Outcome::Malformed,
-            Self::Crypto(error) => error.outcome(),
             Self::PermissionDenied => Outcome::PolicyDenied,
             Self::ListingSignatureInvalid => Outcome::SignatureInvalid,
             Self::ListingThreshold => Outcome::SignatureInvalid,
