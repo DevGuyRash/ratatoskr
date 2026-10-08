@@ -1,0 +1,90 @@
+use std::io;
+
+use rtk_types::{HasOutcome, Outcome};
+
+/// Errors returned by the member adapter surfaces.
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    /// This build lacks a required platform or qualification capability.
+    #[error("adapter capability is absent: {0}")]
+    CapabilityAbsent(&'static str),
+    /// A local file operation failed.
+    #[error("adapter I/O failed")]
+    Io(#[source] io::Error),
+    /// A lifecycle-hook settings document was not valid JSON.
+    #[error("invalid lifecycle-hook settings")]
+    InvalidHookSettings(#[source] serde_json::Error),
+    /// A bounded adapter record could not be encoded or decoded.
+    #[error("invalid adapter record")]
+    Codec(#[from] rtk_codec::Error),
+    /// A caller supplied an invalid bounded value.
+    #[error("invalid adapter input: {0}")]
+    InvalidInput(&'static str),
+    /// A configuration violates a fixed adapter rule.
+    #[error("invalid adapter configuration: {0}")]
+    InvalidConfiguration(&'static str),
+    /// An existing file or directory is not protected by the required owner permissions.
+    #[error("adapter path permissions are insufficient")]
+    PermissionDenied,
+    /// The release-channel qualification failed.
+    #[error("Tier C release qualification failed: {0}")]
+    ReleaseQualification(#[from] rtk_kt::KtError),
+    /// The installed harness artifact does not have the listed digest.
+    #[error("Tier C harness digest does not match its listing")]
+    ArtifactDigestMismatch,
+    /// The wrapper's runtime envelope is not the listed envelope.
+    #[error("Tier C terminal envelope does not match its listing")]
+    EnvelopeMismatch,
+    /// Tier C cannot be combined with an interrupt wake.
+    #[error("Tier C cannot be configured with interrupt wake")]
+    InterruptNotSupported,
+    /// A bounded file-drop queue or activation limiter is full.
+    #[error("adapter is overloaded")]
+    Overloaded,
+    /// A semantic activation was requested without a validated message.
+    #[error("activation requires an authorized wake for this agent")]
+    NotValidated,
+    /// A bounded file-drop record was too large.
+    #[error("file-drop record is too large")]
+    RecordTooLarge,
+    /// A PTY write may have partially reached the harness; retry is unsafe.
+    #[cfg(feature = "pty")]
+    #[error("PTY write outcome is unknown")]
+    PtyWriteUncertain,
+    /// The optional PTY implementation failed to create or use a terminal.
+    #[cfg(feature = "pty")]
+    #[error("PTY operation failed")]
+    Pty,
+}
+
+impl HasOutcome for AdapterError {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::CapabilityAbsent(_) => Outcome::CapabilityAbsent,
+            Self::Io(_) => Outcome::Failed,
+            #[cfg(feature = "pty")]
+            Self::Pty => Outcome::Failed,
+            #[cfg(feature = "pty")]
+            Self::PtyWriteUncertain => Outcome::OutcomeUnknown { reason: None },
+            Self::InvalidHookSettings(_)
+            | Self::Codec(_)
+            | Self::InvalidInput(_)
+            | Self::InvalidConfiguration(_)
+            | Self::RecordTooLarge => Outcome::Malformed,
+            Self::PermissionDenied => Outcome::PolicyDenied,
+            Self::ReleaseQualification(error) => error.outcome(),
+            Self::ArtifactDigestMismatch | Self::EnvelopeMismatch => Outcome::CapabilityAbsent,
+            // The canonical prohibited-combination ID is owned by rtk-labels, which is not
+            // implemented on this branch. Spec 13 OP-1 permits policy-denied meanwhile.
+            Self::InterruptNotSupported => Outcome::PolicyDenied,
+            Self::Overloaded => Outcome::Overloaded,
+            Self::NotValidated => Outcome::PolicyDenied,
+        }
+    }
+}
+
+impl From<io::Error> for AdapterError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}

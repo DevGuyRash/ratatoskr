@@ -594,6 +594,14 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
 
+### `portable-pty`
+
+- **Version · license:** 0.9.0 · `MIT`
+- **Why:** the optional `rtk-adapters/pty` Tier C wrapper owns the harness PTY, fixed 120×40 terminal geometry, child launch and byte injection. The wrapper supplies the tested environment and performs whole-screen recognition before writing anything.
+- **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
+- **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
+- **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.
+
 ### `signed_note`
 
 - **Why:** Adopted C2SP signed-note parsing and serialization for tlog checkpoints and witness signatures (§7.6, docs/notes/kt-witness.md). The crate validates note text and canonical base64; `rtk-kt` verifies each witness separately so one forged cosignature cannot discard valid independent signatures.
@@ -666,3 +674,19 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+The adapter's `serde_json` enables `preserve_order` to retain unrelated dotfile key order. Its existing `nix` dependency uses `user` for directory ownership and `fs` for no-follow opens and per-directory writer locking; `tempfile` supplies restrictive unique atomic-write files.
+
+### `vt100`
+
+- **Why:** the Tier C wrapper needs a 120×40 terminal screen, cursor redraws, incremental UTF-8 decoding and bracketed-paste mode tracking (spec 13 §11, decision E2).
+- **Alternatives considered:** stripping ANSI sequences loses cursor semantics; `alacritty_terminal` is substantially larger for this fixed terminal region.
+- **Attack surface:** untrusted terminal bytes parsed by `vte`; screen and scrollback memory are bounded. Maintained by the vt100 Rust project; MIT licensed.
+- **Features:** `default-features = false`; optional with `pty`.
+
+### `filedescriptor`
+
+- **Why:** safely duplicates the portable-pty master and provides nonblocking reads and bounded writable-readiness waits, avoiding a reader thread that can hang on inherited slave handles.
+- **Alternatives considered:** raw fd borrowing requires first-party unsafe code; a blocking reader cannot be cancelled portably by killing only the direct child.
+- **Attack surface:** OS descriptor duplication, flags and poll wrappers from the WezTerm dependency already used by `portable-pty`; MIT licensed.
+- **Features:** `default-features = false`; Unix only, optional with `pty`.
