@@ -702,6 +702,8 @@ pub struct UnixPeerListener {
 impl UnixPeerListener {
     /// Binds with the same path, stale-socket and permission checks as [`UnixIpcListener::bind`].
     /// Use the current effective UID for a same-user local API (0700 directory, 0600 socket).
+    /// A different expected UID uses a 0711 parent directory and 0666 socket; kernel peer
+    /// credentials remain the authentication gate. A bare filename uses the current directory.
     pub async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Self, IpcError> {
         Ok(Self {
             listener: bind_secure_unix_socket(path, expected_uid).await?,
@@ -710,8 +712,10 @@ impl UnixPeerListener {
     }
 
     /// Accepts and checks kernel credentials before exposing any application bytes. A refused
-    /// connection is closed; the listener remains usable. No bytes are read or written here,
-    /// so a silent peer cannot delay acceptance. Callers own HTTP limits and deadlines.
+    /// connection is closed; the listener remains usable. `PeerUidMismatch` and
+    /// `PeerCredentials` are per-connection errors, so an accept loop should drop that peer and
+    /// continue accepting. No bytes are read or written here, so a silent peer cannot delay
+    /// acceptance. Callers own HTTP limits and deadlines.
     pub async fn accept(&self) -> Result<(tokio::net::UnixStream, PeerCredentials), IpcError> {
         let (stream, _) = self.listener.accept().await?;
         let peer = peer_credentials(&stream)?;
