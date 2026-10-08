@@ -515,15 +515,17 @@ fn visibility_and_opaque_failures_are_uniform() {
         Outcome::NotVisible
     );
     let item = Item::Disclosure(disclosure());
-    assert!(
-        assemble(
-            SnapshotId([1; 32]),
-            now(),
-            Visibility::DisclosureInspector,
-            &item,
-            &Trace::default()
-        )
-        .is_ok()
+    let inspection = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::DisclosureInspector,
+        &item,
+        &trace(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(inspection.trace()).unwrap(),
+        serde_json::to_value(Trace::default()).unwrap()
     );
 }
 #[test]
@@ -633,7 +635,7 @@ fn join_denial_preserves_observed_progress_without_exposing_its_cause() {
             },
         ],
         denials: vec![Denial::Outcome(Outcome::SignatureInvalid)],
-        ..Default::default()
+        ..trace()
     };
     let report = assemble(
         SnapshotId([1; 32]),
@@ -648,6 +650,13 @@ fn join_denial_preserves_observed_progress_without_exposing_its_cause() {
         Some(Outcome::DurablyQueued)
     );
     assert_eq!(report.trace().lifecycle[1].stage, Stage::Sequenced);
+    assert!(report.trace().attempts.is_empty());
+    assert!(report.trace().authority.is_empty());
+    assert!(report.trace().labels.is_none());
+    assert!(report.trace().wake.is_empty());
+    assert!(report.trace().burns.is_empty());
+    assert!(report.trace().role_version.is_none());
+    assert!(report.trace().authority_generation.is_none());
     assert_eq!(
         report.trace().denials,
         vec![Denial::Outcome(Outcome::NotAdmitted)]

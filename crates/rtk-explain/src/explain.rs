@@ -791,17 +791,23 @@ pub fn assemble(
             },
             None,
         )
+    } else if visibility == Visibility::DisclosureInspector {
+        (Trace::default(), Some(item.clone()))
     } else {
         let item = item.clone();
         let mut trace = trace.clone();
         trace.denials = trace.denials.iter().map(Denial::normalized).collect();
         // A join request denial never distinguishes the cause, including for its requester.
         if matches!(item, Item::JoinRequest(_)) {
-            trace.denials = trace
-                .denials
-                .iter()
-                .map(|_| Denial::Outcome(Outcome::NotAdmitted))
-                .collect();
+            trace = Trace {
+                lifecycle: trace.lifecycle,
+                denials: trace
+                    .denials
+                    .iter()
+                    .map(|_| Denial::Outcome(Outcome::NotAdmitted))
+                    .collect(),
+                ..Trace::default()
+            };
             for event in &mut trace.lifecycle {
                 // Preserve the observed stages/times and successful queue receipt. Denial
                 // causes belong only in the uniform denial list, never in progress fields.
