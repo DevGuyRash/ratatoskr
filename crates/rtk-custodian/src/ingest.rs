@@ -71,7 +71,10 @@ impl Custodian {
         if value.len() as u64 != request.value_len {
             return IngestAnswer::Refused(Outcome::Malformed);
         }
-        if request.origin != IngestOrigin::Import {
+        if !matches!(
+            request.origin,
+            IngestOrigin::Import | IngestOrigin::ImportFromDevice
+        ) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
         let estimated = crate::entropy::estimate(&value);
@@ -568,6 +571,27 @@ impl Custodian {
                 "recipients differ from the policy's custodians",
             ));
         }
+        if request.origin == IngestOrigin::ImportFromDevice {
+            // Import from another device: this device seals the value straight to the recipient
+            // custodians named from KT. The receiving custodian registers it and makes it usable
+            // only after the creator's activation ceremony.
+            let payload = self
+                .seal_payload(
+                    &value,
+                    &bundle,
+                    &request.recipients,
+                    &request.display_name,
+                    request.origin,
+                    creator.principal,
+                )
+                .await?;
+            return Ok(IngestAnswer::Sealed {
+                payload,
+                exposure,
+                public: None,
+                twin: None,
+            });
+        }
         let version = version_id(policy.handle, policy.generation);
         let fingerprint = self.inner.keys.fingerprint(value.expose());
         let registration = Registration {
@@ -702,6 +726,18 @@ impl Custodian {
     }
 }
 
+/// The label recording a secret's creation path and importer (§7.11: every path records both,
+/// and opacity is never claimed toward the importer).
+pub fn creation_label(origin: IngestOrigin, importer: rtk_types::PrincipalId) -> String {
+    let path = match origin {
+        IngestOrigin::Generate => "generate",
+        IngestOrigin::Exchange => "exchange",
+        IngestOrigin::Import => "import",
+        IngestOrigin::ImportFromDevice => "import from another device",
+    };
+    format!("creation path {path}; importer {importer}; opacity not claimed toward the importer")
+}
+
 /// The handle a new secret shows before any custodian evidence accrues.
 fn creation_handle(
     policy: &rtk_secrets::policy::UsePolicy,
@@ -713,9 +749,7 @@ fn creation_handle(
     let mut labels = vec![
         rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
         rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
-        format!(
-            "creation path {origin:?}; importer {importer}; opacity not claimed toward the importer"
-        ),
+        creation_label(origin, importer),
     ];
     if matches!(origin, IngestOrigin::Import) {
         labels.push("the value was exposed to the importing path before sealing".to_owned());

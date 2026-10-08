@@ -1,0 +1,757 @@
+//! Custody without any adapter: the ingest socket and creation paths, the secret message shape,
+//! S1 carry, imports from another device, key backup, the conformance statement, veiled-use
+//! availability, and fencing between two custodians on one database.
+mod common;
+
+use common::*;
+use rtk_crypto::rand_core::OsRng;
+use rtk_custodian::keys::BACKUP_DECLARATION;
+use rtk_custodian::protocol::{
+    DeviceActivation, GateAnswer, GateCall, GenerateSpec, IngestAnswer, IngestCall,
+};
+use rtk_custodian::serve::{CreatorTokens, ServeConfig};
+use rtk_custodian::{Custodian, PolicyBundle, TCellStatus};
+use rtk_ipc::TokenRegistry;
+use rtk_proto::{IngestOrigin, UseEffect};
+use rtk_secrets::policy::{ContainedForm, UseClause, UseForm};
+use rtk_types::{CustodianClass, DurationMs, EffectClass, MraClass, Outcome, SecretKind, UseClass};
+use std::os::unix::fs::MetadataExt;
+use zeroize::Zeroizing;
+
+fn token_clause(destination: rtk_secrets::policy::Destination) -> UseClause {
+    bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        destination,
+        MraClass::Mra3,
+        EffectClass::E3,
+    )
+}
+
+fn api() -> rtk_secrets::policy::Destination {
+    rtk_secrets::policy::Destination::Origin {
+        origin: "https://api.acme.test".into(),
+        identity_pin: [3; 32],
+    }
+}
+
+/// A value that looks like an issuer-minted bearer key: a public prefix and 32 hex digits.
+fn bearer() -> Vec<u8> {
+    let mut value = b"acme_".to_vec();
+    value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes());
+    value
+}
+
+struct Sockets {
+    ingest: std::path::PathBuf,
+    gate: std::path::PathBuf,
+    ingest_token: rtk_ipc::ClientToken,
+    ingest_tokens: TokenRegistry,
+    gate_token: rtk_ipc::ClientToken,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+}
+
+async fn serve(env: &Env, custodian: Custodian, creator: &Creator) -> Sockets {
+    let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+    let ingest_tokens = TokenRegistry::new();
+    let gate_tokens = TokenRegistry::new();
+    let ingest_token = ingest_tokens.mint(&mut OsRng).unwrap();
+    let gate_token = gate_tokens.mint(&mut OsRng).unwrap();
+    let creators = CreatorTokens::default();
+    creators.bind(ingest_token.id(), creator.principal);
+    let sockets = env.dir.path().join("run");
+    let config = ServeConfig {
+        ingest_socket: sockets.join("ingest.sock"),
+        use_socket: sockets.join("use.sock"),
+        ingest_uid: uid,
+        ingest_tokens: ingest_tokens.clone(),
+        gate_uid: uid,
+        gate_tokens,
+        creators,
+    };
+    let (ingest, gate) = (config.ingest_socket.clone(), config.use_socket.clone());
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(rtk_custodian::serve::serve(custodian, config, async move {
+        let _ = stop.await;
+    }));
+    for _ in 0..200 {
+        if ingest.exists() && gate.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Sockets {
+        ingest,
+        gate,
+        ingest_token,
+        ingest_tokens,
+        gate_token,
+        shutdown,
+        task,
+    }
+}
+
+/// SEC-7.11-INGEST-IMPORT, SEC-7.11-HANDLE, SEC-22.8-TYPED-SECRETS, APX-F-SECRET-CREATE.
+#[tokio::test]
+async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only_envelopes() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let sockets = serve(&env, custodian.clone(), &creator).await;
+    let value = bearer();
+    let policy = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(api())],
+        Some(10),
+        env.now(),
+    );
+    // A value larger than one frame streams in chunks; here one chunk, sent after the metadata.
+    let request = creator.request(&policy, IngestOrigin::Import, key, value.len(), env.now());
+    let answer = rtk_custodian::serve::put_secret(
+        &sockets.ingest,
+        &sockets.ingest_token,
+        creator.context(),
+        request.clone(),
+        Zeroizing::new(value.clone()),
+    )
+    .await
+    .unwrap();
+    let IngestAnswer::PendingActivation { exposure } = answer else {
+        panic!("an import is pending activation: {answer:?}");
+    };
+    assert!(exposure.iter().any(|e| e.contains("standard input")));
+    assert!(exposure.iter().any(|e| e.contains("the rtk process")));
+
+    // The ingest token is bound to its creator: a call naming another principal is refused.
+    let mut other = creator.context();
+    other.principal = principal(7);
+    let refused = rtk_custodian::serve::put_secret(
+        &sockets.ingest,
+        &sockets.ingest_token,
+        other,
+        request.clone(),
+        Zeroizing::new(value.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused, IngestAnswer::Refused(Outcome::PolicyDenied));
+
+    // The separate activation ceremony makes the import usable and yields the message.
+    let device = device_key();
+    let answer = rtk_custodian::serve::ingest(
+        &sockets.ingest,
+        &sockets.ingest_token,
+        IngestCall::Activate {
+            creator: creator.context(),
+            handle: policy.handle,
+            confirmation: creator.confirm(&device, policy.handle, policy.generation, env.now()),
+            device_key: device.verifying_key(),
+        },
+    )
+    .await
+    .unwrap();
+    let payload = sealed(answer);
+    assert_eq!(payload.envelopes.len(), 1);
+    assert_eq!(payload.envelopes[0].custodian_key, key);
+    let encoded = rtk_codec::to_vec(&payload).unwrap();
+    assert!(
+        !encoded.windows(value.len()).any(|w| w == value.as_slice()),
+        "the secret message must carry only the sealed envelope"
+    );
+    assert_eq!(
+        PolicyBundle::decode(&payload.policy).unwrap().policy,
+        policy
+    );
+
+    // The gate hands the message to the custodian; the handle shows no value.
+    let answer = rtk_custodian::serve::gate(
+        &sockets.gate,
+        &sockets.gate_token,
+        &GateCall::Accept {
+            payload,
+            facts: creator.facts(IngestOrigin::Import),
+        },
+    )
+    .await
+    .unwrap();
+    let GateAnswer::Accepted(handle) = answer else {
+        panic!("accepted: {answer:?}");
+    };
+    assert_eq!(handle.id(), policy.handle);
+    assert!(
+        handle
+            .labels()
+            .iter()
+            .any(|l| l.starts_with("creation path import; importer")
+                && l.ends_with("opacity not claimed toward the importer")),
+        "{:?}",
+        handle.labels()
+    );
+    let GateAnswer::Explained(explanation) = rtk_custodian::serve::gate(
+        &sockets.gate,
+        &sockets.gate_token,
+        &GateCall::Explain {
+            handle: policy.handle,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("explained");
+    };
+    let encoded = rtk_codec::to_vec(&explanation).unwrap();
+    assert!(!encoded.windows(value.len()).any(|w| w == value.as_slice()));
+
+    // A revoked ingest token cannot connect.
+    sockets.ingest_tokens.revoke(sockets.ingest_token.id());
+    assert!(
+        rtk_custodian::serve::put_secret(
+            &sockets.ingest,
+            &sockets.ingest_token,
+            creator.context(),
+            request,
+            Zeroizing::new(value),
+        )
+        .await
+        .is_err()
+    );
+    let _ = sockets.shutdown.send(());
+    sockets.task.await.unwrap().unwrap();
+}
+
+/// SEC-7.11-INGEST-IMPORT: an empty or oversized value is refused before any value frame is
+/// read, and the connection closes.
+#[tokio::test]
+async fn the_ingest_socket_refuses_values_outside_its_bounds() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let sockets = serve(&env, custodian, &creator).await;
+    let policy = policy_for_token(&creator, key, env.now());
+    for len in [0, rtk_custodian::serve::MAX_VALUE_BYTES + 1] {
+        let mut request = creator.request(&policy, IngestOrigin::Import, key, 0, env.now());
+        request.value_len = len;
+        let mut stream = rtk_ipc::connect_unix(&sockets.ingest, &sockets.ingest_token)
+            .await
+            .unwrap();
+        let call = IngestCall::Put {
+            creator: creator.context(),
+            request,
+        };
+        stream
+            .send(&rtk_codec::to_vec(&call).unwrap())
+            .await
+            .unwrap();
+        let answer: IngestAnswer = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+        assert_eq!(answer, IngestAnswer::Refused(Outcome::Malformed));
+        assert!(stream.recv().await.is_err(), "the connection is closed");
+    }
+    // The client helpers never send a value outside `put_secret`, nor one of the wrong length.
+    let request = creator.request(&policy, IngestOrigin::Import, key, 4, env.now());
+    assert!(
+        rtk_custodian::serve::put_secret(
+            &sockets.ingest,
+            &sockets.ingest_token,
+            creator.context(),
+            request.clone(),
+            Zeroizing::new(vec![1; 5]),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        rtk_custodian::serve::ingest(
+            &sockets.ingest,
+            &sockets.ingest_token,
+            IngestCall::Put {
+                creator: creator.context(),
+                request,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let _ = sockets.shutdown.send(());
+}
+
+/// SEC-7.11-CREATE-GEN-EXCH (generate), APX-F-SECRET-CREATE.
+#[tokio::test]
+async fn generate_creates_the_key_inside_the_custodian_and_exports_only_the_public_part() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![bound(
+            "jwt",
+            "sign_jwt",
+            "jwt",
+            executable(),
+            MraClass::Mra1,
+            EffectClass::E1,
+        )],
+        None,
+        env.now(),
+    );
+    policy.acknowledgments.same_host_custody = true;
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let answer = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await;
+    let IngestAnswer::Sealed {
+        payload,
+        exposure,
+        public,
+        ..
+    } = answer
+    else {
+        panic!("generated: {answer:?}");
+    };
+    let public = public.expect("the public key leaves the custodian");
+    assert_eq!(public.len(), 32);
+    assert!(ed25519_dalek::VerifyingKey::from_bytes(&public.try_into().unwrap()).is_ok());
+    assert_eq!(
+        exposure,
+        vec!["nothing outside the custodian: the value was generated inside it".to_owned()]
+    );
+    let handle = custodian
+        .accept(payload, creator.facts(IngestOrigin::Generate))
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .labels()
+            .iter()
+            .any(|l| l.starts_with("creation path generate;")),
+        "{:?}",
+        handle.labels()
+    );
+
+    // A generated token must be 16 to 64 random bytes.
+    let other = policy_for_token(&creator, key, env.now());
+    let request = creator.request(&other, IngestOrigin::Generate, key, 0, env.now());
+    assert_eq!(
+        custodian
+            .generate(
+                &creator.context(),
+                request,
+                GenerateSpec::Token { bytes: 8 }
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::Malformed)
+    );
+    // A creation path that does not match the request's origin is refused.
+    let request = creator.request(&other, IngestOrigin::Import, key, 0, env.now());
+    assert_eq!(
+        custodian
+            .generate(&creator.context(), request, GenerateSpec::MacKey)
+            .await,
+        IngestAnswer::Refused(Outcome::PolicyDenied)
+    );
+}
+
+fn policy_for_token(
+    creator: &Creator,
+    key: rtk_crypto::X25519Public,
+    now: rtk_types::Timestamp,
+) -> rtk_secrets::policy::UsePolicy {
+    policy(
+        creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(api())],
+        Some(5),
+        now,
+    )
+}
+
+/// SEC-7.11-REGISTER: the same value imported twice joins one lineage (CI-3′), and the second
+/// import is usable only once its policy names that lineage.
+#[tokio::test]
+async fn the_same_value_imported_twice_joins_one_lineage() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let value = bearer();
+    let first = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &first, &value, env.now()).await;
+
+    let second = policy_for_token(&creator, key, env.now());
+    assert_ne!(second.lineage, first.lineage);
+    let request = creator.request(&second, IngestOrigin::Import, key, value.len(), env.now());
+    let answer = custodian
+        .put(&creator.context(), request, Zeroizing::new(value.clone()))
+        .await;
+    // Every import gets the same uniform acknowledgment, whatever the register holds.
+    assert!(matches!(answer, IngestAnswer::PendingActivation { .. }));
+    let device = device_key();
+    let confirmation = creator.confirm(&device, second.handle, second.generation, env.now());
+    let answer = custodian
+        .activate(
+            &creator.context(),
+            second.handle,
+            &confirmation,
+            &device.verifying_key(),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        IngestAnswer::NeedsPolicy {
+            lineage: first.lineage
+        }
+    );
+    let mut resigned = second.clone();
+    resigned.lineage = first.lineage;
+    let bundle = creator.bundle(&resigned, env.now());
+    let payload = sealed(
+        custodian
+            .finalize(&creator.context(), second.handle, &bundle)
+            .await,
+    );
+    let handle = custodian
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    assert_eq!(handle.id(), second.handle);
+
+    // Without the separate ceremony an import never becomes usable.
+    let third = policy_for_token(&creator, key, env.now());
+    let request = creator.request(&third, IngestOrigin::Import, key, value.len(), env.now());
+    custodian
+        .put(&creator.context(), request, Zeroizing::new(bearer()))
+        .await;
+    let mut shared = creator.confirm(&device, third.handle, third.generation, env.now());
+    shared.statement.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let forged = rtk_proto::Signed::sign(shared.statement, &device).unwrap();
+    assert_eq!(
+        custodian
+            .activate(
+                &creator.context(),
+                third.handle,
+                &forged,
+                &device.verifying_key()
+            )
+            .await,
+        IngestAnswer::Refused(Outcome::CeremonyRequired)
+    );
+}
+
+/// SEC-7.11-S1-CARRY: an S1 envelope sealed to the final custodian is forwarded unchanged; the
+/// carrier cannot open it, and the final custodian verifies the creator's policy before
+/// accepting. An envelope paired with any other policy does not open.
+#[tokio::test]
+async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact() {
+    let (creator_env, carrier_env, final_env) = (Env::new(), Env::new(), Env::new());
+    let creating = creator_env.open().await;
+    let carrier = carrier_env.open().await;
+    let receiver = final_env.open().await;
+    let creator = Creator::new(1);
+    let target = receiver.identity().custodian_key;
+    let policy = policy_for_token(&creator, target, creator_env.now());
+    let value = bearer();
+    let request = creator.request(
+        &policy,
+        IngestOrigin::Import,
+        target,
+        value.len(),
+        creator_env.now(),
+    );
+    creating
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    let device = device_key();
+    let confirmation =
+        creator.confirm(&device, policy.handle, policy.generation, creator_env.now());
+    let payload = sealed(
+        creating
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+            )
+            .await,
+    );
+
+    let refused = carrier
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::DecryptFailed);
+
+    // A carrier that swaps in a wider policy gets an envelope that no longer opens.
+    let mut widened = payload.clone();
+    let mut bundle = PolicyBundle::decode(&widened.policy).unwrap();
+    bundle.policy.budget.count = Some(1000);
+    bundle.policy.budget.slices[0].size = 1000;
+    widened.policy = bundle.encode().unwrap();
+    assert_eq!(
+        receiver
+            .accept(widened, creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::DecryptFailed
+    );
+    // A policy token not signed under the creator's root is refused.
+    let impostor = Creator::new(5);
+    assert!(
+        receiver
+            .accept(payload.clone(), impostor.facts(IngestOrigin::Import))
+            .await
+            .is_err()
+    );
+    let handle = receiver
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    assert_eq!(handle.id(), policy.handle);
+    assert_eq!(handle.budget_remaining(), Some(5));
+}
+
+/// SEC-7.11-IMPORT-FROM-DEVICE: a human device seals the value straight to the agent's
+/// custodian; that custodian registers it and makes it usable only after the creator's
+/// activation ceremony, keeping the creator's lineage.
+#[tokio::test]
+async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_its_lineage() {
+    let (device_env, agent_env) = (Env::new(), Env::new());
+    let device_custodian = device_env.open().await;
+    let agent = agent_env.open().await;
+    let creator = Creator::new(1);
+    let target = agent.identity().custodian_key;
+    let policy = policy_for_token(&creator, target, device_env.now());
+    let value = bearer();
+    let request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        device_env.now(),
+    );
+    let payload = sealed(
+        device_custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+    );
+    assert_eq!(payload.envelopes[0].custodian_key, target);
+
+    let refused = agent
+        .accept(
+            payload.clone(),
+            creator.facts(IngestOrigin::ImportFromDevice),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::CeremonyRequired);
+
+    let device = device_key();
+    let mut facts = creator.facts(IngestOrigin::ImportFromDevice);
+    facts.activation = Some(DeviceActivation {
+        confirmation: creator.confirm(&device, policy.handle, policy.generation, agent_env.now()),
+        device_key: device.verifying_key(),
+    });
+    let handle = agent.accept(payload, facts).await.unwrap();
+    assert_eq!(handle.id(), policy.handle);
+    let explanation = agent.explain(policy.handle).await.unwrap();
+    assert!(
+        explanation
+            .handle
+            .labels()
+            .iter()
+            .any(|l| l.starts_with("creation path import from another device;")),
+        "{:?}",
+        explanation.handle.labels()
+    );
+}
+
+/// SEC-7.11-BACKUP: custodian keys are backed up only on opt-in with the exact declaration, and
+/// only wrapped under the recovery key; the restored keys are the same custodian's.
+#[tokio::test]
+async fn custodian_keys_are_backed_up_only_on_opt_in_with_the_declaration() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let recovery = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let refused = custodian
+        .keys()
+        .backup(recovery.public_key(), "back up my keys")
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::CeremonyRequired);
+    let backup = custodian
+        .keys()
+        .backup(recovery.public_key(), BACKUP_DECLARATION)
+        .unwrap();
+    assert_eq!(backup.custodian, custodian.identity().custodian_key);
+
+    let elsewhere = rtk_crypto::MemoryKeyStore::new();
+    let (restored, _wrapped) = rtk_custodian::keys::CustodianKeys::restore_backup(
+        &backup, &recovery, &elsewhere, &mut OsRng,
+    )
+    .unwrap();
+    assert_eq!(restored.custodian_key(), custodian.identity().custodian_key);
+    assert_eq!(restored.statement_key(), custodian.identity().statement_key);
+    // Another recovery key opens nothing.
+    let wrong = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    assert!(
+        rtk_custodian::keys::CustodianKeys::restore_backup(&backup, &wrong, &elsewhere, &mut OsRng)
+            .is_err()
+    );
+}
+
+/// DEC-F2-CONFORMANCE: the signed statement names this build, the class earned now and a
+/// truthful basis; without a current vendor attestation the basis is `declared`.
+#[tokio::test]
+async fn the_conformance_statement_is_truthful_about_class_and_basis() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let statement = custodian.statement().unwrap();
+    let body = statement
+        .verify(&custodian.identity().statement_key)
+        .unwrap();
+    assert_eq!(body.build_digest, [7; 32]);
+    assert_eq!(body.custodian_key, custodian.identity().custodian_key);
+    assert_eq!(body.earned, CustodianClass::Sc1);
+    assert!(!body.attested);
+    assert_eq!(body.attested_until, None);
+    assert_eq!(
+        body.digest().unwrap(),
+        statement.statement.digest().unwrap()
+    );
+
+    // An attested basis lasts only as long as the attestation; an unlisted construction
+    // earns the next lower class.
+    let mut input = conformance();
+    input.facts.pinned_vendor_attestation = true;
+    input.facts.key_build_binding = true;
+    input.facts.attested_until = Some(env.now().checked_add(DurationMs::from_mins(10)).unwrap());
+    let attested = custodian.conformance_statement(&input).unwrap().statement;
+    assert!(attested.attested);
+    env.clock.advance(DurationMs::from_mins(11));
+    let lapsed = custodian.conformance_statement(&input).unwrap().statement;
+    assert!(!lapsed.attested);
+    input.facts.every_construction_listed = false;
+    assert_eq!(
+        custodian
+            .conformance_statement(&input)
+            .unwrap()
+            .statement
+            .earned,
+        CustodianClass::Sc2
+    );
+}
+
+/// SEC-7.11-TCELL-AVAIL, SEC-7.11-CELL: without a hypervisor backend T-CELL is reported
+/// unavailable and a veiled use is refused with `capability-absent`.
+#[tokio::test]
+async fn veiled_use_is_refused_where_t_cell_is_unavailable() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let mut veiled = bound("x", "y", "z", executable(), MraClass::Mra1, EffectClass::E1);
+    veiled.name = "veiled:env".into();
+    veiled.form = UseForm::Veiled {
+        form: ContainedForm::Env,
+    };
+    veiled.class = UseClass::Veiled;
+    veiled.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
+    let policy = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![veiled],
+        Some(3),
+        env.now(),
+    );
+    import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(cell.call(
+            &creator,
+            &policy,
+            "veiled:env",
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert!(matches!(
+        explanation.t_cell,
+        TCellStatus::Unavailable { .. }
+    ));
+}
+
+/// SEC-7.11-FENCING (SQLite): a custodian that takes over the anchored head fences the previous
+/// holder; the stale holder's next commit fails and it stops serving.
+#[tokio::test]
+async fn a_takeover_fences_the_previous_holder_on_sqlite() {
+    let env = Env::new();
+    let first = env.open().await;
+    let creator = Creator::new(1);
+    let key = first.identity().custodian_key;
+    let policy = policy_for_token(&creator, key, env.now());
+    import(&first, &creator, &policy, &bearer(), env.now()).await;
+
+    let second = env.open().await;
+    let fencing = second.take_over().await.unwrap();
+    assert!(fencing >= 2);
+    let stale = first.revoke(policy.handle).await.unwrap_err();
+    assert_eq!(stale.outcome, Outcome::Fenced);
+    assert_eq!(first.halted().await, Some(Outcome::Fenced));
+    assert_eq!(
+        first.explain(policy.handle).await.unwrap_err().outcome,
+        Outcome::Fenced
+    );
+    // The new holder commits.
+    second.revoke(policy.handle).await.unwrap();
+    assert!(second.explain(policy.handle).await.unwrap().revoked);
+    // A third holder fences the second in turn.
+    let third = env.open().await;
+    assert!(third.take_over().await.unwrap() > fencing);
+    assert_eq!(
+        second.burn(policy.handle).await.unwrap_err().outcome,
+        Outcome::Fenced
+    );
+}
+
+/// SEC-7.11-REVOKE-BURN: revoke stops further uses and burn deletes the envelope; neither
+/// un-discloses, and every lifecycle event is in the signed use ledger.
+#[tokio::test]
+async fn revoke_and_burn_are_recorded_and_burn_deletes_the_envelope() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let policy = policy_for_token(&creator, key, env.now());
+    import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+    custodian.revoke(policy.handle).await.unwrap();
+    custodian.burn(policy.handle).await.unwrap();
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert!(explanation.revoked && explanation.burned);
+    let events: Vec<_> = explanation
+        .ledger
+        .iter()
+        .map(|e| {
+            e.verify(&custodian.identity().statement_key).unwrap();
+            e.statement.event.clone()
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            rtk_custodian::LedgerEvent::Revocation,
+            rtk_custodian::LedgerEvent::Burn
+        ]
+    );
+}

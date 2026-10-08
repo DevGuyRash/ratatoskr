@@ -1,0 +1,745 @@
+//! Shared test support: a custodian over a real SQLite file, a creator with a capability root,
+//! policies, cells, passports and HTTPS fakes on loopback behind rtk-testkit's test CA.
+#![allow(dead_code)]
+
+use rtk_crypto::rand_core::{OsRng, RngCore};
+use rtk_crypto::{ComputePool, KeyClass, MemoryKeyStore, SigningKey, VerifyingKey, X25519Public};
+use rtk_custodian::adapter::ParamMap;
+use rtk_custodian::protocol::{
+    AcceptFacts, CreatorContext, GateFacts, IngestAnswer, UseAnswer, UseCall, ValueSource,
+};
+use rtk_custodian::{
+    CellBackend, CellKind, ConformanceInput, Custodian, CustodianConfig, NetworkConfig,
+    PolicyBundle, StoreConfig,
+};
+use rtk_env::{Clock, ManualClock};
+use rtk_policy::{CapabilityIssuer, CapabilityRoot};
+use rtk_proto::{
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, CustodianRecipient,
+    IngestOrigin, IngestRequest, SecretPayload, Signed, UseEffect, UseRequest, UseResult,
+};
+use rtk_secrets::budget::{BudgetMode, BudgetPolicy, Rate, SliceGrant};
+use rtk_secrets::custody::{CapabilityEvidence, Conformance};
+use rtk_secrets::ledger::Charge;
+use rtk_secrets::policy::{
+    Acknowledgments, Destination, Parameter, Recipient, Reveal, UseClause, UseForm, UsePolicy,
+};
+use rtk_secrets::{CellId, CustodianId, SliceId};
+use rtk_types::{
+    CustodianClass, DeviceId, DurationMs, EffectClass, EnforcementClass, Generation, LineageId,
+    MraClass, PrincipalId, RequestId, SecretHandle, SecretHandleId, SecretKind, SpaceId, Timestamp,
+    UseClass, defaults,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+pub const START: Timestamp = Timestamp::from_millis(1_791_000_000_000);
+
+pub fn principal(n: u8) -> PrincipalId {
+    PrincipalId::from_bytes([n; 16])
+}
+
+pub fn space() -> SpaceId {
+    SpaceId::from_bytes([9; 16])
+}
+
+pub fn random16() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+pub fn random32() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+/// The agent every test secret is delivered to.
+pub const AGENT: u8 = 2;
+
+/// A secret's creator: a principal with its capability root.
+pub struct Creator {
+    pub principal: PrincipalId,
+    pub issuer: CapabilityIssuer,
+    pub root: CapabilityRoot,
+}
+
+impl Creator {
+    pub fn new(n: u8) -> Self {
+        let issuer = CapabilityIssuer::from_bytes(&[n; 32]);
+        Self {
+            principal: principal(n),
+            root: issuer.root().unwrap(),
+            issuer,
+        }
+    }
+
+    pub fn context(&self) -> CreatorContext {
+        CreatorContext {
+            principal: self.principal,
+            root: self.root,
+            source: ValueSource::Stdin,
+            unconfined_same_user_agent: false,
+        }
+    }
+
+    /// A capability token for `policy`, holder-bound to `holder`, valid for up to an hour.
+    pub fn token(&self, policy: &UsePolicy, holder: &VerifyingKey, now: Timestamp) -> Vec<u8> {
+        let expires = policy
+            .expires
+            .min(now.checked_add(DurationMs::from_mins(60)).unwrap());
+        rtk_secrets::policy::PolicyCredential::mint(
+            policy.clone(),
+            &self.issuer,
+            holder.to_bytes(),
+            now,
+            expires,
+            &mut OsRng,
+        )
+        .unwrap()
+        .token()
+        .to_bytes()
+    }
+
+    /// The policy bundle a `secret` message carries, with a token bound to the agent's key.
+    pub fn bundle(&self, policy: &UsePolicy, now: Timestamp) -> Vec<u8> {
+        let holder = SigningKey::generate(&mut OsRng, KeyClass::Session).verifying_key();
+        PolicyBundle {
+            policy: policy.clone(),
+            root: None,
+            relays: vec![],
+            token: self.token(policy, &holder, now),
+            grant: None,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// The ingest metadata for `policy`, sealed to `custodian`.
+    pub fn request(
+        &self,
+        policy: &UsePolicy,
+        origin: IngestOrigin,
+        custodian: X25519Public,
+        value_len: usize,
+        now: Timestamp,
+    ) -> IngestRequest {
+        IngestRequest {
+            space: space(),
+            display_name: "ak1".into(),
+            kind: policy.evidence.kind,
+            origin,
+            declared_entropy_bits: None,
+            policy: self.bundle(policy, now),
+            recipients: vec![CustodianRecipient {
+                principal: principal(AGENT),
+                device: DeviceId::from_bytes([AGENT; 16]),
+                custodian_key: custodian,
+            }],
+            value_len: value_len as u64,
+        }
+    }
+
+    pub fn facts(&self, origin: IngestOrigin) -> AcceptFacts {
+        AcceptFacts {
+            creator_root: self.root,
+            space: space(),
+            sequencer: None,
+            twin_of: None,
+            origin,
+            relay_signers: vec![],
+            activation: None,
+        }
+    }
+
+    /// The creator's confirmation, on its confirming device, of an import's activation.
+    pub fn confirm(
+        &self,
+        device: &SigningKey,
+        handle: SecretHandleId,
+        generation: Generation,
+        now: Timestamp,
+    ) -> Signed<CeremonyConfirmation> {
+        let version = rtk_custodian::ingest::version_id(handle, generation);
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: rtk_types::ProposalId::from_bytes(random16()),
+                class: CeremonyClass::HumanApproval,
+                decision: CeremonyDecision::Confirm,
+                rendered: rtk_custodian::ingest::activation_digest(handle, version, self.principal),
+                channel: CeremonyChannel::SeparateDevice,
+                device: DeviceId::from_bytes([3; 16]),
+                confirmed_at: now,
+            },
+            device,
+        )
+        .unwrap()
+    }
+}
+
+pub fn device_key() -> SigningKey {
+    SigningKey::generate(&mut OsRng, KeyClass::Device)
+}
+
+/// The class this test custodian earns: SC-1 on a declared basis (every construction listed,
+/// no vendor attestation).
+pub fn conformance() -> ConformanceInput {
+    ConformanceInput {
+        facts: Conformance {
+            claimed: CustodianClass::Sc1,
+            signed_build_statement: true,
+            kt_digest_bound: true,
+            every_construction_listed: true,
+            reproducible_harness_pass: true,
+            pinned_vendor_attestation: false,
+            key_build_binding: false,
+            attested_until: None,
+        },
+        build_digest: [7; 32],
+        constructions: vec!["linux-system: separate custodian service user".into()],
+    }
+}
+
+/// One custodian's process environment: its database directory, key store, clock and pool.
+pub struct Env {
+    pub dir: tempfile::TempDir,
+    pub key_store: Arc<MemoryKeyStore>,
+    pub clock: Arc<ManualClock>,
+    pub compute: Arc<ComputePool>,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Env {
+    pub fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            key_store: Arc::new(MemoryKeyStore::new()),
+            clock: Arc::new(ManualClock::new(START)),
+            compute: Arc::new(
+                ComputePool::new(
+                    NonZeroUsize::new(2).unwrap(),
+                    NonZeroUsize::new(256).unwrap(),
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    pub fn db(&self) -> PathBuf {
+        self.dir.path().join("custodian.db")
+    }
+
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    pub fn config(&self) -> CustodianConfig {
+        CustodianConfig {
+            store: StoreConfig::Sqlite(self.db()),
+            key_store: self.key_store.clone(),
+            clock: self.clock.clone(),
+            network: None,
+            compute: self.compute.clone(),
+            conformance: conformance(),
+            cells: CellBackend::Unavailable,
+            rng: Box::new(OsRng),
+            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            reviewed_adapters: BTreeSet::new(),
+        }
+    }
+
+    pub async fn open(&self) -> Custodian {
+        Custodian::open(self.config()).await.unwrap()
+    }
+}
+
+pub fn evidence(kind: SecretKind) -> CapabilityEvidence {
+    CapabilityEvidence {
+        kind,
+        recognized_kind: None,
+        policy_decrypts: false,
+        policy_mints: false,
+        destination_mints: false,
+        issuer_scope_mints: false,
+        creator_declares_minting: false,
+        production: false,
+    }
+}
+
+/// A bound-use clause `bound:<adapter>:<operation>`.
+pub fn bound(
+    adapter: &str,
+    operation: &str,
+    domain: &str,
+    destination: Destination,
+    class: MraClass,
+    effect: EffectClass,
+) -> UseClause {
+    UseClause {
+        name: format!("bound:{adapter}:{operation}"),
+        form: UseForm::Bound {
+            adapter: adapter.into(),
+            operation: operation.into(),
+            domain: domain.into(),
+        },
+        destination,
+        class: UseClass::Mediated(class),
+        parameters: BTreeMap::new(),
+        effect,
+        charged: false,
+        response_alphabet: Charge::bits(1).unwrap(),
+        rate: Some(Rate {
+            count: 1000,
+            per: DurationMs::from_mins(1),
+        }),
+        twin: None,
+    }
+}
+
+pub fn executable() -> Destination {
+    Destination::Executable {
+        digest: [5; 32],
+        arguments: vec![],
+    }
+}
+
+/// A policy for the agent through `custodian`, partitioned with `count` uses (or uncounted).
+pub fn policy(
+    creator: &Creator,
+    custodian: X25519Public,
+    kind: SecretKind,
+    uses: Vec<UseClause>,
+    count: Option<u64>,
+    now: Timestamp,
+) -> UsePolicy {
+    let custodian = CustodianId::from(custodian);
+    UsePolicy {
+        handle: SecretHandleId::from_bytes(random16()),
+        lineage: LineageId::from_bytes(random16()),
+        creator: creator.principal,
+        generation: Generation(1),
+        evidence: evidence(kind),
+        recipients: vec![Recipient {
+            principal: principal(AGENT),
+            agent: true,
+            custodian,
+        }],
+        uses,
+        relay: None,
+        depth: 0,
+        budget: match count {
+            Some(n) => BudgetPolicy {
+                carry: None,
+                mode: BudgetMode::Partitioned,
+                count: Some(n),
+                slices: vec![SliceGrant {
+                    id: SliceId(random16()),
+                    custodian,
+                    size: n,
+                }],
+            },
+            None => BudgetPolicy {
+                carry: None,
+                mode: BudgetMode::None,
+                count: None,
+                slices: vec![],
+            },
+        },
+        expires: now.checked_add(DurationMs::from_mins(24 * 60)).unwrap(),
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Acknowledgments::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    }
+}
+
+/// The sealed payload of an answer, or a panic naming what came back instead.
+pub fn sealed(answer: IngestAnswer) -> SecretPayload {
+    match answer {
+        IngestAnswer::Sealed { payload, .. } => payload,
+        other => panic!("expected a sealed secret, got {other:?}"),
+    }
+}
+
+/// Import `value` with `rtk secret put`'s path, activate it with the creator's ceremony, and
+/// accept the sealed message at the same custodian. Returns the policy and the handle.
+pub async fn import(
+    custodian: &Custodian,
+    creator: &Creator,
+    policy: &UsePolicy,
+    value: &[u8],
+    now: Timestamp,
+) -> SecretHandle {
+    let key = custodian.identity().custodian_key;
+    let request = creator.request(policy, IngestOrigin::Import, key, value.len(), now);
+    let answer = custodian
+        .put(&creator.context(), request, Zeroizing::new(value.to_vec()))
+        .await;
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
+    let device = device_key();
+    let confirmation = creator.confirm(&device, policy.handle, policy.generation, now);
+    let payload = sealed(
+        custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+            )
+            .await,
+    );
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap()
+}
+
+/// An execution cell the launcher registered for the agent.
+pub struct Cell {
+    pub key: SigningKey,
+    pub id: CellId,
+    pub attestation: Vec<u8>,
+}
+
+impl Cell {
+    pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
+        let (id, attestation) = custodian
+            .register_cell(
+                CellKind::Execution,
+                principal(AGENT),
+                key.verifying_key(),
+                now.checked_add(DurationMs::from_mins(24 * 60)).unwrap(),
+                0,
+            )
+            .await
+            .unwrap();
+        Self {
+            key,
+            id,
+            attestation,
+        }
+    }
+
+    /// A fresh use passport for `use_name` with `params`.
+    pub fn passport(
+        &self,
+        handle: SecretHandleId,
+        use_name: &str,
+        params: &ParamMap,
+        effect: UseEffect,
+    ) -> Signed<UseRequest> {
+        Signed::sign(
+            UseRequest {
+                handle,
+                use_name: use_name.into(),
+                parameters: rtk_codec::to_vec(params).unwrap(),
+                space: space(),
+                request_id: RequestId::from_bytes(random16()),
+                effect,
+                clause: use_name.into(),
+                nonce: random32(),
+                cell_key: self.key.verifying_key(),
+                attestation: self.attestation.clone(),
+            },
+            &self.key,
+        )
+        .unwrap()
+    }
+
+    /// A complete `secret.use` call for this cell.
+    pub fn call(
+        &self,
+        creator: &Creator,
+        policy: &UsePolicy,
+        use_name: &str,
+        params: &ParamMap,
+        effect: UseEffect,
+        content: Option<&[u8]>,
+        now: Timestamp,
+    ) -> UseCall {
+        UseCall {
+            passport: self.passport(policy.handle, use_name, params, effect),
+            token: creator.token(policy, &self.key.verifying_key(), now),
+            facts: gate_facts(now),
+            content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
+            register: None,
+        }
+    }
+}
+
+pub fn gate_facts(now: Timestamp) -> GateFacts {
+    GateFacts {
+        caller_is_agent: true,
+        enforcement: EnforcementClass::X1,
+        authority_allowed: true,
+        approvals_satisfied: true,
+        andon_clear: true,
+        revoked: vec![],
+        revocation_as_of: now,
+        grant: None,
+    }
+}
+
+pub fn params(entries: &[(&str, Parameter)]) -> ParamMap {
+    entries
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect()
+}
+
+pub fn text(value: &str) -> Parameter {
+    Parameter::Text(value.into())
+}
+
+/// The output of a performed use, or a panic naming the refusal.
+pub fn done(answer: &UseAnswer) -> Vec<u8> {
+    match &answer.result {
+        UseResult::Done { output, .. } => output.clone(),
+        UseResult::Refused(outcome) => panic!("use refused: {outcome}"),
+    }
+}
+
+/// The typed refusal of a use, or a panic if it was performed.
+pub fn refusal(answer: &UseAnswer) -> rtk_types::Outcome {
+    match &answer.result {
+        UseResult::Refused(outcome) => outcome.clone(),
+        UseResult::Done { .. } => panic!("use was performed"),
+    }
+}
+
+/// Resolves every name to loopback (the fakes listen on 127.0.0.1).
+pub struct Loopback;
+
+impl rtk_net::Dns for Loopback {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(vec!["127.0.0.1".parse().unwrap()]) })
+    }
+}
+
+/// The operator's network policy admitting exactly these loopback origins.
+pub fn network(
+    ca: &rtk_testkit::TestCa,
+    origins: &[&str],
+    clock: Arc<ManualClock>,
+) -> NetworkConfig {
+    let mut policy = rtk_net::NetworkPolicy::default();
+    for origin in origins {
+        let destination = rtk_net::Destination::parse(origin).unwrap();
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: rtk_net::Origin::parse(origin).unwrap(),
+                addresses: ["127.0.0.1".parse().unwrap()].into(),
+            });
+    }
+    NetworkConfig {
+        policy,
+        dns: Arc::new(Loopback),
+        roots: rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        clock,
+    }
+}
+
+/// One request as a fake destination saw it.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub idempotency: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// A fake destination's answer.
+pub enum Reply {
+    Json(u16, serde_json::Value),
+    Raw(u16, Vec<(&'static str, String)>, Vec<u8>),
+    /// Read the request, then close the connection without answering.
+    Hangup,
+    /// Answer after a delay.
+    Delayed(u64, Box<Reply>),
+}
+
+type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
+
+/// An HTTPS destination on loopback with a certificate from the test CA. Dropping it stops it.
+pub struct Fake {
+    pub origin: String,
+    /// The SPKI pin of its certificate, for the policy's destination identity.
+    pub pin: [u8; 32],
+    log: Arc<Mutex<Vec<Seen>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn respond(
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    let mut response = hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(body)));
+    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    for (name, value) in headers {
+        response
+            .headers_mut()
+            .insert(name, hyper::header::HeaderValue::from_str(&value).unwrap());
+    }
+    response
+}
+
+async fn reply(
+    reply: Reply,
+) -> Result<hyper::Response<http_body_util::Full<bytes::Bytes>>, std::io::Error> {
+    let mut reply = reply;
+    loop {
+        return match reply {
+            Reply::Json(status, value) => Ok(respond(
+                status,
+                vec![("content-type", "application/json".into())],
+                serde_json::to_vec(&value).unwrap(),
+            )),
+            Reply::Raw(status, headers, body) => Ok(respond(status, headers, body)),
+            Reply::Hangup => Err(std::io::Error::other("hang up")),
+            Reply::Delayed(ms, inner) => {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                reply = *inner;
+                continue;
+            }
+        };
+    }
+}
+
+impl Fake {
+    pub async fn start(
+        ca: &rtk_testkit::TestCa,
+        handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+    ) -> Self {
+        let cert = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+            .unwrap()
+            .0;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let handler: Handler = Arc::new(handler);
+        let task = tokio::spawn({
+            let log = log.clone();
+            async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    while connections.try_join_next().is_some() {}
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let acceptor = acceptor.clone();
+                    let log = log.clone();
+                    let handler = handler.clone();
+                    connections.spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let service = hyper::service::service_fn(
+                            move |request: hyper::Request<hyper::body::Incoming>| {
+                                let log = log.clone();
+                                let handler = handler.clone();
+                                async move {
+                                    let (parts, body) = request.into_parts();
+                                    let body = http_body_util::BodyExt::collect(body)
+                                        .await
+                                        .map(|b| b.to_bytes().to_vec())
+                                        .unwrap_or_default();
+                                    let header = |name: &str| {
+                                        parts.headers.get(name).map(|v| {
+                                            String::from_utf8_lossy(v.as_bytes()).into_owned()
+                                        })
+                                    };
+                                    let seen = Seen {
+                                        method: parts.method.to_string(),
+                                        path: parts
+                                            .uri
+                                            .path_and_query()
+                                            .map(|p| p.as_str().to_owned())
+                                            .unwrap_or_default(),
+                                        authorization: header("authorization"),
+                                        idempotency: header("idempotency-key"),
+                                        headers: parts
+                                            .headers
+                                            .iter()
+                                            .map(|(k, v)| {
+                                                (
+                                                    k.as_str().to_owned(),
+                                                    String::from_utf8_lossy(v.as_bytes())
+                                                        .into_owned(),
+                                                )
+                                            })
+                                            .collect(),
+                                        body,
+                                    };
+                                    let answer = handler(&seen);
+                                    log.lock().unwrap().push(seen);
+                                    reply(answer).await
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                            .await;
+                    });
+                }
+            }
+        });
+        Self {
+            origin: format!("https://localhost:{port}"),
+            pin,
+            log,
+            task,
+        }
+    }
+
+    /// Every request received so far.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The policy destination naming this fake and its pinned identity.
+    pub fn destination(&self) -> Destination {
+        Destination::Origin {
+            origin: self.origin.clone(),
+            identity_pin: self.pin,
+        }
+    }
+}
