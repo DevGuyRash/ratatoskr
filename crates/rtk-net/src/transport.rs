@@ -218,8 +218,9 @@ impl Network {
                     .unwrap_or(connect_deadline)
                     .min(connect_deadline);
                 let attempt = async {
-                    let tcp = self.connect_tcp(*address).await?;
+                    let mut tcp = self.connect_tcp(*address).await?;
                     tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
+                    crate::starttls::negotiate(&mut tcp, validated.destination.protocol()).await?;
                     connector
                         .connect(name.clone(), tcp)
                         .await
@@ -253,8 +254,11 @@ impl Network {
         })
     }
 
-    /// Implicit TLS SMTP. Explicitly allow port 465 (or the operator's alternate).
-    /// Pass this stream to lettre inside the custodian; AUTH secrets never belong here.
+    /// SMTP over implicit TLS (`smtps`, port 465) or mandatory STARTTLS (`smtp`,
+    /// default port 25, or explicit submission port 587); ports require operator grants.
+    /// STARTTLS consumes the cleartext
+    /// greeting and EHLO; the caller must issue a fresh EHLO inside TLS before AUTH.
+    /// AUTH secrets and mail delivery belong to the custodian, never to negotiation.
     pub async fn connect_smtp(
         &self,
         destination: Destination,
@@ -265,8 +269,10 @@ impl Network {
             .await
     }
 
-    /// Implicit TLS IMAP. Explicitly allow port 993. The caller owns IMAP/IDLE
-    /// parsing and calls `begin_operation` to start each bounded command/IDLE wait.
+    /// IMAP over implicit TLS (`imaps`, port 993) or mandatory STARTTLS (`imap`,
+    /// port 143); ports still require operator grants. STARTTLS consumes the greeting
+    /// and upgrade response. The caller must query capabilities anew inside TLS and
+    /// use `begin_operation` for each bounded command/IDLE wait.
     pub async fn connect_imap(
         &self,
         destination: Destination,
@@ -284,7 +290,12 @@ impl Network {
         limits: Limits,
         progress: SendProgress,
     ) -> Result<Connection> {
-        if destination.protocol() != protocol {
+        if destination.protocol() != protocol
+            && !matches!(
+                (protocol, destination.protocol()),
+                (Protocol::Smtps, Protocol::Smtp) | (Protocol::Imaps, Protocol::Imap)
+            )
+        {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }
         let (absolute, connect) = limits.deadlines()?;

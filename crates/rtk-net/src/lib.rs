@@ -14,6 +14,8 @@
 //! - [`Network::connect_websocket`], [`Network::connect_smtp`] and
 //!   [`Network::connect_imap`] use the same validated TLS path. Mail protocol handling
 //!   and authentication live in the custodian. All operation budgets are finite.
+//!   Mail supports implicit TLS and mandatory STARTTLS; upgrade failure never falls
+//!   back to plaintext. Callers refresh mail capabilities inside the verified TLS stream.
 //! - [`tls::ClientTls`], [`tls::TlsIdentity`], [`tls::SpkiPins`], [`tls::server_config`]
 //!   and [`tls::insert_hsts`] for the recorded aws-lc-rs TLS 1.3 profile.
 //! - Optional `acme` and `oblivious` modules provide ACME account/order/renewal APIs
@@ -35,6 +37,7 @@ mod http2;
 mod http_client;
 #[cfg(feature = "ohttp")]
 pub mod oblivious;
+mod starttls;
 pub mod tls;
 mod transport;
 mod websocket;
