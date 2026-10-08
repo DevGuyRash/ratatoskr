@@ -55,7 +55,9 @@ impl Cancellation {
     pub fn stop(&mut self) -> Result<()> {
         self.transition(CancellationState::Stopped)
     }
-    pub fn complete_cleanup(&mut self, request: RequestId) -> Result<()> {
+    /// Record completion only before this step's deadline. Replaying an already recorded
+    /// completion is idempotent; a late first completion cannot erase the missed deadline.
+    pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
         if self.state != CancellationState::Stopped {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -64,10 +66,26 @@ impl Cancellation {
             .iter_mut()
             .find(|s| s.request == request)
             .ok_or(Outcome::NotFound)?;
+        if !s.complete && now >= s.deadline {
+            return Err(Outcome::TimedOut.into());
+        }
         s.complete = true;
         Ok(())
     }
-    pub fn cleanup(&mut self) -> Result<()> {
+    /// The driver evaluates this at cleanup deadlines even when no worker result arrives.
+    /// Expiry never asserts completion or automatically force-closes the request.
+    pub fn expired_cleanup(&self, now: Timestamp) -> impl Iterator<Item = &CleanupStep> {
+        self.cleanup
+            .iter()
+            .filter(move |step| !step.complete && now >= step.deadline)
+    }
+    pub fn cleanup(&mut self, now: Timestamp) -> Result<()> {
+        if self.state != CancellationState::Stopped {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.expired_cleanup(now).next().is_some() {
+            return Err(Outcome::TimedOut.into());
+        }
         if self.cleanup.iter().any(|s| !s.complete) {
             return Err(Outcome::PolicyDenied.into());
         }

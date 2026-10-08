@@ -33,7 +33,7 @@ fn cancellation_propagates_and_force_close_records_unknown_work() {
     let c = tree.cancellation_mut(r(1)).unwrap();
     c.acknowledge().unwrap();
     c.stop().unwrap();
-    c.cleanup().unwrap();
+    c.cleanup(t(2)).unwrap();
     assert_eq!(c.state(), CancellationState::CleanedUp);
     let child = tree.cancellation_mut(r(2)).unwrap();
     child.record_unknown_attempt(a(1)).unwrap();
@@ -134,7 +134,7 @@ fn retired_cancellation_ids_remain_rejected_by_request_admission() {
         } else {
             cancellation.acknowledge().unwrap();
             cancellation.stop().unwrap();
-            cancellation.cleanup().unwrap();
+            cancellation.cleanup(t(2)).unwrap();
         }
         let request = requests.get_mut(r(1)).unwrap();
         request
