@@ -190,6 +190,16 @@ async fn human_keys_are_bound_to_device_proof_and_ceremony() {
     )
     .unwrap();
     let (submission, confirmation) = f.human_submission(&issued.ticket, cert, &key, None);
+    let rendered = submission.statement.render();
+    assert!(rendered.contains("client native, custody principal-held"));
+    let device_hex: String = key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(rendered.contains(&format!("(key {device_hex})")));
+    assert!(rendered.contains("Recovery codes are bearer secrets and can be phished."));
     let mut forged = submission.clone();
     forged.statement.recovery_key =
         SigningKey::generate(&mut f.rng, KeyClass::RecoverySigner).verifying_key();

@@ -89,18 +89,24 @@ impl Statement for HumanEnrollment {
 }
 impl HumanEnrollment {
     pub fn render(&self) -> String {
+        let hex = |key: VerifyingKey| -> String {
+            key.to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
         format!(
-            "Enroll human {} with device {} (key {:?}), client {:?}, custody {:?}, issued at {}, credential expiry {}. Working controller {:?}; offline controller {:?}; recovery signer {:?}. These keys were generated on your first device. Recovery codes are bearer secrets and can be phished. Losing all devices and recovery material makes your encrypted content unrecoverable; re-identification creates a new identity without continuity.",
+            "Enroll human {} with device {} (key {}), client {}, custody {}, issued at {}, credential expiry {}. Working controller {}; offline controller {}; recovery signer {}. These keys were generated on your first device. Recovery codes are bearer secrets and can be phished. Losing all devices and recovery material makes your encrypted content unrecoverable; re-identification creates a new identity without continuity.",
             self.certificate.statement.principal,
             self.certificate.statement.device,
-            self.certificate.statement.device_key.to_bytes(),
+            hex(self.certificate.statement.device_key),
             self.certificate.statement.client_class,
             self.certificate.statement.key_custody,
             self.certificate.statement.issued_at.as_millis(),
             self.credential_expiry.as_millis(),
-            self.working_controller.to_bytes(),
-            self.recovery_controller.to_bytes(),
-            self.recovery_key.to_bytes()
+            hex(self.working_controller),
+            hex(self.recovery_controller),
+            hex(self.recovery_key)
         )
     }
     pub fn proposal(&self, ticket: &EnrollmentTicket) -> Result<rtk_proto::Proposal> {
