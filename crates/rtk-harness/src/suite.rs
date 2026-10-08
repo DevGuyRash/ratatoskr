@@ -1,6 +1,8 @@
 //! Additional standing scenarios driving merged machines.
 mod approvals;
+mod outbound;
 mod retention;
+mod trust;
 use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs, OperatorStatementEffects};
 use rtk_types::{DurationMs, Timestamp};
 pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
@@ -342,6 +344,14 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 .is_none(),
         )],
     );
+    results.entry("H-ADM-10").or_default().push(check(
+        "invalid staleness yields typed operation refusal",
+        rtk_types::Param::KtMaxStaleness.check(rtk_types::defaults::Value::Duration(
+            DurationMs::from_hours(48),
+        )) == Err(Outcome::BoundViolated {
+            parameter: rtk_types::Param::KtMaxStaleness,
+        }),
+    ));
     let mut history = rtk_labels::LabelHistory::new();
     labels = label_input(now);
     history.advance(
@@ -493,6 +503,30 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 }),
         )],
     );
+    let mut fresh_budgets = rtk_wake::WakeBudgetLedger::new(
+        rtk_wake::WakeBudget::new(32, DurationMs::from_secs(1)),
+        rtk_wake::WakeBudget::new(32, DurationMs::from_secs(1)),
+    );
+    let downgraded = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+        now,
+        sender: p(1),
+        recipient: p(2),
+        request: &request,
+        rights: &rights,
+        consent_ceiling: WakeLevel::Normal,
+        quiet_hours_ceiling: WakeLevel::Urgent,
+        budgets: &mut fresh_budgets,
+        coalescer: &mut rtk_wake::WakeCoalescer::new(DurationMs::ZERO),
+        group: None,
+        role: None,
+        message_seq: None,
+        cycles: &cycles,
+    })?;
+    results.entry("H-RPL-9").or_default().push(check(
+        "consent downgrade is visible",
+        downgraded.granted == WakeLevel::Normal
+            && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
+    ));
     results.insert(
         "H-RPL-17",
         vec![check(
@@ -509,6 +543,8 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     disclosure_cases(&mut results, &mut rng, now, &device_key)?;
     retention::run(&mut results, &mut rng, now)?;
     approvals::run(&mut results, &mut rng, now)?;
+    outbound::run(&mut results, &mut rng, now, &device_key)?;
+    trust::run(&mut results, &mut rng, now)?;
     Ok(results)
 }
 
@@ -762,6 +798,7 @@ fn disclosure_cases(
         Seq(1),
         &mut history,
     )?;
+    results.entry("H-ADM-5").or_default().push(check("durable disclosure creates exposure mark", history.exposures().iter().any(|e| matches!(e, rtk_labels::labels::ExposureRecord::Mark(mark) if mark.ledger == ledger && mark.possible))));
     results.insert(
         "H-EFF-8",
         vec![

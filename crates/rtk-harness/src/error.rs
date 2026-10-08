@@ -55,6 +55,7 @@ domain_error!(
     rtk_proto::ProtoError,
     rtk_crypto::CryptoError,
     rtk_store::StoreError,
+    rtk_kt::KtError,
     rtk_labels::Error,
     rtk_retention::Error,
     rtk_wake::WakeError
