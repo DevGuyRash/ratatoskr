@@ -200,7 +200,11 @@ impl OutboundMachine {
         contract: EffectClassification,
         now: Timestamp,
     ) -> Result<Self> {
-        if contract.stance() != kind.default_stance() && kind != OutboundKind::EgressWebhook {
+        // Egress registrations and chat attachments declare their stance. Classification
+        // already requires an explicit duplicate-tolerant opt-in for at-least-once.
+        if contract.stance() != kind.default_stance()
+            && !matches!(kind, OutboundKind::EgressWebhook | OutboundKind::BridgeChat)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(Self {

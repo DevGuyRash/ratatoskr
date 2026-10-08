@@ -51,13 +51,20 @@ fn machine(
     class: EffectClass,
     stance: E3Stance,
 ) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
-    let key = signer(1);
-    let effect_key = EffectKey::from_bytes([1; 32]);
     let kind = if stance == E3Stance::AtLeastOnce {
         OutboundKind::BridgeChat
     } else {
         OutboundKind::EgressWebhook
     };
+    machine_of_kind(kind, class, stance)
+}
+fn machine_of_kind(
+    kind: OutboundKind,
+    class: EffectClass,
+    stance: E3Stance,
+) -> (OutboundMachine, rtk_crypto::SigningKey, EffectKey) {
+    let key = signer(1);
+    let effect_key = EffectKey::from_bytes([1; 32]);
     let mut m = OutboundMachine::new(kind, effect(1), r(1), contract(class, stance), t(1)).unwrap();
     m.authorize(authorize_egress(&auth()), t(1)).unwrap();
     let e = m
@@ -75,6 +82,73 @@ fn machine(
     m.journal_result(e.dedup_key().unwrap(), JournalResult::DurableApplied)
         .unwrap();
     (m, key, effect_key)
+}
+#[test]
+fn explicit_egress_and_chat_stances_govern_ambiguous_delivery() {
+    for (kind, stance, expected) in [
+        (
+            OutboundKind::EgressWebhook,
+            E3Stance::AtLeastOnce,
+            OutboundState::Queued,
+        ),
+        (
+            OutboundKind::BridgeChat,
+            E3Stance::AtMostOnce,
+            OutboundState::OutcomeUnknown,
+        ),
+    ] {
+        let (mut m, key, ek) = machine_of_kind(kind, EffectClass::E3, stance);
+        let first = m.start(&ek, &checks(), t(1)).unwrap();
+        m.first_byte_written(t(2)).unwrap();
+        let record = m.response(None, Some(Seq(3)), t(3)).unwrap();
+        let event = m
+            .record_outcome(
+                Signed::sign(record, &key).unwrap(),
+                &binding(&key, d(1)),
+                &checks(),
+                t(3),
+            )
+            .unwrap();
+        m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+            .unwrap();
+        assert_eq!(m.state(), expected);
+        assert_eq!(m.event_id(), effect(1));
+        if stance == E3Stance::AtLeastOnce {
+            m.authorize(authorize_egress(&auth()), t(4)).unwrap();
+            let event = m
+                .prepare(
+                    attempt(&key, a(2), EffectClass::E3, true, BTreeSet::new()),
+                    &binding(&key, d(1)),
+                    &ek,
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    &checks(),
+                    t(4),
+                )
+                .unwrap();
+            m.journal_result(event.dedup_key().unwrap(), JournalResult::DurableApplied)
+                .unwrap();
+            assert_eq!(
+                m.start(&ek, &checks(), t(4)).unwrap().ext_key,
+                first.ext_key
+            );
+            assert_eq!(m.effect().duplicate_count(), 1);
+        } else {
+            assert_eq!(
+                m.authorize(authorize_egress(&auth()), t(4))
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        }
+    }
+    let mut undeclared = declaration(EffectClass::E3, E3Stance::AtLeastOnce);
+    undeclared.duplicate_tolerant = false;
+    assert_eq!(
+        classify_operation(Some(undeclared)).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
 }
 #[test]
 fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
