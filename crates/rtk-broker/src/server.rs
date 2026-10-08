@@ -43,7 +43,7 @@ use rtk_proto::{
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::Outcome;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -113,18 +113,28 @@ where
         };
         let server = server.clone();
         shared.tracker.spawn(async move {
-            let _permit = permit;
-            if let Err(error) = connection(server, tcp, peer).await {
+            if let Err(error) = connection(server, tcp, peer, permit).await {
                 tracing::debug!(%peer, %error, "connection ended");
             }
         });
     }
 }
 
+/// What a request knows of the connection it arrived on.
+#[derive(Clone)]
+struct Conn {
+    ip: IpAddr,
+    exporter: [u8; 32],
+    /// The connection's place under the connection bound. An upgrade hands it to the WebSocket
+    /// session it starts, which keeps it for its whole life (the HTTP connection ends there).
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
 async fn connection<P, J>(
     server: Arc<Server<P, J>>,
     tcp: tokio::net::TcpStream,
     peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -143,9 +153,15 @@ where
         .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
         .map_err(|_| BrokerError::Failed("TLS exporter"))?;
     let shared = server.shared.clone();
+    let conn = Conn {
+        ip: peer.ip(),
+        exporter,
+        permit: Arc::new(std::sync::Mutex::new(Some(permit))),
+    };
     let service = hyper::service::service_fn(move |request| {
         let server = server.clone();
-        async move { Ok::<_, Infallible>(route(server, request, peer.ip(), exporter).await) }
+        let conn = conn.clone();
+        async move { Ok::<_, Infallible>(route(server, request, conn).await) }
     });
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -237,15 +253,14 @@ async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
 async fn route<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
-    ip: IpAddr,
-    exporter: [u8; 32],
+    conn: Conn,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let started = tokio::time::Instant::now();
-    let response = route_inner(server, request, ip, exporter).await;
+    let response = route_inner(server, request, conn).await;
     if response.status() == StatusCode::NOT_FOUND {
         tokio::time::sleep_until(started + crate::session::NOT_FOUND_FLOOR).await;
     }
@@ -255,13 +270,13 @@ where
 async fn route_inner<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
-    ip: IpAddr,
-    exporter: [u8; 32],
+    conn: Conn,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let (ip, exporter) = (conn.ip, conn.exporter);
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     let session_path = matches!(
@@ -309,7 +324,7 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
-        (Method::GET, "/v1/ws") => websocket(server, request, exporter),
+        (Method::GET, "/v1/ws") => websocket(server, request, &conn),
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
@@ -1026,7 +1041,7 @@ where
 fn websocket<P, J>(
     server: Arc<Server<P, J>>,
     mut request: Request<Incoming>,
-    exporter: [u8; 32],
+    conn: &Conn,
 ) -> Response<Body>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1047,10 +1062,15 @@ where
         return not_found();
     }
     // The route allowed any `Origin` present: a browser, which has no TLS exporter to bind.
-    let binding = server.binding(headers.contains_key(header::ORIGIN), exporter);
+    let binding = server.binding(headers.contains_key(header::ORIGIN), conn.exporter);
+    // The WebSocket session keeps the connection's place under the connection bound.
+    let Some(permit) = conn.permit.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return not_found();
+    };
     let upgraded = hyper::upgrade::on(&mut request);
     let shared = server.shared.clone();
     shared.tracker.spawn(async move {
+        let _permit = permit;
         let Ok(upgraded) = upgraded.await else {
             return;
         };

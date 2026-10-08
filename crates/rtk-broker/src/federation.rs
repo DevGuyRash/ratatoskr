@@ -778,20 +778,35 @@ where
     Ok(Some(local))
 }
 
+/// Inbound connections the peer listener holds at once for each pinned peer: its link, plus
+/// room for a reconnect racing the old link's end. Every connection takes a place before any TLS
+/// work and keeps it for its life; past the bound a connection is closed at once.
+const INBOUND_PER_PEER: usize = 4;
+
 async fn accept<P, J>(shared: Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let peers = shared
+        .federation
+        .as_ref()
+        .map_or(0, |federation| federation.peers.len());
+    let permits = Arc::new(Semaphore::new(INBOUND_PER_PEER * peers.max(1)));
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             () = shared.cancel.cancelled() => return,
         };
         let Ok((tcp, _)) = accepted else { continue };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
         let shared = shared.clone();
         let tracker = shared.tracker.clone();
         tracker.spawn(async move {
+            let _permit = permit;
             if let Err(error) = inbound(shared, tcp).await {
                 tracing::debug!(%error, "peer connection ended");
             }

@@ -26,6 +26,7 @@ on_both! {
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
+    an_established_websocket_keeps_its_place_under_the_connection_bound => connection_bound;
     nothing_runs_on_a_session_after_it_ends => ended_sessions;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
@@ -559,6 +560,65 @@ async fn https_frame_limit(env: Env) {
     let got = items(&mut alice, 1, WAIT).await;
     assert_eq!(got[0].body(), Some(b"within the limit".to_vec()));
     alice.close().await;
+    broker.stop().await;
+}
+
+/// Whether the broker admits a new connection now: a TLS handshake and one request answered.
+async fn admitted(addr: std::net::SocketAddr, ca: &rtk_testkit::TestCa) -> bool {
+    let attempt = async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(ca.client_config()))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .ok()?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut tls,
+            b"GET /v1/operator-statement HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .ok()?;
+        let mut response = Vec::new();
+        let _ = tls.read_to_end(&mut response).await;
+        Some(response.starts_with(b"HTTP/1.1 200"))
+    };
+    tokio::time::timeout(Duration::from_secs(10), attempt)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// The connection bound counts an upgraded WebSocket for its whole life (ID-4.9-EDGE): with room
+/// for one connection, an established WSS session keeps the place after its HTTP upgrade, so a
+/// second connection is refused at once; when the session ends the place is free again.
+async fn connection_bound(env: Env) {
+    let broker = env
+        .start(Start {
+            limits: Limits {
+                max_connections: 1,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    assert!(admitted(broker.addr, &env.ca).await, "room for one");
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    create_space(&mut alice).await;
+    assert!(
+        !admitted(broker.addr, &env.ca).await,
+        "the established session holds the only place"
+    );
+    alice.close().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !admitted(broker.addr, &env.ca).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the place is released when the session ends"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     broker.stop().await;
 }
 

@@ -31,6 +31,7 @@ on_both! {
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
+    the_peer_listener_bounds_its_connections => peer_listener_bound;
 }
 
 /// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
@@ -112,6 +113,39 @@ async fn with_fake_peer(
     let fake = FakePeer::connect(&a_site, &ca, &cert, key, receive_buffer).await;
     wait_peered(&a, fake.id).await;
     (a_site, a, fake)
+}
+
+/// The peer listener takes a place for every connection before any TLS work (§4.9 edge
+/// hardening on the federation listener): with one pinned peer it holds four, one of them the
+/// peer's live link; once three silent connections hold the rest, another is closed at once,
+/// while the link keeps working.
+async fn peer_listener_bound(env: Env) {
+    use tokio::io::AsyncReadExt;
+    let f_org = Org::new(false);
+    let (_site, a, fake) = with_fake_peer(&env, &f_org, None).await;
+    let addr = a.federation_addr.unwrap();
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buffer = [0u8; 16];
+    let closed = tokio::time::timeout(Duration::from_secs(5), extra.read(&mut buffer))
+        .await
+        .expect("a connection past the bound is closed at once");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    for stream in &mut silent {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.read(&mut buffer))
+                .await
+                .is_err(),
+            "the connections within the bound are still waiting for their handshake"
+        );
+    }
+    assert!(a.running.peered(fake.id), "the live link is unaffected");
+    drop(fake);
+    a.stop().await;
 }
 
 /// A request the scripted peer forwards for `origin`'s home session `home`.
