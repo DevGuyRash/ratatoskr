@@ -884,3 +884,27 @@ pub fn evaluate_bounds(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_decisions_override_placeholders_in_either_order() {
+        let placeholder = Decision::Placeholder(Outcome::PolicyInputStale);
+        for pending in [
+            Decision::Deferred(Outcome::PolicyInputStale),
+            Decision::ObjectionWindow {
+                proposal: rtk_types::ProposalId::from_bytes([1; 16]),
+            },
+        ] {
+            let mut decision = placeholder.clone();
+            decision.include(&pending);
+            assert_eq!(decision, pending);
+
+            let mut decision = pending.clone();
+            decision.include(&placeholder);
+            assert_eq!(decision, pending);
+        }
+    }
+}

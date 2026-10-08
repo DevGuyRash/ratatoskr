@@ -636,7 +636,24 @@ fn registry_ceremony_separation_objection_and_stale_approval_gates_are_preserved
         evaluate(&s, &a).effect.approval,
         Decision::Refused(Outcome::CeremonyRequired)
     );
-    a.approval = Some(approval_input(&a));
+    let mut input = approval_input(&a);
+    assert!(!input.context.human_required);
+    let mut candidate = signed_approver(&input, principal(2), 92);
+    candidate.ceremony_confirmed = false;
+    input.candidates.push(candidate);
+    a.approval = Some(input);
+    let report = evaluate(&s, &a);
+    assert!(report.effect.ceremony_required);
+    assert_eq!(
+        report.effect.approval,
+        Decision::Refused(Outcome::CeremonyRequired)
+    );
+    assert_eq!(
+        report.decision,
+        Decision::Refused(Outcome::CeremonyRequired)
+    );
+    a.approval.as_mut().unwrap().candidates[0].ceremony_confirmed = true;
+    assert_eq!(evaluate(&s, &a).decision, Decision::Allowed);
     s.authority.approval_profile.ceremony_completed = false;
     assert_eq!(
         evaluate(&s, &a).effect.approval,
