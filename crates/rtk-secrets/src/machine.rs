@@ -135,6 +135,12 @@ impl UseState {
     pub fn counts(&self) -> &CountBudget {
         &self.counts
     }
+    /// A detected restoration invalidates this custodian's partitioned use allowance.
+    /// Persist the discard before serving requests. Sequenced count state is restored
+    /// from its authoritative register and is not altered by a custodian restoration.
+    pub fn discard_restored_slices(&mut self, custodian: CustodianId) {
+        self.counts.discard_restored_slices(custodian);
+    }
     pub fn revealed_agents(&self) -> &BTreeSet<PrincipalId> {
         &self.revealed_agents
     }

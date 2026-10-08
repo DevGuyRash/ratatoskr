@@ -580,3 +580,53 @@ fn unreviewed_adapter_requires_explicit_mra4_and_floor_evidence_cannot_be_suppre
         .is_err()
     );
 }
+
+#[test]
+fn restored_use_machine_discards_local_slices_and_preserves_register_spends() {
+    for mode in [BudgetMode::Partitioned, BudgetMode::Sequenced] {
+        let mut p = policy();
+        p.budget.mode = mode;
+        if mode == BudgetMode::Sequenced {
+            p.budget.slices.clear();
+        }
+        let d = destination();
+        let a = adapter();
+        let mut c = context(&d, &a);
+        c.register = Some((None, Seq(1)));
+        let mut state = UseState::new(&p, now()).unwrap();
+        let mut l = ledger();
+        run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+        // Partitioned state comes from the restored custodian; sequenced state comes
+        // from the live register at the store's authenticated current head.
+        let mut restored: UseState =
+            rtk_codec::from_slice(&rtk_codec::to_vec(&state).unwrap()).unwrap();
+        restored.discard_restored_slices(c.custodian);
+        c.release = ReleaseId([2; 16]);
+        c.register = Some((Some(Seq(1)), Seq(2)));
+        match mode {
+            BudgetMode::Partitioned => {
+                assert_eq!(restored.counts().remaining(c.custodian), Some(0));
+                assert_eq!(
+                    run(&p, &mut restored, &mut l, &c, 2, now())
+                        .unwrap_err()
+                        .outcome(),
+                    Outcome::SecretBudgetExhausted
+                );
+            }
+            BudgetMode::Sequenced => {
+                assert_eq!(restored.counts().remaining(c.custodian), Some(99));
+                let next = run(&p, &mut restored, &mut l, &c, 2, now()).unwrap();
+                assert_eq!(
+                    next.count,
+                    SpendStamp::Sequenced {
+                        slot: 1,
+                        seq: Seq(2),
+                        uses: 1
+                    }
+                );
+                assert_eq!(restored.counts().remaining(c.custodian), Some(98));
+            }
+            BudgetMode::None => unreachable!(),
+        }
+    }
+}
