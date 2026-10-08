@@ -298,6 +298,9 @@ impl MemoryStore {
         }
         Ok(())
     }
+    pub fn lease(&self) -> SequencerLease {
+        self.lease
+    }
     pub fn model(&self) -> StoreModel {
         self.model
     }
