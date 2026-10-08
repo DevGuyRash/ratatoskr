@@ -329,7 +329,6 @@ fn subset(new: &[ConsentResult], old: &[ConsentResult]) -> bool {
     })
 }
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
     fn generated_narrowings_never_expand_authority(rules in prop::collection::vec(generated_rule(), 1..6), choices in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);

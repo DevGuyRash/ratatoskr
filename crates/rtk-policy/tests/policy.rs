@@ -1,6 +1,6 @@
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{Biscuit, BlockBuilder, KeyPair, PrivateKey};
-use proptest::{prelude::any, prop_assert, prop_assert_eq};
+use proptest::{prop_assert, prop_assert_eq};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_policy::*;
 use rtk_proto::{
@@ -59,26 +59,6 @@ proptest::proptest! {
         let bytes = vec![0u8; size];
         let result = CapabilityToken::from_bytes(bytes);
         prop_assert_eq!(result.is_ok(), size > 0 && size <= MAX_TOKEN_BYTES);
-    }
-
-    #[test]
-    fn arbitrary_token_bytes_never_panic_in_verification(
-        bytes in proptest::collection::vec(any::<u8>(), 0..=MAX_TOKEN_BYTES)
-    ) {
-        let issuer = CapabilityIssuer::from_bytes(&[93; 32]);
-        if let Ok(token) = CapabilityToken::from_bytes(bytes) {
-            let request = OperationRequest::new("send", vec![]);
-            let _ = verify_capability(&OperationRegistry::core(),
-                &token,
-                issuer.root().unwrap(),
-                Timestamp::UNIX_EPOCH,
-                &request,
-                "endpoint",
-                [94; 32],
-                &[],
-                Timestamp::UNIX_EPOCH,
-            );
-        }
     }
 
 

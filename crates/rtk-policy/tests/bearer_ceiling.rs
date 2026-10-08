@@ -23,7 +23,13 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
         .unwrap();
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
     let key = KeyPair::from(&PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap());
-    let holder = [2; 32];
+    let holder: [u8; 32] =
+        KeyPair::from(&PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap())
+            .public()
+            .to_bytes()
+            .try_into()
+            .unwrap();
+    let holder_hex: String = holder.iter().map(|b| format!("{b:02x}")).collect();
     for class in [BearerClass::Link, BearerClass::Gateway] {
         for (right, op) in [
             ("webhook:register", "webhook:register"),
@@ -60,7 +66,7 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
             // A remote issuer can skip our mint helper. Verification must apply the same ceiling.
             let source = format!(
                 "issuer(\"issuer\"); audience(\"endpoint\"); holder(hex:{}); right(\"{}\"); issued_at(1970-01-01T00:00:00Z); expires(1970-01-01T00:05:00Z); bearer(\"{}\");",
-                "02".repeat(32),
+                holder_hex,
                 right,
                 if class == BearerClass::Link {
                     "link"
@@ -75,18 +81,20 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
                 .unwrap();
             let token = CapabilityToken::from_bytes(raw.to_vec().unwrap()).unwrap();
             assert!(
-                verify_capability(
-                    &registry,
-                    &token,
-                    issuer.root().unwrap(),
-                    Timestamp::UNIX_EPOCH,
-                    &OperationRequest::new(op, vec![]),
-                    "endpoint",
-                    holder,
-                    &[],
-                    Timestamp::UNIX_EPOCH
-                )
-                .is_err(),
+                matches!(
+                    verify_capability(
+                        &registry,
+                        &token,
+                        issuer.root().unwrap(),
+                        Timestamp::UNIX_EPOCH,
+                        &OperationRequest::new(op, vec![]),
+                        "endpoint",
+                        holder,
+                        &[],
+                        Timestamp::UNIX_EPOCH
+                    ),
+                    Err(PolicyError::PolicyDenied)
+                ),
                 "verify {right}"
             );
         }

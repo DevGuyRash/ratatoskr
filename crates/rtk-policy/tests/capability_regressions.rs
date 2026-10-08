@@ -234,3 +234,33 @@ fn delegation_fact_fanout_is_bounded_by_signed_blocks() {
         Err(PolicyError::InvalidToken)
     ));
 }
+
+use proptest::prelude::*;
+proptest! {
+    #[test]
+    fn mutations_of_signed_tokens_never_gain_authority(index in any::<usize>(), bit in 0u8..8) {
+        let registry = OperationRegistry::core();
+        let issuer = CapabilityIssuer::from_bytes(&[1;32]);
+        let root = issuer.root().unwrap();
+        let space = SpaceId::from_bytes([1;16]);
+        let mut original = claims("send",1);
+        original.scopes.insert(format!("space:{space}"));
+        original.constraints.insert(Constraint::WakeCeiling(rtk_types::WakeLevel::Normal));
+        let token = issuer.mint(&registry,Timestamp::UNIX_EPOCH,&original,&mut SeededRng::from_u64(1)).unwrap();
+        let mut request = OperationRequest::new("send",vec![]);
+        request.space = Some(space);
+        // Start on a valid, signed parsing path, then mutate every region of its wire encoding.
+        prop_assert!(verify_capability(&registry,&token,root,Timestamp::UNIX_EPOCH,&request,"endpoint",holder(),&[],Timestamp::UNIX_EPOCH).is_ok());
+        let mut bytes = token.to_bytes();
+        let index = index % bytes.len();
+        bytes[index] ^= 1 << bit;
+        let mutated = CapabilityToken::from_bytes(bytes).unwrap();
+        if let Ok(verified) = verify_capability(&registry,&mutated,root,Timestamp::UNIX_EPOCH,&request,"endpoint",holder(),&[],Timestamp::UNIX_EPOCH) {
+            prop_assert_eq!(&verified.rights,&original.rights);
+            prop_assert!(verified.expires <= original.expires);
+            prop_assert!(verified.constraints.contains(&Constraint::WakeCeiling(rtk_types::WakeLevel::Normal)));
+            request.space = Some(SpaceId::from_bytes([2;16]));
+            prop_assert!(verify_capability(&registry,&mutated,root,Timestamp::UNIX_EPOCH,&request,"endpoint",holder(),&[],Timestamp::UNIX_EPOCH).is_err());
+        }
+    }
+}
