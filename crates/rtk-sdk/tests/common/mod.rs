@@ -4,6 +4,7 @@
 //! broker.
 
 pub mod broker;
+pub mod kt;
 pub mod pg;
 pub mod raw;
 pub mod release;
@@ -15,8 +16,8 @@ use std::time::Duration;
 use rtk_crypto::{ComputePool, KeyClass, MemoryKeyStore, SeededRng, SigningKey};
 use rtk_env::{Clock, SystemClock};
 use rtk_identity::{
-    CommitterAdmission, EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate,
-    KtAdmissionEvidence, OrgRoot, TicketIssuer,
+    CommitterAdmission, EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot,
+    TicketIssuer,
 };
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
 use rtk_net::tls::{ClientTls, TrustRoots};
@@ -46,6 +47,7 @@ pub type SqliteBroker = TestBroker<SqlitePrimaryStore, SqliteJournalStore>;
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    kt_log: std::sync::Mutex<kt::Log>,
     pub org: OrgId,
     pub root: SigningKey,
     pub authority: SigningKey,
@@ -95,6 +97,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            kt_log: std::sync::Mutex::new(kt::Log::new()),
             org,
             root,
             authority,
@@ -113,6 +116,7 @@ impl Pki {
 
     pub fn trust(&self) -> TrustAnchors {
         TrustAnchors {
+            kt: kt::trust(),
             org_roots: vec![OrgRoot::new(self.org, self.root.verifying_key())],
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
@@ -150,14 +154,8 @@ impl Pki {
 
     /// KT inclusion evidence for a device at a head witnessed now by two independent
     /// operators (§4.3 check (b)).
-    pub fn kt(&self, device: DeviceId, key: rtk_crypto::VerifyingKey) -> KtAdmissionEvidence {
-        KtAdmissionEvidence {
-            device,
-            device_key: key,
-            head_at: self.now(),
-            witness_operators: vec!["witness-one".into(), "witness-two".into()],
-            host_operator: None,
-        }
+    pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record(certificate, self.now())
     }
 
     /// The broker-signed right of `committer` to admit `candidate` into `space` (check (c)).
@@ -181,30 +179,35 @@ impl Pki {
     }
 
     /// Fresh authority feed heads, as the broker would serve them.
-    pub fn feeds(&self, position: u64) -> AuthorityFeeds {
+    pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
         let now = self.now();
-        AuthorityFeeds {
-            revocation_head: Some((
-                FeedHead {
-                    position,
-                    hash: [position as u8; 32],
-                },
-                now,
-            )),
-            revoked_tokens: Vec::new(),
-            tombstones: Vec::new(),
-            burn_head: Some((
-                FeedHead {
-                    position,
-                    hash: [position as u8; 32],
-                },
-                now,
-            )),
-            kt_head: Some(KtTreeHead {
-                tree_size: position,
-                root_hash: [position as u8; 32],
-            }),
-        }
+        Signed::sign(
+            AuthorityFeeds {
+                kt_at: Some(now),
+                revocation_head: Some((
+                    FeedHead {
+                        position,
+                        hash: [position as u8; 32],
+                    },
+                    now,
+                )),
+                revoked_tokens: Vec::new(),
+                tombstones: Vec::new(),
+                burn_head: Some((
+                    FeedHead {
+                        position,
+                        hash: [position as u8; 32],
+                    },
+                    now,
+                )),
+                kt_head: Some(KtTreeHead {
+                    tree_size: position,
+                    root_hash: [position as u8; 32],
+                }),
+            },
+            &self.broker,
+        )
+        .unwrap()
     }
 
     /// The broker-signed head of a space's burn feed with no burns, confirming it complete
@@ -238,7 +241,7 @@ impl Pki {
         author: &Member,
         message: rtk_types::MessageRef,
         position: u64,
-    ) -> AuthorityFeeds {
+    ) -> Signed<AuthorityFeeds> {
         let request = author.endpoint.request_burn(message).await.unwrap();
         let header = broker
             .log(message.space)
@@ -258,8 +261,8 @@ impl Pki {
         )
         .unwrap();
         let mut feeds = self.feeds(position);
-        feeds.tombstones = vec![tombstone];
-        feeds
+        feeds.statement.tombstones = vec![tombstone];
+        Signed::sign(feeds.statement, &self.broker).unwrap()
     }
 
     pub fn sqlite_broker(&self) -> SqliteBroker {
@@ -379,7 +382,7 @@ impl Member {
         pki: &Pki,
         seed: u64,
         kind: PrincipalKind,
-        feeds: AuthorityFeeds,
+        feeds: Signed<AuthorityFeeds>,
     ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
@@ -443,7 +446,8 @@ impl Member {
                 signer: endpoint.device_key(),
             }],
             recovery_key: None,
-            kt: vec![pki.kt(endpoint.device(), endpoint.device_key())],
+            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
+            removals: Vec::new(),
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
         configure_default_consent(pki, &endpoint, principal).await;
@@ -492,9 +496,7 @@ impl Member {
             certificate: certificate.clone(),
             signer: self.endpoint.device_key(),
         });
-        facts
-            .kt
-            .push(pki.kt(endpoint.device(), endpoint.device_key()));
+        facts.kt.push(pki.kt(certificate.statement.clone()));
         endpoint.record_principal(facts.clone()).await.unwrap();
         endpoint
             .install_identity(Identity {

@@ -48,6 +48,8 @@ pub struct EndpointConfig {
 /// Keys the endpoint trusts without asking anyone.
 #[derive(Clone, Debug)]
 pub struct TrustAnchors {
+    /// Pinned KT log and witness authority, shared by every admission.
+    pub kt: crate::facts::KtTrust,
     /// Pinned org roots; credentials verify through their identity-authority certificates.
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts, session challenges and
@@ -442,6 +444,7 @@ impl Endpoint {
                 }],
                 recovery_key: None,
                 kt: Vec::new(),
+                removals: Vec::new(),
             };
             match facts::load(ctx.tx, credential.principal_id)? {
                 Some(_) => {}
@@ -474,6 +477,68 @@ impl Endpoint {
         .await
     }
 
+    /// Apply an authenticated device-set removal. Every later admission, message, approval
+    /// and tool-call check sees the revoked device; older snapshots cannot resurrect it.
+    pub async fn record_device_removal(
+        &self,
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        signer: VerifyingKey,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut facts = facts::load(ctx.tx, removal.statement.principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.removals.push(crate::facts::DeviceRemoval {
+                after_certificates: facts.chain.len(),
+                removal,
+                signer,
+            });
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        })
+        .await
+    }
+
+    /// Apply a real KT checkpoint through the pinned log/witness verifier. Its freshness ends
+    /// at the witnesses' attested expiry; a repeated checkpoint never starts a new lifetime.
+    pub async fn apply_kt_checkpoint(
+        &self,
+        checkpoint: rtk_kt::CheckpointNote,
+        consistency: Vec<u8>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let trust = &ctx.inner.trust.kt;
+            let previous: Option<rtk_kt::CheckpointNote> =
+                ctx.tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
+            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let verified = rtk_kt::evaluate_freshness(
+                &checkpoint,
+                previous.as_ref(),
+                &consistency,
+                &trust.witnesses,
+                ctx.now,
+                max_age,
+                &trust.origin,
+                &trust.log_key,
+            )?;
+            let head = verified.require_fresh(ctx.now)?;
+            let mut marks = facts::marks(ctx.tx)?;
+            marks.kt = Some(rtk_proto::KtTreeHead {
+                tree_size: head.head().size,
+                root_hash: head.head().root,
+            });
+            marks.kt_at = Some(Timestamp::from_millis(
+                head.expires_at()
+                    .as_millis()
+                    .saturating_sub(max_age.as_millis()),
+            ));
+            marks.kt_witnesses = head.counted() as u64;
+            facts::put_marks(ctx.tx, &marks)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
+    }
+
     /// Record a broker- or authority-signed committer admission authorization (§4.3 check (c)):
     /// the right of a committer to admit a candidate principal into a space.
     pub async fn record_committer_admission(
@@ -489,7 +554,7 @@ impl Endpoint {
 
     /// Apply authority feed heads (revocations, burns, KT) obtained from an authoritative
     /// source. Heads never move backwards.
-    pub async fn apply_feeds(&self, feeds: crate::facts::AuthorityFeeds) -> Result<()> {
+    pub async fn apply_feeds(&self, feeds: Signed<crate::facts::AuthorityFeeds>) -> Result<()> {
         self.run_changed(move |ctx| {
             facts::apply_feeds(ctx, feeds)?;
             crate::receive::retry_waiting(ctx)

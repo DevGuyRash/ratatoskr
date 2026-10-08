@@ -72,7 +72,8 @@ impl RawDevice {
                 signer: signer.verifying_key().unwrap(),
             }],
             recovery_key: None,
-            kt: vec![pki.kt(device, signer.verifying_key().unwrap())],
+            kt: vec![pki.kt(certificate.statement.clone())],
+            removals: Vec::new(),
         };
         let mut supported: BTreeSet<CapabilityId> = rtk_proto::mandatory()
             .map(|def| def.capability_id())

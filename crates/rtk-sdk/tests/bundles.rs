@@ -308,7 +308,9 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
     let alice = Member::enroll(&pki, 67, PrincipalKind::Human).await;
     // Bob never obtained a KT head (T-BUN-3: an endpoint without marks).
     let mut partial = pki.feeds(1);
-    partial.kt_head = None;
+    partial.statement.kt_head = None;
+    partial.statement.kt_at = None;
+    partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
     let bob = Member::enroll_with_feeds(&pki, 68, PrincipalKind::Human, partial).await;
     let (space, sent) = offline_history(&pki, &alice, &bob, 2).await;
     let bundle = alice

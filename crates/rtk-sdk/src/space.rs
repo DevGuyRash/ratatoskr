@@ -104,6 +104,8 @@ pub struct SpacePolicy {
     /// The declared auditor member, visible to everyone (§8.9); `incident` requires one.
     #[serde(default)]
     pub auditor: Option<PrincipalId>,
+    /// Signed current authority revisions, carried in invitations and sequenced controls.
+    pub authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
 }
 
 impl SpacePolicy {
@@ -120,6 +122,14 @@ impl SpacePolicy {
     }
 
     pub(crate) fn rights_of(&self, principal: PrincipalId) -> BTreeSet<Right> {
+        if let Some(snapshot) = self.authority.get(&principal) {
+            if snapshot.statement.rules.revoked {
+                return BTreeSet::new();
+            }
+            if let Some(rights) = &snapshot.statement.rules.rights {
+                return rights.clone();
+            }
+        }
         self.rights.get(&principal).cloned().unwrap_or_default()
     }
 
@@ -127,9 +137,9 @@ impl SpacePolicy {
         let Ok(required) = Right::new(right) else {
             return false;
         };
-        self.rights
-            .get(&principal)
-            .is_some_and(|rights| rights.iter().any(|r| r.covers(&required)))
+        self.rights_of(principal)
+            .iter()
+            .any(|r| r.covers(&required))
     }
 }
 
@@ -348,6 +358,9 @@ impl Statement for PolicyStatement {
 fn policy_digest(policy: &SpacePolicy) -> Result<[u8; 32]> {
     let mut unsigned = policy.clone();
     unsigned.rights.clear();
+    // Mutable authority is authenticated by its own issuer-signed revision.
+    unsigned.authority.clear();
+    unsigned.generation = Generation(1);
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.sdk.space-policy",
         &unsigned,
@@ -369,6 +382,22 @@ fn verify_policy(
         statement.statement.creator_device,
     )?;
     statement.verify(&key)?;
+    for (principal, snapshot) in &policy.authority {
+        crate::authority::verify(ctx, space, policy.creator, snapshot)?;
+        if *principal != snapshot.statement.principal {
+            return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+        }
+    }
+    if policy.generation
+        != policy
+            .authority
+            .values()
+            .map(|s| s.statement.generation)
+            .max()
+            .unwrap_or(Generation(1))
+    {
+        return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+    }
     let derived = policy
         .rights
         .iter()
@@ -1215,6 +1244,7 @@ fn plan_space(
         creator: me,
         approval_threshold: 1,
         auditor,
+        authority: BTreeMap::new(),
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
@@ -1708,10 +1738,12 @@ pub(crate) fn check_admission(
     let entry = candidate_facts
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let kt = candidate_facts
-        .kt_evidence(candidate.device)
-        .cloned()
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let kt = candidate_facts.kt_evidence(
+        candidate.device,
+        &trust.kt,
+        now,
+        record.policy.kt_max_staleness,
+    )?;
     let committer_facts = facts::load(tx, committer.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let committer_entry = committer_facts

@@ -7,13 +7,8 @@
 //! back every MLS state write it caused (rtk-mls reloads its group from storage on each call),
 //! while the denial and the cursor are still recorded in the same transaction.
 
-use std::collections::BTreeSet;
-
 use rtk_mls::Group;
-use rtk_policy::{
-    Boundary, CapabilityToken, ConsentResult, InheritedConstraints, MandatoryRestrictions,
-    OperationRequest, verify_capability,
-};
+use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
 use rtk_proto::{
     AdmissionChecked, BurnNotice, ConsentApplied, Deliver, Denial, DeviceCertificate, HeaderHonest,
     Issuer, Opened, OperationClasses, Payload, Receipt, ReceiptKind, ReceiptSubject,
@@ -479,25 +474,31 @@ pub(crate) fn authority(
     )
     .map_err(|e| e.outcome())?;
     let role_rights = record.policy.rights_of(sender.principal);
+    let defaults = crate::authority::AuthorityRules::default();
+    let rules = record
+        .policy
+        .authority
+        .get(&sender.principal)
+        .map_or(&defaults, |s| &s.statement.rules);
+    let mut restrictions = rules.restrictions.clone();
+    restrictions.authority_generation = record.policy.generation;
+    let andon =
+        crate::andon::in_force(ctx.tx, record.space, sender.principal).map_err(|e| e.outcome())?;
+    restrictions.pause_dispatch |= andon.pause_dispatch;
+    restrictions.stop_execution |= andon.stop_execution;
     let decision = rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
         registry: &ctx.inner.registry,
         principal: sender.principal,
         operation: &operation,
         role_rights: &role_rights,
-        grants: &[],
+        grants: &rules.grants,
         token: Some(&verification),
-        inherited: &InheritedConstraints::new(BTreeSet::new()),
-        restrictions: &MandatoryRestrictions {
-            denied_rights: BTreeSet::new(),
-            denied_operations: BTreeSet::new(),
-            pause_dispatch: false,
-            stop_execution: false,
-            authority_generation: record.policy.generation,
-        },
-        member: None,
-        space_minimums: None,
+        inherited: &rules.inherited,
+        restrictions: &restrictions,
+        member: rules.member.as_ref(),
+        space_minimums: Some(&rules.minimums),
         consent: None,
-        revoked: false,
+        revoked: rules.revoked,
         boundary,
         now: ctx.now,
     });

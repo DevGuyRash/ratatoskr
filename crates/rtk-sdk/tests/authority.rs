@@ -154,11 +154,124 @@ async fn revoke(s: &Setup, capability: &CapabilityRef, position: u64) {
         .unwrap()
         .capability_root;
     let mut feeds = s.pki.feeds(position);
-    feeds.revoked_tokens = CapabilityToken::from_bytes(capability.0.clone())
+    feeds.statement.revoked_tokens = CapabilityToken::from_bytes(capability.0.clone())
         .unwrap()
         .revocation_ids(root)
         .unwrap();
-    s.bob.endpoint.apply_feeds(feeds).await.unwrap();
+    s.bob
+        .endpoint
+        .apply_feeds(rtk_proto::Signed::sign(feeds.statement, &s.pki.broker).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority() {
+    use rtk_crypto::KeyStore;
+    let s = setup(Arc::new(SystemClock), 3601).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, typed) = request(&s, CHARGE_E2, capability, args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    let mut rules = rtk_sdk::AuthorityRules::default();
+    rules
+        .restrictions
+        .denied_operations
+        .insert(CHARGE_E2.into());
+    let id = s
+        .alice
+        .endpoint
+        .publish_authority(s.space, s.alice.principal, rules)
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .policy_generation
+            == Generation(2)
+    })
+    .await;
+    assert_eq!(
+        denied(
+            s.bob
+                .endpoint
+                .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    let id = s
+        .alice
+        .endpoint
+        .publish_authority(
+            s.space,
+            s.alice.principal,
+            rtk_sdk::AuthorityRules::default(),
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .policy_generation
+            == Generation(3)
+    })
+    .await;
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    let signer = s
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: s.alice.principal,
+            device: s.alice.device,
+            removed_at: s.pki.now(),
+        },
+        &signer,
+    )
+    .unwrap();
+    s.bob
+        .endpoint
+        .record_device_removal(removal, signer.verifying_key())
+        .await
+        .unwrap();
+    assert!(
+        s.bob
+            .endpoint
+            .authorize_tool(typed, CHARGE_E2.into(), args)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        s.bob
+            .endpoint
+            .record_principal(s.alice.facts.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    s.a.close().await;
+    s.b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

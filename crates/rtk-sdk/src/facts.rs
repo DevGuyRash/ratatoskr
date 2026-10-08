@@ -6,12 +6,13 @@
 
 use std::collections::BTreeSet;
 
-use rtk_crypto::VerifyingKey;
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_identity::{
     CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
 };
 use rtk_proto::{
-    BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed, Tombstone,
+    BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed, Statement,
+    Tombstone,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,39 @@ pub struct ChainEntry {
     pub signer: VerifyingKey,
 }
 
+/// Installer-pinned key-transparency authority and independent witness policy (§7.6).
+#[derive(Clone, Debug)]
+pub struct KtTrust {
+    /// C2SP log origin.
+    pub origin: String,
+    /// Pinned log signing key.
+    pub log_key: rtk_kt::TransparencyPublicKey,
+    /// Pinned exact-match VRF key.
+    pub vrf: rtk_kt::VrfPublicKey,
+    /// Required independent witness quorum.
+    pub witnesses: rtk_kt::WitnessPolicy,
+}
+
+/// Actual KT lookup and cosigned checkpoint, never an asserted inclusion boolean.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtProof {
+    /// Signed and witnessed log checkpoint.
+    pub checkpoint: rtk_kt::CheckpointNote,
+    /// Exact-match authenticated map lookup at that checkpoint.
+    pub lookup: rtk_kt::LookupResponse,
+}
+
+/// A device-set removal in its authenticated position relative to certificate admissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRemoval {
+    /// Number of certificates admitted before this removal.
+    pub after_certificates: usize,
+    /// Removal signed by an active device of this principal.
+    pub removal: Signed<rtk_identity::DeviceSetRemoval>,
+    /// The signing device's certified public key.
+    pub signer: VerifyingKey,
+}
+
 /// What the endpoint knows, authenticated, about one principal: its credential, its
 /// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
 /// evidence for its devices.
@@ -44,7 +78,9 @@ pub struct PrincipalFacts {
     /// The principal's recovery signer, when the chain uses it.
     pub recovery_key: Option<VerifyingKey>,
     /// KT inclusion evidence per device, from the KT client.
-    pub kt: Vec<KtAdmissionEvidence>,
+    pub kt: Vec<KtProof>,
+    /// Append-only device removal transitions; they cannot disappear in a later snapshot.
+    pub removals: Vec<DeviceRemoval>,
 }
 
 impl PrincipalFacts {
@@ -55,14 +91,43 @@ impl PrincipalFacts {
 
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
+        if self.removals.iter().any(|r| {
+            r.after_certificates == 0
+                || r.after_certificates > self.chain.len()
+                || r.removal.statement.removed_at > now
+        }) || self
+            .removals
+            .windows(2)
+            .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
+        {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
         let (first, rest) = self
             .chain
             .split_first()
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let mut set =
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
-        for entry in rest {
+        let mut removals = self.removals.iter().peekable();
+        for (index, entry) in rest.iter().enumerate() {
+            while removals
+                .peek()
+                .is_some_and(|r| r.after_certificates == index + 1)
+            {
+                let removal = removals
+                    .next()
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                set.remove(removal.removal.clone(), &removal.signer)?;
+            }
             set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
+        }
+        for removal in removals {
+            if removal.after_certificates != self.chain.len()
+                || removal.removal.statement.removed_at > now
+            {
+                return Err(SdkError::Outcome(Outcome::Malformed));
+            }
+            set.remove(removal.removal.clone(), &removal.signer)?;
         }
         if set.principal() != self.principal() {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
@@ -79,11 +144,56 @@ impl PrincipalFacts {
     }
 
     /// The newest KT evidence for `device`.
-    pub(crate) fn kt_evidence(&self, device: DeviceId) -> Option<&KtAdmissionEvidence> {
-        self.kt
+    pub(crate) fn kt_evidence(
+        &self,
+        device: DeviceId,
+        trust: &KtTrust,
+        now: Timestamp,
+        max_age: rtk_types::DurationMs,
+    ) -> Result<KtAdmissionEvidence> {
+        let certificate = &self
+            .entry(device)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+            .certificate
+            .statement;
+        let proof = self
+            .kt
             .iter()
-            .filter(|evidence| evidence.device == device)
-            .max_by_key(|evidence| evidence.head_at)
+            .filter(|p| p.lookup.entry.devices.contains(certificate))
+            .max_by_key(|p| p.lookup.head.size)
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+        let freshness = rtk_kt::evaluate_freshness(
+            &proof.checkpoint,
+            None,
+            &[],
+            &trust.witnesses,
+            now,
+            max_age,
+            &trust.origin,
+            &trust.log_key,
+        )?;
+        rtk_kt::require_inclusion_at_fresh_head(
+            &freshness,
+            &proof.lookup,
+            trust.vrf,
+            certificate,
+            now,
+        )?;
+        let head = freshness.require_fresh(now)?;
+        Ok(KtAdmissionEvidence {
+            device,
+            device_key: certificate.device_key,
+            head_at: Timestamp::from_millis(
+                head.expires_at()
+                    .as_millis()
+                    .saturating_sub(max_age.as_millis()),
+            ),
+            // Independence has already been checked using the actual pinned, signed declarations.
+            witness_operators: (0..head.counted())
+                .map(|index| format!("verified-component-{index}"))
+                .collect(),
+            host_operator: None,
+        })
     }
 }
 
@@ -104,6 +214,14 @@ pub struct AuthorityFeeds {
     pub tombstones: Vec<Signed<Tombstone>>,
     /// The KT head.
     pub kt_head: Option<KtTreeHead>,
+    /// When the authority observed this KT head, covered by the snapshot signature.
+    pub kt_at: Option<Timestamp>,
+}
+
+impl Statement for AuthorityFeeds {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+    }
 }
 
 /// The endpoint's recorded feed state: its high-water marks.
@@ -162,6 +280,18 @@ pub(crate) fn record(
     let credential =
         rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
     facts.device_set(now)?;
+    for proof in &facts.kt {
+        if proof.checkpoint.head().origin != trust.kt.origin
+            || proof.checkpoint.head() != &proof.lookup.head
+        {
+            return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+        }
+        proof.checkpoint.verify_log_signature(&trust.kt.log_key)?;
+        let entry = rtk_kt::verify_lookup(&proof.lookup, trust.kt.vrf)?;
+        if entry.principal != credential.principal_id {
+            return Err(SdkError::Outcome(Outcome::NotAdmitted));
+        }
+    }
     if facts
         .chain
         .iter()
@@ -169,10 +299,13 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
-    if facts.kt.len() > 4096 || facts.chain.len() > 4096 {
+    if facts.kt.len() > 4096 || facts.chain.len() > 4096 || facts.removals.len() > 4096 {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(old) = load(tx, credential.principal_id)? {
+        if !facts.removals.starts_with(&old.removals) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
         if facts.chain.len() < old.chain.len() || facts.chain[..old.chain.len()] != old.chain[..] {
             tracing::warn!(target: "rtk_sdk", "refused a device-set chain that does not extend the recorded one");
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
@@ -182,6 +315,9 @@ pub(crate) fn record(
                 facts.kt.push(evidence);
             }
         }
+    }
+    if facts.kt.len() > 4096 {
+        return Err(SdkError::Outcome(Outcome::Malformed));
     }
     tx.put(kind::PEER, credential.principal_id.as_bytes(), &facts)
 }
@@ -281,7 +417,15 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
     Ok(())
 }
 
-pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
+pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
+    if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
+        || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
+        || feeds.kt_at.is_some_and(|at| at > ctx.now)
+        || feeds.kt_at.is_some() != feeds.kt_head.is_some()
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
     let mut marks = marks(ctx.tx)?;
     if let Some(head) = feeds.revocation_head {
         advance(marks.revocation, head)?;
@@ -304,7 +448,12 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, feeds: AuthorityFeeds) -> Result<()> {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         marks.kt = Some(kt);
-        marks.kt_at = Some(ctx.now);
+        // A replay proves only the original observation; receiving it again adds no freshness.
+        if marks.kt_at > feeds.kt_at {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        marks.kt_at = feeds.kt_at;
+        marks.kt_witnesses = 0;
     }
     put_marks(ctx.tx, &marks)?;
     for tombstone in feeds.tombstones {

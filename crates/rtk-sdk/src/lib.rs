@@ -45,6 +45,7 @@
 
 mod andon;
 mod approval;
+mod authority;
 mod bundle;
 mod burn;
 mod ceremony;
@@ -68,6 +69,7 @@ mod store;
 mod wss;
 
 pub use andon::{Andon, AndonScope};
+pub use authority::{AuthorityRules, AuthoritySnapshot};
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
@@ -82,7 +84,9 @@ pub use effect::{
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
-pub use facts::{AuthorityFeeds, BurnFeedEntry, ChainEntry, PrincipalFacts};
+pub use facts::{
+    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
+};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,

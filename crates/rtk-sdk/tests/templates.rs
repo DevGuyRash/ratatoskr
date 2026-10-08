@@ -39,6 +39,54 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
     );
     let id = alice.endpoint.send(content()).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(
+            [rtk_policy::Right::new("send").unwrap()]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let id = alice
+        .endpoint
+        .publish_authority(space, bob.principal, rules)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == rtk_types::Generation(2)
+    })
+    .await;
+    let id = bob.endpoint.send(content()).await.unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let rules = rtk_sdk::AuthorityRules {
+        revoked: true,
+        ..Default::default()
+    };
+    let id = alice
+        .endpoint
+        .publish_authority(space, bob.principal, rules)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == rtk_types::Generation(3)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.send(content()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
 
     // An inviter cannot rewrite the creator's common policy while keeping its statement.
     let mut invitation = alice

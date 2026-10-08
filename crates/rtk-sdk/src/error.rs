@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// Key-transparency verification failed.
+    #[error("key transparency: {0}")]
+    Kt(#[from] rtk_kt::KtError),
     /// A typed refusal or uncertainty, reported exactly as the PRD names it.
     #[error("{0}")]
     Outcome(Outcome),
@@ -100,6 +103,7 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
             SdkError::Mls(error) => error.outcome(),

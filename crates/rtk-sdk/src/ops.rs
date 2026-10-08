@@ -296,6 +296,9 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::authority::CONTROL if !history_only => {
+                crate::authority::apply(ctx, &mut record.clone(), bytes)?;
+            }
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
             space::ADMISSION_CONTROL => space::record_admission_data(ctx.tx, bytes)?,
             LOCATOR_KEY_CONTROL => {
