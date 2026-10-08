@@ -156,7 +156,7 @@ impl PrimaryStore for SqlitePrimaryStore {
             .database
             .session(Scope::Space(space), weight, move |db| {
                 check_fence(db, space, lease)?;
-                check_restore(db)
+                check_restore(db, false)
             })
             .await?;
         Ok(SqliteSequencedTxn {
@@ -274,7 +274,12 @@ impl SequencedTxn for SqliteSequencedTxn {
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let space = self.space;
         self.session
-            .call(move |db| write_claim(db, space, &claim))
+            .call(move |db| {
+                if claim.effect_class != rtk_types::EffectClass::E1 {
+                    check_restore(db, true)?;
+                }
+                write_claim(db, space, &claim)
+            })
             .await
     }
     async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
@@ -429,7 +434,7 @@ impl JournalApplier for SqlitePrimaryStore {
                     check_fence(db, space, lease)?;
                 }
                 if lease.is_some() {
-                    check_restore(db)?;
+                    check_restore(db, true)?;
                 }
                 Ok(())
             })
@@ -682,6 +687,10 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
          CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",
     ).map_err(sqlite_error)?;
+    let has_local_only: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('restore_gate') WHERE name='local_only')", [], |r| r.get(0)).map_err(sqlite_error)?;
+    if !has_local_only {
+        connection.execute_batch("ALTER TABLE restore_gate ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1))").map_err(sqlite_error)?;
+    }
     let has_expiry:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequenced_dedup') WHERE name='expires_at')",[],|row|row.get(0)).map_err(sqlite_error)?;
     if !has_expiry {
         connection
@@ -797,24 +806,31 @@ fn write_state(
     Ok(())
 }
 
-fn check_restore(db: &Connection) -> StoreResult<()> {
-    let value: Option<String> = db
-        .query_row("SELECT refusal FROM restore_gate WHERE id=1", [], |r| {
-            r.get(0)
-        })
+fn check_restore(db: &Connection, effect_or_authority: bool) -> StoreResult<()> {
+    let (value, local_only): (Option<String>, bool) = db
+        .query_row(
+            "SELECT refusal,local_only FROM restore_gate WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .map_err(sqlite_error)?;
     match crate::restore_refusal_from_record(value.as_deref())? {
-        Some(outcome) => Err(StoreError::Refused(outcome)),
-        None => Ok(()),
+        Some(outcome) if effect_or_authority => Err(StoreError::Refused(outcome)),
+        Some(_) if !local_only => Err(StoreError::Unavailable),
+        _ => Ok(()),
     }
 }
 impl crate::RestoreStore for SqlitePrimaryStore {
     async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
+        let local_only = decision.local_only();
         self.database
             .write(Scope::Deployment, move |db| {
-                db.execute("UPDATE restore_gate SET refusal=?1 WHERE id=1", [value])
-                    .map_err(sqlite_error)?;
+                db.execute(
+                    "UPDATE restore_gate SET refusal=?1,local_only=?2 WHERE id=1",
+                    params![value, local_only],
+                )
+                .map_err(sqlite_error)?;
                 Ok(())
             })
             .await

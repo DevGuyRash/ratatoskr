@@ -316,16 +316,15 @@ fn copy_space(
             }
         }
     }
-    let refusal: Option<String> = source
-        .query_row("SELECT refusal FROM restore_gate WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .map_err(sqlite_error)?;
-    destination
-        .execute(
-            "UPDATE restore_gate SET refusal=COALESCE(refusal,?1) WHERE id=1",
-            [refusal],
+    let (refusal, local_only): (Option<String>, bool) = source
+        .query_row(
+            "SELECT refusal,local_only FROM restore_gate WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sqlite_error)?;
+    if refusal.is_some() {
+        destination.execute("UPDATE restore_gate SET refusal=?1,local_only=?2 WHERE id=1 AND (refusal IS NULL OR (local_only=1 AND ?2=0))", params![refusal,local_only]).map_err(sqlite_error)?;
+    }
     Ok(())
 }

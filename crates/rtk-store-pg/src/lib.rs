@@ -251,6 +251,7 @@ impl PostgresPrimaryStore {
             .map_err(pg_error)?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+            ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;
             INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS space_log(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, generation BIGINT NOT NULL, dedup_key BYTEA NOT NULL, ciphertext BYTEA NOT NULL, burned BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY(space_id,seq), UNIQUE(space_id,dedup_key));
@@ -349,7 +350,7 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
-        check_restore(&client).await?;
+        check_restore(&client, false).await?;
         Ok(PgSequencedTxn {
             client: Some(client),
             space,
@@ -486,7 +487,13 @@ impl SequencedTxn for PgSequencedTxn {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
         ))?;
-        let result = write_claim(&client, self.space, &claim).await;
+        let result = async {
+            if claim.effect_class != rtk_types::EffectClass::E1 {
+                check_restore(&client, true).await?;
+            }
+            write_claim(&client, self.space, &claim).await
+        }
+        .await;
         client.finish(&mut self.client, result)
     }
     async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
@@ -888,7 +895,7 @@ impl JournalApplier for PostgresPrimaryStore {
         let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
         let head = progress_head(scope, row)?;
         if lease.is_some() {
-            check_restore(&client).await?;
+            check_restore(&client, true).await?;
         }
         Ok(PgApplyTxn {
             client: Some(client),
@@ -1373,24 +1380,42 @@ async fn write_state(
     Ok(())
 }
 
-async fn check_restore(client: &TransactionClient) -> StoreResult<()> {
-    // Shared until commit; setting a fail-closed decision waits for every prior live writer.
-    let value: Option<String> = client
-        .query_one("SELECT refusal FROM restore_gate WHERE id=1 FOR SHARE", &[])
+// Transaction-scoped restore barrier shared by live writers; no tuple locks or MultiXacts.
+const RESTORE_LOCK: i64 = 0x72746b5f72657374;
+async fn check_restore(client: &TransactionClient, effect_or_authority: bool) -> StoreResult<()> {
+    client
+        .query_one("SELECT pg_advisory_xact_lock_shared($1)", &[&RESTORE_LOCK])
         .await
-        .map_err(pg_error)?
-        .get(0);
+        .map_err(pg_error)?;
+    let row = client
+        .query_one(
+            "SELECT refusal,local_only FROM restore_gate WHERE id=1",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let value: Option<String> = row.get(0);
+    let local_only: bool = row.get(1);
     match rtk_store::restore_refusal_from_record(value.as_deref())? {
-        Some(outcome) => Err(StoreError::Refused(outcome)),
-        None => Ok(()),
+        Some(outcome) if effect_or_authority => Err(StoreError::Refused(outcome)),
+        Some(_) if !local_only => Err(StoreError::Unavailable),
+        _ => Ok(()),
     }
 }
 impl rtk_store::RestoreStore for PostgresPrimaryStore {
     async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
+        let local_only = decision.local_only();
         let client = TransactionClient::begin(self.client().await?).await?;
         client
-            .execute("UPDATE restore_gate SET refusal=$1 WHERE id=1", &[&value])
+            .query_one("SELECT pg_advisory_xact_lock($1)", &[&RESTORE_LOCK])
+            .await
+            .map_err(pg_error)?;
+        client
+            .execute(
+                "UPDATE restore_gate SET refusal=$1,local_only=$2 WHERE id=1",
+                &[&value, &local_only],
+            )
             .await
             .map_err(pg_error)?;
         client.commit().await

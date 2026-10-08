@@ -2,7 +2,7 @@
 mod fixtures;
 use rtk_proto::{AttemptEvent, BrokerId, EvidenceEvent, Signed};
 use rtk_store::*;
-use rtk_types::{EffectClass, Generation, HasOutcome, Outcome, Seq};
+use rtk_types::{EffectClass, Generation, HasOutcome, Outcome, Seq, Timestamp};
 use std::sync::Arc;
 
 fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
@@ -45,8 +45,16 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
     let compute = Arc::new(
         rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
     );
+    let mut row_count = 1;
     for (decision, expected) in [
         (closed.clone(), "outcome-unknown: evidence-gap"),
+        (
+            RestoreDecision::FailClosed {
+                failures: vec![(JournalKind::Evidence, RestoreFailure::HashChainGap)],
+                evidence_gaps: vec![],
+            },
+            "outcome-unknown: evidence-gap",
+        ),
         (
             decide_restore(
                 &JournalHealth::unavailable(),
@@ -74,14 +82,57 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
                 .await
                 .unwrap()
                 .len(),
-            1
+            row_count
         );
-        let error = primary
-            .sequenced(space, lease)
+        if decision == closed {
+            let mut tx = primary.sequenced(space, lease).await.unwrap();
+            let item = tx
+                .append_ciphertext(DedupKey([8; 32]), vec![8])
+                .await
+                .unwrap();
+            tx.queue_pointer(QueuePointer {
+                recipient: fixtures::attempt_record().executor,
+                seq: item.seq,
+            })
             .await
-            .err()
-            .expect("new claims refused at transaction admission");
-        assert_eq!(error.outcome().to_string(), expected);
+            .unwrap();
+            tx.set_cursor(fixtures::attempt_record().executor, item.seq)
+                .await
+                .unwrap();
+            tx.put_claim(SeqClaim {
+                request: fixtures::attempt_record().request_id,
+                generation: Generation(1),
+                executor: fixtures::attempt_record().executor,
+                executor_key: keys.device.verifying_key(),
+                effect_class: EffectClass::E1,
+                claimable_at: Timestamp::from_millis(0),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            row_count += 1;
+            for effect_class in [EffectClass::E2, EffectClass::E3] {
+                let mut tx = primary.sequenced(space, lease).await.unwrap();
+                let mut claim = tx
+                    .get_claim(fixtures::attempt_record().request_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                claim.effect_class = effect_class;
+                assert_eq!(
+                    tx.put_claim(claim).await.unwrap_err().outcome().to_string(),
+                    expected
+                );
+            }
+        } else {
+            let error = primary
+                .sequenced(space, lease)
+                .await
+                .err()
+                .expect("new claims refused at transaction admission");
+            assert_eq!(error.outcome().to_string(), "journal-unavailable");
+        }
         for (_, event) in fixtures::authority_events(&keys) {
             let head = journal.head(event.scope()).await.unwrap();
             let error = commit_authority_event(
@@ -154,7 +205,13 @@ pub async fn verify_restart<P: RestoreStore + JournalApplier>(primary: &P) {
         })
     );
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
-    assert!(primary.sequenced(fixtures::space(), lease).await.is_err());
+    primary
+        .sequenced(fixtures::space(), lease)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
     assert!(
         primary
             .begin_apply(JournalKind::Authority, Scope::Deployment, Some(lease))
@@ -167,6 +224,6 @@ pub async fn verify_restart<P: RestoreStore + JournalApplier>(primary: &P) {
             .await
             .unwrap()
             .len(),
-        2
+        3
     );
 }

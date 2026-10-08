@@ -20,6 +20,47 @@ async fn postgres_enforces_restore_and_keeps_the_gate_across_restart() {
     )
     .await
     .unwrap();
+    use rtk_store::{PrimaryStore, RestoreStore, SequencedTxn};
+    let space = rtk_types::SpaceId::from_bytes([99; 16]);
+    let lease = rtk_store::SequencerLease::new(
+        rtk_types::Generation(1),
+        rtk_proto::BrokerId::from_bytes([99; 32]),
+    );
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let tx = primary.sequenced(space, lease).await.unwrap();
+    assert!(
+        pool.get()
+            .await
+            .unwrap()
+            .query_one("SELECT xmax::text = '0' FROM restore_gate", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0),
+        "live writers must not lock the global gate tuple"
+    );
+    let decision = rtk_store::RestoreDecision::FailClosed {
+        failures: vec![(
+            rtk_store::JournalKind::Authority,
+            rtk_store::RestoreFailure::Unavailable,
+        )],
+        evidence_gaps: vec![],
+    };
+    let mut closing = Box::pin(primary.set_restore_decision(&decision));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut closing)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    closing.await.unwrap();
+    assert!(primary.sequenced(space, lease).await.is_err());
+    primary
+        .set_restore_decision(&rtk_store::RestoreDecision::Serve)
+        .await
+        .unwrap();
     gate::gate(&primary, &journal).await;
     drop(primary);
     pool.close();

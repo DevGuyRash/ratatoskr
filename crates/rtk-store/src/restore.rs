@@ -61,7 +61,13 @@ pub enum RestoreDecision {
 }
 
 impl RestoreDecision {
-    /// Exact refusal used by live storage operations and the broker's dispatch/read gates.
+    /// Embedded restore only gates authority and E2/E3 work (§5.1). Other failures use §19.
+    pub fn local_only(&self) -> bool {
+        matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|(_, f)| *f == RestoreFailure::LocalOnly))
+    }
+
+    /// Refusal for authority and E2/E3 work; ordinary operations use `journal-unavailable`
+    /// under a full restore gate, and remain available under a LocalOnly gate.
     /// An unreachable journal is `journal-unavailable`; an unprovable history is an evidence gap.
     pub fn refusal(&self) -> Option<rtk_types::Outcome> {
         match self {
