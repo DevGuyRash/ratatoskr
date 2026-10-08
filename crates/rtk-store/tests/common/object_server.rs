@@ -19,6 +19,7 @@ pub struct FakeStore {
 }
 
 impl FakeStore {
+    #[allow(dead_code)]
     pub fn retention_dates(&self) -> Vec<String> {
         self.retention
             .lock()
