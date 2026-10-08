@@ -168,6 +168,11 @@ pub(crate) fn execute(
             }
         }
     })();
+    // Erase guest copies on both success and trap before the Store releases memory.
+    if let Some(memory) = inst.get_memory(&store, "memory") {
+        use zeroize::Zeroize;
+        memory.data_mut(&mut store).zeroize();
+    }
     let remaining = store.get_fuel().map_err(|_| Error::Host)?;
     store.data_mut().meter.refund(MeterAxis::Fuel, remaining);
     let value = result.map_err(|e| store.data().limiter_error.clone().unwrap_or(e))?;

@@ -185,6 +185,11 @@ pub(crate) fn execute(
     let grant = store.data_mut().meter.fuel_grant(u64::MAX, 0)?;
     store.set_fuel(grant).map_err(|_| Error::Host)?;
     let result = func.call(&mut store, ()).map_err(|e| classify(&e));
+    // Erase guest copies on both success and trap before the Store releases memory.
+    if let Some(memory) = instance.get_memory(&store, "memory") {
+        use zeroize::Zeroize;
+        memory.data_mut(&mut store).zeroize();
+    }
     let remaining = store.get_fuel().map_err(|_| Error::Host)?;
     store.data_mut().meter.refund(MeterAxis::Fuel, remaining);
     let value = result?;
