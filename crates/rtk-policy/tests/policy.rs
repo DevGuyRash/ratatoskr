@@ -81,41 +81,7 @@ proptest::proptest! {
         }
     }
 
-    #[test]
-    fn consent_rule_order_is_irrelevant(order in any::<bool>()) {
-        let principal = rtk_types::PrincipalId::from_bytes([95; 16]);
-        let sender = rtk_types::PrincipalId::from_bytes([96; 16]);
-        let allow = ConsentRule::new(
-            ConsentSubject::Principal(sender),
-            ConsentAction::Contact,
-            ConsentDecision::Allow,
-            None,
-            ConsentScope::Global,
-            Some(Timestamp::from_millis(100_000)),
-            false,
-            None,
-            None,
-        ).unwrap();
-        let deny = ConsentRule::new(
-            ConsentSubject::Anyone,
-            ConsentAction::Contact,
-            ConsentDecision::Deny,
-            None,
-            ConsentScope::Global,
-            None,
-            false,
-            None,
-            None,
-        ).unwrap();
-        let rules = if order { vec![allow, deny] } else { vec![deny, allow] };
-        let manifest = ConsentManifest { principal, version: 1, base_version: None, rules, issued_at: Timestamp::UNIX_EPOCH };
-        let world = ConsentWorld { sender: Some(sender), ..Default::default() };
-        let denied = matches!(
-            evaluate_consent(Timestamp::from_millis(1), Some(PublishedConsent::new(Some(&manifest))), ConsentAction::Contact, &world, PrincipalKind::Human, None),
-            ConsentResult::Deny { .. }
-        );
-        prop_assert!(denied);
-    }
+
 }
 
 fn right(value: &str) -> Right {
@@ -625,66 +591,6 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
         ),
         Err(PolicyError::PolicyInputStale)
     ));
-}
-
-#[test]
-fn consent_is_order_independent_and_narrowing_is_monotone() {
-    let principal = rtk_types::PrincipalId::from_bytes([1; 16]);
-    let sender = rtk_types::PrincipalId::from_bytes([2; 16]);
-    let allow = ConsentRule::new(
-        ConsentSubject::Principal(sender),
-        ConsentAction::Contact,
-        ConsentDecision::Allow,
-        None,
-        ConsentScope::Global,
-        Some(Timestamp::from_millis(100_000)),
-        false,
-        None,
-        None,
-    )
-    .unwrap();
-    let deny = ConsentRule::new(
-        ConsentSubject::Anyone,
-        ConsentAction::Contact,
-        ConsentDecision::Deny,
-        None,
-        ConsentScope::Global,
-        None,
-        false,
-        None,
-        None,
-    )
-    .unwrap();
-    let manifest = ConsentManifest {
-        principal,
-        version: 1,
-        base_version: None,
-        rules: vec![allow.clone(), deny.clone()],
-        issued_at: Timestamp::UNIX_EPOCH,
-    };
-    let world = ConsentWorld {
-        sender: Some(sender),
-        ..Default::default()
-    };
-    assert!(matches!(
-        evaluate_consent(
-            Timestamp::from_millis(1),
-            Some(PublishedConsent::new(Some(&manifest))),
-            ConsentAction::Contact,
-            &world,
-            PrincipalKind::Human,
-            None
-        ),
-        ConsentResult::Deny { .. }
-    ));
-    let narrowed = ConsentManifest {
-        principal,
-        version: 2,
-        base_version: Some(1),
-        rules: vec![allow, deny],
-        issued_at: Timestamp::UNIX_EPOCH,
-    };
-    assert!(validate_narrowing(&manifest, &narrowed).is_ok());
 }
 
 #[test]

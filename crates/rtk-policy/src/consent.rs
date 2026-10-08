@@ -359,7 +359,7 @@ pub fn evaluate_consent(
             continue;
         }
         if !rule_live(rule, now) {
-            if rule.decision() != ConsentDecision::Allow {
+            if rule.decision() != ConsentDecision::Allow || rule.ceiling().is_some() {
                 ask = true;
             }
             continue;
@@ -368,7 +368,10 @@ pub fn evaluate_consent(
             ConsentDecision::Deny => {
                 deny = true;
                 if rule.reveal() {
-                    revealed_rule = Some(RuleRef::from_rule(rule));
+                    let candidate = RuleRef::from_rule(rule);
+                    if revealed_rule.as_ref().is_none_or(|old| &candidate < old) {
+                        revealed_rule = Some(candidate);
+                    }
                 }
             }
             ConsentDecision::Ask => ask = true,
@@ -733,41 +736,61 @@ pub fn merge_narrowings(
 ) -> Result<ConsentManifest, PolicyError> {
     validate_narrowing(base, left)?;
     validate_narrowing(base, right)?;
-    let mut by_key: BTreeMap<RuleKey, ConsentRule> = BTreeMap::new();
-    for rule in &base.rules {
-        by_key.insert(RuleKey::from_rule(rule), rule.clone());
+    let mut rules = Vec::new();
+    for old in &base.rules {
+        // Prefer an unchanged rule, then its key, before a subject/scope rewrite. A broader
+        // base rule must not consume the independent tightening of a more specific rule.
+        let replacement = |side: &ConsentManifest| {
+            side.rules
+                .iter()
+                .find(|rule| *rule == old)
+                .or_else(|| {
+                    side.rules.iter().find(|rule| {
+                        RuleKey::from_rule(rule) == RuleKey::from_rule(old)
+                            && narrowing_candidate(old, rule)
+                    })
+                })
+                .or_else(|| {
+                    side.rules
+                        .iter()
+                        .find(|rule| narrowing_candidate(old, rule))
+                })
+                .cloned()
+        };
+        let left_rule = replacement(left).ok_or(PolicyError::NonMonotoneConsent)?;
+        let right_rule = replacement(right).ok_or(PolicyError::NonMonotoneConsent)?;
+        if RuleKey::from_rule(&left_rule) == RuleKey::from_rule(&right_rule) {
+            rules.push(merge_rule(&left_rule, &right_rule)?);
+        } else if narrowing_candidate(&left_rule, &right_rule) {
+            rules.push(right_rule);
+        } else if narrowing_candidate(&right_rule, &left_rule) {
+            rules.push(left_rule);
+        } else {
+            // Incomparable conditions cannot be expressed as one subject in this vocabulary.
+            // Keep their common base closed rather than taking the union of allowances.
+            rules.push(ConsentRule::new(
+                old.subject().clone(),
+                old.action(),
+                ConsentDecision::Ask,
+                old.ceiling(),
+                old.scope(),
+                old.expiry(),
+                false,
+                old.bridge().cloned(),
+                old.derivative().cloned(),
+            )?);
+        }
     }
-    for candidate in left.rules.iter().chain(right.rules.iter()) {
-        let Some(old) = base
-            .rules
-            .iter()
-            .find(|old| narrowing_candidate(old, candidate))
-        else {
-            if candidate.decision() == ConsentDecision::Deny {
-                by_key.insert(RuleKey::from_rule(candidate), candidate.clone());
-            }
-            continue;
-        };
-        let old_key = RuleKey::from_rule(old);
-        let candidate_key = RuleKey::from_rule(candidate);
-        if old_key == candidate_key && !by_key.contains_key(&old_key) {
-            continue;
-        }
-        if old_key != candidate_key {
-            by_key.remove(&old_key);
-        }
-        let rule = match by_key.get(&candidate_key) {
-            Some(current) => merge_rule(current, candidate)?,
-            None => candidate.clone(),
-        };
-        {
-            by_key.insert(candidate_key, rule);
+    // Every restriction survives, including ones added independently or sharing a rule key.
+    for rule in left.rules.iter().chain(&right.rules) {
+        if rule.decision() != ConsentDecision::Allow && !rules.contains(rule) {
+            rules.push(rule.clone());
         }
     }
     let mut merged = base.clone();
     merged.version = left.version.max(right.version).saturating_add(1);
     merged.base_version = Some(base.version);
-    merged.rules = by_key.into_values().collect();
+    merged.rules = rules;
     Ok(merged)
 }
 
@@ -780,7 +803,9 @@ fn narrowing_candidate(old: &ConsentRule, new: &ConsentRule) -> bool {
     if !subject_narrow || !scope_narrow {
         return false;
     }
-    if old.decision() != ConsentDecision::Allow
+    // A ceiling restricts even a default-allow action. Removing its matching domain would
+    // restore the unbounded default outside the new subject or scope.
+    if (old.decision() != ConsentDecision::Allow || old.ceiling().is_some())
         && (old.subject() != new.subject() || old.scope() != new.scope())
     {
         return false;
@@ -802,7 +827,7 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
     }
     match old {
         ConsentSubject::Anyone => true,
-        ConsentSubject::Unknown => !matches!(new, ConsentSubject::Anyone),
+        ConsentSubject::Unknown => matches!(new, ConsentSubject::Unknown),
         _ => false,
     }
 }
