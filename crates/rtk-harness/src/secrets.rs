@@ -12,6 +12,9 @@ pub struct Canary {
     value: Zeroizing<Vec<u8>>,
 }
 impl Canary {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.value
+    }
     pub fn generate(rng: &mut dyn Rng) -> Self {
         let mut random = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(random.as_mut());
@@ -84,7 +87,7 @@ struct Transfer {
 }
 /// Durable model accounting, kept outside broker backups. Transfer debit precedes emission;
 /// lost relay acknowledgements reuse a dedup key. Snapshot recovery discards outstanding slices.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PartitionedBudget {
     total: u64,
     slices: BTreeMap<DeviceId, Slice>,

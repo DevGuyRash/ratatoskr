@@ -86,7 +86,6 @@ impl Network {
         }
         self.outstanding.insert(packet.request, packet.deadline);
         if faults.drop {
-            self.outstanding.remove(&packet.request);
             self.events.push(NetworkEvent::Dropped(packet.request));
             return Ok(());
         }
@@ -142,6 +141,7 @@ impl Network {
         }
         for (request, deadline) in std::mem::take(&mut self.outstanding) {
             clock.set(clock.now().max(deadline));
+            self.delivered.insert(request);
             self.events.push(NetworkEvent::TimedOut(request));
         }
         std::mem::take(&mut self.events)
@@ -152,9 +152,10 @@ impl Network {
             .any(|e| matches!(e, NetworkEvent::Delivered(p) if p.request == request))
         {
             Some(Ok(()))
-        } else if events.iter().any(
-            |e| matches!(e, NetworkEvent::TimedOut(r) | NetworkEvent::Dropped(r) if *r == request),
-        ) {
+        } else if events
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::TimedOut(r) if *r == request))
+        {
             Some(Err(Outcome::TimedOut))
         } else {
             None
