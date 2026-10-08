@@ -38,7 +38,7 @@ use crate::outbox::{self, Compose, OutboxId};
 use crate::store::{Tx, kind};
 
 /// What kind of space this is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpaceKind {
     /// A general space; membership is whatever admission allows.
     Group,
@@ -49,6 +49,14 @@ pub enum SpaceKind {
     },
     /// A note-to-self space locked to this principal: `solo(P)` (§6.11).
     Solo,
+    /// A conversation through one bridge. The platform identity itself has no MLS leaf.
+    BridgedPair {
+        bridge: PrincipalId,
+        platform: String,
+        platform_user: String,
+        linked_principal: Option<PrincipalId>,
+        counterpart: PrincipalId,
+    },
 }
 
 /// A space's verification and participation state at this endpoint (§7.7, §4.6).
@@ -683,6 +691,49 @@ impl Endpoint {
         })
     }
 
+    /// Start a fresh direct conversation from the authenticated bridged-pair lock. Only the
+    /// linked principal and counterpart can do so. Ordinary contact consent and admission run
+    /// again, with no history transfer and no bridge membership in the new space.
+    pub async fn open_direct_from_bridged(
+        &self,
+        source: SpaceId,
+        template: TemplateDocument,
+    ) -> Result<DirectSpace> {
+        let peer = self
+            .run(move |ctx| {
+                let record = load(ctx.tx, source)?;
+                require_sendable(&record)?;
+                let MembershipLock::BridgedPair {
+                    linked_principal: Some(linked),
+                    counterpart,
+                    ..
+                } = record.group.membership
+                else {
+                    return Err(Outcome::NotAdmitted.into());
+                };
+                let me = ctx.principal()?;
+                let peer = if me == counterpart {
+                    linked
+                } else if me == linked {
+                    counterpart
+                } else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                if facts::load(ctx.tx, peer)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                    .device_set(ctx.now)?
+                    .active_devices()
+                    .next()
+                    .is_none()
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                Ok(peer)
+            })
+            .await?;
+        self.open_direct(template, peer, true, None).await
+    }
+
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
     /// principal, so its old space is never found.
@@ -1160,8 +1211,8 @@ fn plan_space(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    match (template.template, kind) {
-        (SpaceTemplate::Direct, SpaceKind::Direct { peer }) if peer != me => {}
+    match (template.template, &kind) {
+        (SpaceTemplate::Direct, SpaceKind::Direct { peer }) if *peer != me => {}
         (SpaceTemplate::Solo, SpaceKind::Solo) => {}
         (SpaceTemplate::Direct | SpaceTemplate::Solo, _)
         | (_, SpaceKind::Direct { .. } | SpaceKind::Solo) => {
@@ -1198,7 +1249,7 @@ fn plan_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (membership, required, principals) = match kind {
+    let (membership, required, principals) = match kind.clone() {
         SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
         SpaceKind::Direct { peer } => {
             let direct = "space.direct"
@@ -1211,6 +1262,37 @@ fn plan_space(
             )
         }
         SpaceKind::Solo => (MembershipLock::Solo(me), BTreeSet::new(), vec![me]),
+        SpaceKind::BridgedPair {
+            bridge,
+            platform,
+            platform_user,
+            linked_principal,
+            counterpart,
+        } => {
+            if bridge != me
+                || bridge == counterpart
+                || linked_principal == Some(bridge)
+                || platform.is_empty()
+                || platform.len() > 128
+                || platform_user.is_empty()
+                || platform_user.len() > 256
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut principals = vec![bridge, counterpart];
+            principals.extend(linked_principal);
+            (
+                MembershipLock::BridgedPair {
+                    bridge,
+                    platform,
+                    platform_user,
+                    linked_principal,
+                    counterpart,
+                },
+                BTreeSet::new(),
+                principals,
+            )
+        }
     };
     let group = GroupPolicy {
         required,
@@ -1248,7 +1330,7 @@ fn plan_space(
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
-        if kind == SpaceKind::Group && principal == me {
+        if policy.kind == SpaceKind::Group && principal == me {
             crate::posture::floor(
                 ctx.tx,
                 ctx.now,
@@ -1349,11 +1431,25 @@ fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
         None => (0, Vec::new()),
     };
     let label = earned_label(ctx, &record, &roster, epoch)?;
+    let (shown_label, label_text) = match &record.group.membership {
+        MembershipLock::BridgedPair {
+            bridge,
+            platform,
+            platform_user,
+            ..
+        } => (
+            ConfidentialityLabel::Sealed,
+            format!(
+                "Bridged conversation with {platform_user} through {bridge} on {platform}. The bridge operator and {platform} read everything here."
+            ),
+        ),
+        _ => (label.label, label.render()),
+    };
     Ok(SpaceInfo {
         space,
         kind: record.policy.kind,
         template: record.policy.template,
-        label: label.label,
+        label: shown_label,
         discoverability: record.policy.policy.discoverability,
         confidentiality: record.policy.policy.confidentiality,
         state: record.state,
@@ -1364,7 +1460,7 @@ fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
         main_thread: record.main_thread,
         cursor: record.cursor,
         capability_root: record.policy.capability_root,
-        label_text: label.render(),
+        label_text,
         auditor: record.policy.auditor,
     })
 }
@@ -1431,7 +1527,12 @@ fn invite(ctx: &mut Ctx<'_>, space: SpaceId, invitee: PrincipalId) -> Result<Sig
         MembershipLock::Unlocked => false,
         MembershipLock::Pair(p, q) => invitee != *p && invitee != *q,
         MembershipLock::Solo(p) => invitee != *p,
-        MembershipLock::BridgedPair { .. } => true,
+        MembershipLock::BridgedPair {
+            bridge,
+            linked_principal,
+            counterpart,
+            ..
+        } => invitee != *bridge && Some(invitee) != *linked_principal && invitee != *counterpart,
     };
     if locked_out {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -1539,6 +1640,10 @@ fn admission_consent(
             && record.policy.rights.contains_key(&invitation.inviter)
     });
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
+    let bridged = matches!(
+        invitation.group.membership,
+        MembershipLock::BridgedPair { .. }
+    );
     let world = rtk_policy::ConsentWorld {
         sender: Some(invitation.inviter),
         sender_org,
@@ -1546,9 +1651,10 @@ fn admission_consent(
         space_confidentiality: Some(invitation.policy.policy.confidentiality),
         sender_rights: invitation.policy.rights_of(invitation.inviter),
         shared_space: shares_a_space,
+        via_bridge: bridged,
         ..Default::default()
     };
-    let action = if direct {
+    let action = if direct || bridged {
         ConsentAction::Contact
     } else {
         ConsentAction::Admission
