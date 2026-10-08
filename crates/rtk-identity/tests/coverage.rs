@@ -48,14 +48,17 @@ fn credentials_require_a_pinned_root_valid_signature_and_current_interval() {
         verify_principal_credential(&credential, &authority, &root, at(100)),
         Err(IdentityError::NotAdmitted)
     );
-    assert!(
+    assert_eq!(
         verify_principal_credential(
             &credential,
             &authority,
             &OrgRoot::new(org, unknown.verifying_key()),
             at(50)
         )
-        .is_err()
+        .unwrap_err()
+        .outcome()
+        .to_string(),
+        "signature-invalid"
     );
 }
 
