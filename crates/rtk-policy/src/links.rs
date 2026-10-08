@@ -374,6 +374,17 @@ pub fn evaluate_link(
             label: Some("open-sealed".to_owned()),
         });
     }
+    let verb_allowed = match request.level {
+        LinkLevel::L0 => matches!(request.verb, LinkVerb::View),
+        LinkLevel::L1 | LinkLevel::L2 => true,
+        LinkLevel::L3 => matches!(request.verb, LinkVerb::View | LinkVerb::Post),
+    };
+    if !verb_allowed {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
+        });
+    }
     if request.level == LinkLevel::L3 && request.plaintext_by_broker {
         return Ok(LinkDecision {
             verdict: LinkVerdict::NotProvided,
@@ -387,18 +398,6 @@ pub fn evaluate_link(
         });
     }
     if request.retrieval == RetrievalMode::Once && request.get_only_reader {
-        return Ok(LinkDecision {
-            verdict: LinkVerdict::NotAvailable,
-            label: None,
-        });
-    }
-
-    let verb_allowed = match request.level {
-        LinkLevel::L0 => matches!(request.verb, LinkVerb::View),
-        LinkLevel::L1 | LinkLevel::L2 => true,
-        LinkLevel::L3 => matches!(request.verb, LinkVerb::View | LinkVerb::Post),
-    };
-    if !verb_allowed {
         return Ok(LinkDecision {
             verdict: LinkVerdict::NotAvailable,
             label: None,

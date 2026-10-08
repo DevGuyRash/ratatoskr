@@ -68,17 +68,22 @@ fn membership_verbs_remain_unavailable_at_l0_and_l3() {
     let registry = OperationRegistry::core();
     for level in [LinkLevel::L0, LinkLevel::L3] {
         for verb in [LinkVerb::JoinGuest, LinkVerb::Enroll] {
-            let request = LinkRequest {
-                verb,
-                target_locked: true,
-                target_host_confidential: true,
-                approve_on_redeem: false,
-                ..join(level, ReachClass::R3)
-            };
-            assert_eq!(
-                evaluate_link(&registry, &request).unwrap().verdict,
-                LinkVerdict::NotAvailable
-            );
+            for (holder_bound, plaintext_by_broker) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let request = LinkRequest {
+                    verb,
+                    holder_bound,
+                    plaintext_by_broker,
+                    target_locked: true,
+                    target_host_confidential: true,
+                    approve_on_redeem: false,
+                    ..join(level, ReachClass::R3)
+                };
+                let decision = evaluate_link(&registry, &request).unwrap();
+                assert_eq!(decision.verdict, LinkVerdict::NotAvailable);
+                assert_eq!(decision.label, None);
+            }
         }
     }
 }
