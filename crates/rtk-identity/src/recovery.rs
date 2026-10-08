@@ -81,6 +81,10 @@ impl RecoveryCode {
     pub fn sign<T: Statement>(&self, value: &T) -> Result<rtk_crypto::Signature, IdentityError> {
         use ed25519_dalek::Signer;
 
+        if value.statement_class().signer() != KeyClass::RecoverySigner {
+            return Err(IdentityError::PolicyDenied);
+        }
+
         let mut seed = self.seed();
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let message = match rtk_crypto::signed_bytes(value.statement_class(), value) {

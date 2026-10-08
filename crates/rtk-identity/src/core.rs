@@ -155,6 +155,7 @@ pub struct DeviceSet {
     entries: Vec<DeviceSetEntry>,
     devices: BTreeMap<DeviceId, Device>,
     recovery_key: Option<VerifyingKey>,
+    initial_recovery_key: Option<VerifyingKey>,
     org_enrollment_key: Option<VerifyingKey>,
     org_enrollment_org: Option<OrgId>,
     org_enrollment_expiry: Option<Timestamp>,
@@ -185,6 +186,7 @@ impl DeviceSet {
             entries: Vec::new(),
             devices: BTreeMap::new(),
             recovery_key,
+            initial_recovery_key: recovery_key,
             org_enrollment_key: None,
             org_enrollment_org: None,
             org_enrollment_expiry: None,
@@ -227,6 +229,7 @@ impl DeviceSet {
             entries: Vec::new(),
             devices: BTreeMap::new(),
             recovery_key,
+            initial_recovery_key: recovery_key,
             org_enrollment_key: Some(authority_key.key),
             org_enrollment_org: Some(authority_key.org),
             org_enrollment_expiry: Some(authority_key.expiry),
@@ -492,24 +495,23 @@ impl DeviceSet {
             .verify(signer)
             .map_err(|_| IdentityError::SignatureInvalid)?
             .clone();
-        if rotation.principal != self.principal
-            || !self
-                .devices
-                .values()
-                .any(|device| device.active && device.current_key == *signer)
-        {
+        if rotation.principal != self.principal {
             return Err(IdentityError::NotAdmitted);
         }
+        let admitted_by = self
+            .devices
+            .iter()
+            .find(|(_, device)| device.active && device.current_key == *signer)
+            .map(|(id, _)| Admitter::Device(*id))
+            .ok_or(IdentityError::NotAdmitted)?;
+        if self.initial_recovery_key == Some(rotation.new_key) || self.entries.iter().any(|entry| {
+            matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation(previous)
+                if previous.statement.rotated_at >= rotation.rotated_at || previous.statement.new_key == rotation.new_key)
+        }) { return Err(IdentityError::DeviceSetConflict); }
         self.recovery_key = Some(rotation.new_key);
         self.entries.push(DeviceSetEntry {
             kind: DeviceSetEntryKind::RecoveryKeyRotation(signed),
-            admitted_by: Admitter::Device(
-                self.devices
-                    .iter()
-                    .find(|(_, device)| device.current_key == *signer)
-                    .map(|(id, _)| *id)
-                    .ok_or(IdentityError::NotAdmitted)?,
-            ),
+            admitted_by,
             position: self.entries.len() as u64,
         });
         Ok(())
