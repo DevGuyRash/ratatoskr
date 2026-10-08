@@ -628,6 +628,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // operation never recursively waits on its own FIFO lock.
         self.require_high_risk_identity(r.parent).await?;
         self.validate_plan(&r.request.plan)?;
+        let mut tx = self.begin_write().await?;
+        // All mutable authorization and replay state is checked at the writer fence.
+        // The checks above only reject bad requests before they enter the queue.
+        request.verify(&self.active_device(r.device).await?)?;
+        let parent: PrincipalRecord = self
+            .db
+            .read(key("principal", &r.parent)?)
+            .await?
+            .ok_or_else(missing)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &r.device)?)
+            .await?
+            != Some(r.parent)
+            || parent.revoked
+            || self.clock.now() >= parent.enrollment.credential.statement.expiry
+            || parent
+                .high_risk_withheld_until
+                .is_some_and(|until| self.clock.now() < until)
+            || r.expiry <= self.clock.now()
+        {
+            return Err(denied());
+        }
         if self
             .db
             .raw(key("reissue", &r.request.plan.principal)?)
@@ -655,7 +678,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let mut tx = self.begin_write().await?;
         let record = TicketRecord {
             admitting_device: Some(r.device),
             ticket,
