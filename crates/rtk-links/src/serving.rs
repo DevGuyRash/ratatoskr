@@ -319,11 +319,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(pages::response(
             200,
-            if row.declaration.level == LinkLevel::L3 {
-                "text/plain; charset=utf-8"
-            } else {
-                "application/octet-stream"
-            },
+            "application/octet-stream",
             body.to_vec(),
         ))
     }
@@ -429,13 +425,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 LinkEnd::Revoked
             },
         };
-        let now = self.clock.now();
+        let clock = self.clock;
         rtk_store::commit_authority_event(
             self.primary,
             self.authority,
             self.lease,
             &event,
             move |tx| {
+                let now = clock.now();
                 Box::pin(async move {
                     let bytes = tx
                         .get_sequenced(StateTable::Registers, row_key(id))
@@ -487,7 +484,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             ));
         }
         let id = event.link;
-        let now = self.clock.now();
+        let clock = self.clock;
         let event = AuthorityEvent::LinkEnded {
             space: self.space,
             link: id,
@@ -499,6 +496,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             self.lease,
             &event,
             move |tx| {
+                let now = clock.now();
                 Box::pin(async move {
                     let bytes = tx
                         .get_sequenced(StateTable::Registers, row_key(id))
