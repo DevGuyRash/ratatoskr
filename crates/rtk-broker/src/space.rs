@@ -1567,6 +1567,8 @@ where
                 None,
                 now,
             )?;
+            // The Welcome slot holds a Welcome or nothing: anything else there is malformed
+            // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
         } else if !commit.welcome.is_empty() {

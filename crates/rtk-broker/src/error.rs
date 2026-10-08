@@ -119,5 +119,11 @@ impl From<rtk_kt::KtError> for BrokerError {
     }
 }
 
+impl From<crate::mls::FramingError> for BrokerError {
+    fn from(error: crate::mls::FramingError) -> Self {
+        BrokerError::from_outcome(&error)
+    }
+}
+
 /// The broker's result alias.
 pub type BrokerResult<T> = Result<T, BrokerError>;

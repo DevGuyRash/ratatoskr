@@ -1593,10 +1593,7 @@ where
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
     })
     .await?;
-    let envelope = crate::mls::read_envelope(mls).map_err(|error| match error {
-        crate::mls::FramingError::WrongWireFormat => BrokerError::refused(Outcome::HeaderMismatch),
-        crate::mls::FramingError::Malformed => BrokerError::refused(Outcome::Malformed),
-    })?;
+    let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
         || envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)

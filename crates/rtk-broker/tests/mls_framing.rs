@@ -268,6 +268,25 @@ fn the_broker_reads_real_openmls_framing() {
     );
 }
 
+/// The framing error is a public error, so it carries its typed outcome (architecture §3.1):
+/// unreadable framing is `malformed`, and a Welcome or KeyPackage where the header declares a
+/// group message is `header-mismatch`.
+#[test]
+fn framing_errors_map_to_their_typed_outcomes() {
+    use rtk_types::HasOutcome;
+    assert_eq!(FramingError::Malformed.outcome().to_string(), "malformed");
+    assert_eq!(
+        FramingError::WrongWireFormat.outcome().to_string(),
+        "header-mismatch"
+    );
+    let error = read_envelope(&[0, 1, 0, 3, 9]).unwrap_err();
+    assert_eq!(error, FramingError::WrongWireFormat);
+    assert_eq!(
+        rtk_broker::BrokerError::from(error),
+        rtk_broker::BrokerError::Refused(rtk_types::Outcome::HeaderMismatch)
+    );
+}
+
 /// An exactly framed `PrivateMessage` built from its parts.
 fn private_message(
     space: [u8; 16],

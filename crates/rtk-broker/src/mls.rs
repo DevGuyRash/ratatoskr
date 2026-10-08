@@ -72,12 +72,22 @@ pub struct Envelope {
 /// Why a message's framing could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FramingError {
-    /// The bytes are not an `MLSMessage` this reader accepts.
+    /// The bytes are not an `MLSMessage` this reader accepts (`malformed`).
     #[error("malformed MLS framing")]
     Malformed,
-    /// Another wire format than the one expected here.
+    /// Another wire format than the one the header declares (`header-mismatch`): a Welcome or a
+    /// KeyPackage where a group message belongs.
     #[error("unexpected MLS wire format")]
     WrongWireFormat,
+}
+
+impl rtk_types::HasOutcome for FramingError {
+    fn outcome(&self) -> rtk_types::Outcome {
+        match self {
+            FramingError::Malformed => rtk_types::Outcome::Malformed,
+            FramingError::WrongWireFormat => rtk_types::Outcome::HeaderMismatch,
+        }
+    }
 }
 
 struct Reader<'a> {
