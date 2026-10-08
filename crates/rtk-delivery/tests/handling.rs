@@ -366,7 +366,7 @@ fn handling_queue_is_bounded_and_replay_preserves_retry_and_holding_records() {
 }
 
 #[test]
-fn a_recorded_burn_never_retries_or_redrives_and_unknown_effects_stay_unknown() {
+fn recorded_burns_never_redrive_and_request_outcomes_remain_typed() {
     for reason in [
         Outcome::BurnedBeforeDelivery,
         Outcome::ExpiredUndelivered,
@@ -458,4 +458,309 @@ fn a_hung_handler_reports_its_deadline_without_permitting_a_second_attempt() {
         queue.entry(m(1)).unwrap().outcome(),
         Some(&Outcome::OutcomeUnknown { reason: None })
     );
+}
+
+#[test]
+fn redrive_restarts_retries_but_keeps_the_first_seven_day_window() {
+    let policy = RetryPolicy::webhook(1, u32::MAX).unwrap();
+    let mut item = delivery(EffectClass::E1, None, m(1));
+    item.deadline = t(u64::MAX);
+    let mut queue = DeliveryQueue::new(policy, 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    queue.begin(m(1), &allowed(&item), t(1)).unwrap();
+    let first_dlq = t(2);
+    let mut rng = SeededRng::from_u64(1);
+    assert_eq!(
+        queue
+            .failed(m(1), Outcome::TargetUnavailable, first_dlq, &mut rng)
+            .unwrap(),
+        RetryDecision::DeadLetter
+    );
+    let day6 = first_dlq.saturating_add(DurationMs::from_days(6));
+    queue
+        .redrive(m(1), RedriveMode::Manual, &allowed(&item), day6)
+        .unwrap();
+    queue.begin(m(1), &allowed(&item), day6).unwrap();
+    assert_eq!(
+        queue
+            .failed(m(1), Outcome::TargetUnavailable, day6, &mut rng)
+            .unwrap(),
+        RetryDecision::DeadLetter
+    );
+    assert_eq!(
+        queue
+            .entry(m(1))
+            .unwrap()
+            .dead_letter()
+            .unwrap()
+            .dead_lettered_at,
+        first_dlq
+    );
+    assert_eq!(queue.entry(m(1)).unwrap().failed_attempts(), 2);
+    let before = queue.entry(m(1)).unwrap().clone();
+    for days in [7, 8] {
+        let now = first_dlq.saturating_add(DurationMs::from_days(days));
+        assert_eq!(
+            queue
+                .redrive(m(1), RedriveMode::Manual, &allowed(&item), now)
+                .unwrap_err()
+                .outcome(),
+            Outcome::TimedOut
+        );
+        assert_eq!(queue.entry(m(1)), Some(&before));
+    }
+    // The DLQ window, not the restarted retry horizon, ends this pending redrive.
+    let end = first_dlq.saturating_add(defaults::REDRIVE_WINDOW);
+    queue
+        .redrive(
+            m(1),
+            RedriveMode::Manual,
+            &allowed(&item),
+            t(end.as_millis() - 1),
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .begin(m(1), &allowed(&item), end)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(queue.next_ready(end), None);
+    assert_eq!(
+        queue.entry(m(1)).unwrap().outcome(),
+        Some(&Outcome::TimedOut)
+    );
+}
+
+#[test]
+fn a_horizon_expired_row_can_be_redriven_with_a_new_retry_horizon() {
+    let policy = RetryPolicy::webhook(5, 2).unwrap();
+    let mut item = delivery(EffectClass::E1, None, m(1));
+    item.deadline = t(u64::MAX);
+    let mut queue = DeliveryQueue::new(policy, 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    let end = t(1).saturating_add(policy.horizon);
+    assert_eq!(
+        queue
+            .begin(m(1), &allowed(&item), end)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(queue.next_ready(end), None);
+    queue
+        .redrive(m(1), RedriveMode::Manual, &allowed(&item), end)
+        .unwrap();
+    queue.begin(m(1), &allowed(&item), end).unwrap();
+    queue.handled(m(1)).unwrap();
+}
+
+#[test]
+fn expired_admission_and_begin_return_timeout_without_mutating() {
+    for now in [t(10), t(11)] {
+        let mut item = delivery(EffectClass::E1, None, m(1));
+        item.deadline = t(10);
+        let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+        assert_eq!(
+            queue.enqueue(item.clone(), now).unwrap_err().outcome(),
+            Outcome::TimedOut
+        );
+        assert!(queue.entry(m(1)).is_none());
+        queue.enqueue(item.clone(), t(1)).unwrap();
+        let before = queue.entry(m(1)).unwrap().clone();
+        assert_eq!(
+            queue
+                .begin(m(1), &allowed(&item), now)
+                .unwrap_err()
+                .outcome(),
+            Outcome::TimedOut
+        );
+        assert_eq!(queue.entry(m(1)), Some(&before));
+    }
+}
+
+#[test]
+fn failure_before_the_handling_start_is_refused_without_mutating() {
+    let item = delivery(EffectClass::E1, None, m(1));
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    queue.begin(m(1), &allowed(&item), t(10)).unwrap();
+    let before = queue.entry(m(1)).unwrap().clone();
+    assert_eq!(
+        queue
+            .failed(
+                m(1),
+                Outcome::TargetUnavailable,
+                t(9),
+                &mut SeededRng::from_u64(1)
+            )
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(queue.entry(m(1)), Some(&before));
+}
+
+#[test]
+fn only_held_or_finished_rows_can_retire_and_only_waiting_or_quarantined_rows_can_dead_letter() {
+    for state in [
+        DeliveryState::Scheduled,
+        DeliveryState::Handling,
+        DeliveryState::RetryPending,
+        DeliveryState::Handled,
+        DeliveryState::Quarantined,
+        DeliveryState::DeadLettered,
+    ] {
+        let item = delivery(EffectClass::E1, None, m(1));
+        let poison = if state == DeliveryState::Quarantined {
+            1
+        } else {
+            5
+        };
+        let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, poison).unwrap(), 1).unwrap();
+        queue.enqueue(item.clone(), t(1)).unwrap();
+        if state == DeliveryState::DeadLettered {
+            queue
+                .dead_letter(m(1), Outcome::PolicyDenied, t(1))
+                .unwrap();
+        } else if state != DeliveryState::Scheduled {
+            queue.begin(m(1), &allowed(&item), t(1)).unwrap();
+            if state == DeliveryState::Handled {
+                queue.handled(m(1)).unwrap();
+            } else if matches!(
+                state,
+                DeliveryState::RetryPending | DeliveryState::Quarantined
+            ) {
+                queue
+                    .failed(
+                        m(1),
+                        Outcome::TargetUnavailable,
+                        t(2),
+                        &mut SeededRng::from_u64(1),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(queue.entry(m(1)).unwrap().state(), state);
+        let before = queue.entry(m(1)).unwrap().clone();
+        if matches!(
+            state,
+            DeliveryState::Handling | DeliveryState::Handled | DeliveryState::DeadLettered
+        ) {
+            assert_eq!(
+                queue
+                    .dead_letter(m(1), Outcome::PolicyDenied, t(3))
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(queue.entry(m(1)), Some(&before));
+        }
+        if matches!(
+            state,
+            DeliveryState::Scheduled | DeliveryState::Handling | DeliveryState::RetryPending
+        ) {
+            assert_eq!(
+                queue.retire(m(1)).unwrap_err().outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(queue.entry(m(1)), Some(&before));
+        } else {
+            assert_eq!(queue.retire(m(1)).unwrap(), before);
+            assert!(queue.entry(m(1)).is_none());
+            assert_eq!(queue.retire(m(1)).unwrap_err().outcome(), Outcome::NotFound);
+            queue
+                .enqueue(delivery(EffectClass::E1, None, m(2)), t(3))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn stored_rows_cannot_duplicate_a_message_or_exceed_capacity() {
+    let policy = RetryPolicy::webhook(5, 2).unwrap();
+    let mut queue = DeliveryQueue::new(policy, 2).unwrap();
+    queue
+        .enqueue(delivery(EffectClass::E1, None, m(1)), t(1))
+        .unwrap();
+    queue
+        .enqueue(delivery(EffectClass::E1, None, m(2)), t(1))
+        .unwrap();
+    let first = queue.entry(m(1)).unwrap().clone();
+    let second = queue.entry(m(2)).unwrap().clone();
+    assert_eq!(
+        DeliveryQueue::from_stored(policy, 2, [first.clone(), first.clone()])
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    assert_eq!(
+        DeliveryQueue::from_stored(policy, 1, [first, second])
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+}
+
+#[test]
+fn redrive_preserves_the_poison_failure_count() {
+    let item = delivery(EffectClass::E1, None, m(1));
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 1).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    let mut rng = SeededRng::from_u64(1);
+    for (now, failures) in [(t(2), 1), (t(3), 2)] {
+        queue.begin(m(1), &allowed(&item), now).unwrap();
+        assert_eq!(
+            queue
+                .failed(m(1), Outcome::Malformed, now, &mut rng)
+                .unwrap(),
+            RetryDecision::Quarantine
+        );
+        assert_eq!(
+            queue
+                .entry(m(1))
+                .unwrap()
+                .quarantine()
+                .unwrap()
+                .failed_attempts,
+            failures
+        );
+        queue.dead_letter(m(1), Outcome::Malformed, now).unwrap();
+        queue
+            .redrive(m(1), RedriveMode::Manual, &allowed(&item), now)
+            .unwrap();
+    }
+}
+
+#[test]
+fn unknown_effect_redrive_requires_the_drivers_current_recovery_decision() {
+    let item = delivery(EffectClass::E3, Some(r(1)), m(1));
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    queue.begin(m(1), &allowed(&item), t(1)).unwrap();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    queue
+        .failed(m(1), unknown.clone(), t(2), &mut SeededRng::from_u64(1))
+        .unwrap();
+    let before = queue.entry(m(1)).unwrap().clone();
+    let mut unresolved = allowed(&item);
+    unresolved.effect = Err(unknown.clone());
+    assert_eq!(
+        queue
+            .redrive(m(1), RedriveMode::Manual, &unresolved, t(3))
+            .unwrap_err()
+            .outcome(),
+        unknown
+    );
+    assert_eq!(queue.entry(m(1)), Some(&before));
+    // The driver supplies Ok only after the separate effect machine authorizes recovery.
+    queue
+        .redrive(m(1), RedriveMode::Manual, &allowed(&item), t(3))
+        .unwrap();
+    assert_eq!(
+        queue.begin(m(1), &unresolved, t(3)).unwrap_err().outcome(),
+        unknown
+    );
+    queue.begin(m(1), &allowed(&item), t(3)).unwrap();
 }
