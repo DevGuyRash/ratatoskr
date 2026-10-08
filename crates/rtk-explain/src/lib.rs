@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod consent;
+pub mod explain;
 pub mod preflight;
 
 use rtk_types::{HasOutcome, Outcome};

@@ -1,0 +1,588 @@
+mod common;
+use common::*;
+use rtk_explain::{SnapshotId, consent::ConsentView, explain::*};
+use rtk_proto::*;
+use rtk_types::*;
+use std::collections::BTreeMap;
+
+fn message() -> MessageRef {
+    MessageRef {
+        space: SpaceId::from_bytes([1; 16]),
+        seq: Seq(9),
+        header_digest: HeaderDigest::from_bytes([9; 32]),
+    }
+}
+fn attempt() -> AttemptTrace {
+    AttemptTrace {
+        position: Seq(7),
+        record: AttemptRecord {
+            attempt_id: AttemptId::from_bytes([1; 16]),
+            effect_id: EffectId::from_bytes([2; 32]),
+            request_id: RequestId::from_bytes([3; 16]),
+            claim_generation: Generation(1),
+            effect_class: EffectClass::E3,
+            executor: DeviceId::from_bytes([4; 16]),
+            time: now(),
+            disclosure_ref: None,
+            args_commitment: ArgsCommitment([5; 32]),
+        },
+        stance: E3Stance::AtMostOnce,
+        outcome: None,
+        recovery: Some(Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        }),
+        reconciliation: None,
+        duplicates: 0,
+    }
+}
+fn disclosure() -> DisclosureReport {
+    DisclosureReport {
+        intent: DisclosureIntent {
+            ledger_id: LedgerId::from_bytes([1; 16]),
+            attempt_id: attempt().record.attempt_id,
+            space: message().space,
+            object: DisclosedObject::Message(message()),
+            path: DisclosurePath::Webhook,
+            recipient_class: RecipientClass::NamedSink,
+            host_operated: true,
+            actor: DeviceId::from_bytes([4; 16]),
+            time: now(),
+            expiry: None,
+        },
+        state: DisclosureState::Possible,
+        destination: rtk_labels::DetailView::Full(rtk_labels::ledger::SinkDetail {
+            identity: "published sink".into(),
+            url: "https://sink.example/".into(),
+        }),
+        revoked_at: None,
+    }
+}
+fn registration() -> RegistrationReport {
+    RegistrationReport {
+        state: RegistrationState::Live,
+        declared_at: Some(Seq(3)),
+        declaration: vec![],
+        readers: vec![RecipientClass::NamedSink],
+        deliveries: vec![DeliveryObservation {
+            at: now(),
+            attempt: Some(attempt().record.attempt_id),
+            outcome: Outcome::OutcomeUnknown {
+                reason: Some(UnknownReason::EvidenceGap),
+            },
+        }],
+        notices: vec![],
+        redemptions: [(CoarseIpClass::Public, 3)].into(),
+        ledger: vec![disclosure()],
+        last_attempt: Some(attempt()),
+        revoked_at: None,
+        expiry: None,
+    }
+}
+fn guarantee(id: &str) -> rtk_labels::GuaranteeView {
+    rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
+        .unwrap()
+}
+fn secret() -> SecretReport {
+    let handle = SecretHandle::new(
+        SecretHandleId::from_bytes([1; 16]),
+        "deployment credential".into(),
+        SecretKind::Token,
+        vec![HandleUse {
+            name: "http-header".into(),
+            class: UseClass::Mediated(MraClass::Mra4),
+            enforcement: EnforcementClass::X2,
+        }],
+        Some(3),
+        Timestamp::from_millis(9000),
+        vec![],
+    );
+    SecretReport {
+        policy: SecretPolicy {
+            generation: Generation(1),
+            expiry: handle.expiry(),
+            allowed_uses: handle.uses().to_vec(),
+            destinations: vec![],
+            relay_to: [principal(2)].into(),
+            max_relay_depth: 1,
+            reveal: RevealPolicy::Never,
+        },
+        handle,
+        mode: rtk_explain::preflight::SecretMode::S2Contained,
+        budget: SecretBudget {
+            mode: SecretBudgetMode::Partitioned,
+            count: Some(5),
+            spent: 2,
+            remaining_as_of: now(),
+            rates: vec![],
+            aggregate_rate: None,
+        },
+        uses: vec![SecretUse {
+            at: now(),
+            class: UseClass::Mediated(MraClass::Mra4),
+            destination: rtk_labels::inventory::DestinationId([1; 16]),
+            charge: UseCharge::Slice {
+                id: [2; 16],
+                ordinal: 2,
+            },
+            outcome: Outcome::OutcomeUnknown { reason: None },
+            reveal_equivalent: true,
+            attempt: Some(attempt().record.attempt_id),
+        }],
+        relays: vec![SecretRelay {
+            to: principal(2),
+            at: now(),
+            transferred_uses: Some(1),
+            depth: 1,
+        }],
+        creation: CreationPath::ImportFromDevice,
+        importer: principal(1),
+        echoes: vec![EchoRecord {
+            at: now(),
+            attempt: None,
+            outcome: Outcome::SecretUseDenied { reason: None },
+        }],
+        containment: guarantee("secrets-containment"),
+        opacity: guarantee("secrets-opacity-pass-through"),
+        use_policy_and_pinning: guarantee("secrets-use-policy-and-destination-pinning"),
+        budget_guarantee: guarantee("secrets-budgets"),
+    }
+}
+fn controller() -> ControllerReport {
+    let mut rng = rtk_crypto::SeededRng::from_seed([3; 32]);
+    let key = KeyMaterial::Ed25519(
+        rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller)
+            .verifying_key(),
+    );
+    let set = ControllerSet::new(3, vec![key.clone()], 1, 1).unwrap();
+    let mut report = ControllerReport::new(
+        principal(1),
+        &set,
+        &[rtk_identity::ControllerKeyInfo {
+            key,
+            separation: ControllerSeparation::Cc2,
+            on_agent_host: false,
+        }],
+    )
+    .unwrap();
+    report.pending.push(rtk_identity::PendingChange {
+        principal: principal(1),
+        digest: [2; 32],
+        base_version: 3,
+        proposed_at: now(),
+        window_ends: Timestamp::from_millis(9000),
+        signers: vec![report.keys[0].id],
+    });
+    report.vetoes.push(ProposalId::from_bytes([7; 16]));
+    report
+}
+fn revocation() -> RevocationReport {
+    let mut r = RevocationReport {
+        record: rtk_identity::RevocationRecord {
+            id: RevocationId::from_bytes([1; 16]),
+            target: RevocationTarget::Device {
+                principal: principal(1),
+                device: DeviceId::from_bytes([4; 16]),
+            },
+            sequenced_at: now(),
+            compromised_since: Some(Timestamp::from_millis(500)),
+            journal_position: Some(Seq(9)),
+        },
+        kt_position: Some(Seq(12)),
+        propagation: vec![SpacePropagation {
+            space: message().space,
+            remove_position: Some(Seq(14)),
+            epoch: Some(3),
+        }],
+        stopped: vec![Cutoff::Sessions(DeviceId::from_bytes([4; 16]))],
+        stops_at: vec![ExpiringCutoff {
+            scope: Cutoff::Tokens(DeviceId::from_bytes([4; 16])),
+            at: Timestamp::from_millis(9000),
+        }],
+        already_escaped: vec![
+            Escaped::Epochs {
+                space: message().space,
+                first: 1,
+                last: 2,
+            },
+            Escaped::ContainedUse(secret().handle.id()),
+            Escaped::Disclosure(disclosure().intent.ledger_id),
+        ],
+        suspect_actions: vec![SuspectAction {
+            proposal: ProposalId::from_bytes([7; 16]),
+            sequenced_at: now(),
+            compromised_since: Timestamp::from_millis(500),
+            remedy: SuspectRemedy::NarrowAuthority,
+        }],
+        rotate_at_source: Default::default(),
+    };
+    assert!(
+        rtk_identity::revocation_effects(&r.record)
+            .unwrap()
+            .end_sessions
+    );
+    r.rotate_at_source.insert(secret().handle.id());
+    r
+}
+fn all_items() -> Vec<Item> {
+    vec![
+        Item::Request(RequestReport {
+            id: attempt().record.request_id,
+            state: rtk_delivery::RequestState::Submitted,
+            final_outcome: None,
+        }),
+        Item::Message(MessageReport {
+            message: message(),
+            kind: Kind::Text,
+            burn: HeaderBurnClass {
+                triggers: BurnClass::new([]),
+                hide_until_floor: false,
+            },
+        }),
+        Item::Wake(WakeReport {
+            message: message(),
+            recipients: vec![],
+        }),
+        Item::Revocation(revocation()),
+        Item::Device(DeviceReport {
+            id: DeviceId::from_bytes([1; 16]),
+            principal: principal(1),
+            revoked_at: None,
+        }),
+        Item::Controller(controller()),
+        Item::Key(KeyReport {
+            id: controller().keys[0].id,
+            roles: vec![BindingRole::Controller],
+            binding_expiry: Some(Timestamp::from_millis(9000)),
+            external_status_at: Some(now()),
+            external_status_fresh: true,
+            revoked_at: None,
+        }),
+        Item::Link(LinkReport {
+            id: LinkId::from_bytes([1; 16]),
+            level: LinkLevel::L1,
+            verb: rtk_policy::LinkVerb::View,
+            retrieval: rtk_policy::RetrievalMode::Once,
+            registration: registration(),
+            fetches: [(CoarseIpClass::Public, 4)].into(),
+            successful_decryption_observable: true,
+        }),
+        Item::Webhook(WebhookReport {
+            id: RegistrationId::from_bytes([1; 16]),
+            kind: rtk_explain::preflight::WebhookKind::Egress,
+            registration: registration(),
+        }),
+        Item::Bridge(BridgeReport {
+            id: RegistrationId::from_bytes([2; 16]),
+            mode: BridgeMode::Mirror,
+            registration: registration(),
+        }),
+        Item::Notify(NotifyReport {
+            id: RegistrationId::from_bytes([3; 16]),
+            registration: registration(),
+        }),
+        Item::Secret(secret()),
+        Item::Locator(LocatorReport {
+            id: LocatorId([1; 32]),
+            target: Some(message()),
+            resolution: None,
+        }),
+        Item::JoinRequest(JoinRequestReport {
+            id: RequestId::from_bytes([6; 16]),
+            requester: principal(1),
+            status: JoinRequestStatus::NotAdmitted,
+        }),
+        Item::Consent(ConsentView::evaluate(
+            principal(2),
+            None,
+            now(),
+            ConsentAction::Contact,
+            &Default::default(),
+            PrincipalKind::Human,
+        )),
+        Item::Disclosure(disclosure()),
+        Item::Bound(BoundReport::evaluate(
+            Some(Param::VQuorum),
+            &rtk_labels::Bounds::violated([Param::VQuorum]),
+            &BTreeMap::new(),
+        )),
+    ]
+}
+fn trace() -> Trace {
+    let stages = [
+        Stage::Accepted,
+        Stage::Sequenced,
+        Stage::Delivered,
+        Stage::Validated,
+        Stage::Dispatched,
+        Stage::Injected,
+        Stage::Acknowledged,
+    ];
+    Trace {
+        lifecycle: stages
+            .into_iter()
+            .map(|stage| LifecycleEvent {
+                stage,
+                at: now(),
+                outcome: None,
+            })
+            .collect(),
+        attempts: vec![attempt()],
+        authority_generation: Some(Generation(2)),
+        role_version: Some(Generation(3)),
+        wake: vec![WakeTrace {
+            recipient: principal(2),
+            grant: rtk_wake::WakeGrant {
+                requested: WakeLevel::Urgent,
+                granted: WakeLevel::Normal,
+                reason: Some(WakeReason::RecipientPolicy),
+                coalesced: false,
+                coalesced_level: None,
+            },
+            tier: Some(WakeTier::B),
+            at: now(),
+        }],
+        burns: vec![BurnTrace {
+            message: message(),
+            at: now(),
+            authorization: BurnAuthorization::Ceiling {
+                policy_generation: Generation(2),
+            },
+            outcome: Outcome::BurnedBeforeDelivery,
+        }],
+        labels: Some(LabelTrace::evaluate(&snapshot())),
+        ..Default::default()
+    }
+}
+#[test]
+fn all_seventeen_kinds_have_typed_traces() {
+    let items = all_items();
+    assert_eq!(items.len(), 17);
+    let kinds: std::collections::BTreeSet<_> = items
+        .iter()
+        .map(|i| serde_json::to_string(&i.target().kind()).unwrap())
+        .collect();
+    assert_eq!(kinds.len(), 17);
+    for item in items {
+        let report = assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Object,
+            &item,
+            &trace(),
+        )
+        .unwrap();
+        assert_eq!(report.target(), &item.target());
+        assert_eq!(report.trace().lifecycle.len(), 7);
+        let bytes = rtk_codec::to_vec(&report).unwrap();
+        assert!(!bytes.is_empty());
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value["detail"].is_object());
+    }
+}
+#[test]
+fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
+    let item = all_items().remove(0);
+    let report = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &item,
+        &trace(),
+    )
+    .unwrap();
+    let json = serde_json::to_string(&report).unwrap();
+    for field in [
+        "outcome-unknown: evidence-gap",
+        "at-most-once",
+        "E3",
+        "requested",
+        "granted",
+        "tier",
+        "authorization",
+        "role_version",
+        "declared_destinations",
+    ] {
+        assert!(json.contains(field), "missing {field}: {json}");
+    }
+}
+#[test]
+fn revocation_scope_and_controller_objection_window_are_retained() {
+    let revocation = revocation();
+    let report = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &Item::Revocation(revocation),
+        &trace(),
+    )
+    .unwrap();
+    let Item::Revocation(r) = report.detail().unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.kt_position, Some(Seq(12)));
+    assert_eq!(r.propagation[0].remove_position, Some(Seq(14)));
+    assert_eq!(r.stopped.len(), 1);
+    assert_eq!(r.stops_at[0].at, Timestamp::from_millis(9000));
+    assert_eq!(r.already_escaped.len(), 3);
+    assert_eq!(r.suspect_actions.len(), 1);
+    assert_eq!(r.rotate_at_source.len(), 1);
+    let c = controller();
+    assert_eq!(c.class, ControllerSeparation::Cc2);
+    assert_eq!(c.pending[0].window_ends, Timestamp::from_millis(9000));
+    assert_eq!(c.vetoes.len(), 1);
+}
+#[test]
+fn registrations_show_state_recipients_ledger_and_last_attempt() {
+    for item in all_items().into_iter().skip(7).take(4) {
+        let report = assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Object,
+            &item,
+            &trace(),
+        )
+        .unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        for field in [
+            "Live",
+            "named-sink",
+            "possible",
+            "last_attempt",
+            "outcome-unknown: evidence-gap",
+            "https://sink.example/",
+        ] {
+            assert!(
+                json.contains(field) || field == "Live" && json.contains("live"),
+                "{json}"
+            );
+        }
+        if let Some(Item::Link(link)) = report.detail() {
+            assert!(!link.successful_decryption_observable);
+        }
+    }
+}
+#[test]
+fn visibility_and_opaque_failures_are_uniform() {
+    for item in all_items() {
+        let kind = item.target().kind();
+        assert_eq!(
+            assemble(
+                SnapshotId([1; 32]),
+                now(),
+                Visibility::Hidden,
+                &item,
+                &trace()
+            )
+            .unwrap_err(),
+            unavailable(kind)
+        );
+        let public = assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Metadata,
+            &item,
+            &trace(),
+        );
+        if matches!(
+            kind,
+            ExplainKind::Message | ExplainKind::Request | ExplainKind::Wake
+        ) {
+            let public = public.unwrap();
+            assert!(public.detail().is_none());
+            assert!(public.trace().labels.is_none());
+            assert!(public.trace().attempts.is_empty());
+            assert!(public.trace().denials.is_empty());
+        } else {
+            assert_eq!(public.unwrap_err(), unavailable(kind));
+        }
+    }
+    let item = Item::Locator(LocatorReport {
+        id: LocatorId([3; 32]),
+        target: Some(message()),
+        resolution: Some(Outcome::NotVisible),
+    });
+    assert_eq!(
+        assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Object,
+            &item,
+            &trace()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::NotVisible
+    );
+    let item = Item::Disclosure(disclosure());
+    assert!(
+        assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::DisclosureInspector,
+            &item,
+            &Trace::default()
+        )
+        .is_ok()
+    );
+}
+#[test]
+fn secret_and_private_authority_bytes_never_enter_reports() {
+    let canary = "canary value that must never be disclosed";
+    let event = AuthorityEvent::RoleDowngrade {
+        space: message().space,
+        role: canary.into(),
+        version: 7,
+        document: canary.as_bytes().to_vec(),
+    };
+    assert!(serde_json::to_string(&event).unwrap().contains(canary));
+    let mut t = trace();
+    t.authority.push(AuthorityTrace::from_event(
+        &event,
+        Seq(12),
+        Generation(3),
+        now(),
+    ));
+    let s = secret();
+    let report = assemble(
+        SnapshotId([1; 32]),
+        now(),
+        Visibility::Object,
+        &Item::Secret(s),
+        &t,
+    )
+    .unwrap();
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains(canary));
+    assert!(!format!("{report:?}").contains(canary));
+    assert!(json.contains("reveal-equivalent if your agent tries."));
+    for field in [
+        "containment",
+        "opacity",
+        "use_policy_and_pinning",
+        "budget_guarantee",
+        "transferred_uses",
+        "import-from-device",
+        "echoes",
+    ] {
+        assert!(json.contains(field));
+    }
+}
+#[test]
+fn bound_explanation_names_unavailable_guarantee_without_a_weaker_label() {
+    let b = BoundReport::evaluate(
+        Some(Param::VQuorum),
+        &rtk_labels::Bounds::violated([Param::VQuorum]),
+        &BTreeMap::new(),
+    );
+    assert!(!b.guarantees.is_empty());
+    for guarantee in b.guarantees {
+        let guarantee = guarantee.unwrap();
+        assert!(guarantee.label().is_none());
+        assert_eq!(
+            guarantee.unavailable.unwrap().outcome,
+            Some(Outcome::BoundViolated {
+                parameter: Param::VQuorum
+            })
+        );
+    }
+}
