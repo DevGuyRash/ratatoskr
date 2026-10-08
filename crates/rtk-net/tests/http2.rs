@@ -264,6 +264,73 @@ async fn h2_refuses_redirects_and_caps_responses_with_send_evidence() {
 }
 
 #[tokio::test]
+async fn h2_rejects_response_headers_over_the_protocol_bound_after_request_write() {
+    let ca = Ca::new();
+    let listener = listener().await;
+    let target = destination(&listener, "https", "/");
+    let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = TlsAcceptor::from(server_config(&ca))
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut conn = h2::server::handshake(tls).await.unwrap();
+        let (_, mut respond) = conn.accept().await.unwrap().unwrap();
+        let oversized = "h".repeat(20 * 1024);
+        let response = Response::builder()
+            .status(200)
+            .header("x-oversized", oversized)
+            .body(())
+            .unwrap();
+        let _ = respond.send_response(response, true);
+    };
+    let client = async {
+        let error = net
+            .send_http2(
+                HttpRequest::new(Method::GET, target, Zeroizing::new(Vec::new())),
+                Limits::default(),
+                SendProgress::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(error.first_byte_written);
+        assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_rejects_connection_specific_headers_before_connecting() {
+    for (name, value) in [("keep-alive", "timeout=5"), ("te", "gzip")] {
+        let ca = Ca::new();
+        let listener = listener().await;
+        let target = destination(&listener, "https", "/");
+        let net = network(&ca, &[target.origin().clone()], FakeDns::loopback());
+        let mut request = HttpRequest::new(Method::GET, target, Zeroizing::new(Vec::new()));
+        request.headers.insert(name, value.parse().unwrap());
+        let error = net
+            .send_http2(request, Limits::default(), SendProgress::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(!error.first_byte_written);
+        assert_eq!(error.outcome(), Outcome::Malformed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn h2_requires_alpn_and_validated_dns_before_sending() {
     let ca = Ca::new();
     let listener = listener().await;
