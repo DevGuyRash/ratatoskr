@@ -573,3 +573,51 @@ fn acceptance_46_combines_the_minimum_ceiling_and_both_denies() {
         );
     }
 }
+
+#[test]
+fn overlapping_rewrites_do_not_emit_an_unmatchable_narrowing() {
+    let scope = Space(SpaceId::from_bytes([1; 16]));
+    let base = manifest(
+        1,
+        None,
+        vec![
+            rule(Anyone, Contact, Allow, None, scope, Some(200), true),
+            rule(Anyone, Contact, Allow, None, Global, Some(200), false),
+        ],
+    );
+    let left = manifest(
+        2,
+        Some(1),
+        vec![
+            rule(
+                Principal(principal(1)),
+                Contact,
+                Allow,
+                None,
+                scope,
+                Some(200),
+                true,
+            ),
+            base.rules[1].clone(),
+        ],
+    );
+    let right = manifest(
+        2,
+        Some(1),
+        vec![
+            base.rules[0].clone(),
+            rule(Anyone, Contact, Allow, None, scope, Some(200), false),
+        ],
+    );
+    assert!(validate_narrowing(&base, &left).is_ok());
+    assert!(validate_narrowing(&base, &right).is_ok());
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        match merge_narrowings(&base, left, right) {
+            Ok(merged) => {
+                assert!(validate_narrowing(&base, &merged).is_ok());
+                assert!(merge_narrowings(&base, &merged, &merged).is_ok());
+            }
+            Err(error) => assert_eq!(error, PolicyError::CasConflict),
+        }
+    }
+}

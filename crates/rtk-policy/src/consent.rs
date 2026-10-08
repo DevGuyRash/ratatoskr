@@ -872,6 +872,9 @@ pub fn merge_narrowings(
     merged.version = left.version.max(right.version).saturating_add(1);
     merged.base_version = Some(base.version);
     merged.rules = rules;
+    // Overlapping rewrites can make the resulting rule identities ambiguous too. Do not
+    // publish a result that cannot be validated or used in another merge from this base.
+    validate_narrowing(base, &merged).map_err(|_| PolicyError::CasConflict)?;
     Ok(merged)
 }
 
