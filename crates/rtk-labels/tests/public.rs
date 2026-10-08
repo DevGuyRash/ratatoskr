@@ -38,6 +38,51 @@ fn id16(n: u8) -> [u8; 16] {
 }
 
 fn sign_manifest(manifest: &mut EvidenceManifest, key: &SigningKey) {
+    // Test collector fixtures, not evidence about this checkout's real-runtime build.
+    use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget, RunOutcome};
+    let mut records = Vec::new();
+    for evidence in manifest.capabilities.values() {
+        for status in &evidence.statuses {
+            let kind = match status {
+                EvidenceStatus::Unimplemented | EvidenceStatus::Unreviewed => continue,
+                EvidenceStatus::ImplementedUnproven => EvidenceKind::Implementation,
+                EvidenceStatus::Rehearsed => EvidenceKind::Rehearsal,
+                EvidenceStatus::ImplementationTested => EvidenceKind::RuntimeFaultInjectionAndTrace,
+                EvidenceStatus::Reviewed => EvidenceKind::IndependentReview {
+                    reviewer: "independent fixture reviewer".into(),
+                    scope: "fixture protocol".into(),
+                    usability_record: Some("fixture usability evaluation".into()),
+                },
+                EvidenceStatus::InteropTested => EvidenceKind::Interoperability {
+                    implementations: BTreeSet::from(["fixture peer".into()]),
+                    required_implementations: BTreeSet::from(["fixture peer".into()]),
+                },
+                EvidenceStatus::OperationallyTested => EvidenceKind::OperationalDrill,
+            };
+            let run = EvidenceRun {
+                build_hash: manifest.build_hash,
+                configuration: manifest.configuration.clone(),
+                case: format!("{}-{status}", evidence.capability),
+                completed_at: Timestamp::UNIX_EPOCH,
+                target: ResultTarget::Capability(evidence.capability.clone()),
+                kind,
+                outcome: RunOutcome::Passed,
+            };
+            records.push(
+                ResultRecord::from_artifact(
+                    format!("fixture/{}-{status}", evidence.capability),
+                    &rtk_codec::to_vec(&run).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+    }
+    *manifest = EvidenceManifest::from_results(
+        manifest.build_hash,
+        manifest.configuration.clone(),
+        records,
+    )
+    .unwrap();
     let mut unsigned = manifest.clone();
     unsigned.signature = None;
     manifest.signature = Some(

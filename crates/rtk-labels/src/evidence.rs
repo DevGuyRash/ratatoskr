@@ -5,6 +5,9 @@ use rtk_types::{CapabilityId, EvidenceStatus, HasOutcome, Outcome, Param, Timest
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod results;
+pub use results::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget, RunOutcome};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceRequirement {
     None,
@@ -130,6 +133,9 @@ pub struct EvidenceManifest {
     pub pairs: Vec<PairCoverage>,
     pub groups: Vec<GroupCoverage>,
     pub bound_parameters: BTreeSet<Param>,
+    /// Actual result artifacts, including failed and skipped cases. Covered by the signature;
+    /// statuses and coverage are recomputed from these records during verification.
+    pub results: Vec<ResultRecord>,
     /// The release authority's signature over every field above.
     pub signature: Option<Signature>,
 }
@@ -475,6 +481,7 @@ impl EvidenceManifest {
             pairs,
             groups,
             bound_parameters,
+            results: Vec::new(),
             signature: None,
         }
     }
@@ -500,7 +507,8 @@ impl EvidenceManifest {
     }
 
     /// A security-relevant provider replacement invalidates dependent evidence until the new
-    /// build reruns its evidence set.
+    /// build reruns its evidence set. Regenerate the signed manifest with `from_results` after
+    /// that rerun; changing this in-memory status cannot produce new build evidence.
     pub fn replace_security_provider(&mut self, dependent: &[CapabilityId]) {
         for id in dependent {
             if let Some(evidence) = self.capabilities.get_mut(id) {
@@ -538,6 +546,7 @@ impl EvidenceManifest {
     /// Validate the manifest's shape. This method intentionally does not authorize claims: the
     /// caller must use `verify` with the release key and expected build context.
     pub fn validate(&self) -> Result<(), Error> {
+        self.check_result_derivation()?;
         if self.capabilities.iter().any(|(id, evidence)| {
             &evidence.capability != id || evidence.configuration != self.configuration
         }) {
