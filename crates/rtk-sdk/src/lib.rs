@@ -68,7 +68,9 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod rejoin;
+mod reputation;
 mod request;
+mod search;
 mod space;
 mod store;
 mod verification;
@@ -109,6 +111,7 @@ pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };
 pub use rejoin::{RejoinState, StartupState};
+pub use reputation::{ReputationResponse, ReputationSignal, ReputationView, SignalId, SignalKind};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, SpaceInfo, SpaceKind, SpaceState, Welcome,

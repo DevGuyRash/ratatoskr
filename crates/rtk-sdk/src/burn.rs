@@ -67,6 +67,7 @@ pub(crate) fn derived(
     body: Option<&SealedBody>,
 ) -> Result<()> {
     let message = record.reference();
+    crate::search::remove(tx, message)?;
     let key = seq_key(message.space, message.seq);
     let header = &record.header.statement;
     if header.kind == Kind::Request
