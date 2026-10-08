@@ -63,6 +63,15 @@ async fn postgres_enforces_restore_and_keeps_the_gate_across_restart() {
         .unwrap();
     gate::gate(&primary, &journal).await;
     drop(primary);
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE restore_gate SET refusal='journal-unavailable' WHERE local_only",
+            &[],
+        )
+        .await
+        .unwrap();
     pool.close();
     cluster.stop("primary").await;
     cluster.restart("primary").await;

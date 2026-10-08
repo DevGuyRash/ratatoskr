@@ -706,6 +706,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
     if !has_local_only {
         connection.execute_batch("ALTER TABLE restore_gate ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1))").map_err(sqlite_error)?;
     }
+    connection.execute("UPDATE restore_gate SET refusal='outcome-unknown: evidence-gap' WHERE local_only=1 AND refusal='journal-unavailable'", []).map_err(sqlite_error)?;
     let has_expiry:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequenced_dedup') WHERE name='expires_at')",[],|row|row.get(0)).map_err(sqlite_error)?;
     if !has_expiry {
         connection

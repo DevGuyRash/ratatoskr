@@ -252,6 +252,7 @@ impl PostgresPrimaryStore {
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
             ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;
+            UPDATE restore_gate SET refusal='outcome-unknown: evidence-gap' WHERE local_only AND refusal='journal-unavailable';
             INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS space_log(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, generation BIGINT NOT NULL, dedup_key BYTEA NOT NULL, ciphertext BYTEA NOT NULL, burned BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY(space_id,seq), UNIQUE(space_id,dedup_key));

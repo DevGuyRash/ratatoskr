@@ -67,19 +67,12 @@ impl RestoreDecision {
     }
 
     /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available under a
-    /// LocalOnly gate. An unreachable journal, including a LocalOnly journal after restore, is
-    /// `journal-unavailable`; an unprovable history is an evidence gap for already marked work.
+    /// LocalOnly gate. Unprovable history, including embedded restore without an independent
+    /// store, is `outcome-unknown: evidence-gap` (spec 03 §8). Only an actual journal outage is
+    /// `journal-unavailable`.
     pub fn refusal(&self) -> Option<rtk_types::Outcome> {
         match self {
             Self::Serve => None,
-            Self::FailClosed { failures, .. }
-                if !failures.is_empty()
-                    && failures
-                        .iter()
-                        .all(|(_, f)| *f == RestoreFailure::LocalOnly) =>
-            {
-                Some(rtk_types::Outcome::JournalUnavailable)
-            }
             Self::FailClosed { failures, .. } => Some(
                 if failures
                     .iter()
@@ -106,7 +99,11 @@ pub trait RestoreStore: crate::PrimaryStore {
         &self,
         decision: &RestoreDecision,
     ) -> impl std::future::Future<Output = crate::StoreResult<()>> + Send;
-    /// Also gates dispatch, admissions, links, webhooks, bridges and notices in the assembler.
+    /// Gates authority and E2/E3 work. This outcome alone does not identify the gate level:
+    /// LocalOnly restore still permits ordinary sends and E1. On every startup, the restore
+    /// driver must inspect/replay the journals and record the resulting `RestoreDecision`
+    /// before serving. Service dispatch/admission/link/webhook/bridge/notice gates use that
+    /// decision's `local_only()` distinction, not the refusal alone (§5.1 versus §19).
     fn restore_refusal(
         &self,
     ) -> impl std::future::Future<Output = crate::StoreResult<Option<rtk_types::Outcome>>> + Send;

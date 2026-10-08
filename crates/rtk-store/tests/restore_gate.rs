@@ -9,4 +9,13 @@ async fn sqlite_enforces_restore_and_keeps_the_gate_across_restart() {
     gate::gate(&primary, &journal).await;
     drop(primary);
     gate::verify_restart(&rtk_store::SqlitePrimaryStore::open(&path).unwrap()).await;
+    // Upgrade the gate persisted by the previous release, without treating it as an outage.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE restore_gate SET refusal='journal-unavailable' WHERE local_only=1",
+            [],
+        )
+        .unwrap();
+    gate::verify_restart(&rtk_store::SqlitePrimaryStore::open(&path).unwrap()).await;
 }

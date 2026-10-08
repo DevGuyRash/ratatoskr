@@ -47,10 +47,20 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
     );
     let mut row_count = 1;
     for (decision, expected) in [
-        (closed.clone(), "journal-unavailable"),
+        (closed.clone(), "outcome-unknown: evidence-gap"),
         (
             RestoreDecision::FailClosed {
                 failures: vec![(JournalKind::Evidence, RestoreFailure::HashChainGap)],
+                evidence_gaps: vec![],
+            },
+            "outcome-unknown: evidence-gap",
+        ),
+        (
+            RestoreDecision::FailClosed {
+                failures: vec![
+                    (JournalKind::Authority, RestoreFailure::LocalOnly),
+                    (JournalKind::Evidence, RestoreFailure::HashChainGap),
+                ],
                 evidence_gaps: vec![],
             },
             "outcome-unknown: evidence-gap",
@@ -235,7 +245,9 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
 pub async fn verify_restart<P: RestoreStore + JournalApplier>(primary: &P) {
     assert_eq!(
         primary.restore_refusal().await.unwrap(),
-        Some(Outcome::JournalUnavailable)
+        Some(Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+        })
     );
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
     primary
@@ -245,11 +257,15 @@ pub async fn verify_restart<P: RestoreStore + JournalApplier>(primary: &P) {
         .commit()
         .await
         .unwrap();
-    assert!(
+    assert_eq!(
         primary
             .begin_apply(JournalKind::Authority, Scope::Deployment, Some(lease))
             .await
-            .is_err()
+            .err()
+            .unwrap()
+            .outcome()
+            .to_string(),
+        "outcome-unknown: evidence-gap"
     );
     assert_eq!(
         primary
