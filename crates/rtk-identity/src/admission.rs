@@ -76,8 +76,8 @@ impl Statement for CommitterAdmission {
 
 /// The endpoint's local projection of authenticated sealed roles and join policy (§4.3).
 ///
-/// The SDK supplies this separately from the untrusted commit, from the same current sealed
-/// policy snapshot it uses to execute operations. Never deserialize it from broker input or
+/// The SDK supplies the sealed policy state at the commit's sequencing position separately
+/// from the untrusted commit. Never deserialize it from broker input or
 /// populate it from `CommitterAdmission`. Tier-1 policy evaluation is an injected decision;
 /// identity does not trust a broker's evaluation or depend on `rtk-policy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,8 +96,8 @@ pub struct EndpointAdmissionPolicy {
 }
 
 impl EndpointAdmissionPolicy {
-    /// Checks a claimed right against local state. Old/future policy generations never confer
-    /// authority; the caller must synchronize and retry against its current sealed state.
+    /// Checks the committer's rights at sequencing. An unrelated intervening policy edit does
+    /// not invalidate a claim, but a removed right does; a header ahead of local state must wait.
     pub fn permits(
         &self,
         claim: &CommitterAdmission,
@@ -105,7 +105,7 @@ impl EndpointAdmissionPolicy {
         generation: u64,
     ) -> bool {
         if self.space != claim.space
-            || self.generation != generation
+            || generation > self.generation
             || claim.policy_generation != generation
             || claim.key_package_ref != package
         {
@@ -357,6 +357,9 @@ pub fn validate_add_commit(
         .map_err(|_| IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,
         })?;
+    if request.policy_generation > policy.generation {
+        return Err(IdentityError::PolicyInputStale);
+    }
     if committer.space != request.space
         || committer.candidate_principal != certificate.principal
         || committer.committer_principal != committer_certificate.principal

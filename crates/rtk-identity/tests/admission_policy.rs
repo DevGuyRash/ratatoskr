@@ -2,6 +2,117 @@ use proptest::prelude::*;
 use rtk_identity::*;
 use rtk_types::{DeviceId, PrincipalId, SpaceId};
 
+fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey) {
+    use rtk_types::{ClientClass, DurationMs, KeyCustody, Timestamp};
+    let (mut policy, mut claim, package) = policy();
+    claim.right = AdmissionRight::Invite;
+    policy.invite_holders.insert(claim.committer_principal);
+    let mut rng = rtk_crypto::SeededRng::from_u64(903);
+    let committer = SigningKey::generate(&mut rng, KeyClass::Device);
+    let candidate = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([9; 16]);
+    let cert = |principal, device, key: &SigningKey| {
+        Signed::sign(
+            DeviceCertificate {
+                principal,
+                device,
+                device_key: key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: Timestamp::from_millis(1),
+            },
+            key,
+        )
+        .unwrap()
+    };
+    let certificate = cert(claim.candidate_principal, device, &candidate);
+    let committer_certificate = cert(claim.committer_principal, claim.committer, &committer);
+    let consent = sign_join_consent(
+        JoinConsent {
+            space: policy.space,
+            key_package_ref: package,
+            inviter_principal: claim.committer_principal,
+            expiry: Timestamp::from_millis(1000),
+        },
+        &candidate,
+    )
+    .unwrap();
+    let request = AdmissionRequest {
+        device_set: DeviceSet::from_initial(certificate.clone(), &candidate.verifying_key(), None)
+            .unwrap(),
+        certificate_signer: candidate.verifying_key(),
+        kt: KtAdmissionEvidence {
+            device,
+            device_key: candidate.verifying_key(),
+            head_at: Timestamp::from_millis(2),
+            witness_operators: vec!["one".into(), "two".into()],
+            host_operator: None,
+            identity_authority_operator: None,
+        },
+        kt_max_staleness: DurationMs::from_hours(1),
+        witness_k: 2,
+        committer: Signed::sign(claim.clone(), &committer).unwrap(),
+        policy_generation: 7,
+        committer_signer: committer.verifying_key(),
+        committer_device_set: DeviceSet::from_initial(
+            committer_certificate.clone(),
+            &committer.verifying_key(),
+            None,
+        )
+        .unwrap(),
+        committer_certificate,
+        committer_device_key: committer.verifying_key(),
+        label: SpaceLabel::HostConfidential,
+        lock: MembershipLock::None,
+        space: policy.space,
+        key_package_ref: package,
+        inviter_principal: claim.committer_principal,
+        join_consent: Some(
+            VerifiedJoinConsent::verify(
+                &consent,
+                &certificate.statement,
+                policy.space,
+                package,
+                claim.committer_principal,
+                Timestamp::from_millis(2),
+            )
+            .unwrap(),
+        ),
+        certificate,
+    };
+    (request, policy, committer)
+}
+
+#[test]
+fn p2_admission_uses_role_facts_at_sequencing_and_distinguishes_missing_policy() {
+    use rtk_types::{HasOutcome, Timestamp};
+    let (mut request, mut policy, key) = admission_fixture();
+    policy.generation = 8; // An unrelated policy edit was sequenced before the Add.
+    let before = (request.clone(), policy.clone());
+    assert!(validate_add_commit(&request, &policy, Timestamp::from_millis(3)).is_ok());
+    assert_eq!((request.clone(), policy.clone()), before);
+    policy.invite_holders.clear();
+    let before = (request.clone(), policy.clone());
+    let error = validate_add_commit(&request, &policy, Timestamp::from_millis(3)).unwrap_err();
+    assert_eq!(
+        error,
+        IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        }
+    );
+    assert_eq!(error.outcome().to_string(), "not-admitted");
+    assert_eq!((request.clone(), policy.clone()), before);
+    policy.generation = 7;
+    request.policy_generation = 8;
+    request.committer.statement.policy_generation = 8;
+    request.committer = Signed::sign(request.committer.statement, &key).unwrap();
+    let before = (request.clone(), policy.clone());
+    let error = validate_add_commit(&request, &policy, Timestamp::from_millis(3)).unwrap_err();
+    assert_eq!(error.outcome().to_string(), "policy-input-stale");
+    assert_eq!((request, policy), before);
+}
+
 fn policy() -> (EndpointAdmissionPolicy, CommitterAdmission, KeyPackageRef) {
     let space = SpaceId::from_bytes([1; 16]);
     let principal = PrincipalId::from_bytes([2; 16]);
