@@ -75,14 +75,14 @@ pub fn consent_token(
         audience.clone(),
         identity.key.verifying_key().to_bytes(),
         rights,
-        Timestamp::UNIX_EPOCH,
-        FAR,
+        now(),
+        now().saturating_add(rtk_types::DurationMs::from_hours(1)),
     );
     let mut rng = rtk_crypto::SeededRng::from_u64(42);
     let token = issuer
         .mint(
             &rtk_policy::OperationRegistry::core(),
-            Timestamp::UNIX_EPOCH,
+            now(),
             &claims,
             &mut rng,
         )
