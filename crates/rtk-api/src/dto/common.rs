@@ -115,13 +115,12 @@ pub(crate) mod base64_bytes {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Empty {}
 
 /// Typed response state; a denial is not confused with a successfully completed DTO.
 /// `Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "kebab-case")]
 pub enum Reply<T> {
     Completed {
         result: T,
@@ -226,7 +225,6 @@ pub(crate) fn page_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, 
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
@@ -272,7 +270,6 @@ pub struct SecretRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Committed {
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
@@ -290,4 +287,15 @@ pub enum PrincipalTarget {
     Handle {
         handle: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalPageRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub cursor: Option<String>,
+    #[serde(deserialize_with = "page_limit")]
+    #[schemars(range(min = 1, max = 256))]
+    pub limit: u32,
 }

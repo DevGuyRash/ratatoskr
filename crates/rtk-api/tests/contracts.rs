@@ -225,12 +225,7 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         reply,
     };
     assert!(serde_json::to_vec(&response).is_err());
-    assert_eq!(
-        ops::Inbox::spec().schema_id(),
-        rtk_types::capabilities::lookup("cli.json.inbox")
-            .unwrap()
-            .capability_id()
-    );
+    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/1");
 }
 
 #[test]
@@ -315,4 +310,23 @@ fn calls_are_executor_decisions_and_pair_arguments_reach_the_build_refusal() {
             .decode_request(br#"{"code":"123-456"}"#)
             .is_ok()
     );
+}
+
+#[test]
+fn schema_ids_have_revisions_and_collections_accept_pages() {
+    for spec in operations() {
+        assert!(spec.schema_id().as_str().ends_with("/1"), "{}", spec.id);
+    }
+    for id in [
+        OperationId::TemplateList,
+        OperationId::DeviceList,
+        OperationId::KeyList,
+    ] {
+        assert!(
+            id.spec().request_schema()["properties"]
+                .get("limit")
+                .is_some(),
+            "{id}"
+        );
+    }
 }

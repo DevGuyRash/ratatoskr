@@ -14,7 +14,6 @@ pub struct ExplainRequest {
 
 /// Authorized trace and optional locally rendered Mermaid source; never a secret value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ExplainResult {
     pub target: ExplainTarget,
     pub lifecycle: Vec<TraceStep>,
@@ -38,7 +37,6 @@ pub struct ExplainResult {
 
 /// Observed lifecycle stage and timestamp, not an inferred success.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TraceStep {
     pub stage: TraceStage,
     #[schemars(with = "Via<Timestamp>")]
@@ -49,7 +47,6 @@ pub struct TraceStep {
 
 /// Requested and granted wake are never conflated.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WakeTrace {
     #[schemars(with = "Via<WakeLevel>")]
     pub requested: WakeLevel,
@@ -61,7 +58,6 @@ pub struct WakeTrace {
 
 /// Reason is present only when the underlying consent rule permits disclosure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DenialTrace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
@@ -70,7 +66,6 @@ pub struct DenialTrace {
 
 /// Reserved and settled budget accounting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BudgetTrace {
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
@@ -81,7 +76,6 @@ pub struct BudgetTrace {
 
 /// Registration lifecycle and observed disclosure detail.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RegistrationTrace {
     #[schemars(with = "Option<Via<LinkLevel>>")]
     pub level: Option<LinkLevel>,
@@ -98,7 +92,6 @@ pub struct RegistrationTrace {
 
 /// Secret explanation is metadata only, including uses, relays, creation and echo records.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretTrace {
     pub handle: Rce<SecretHandle>,
     pub mode: SecretMode,
@@ -117,7 +110,6 @@ pub struct SecretTrace {
 
 /// Accounted handle use without request/response secret bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretUseTrace {
     #[schemars(with = "Via<AttemptId>")]
     pub attempt: AttemptId,
@@ -131,7 +123,6 @@ pub struct SecretUseTrace {
 
 /// Canonical public controller set plus pending changes, vetoes and suspect ranges.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ControllerTrace {
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
@@ -142,7 +133,6 @@ pub struct ControllerTrace {
 
 /// A declared suspect interval for a controller key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SuspectRange {
     pub key: ControllerKeyId,
     #[schemars(with = "Via<Timestamp>")]
@@ -153,7 +143,6 @@ pub struct SuspectRange {
 
 /// Name the bound or condition behind each unavailable guarantee.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct UnavailableGuarantee {
     #[schemars(with = "Via<CapabilityId>")]
     pub capability: CapabilityId,
@@ -174,7 +163,6 @@ pub struct PreflightRequest {
 
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PreflightResult {
     pub snapshot: PolicySnapshotId,
     pub cached_only: bool,
@@ -202,7 +190,6 @@ pub struct PreflightResult {
 
 /// An earned label at a known sequenced point.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LabelHistoryEntry {
     #[schemars(with = "Via<Seq>")]
     pub seq: Seq,
@@ -213,7 +200,6 @@ pub struct LabelHistoryEntry {
 
 /// Unpublished consent produces unknown; no hidden-rule reason is exposed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RecipientPrediction {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -227,7 +213,6 @@ pub struct RecipientPrediction {
 
 /// Disclosure and author opt-in effects of a proposed registration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RegistrationPrediction {
     #[schemars(with = "Option<Via<LinkLevel>>")]
     pub level: Option<LinkLevel>,
@@ -243,7 +228,6 @@ pub struct RegistrationPrediction {
 
 /// Recipient-specific use mode and refusal, never a value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretPrediction {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -257,7 +241,6 @@ pub struct SecretPrediction {
 
 /// The three distinct revocation consequences required by §4.7 and §21.1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RevocationTrace {
     pub stopped_immediately: Vec<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
@@ -276,7 +259,6 @@ pub struct RevocationTrace {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct EpochExposure {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -306,12 +288,7 @@ pub enum TraceStage {
     Acknowledged,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    content = "id",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
+#[serde(tag = "kind", content = "id", rename_all = "kebab-case")]
 pub enum ExplainTarget {
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),

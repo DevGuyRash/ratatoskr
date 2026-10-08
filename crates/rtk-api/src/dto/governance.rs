@@ -14,7 +14,6 @@ pub struct UpRequest {
 
 /// Bootstrap result; no recovery code or private key is serialized.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct UpResult {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -29,7 +28,6 @@ pub struct UpResult {
 
 /// Earned classes and their basis, computed only by the daemon platform classifier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ClassReport {
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
@@ -60,7 +58,6 @@ pub struct DaemonRequest {
 
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonStatus {
     pub running: Vec<DaemonRole>,
     pub classes: ClassReport,
@@ -76,7 +73,6 @@ pub struct TemplateRequest {
 
 /// Visible template parameters; additional policy remains signed in its own document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateView {
     /// The complete existing policy document, including publisher/signature and floors.
     pub document: Rce<rtk_policy::TemplateDocument>,
@@ -100,7 +96,6 @@ pub struct TemplateApplyRequest {
 
 /// Request space admission, including signed consent; no bearer in a URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct JoinRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -152,7 +147,6 @@ pub struct EnrollRequest {
 
 /// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct EnrollmentResult {
     #[schemars(with = "Via<ProposalId>")]
     pub proposal: ProposalId,
@@ -163,7 +157,6 @@ pub struct EnrollmentResult {
 
 /// Canonical signed device certificate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DeviceView {
     pub certificate: Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
 }
@@ -188,7 +181,6 @@ pub struct ProposalRequest {
 
 /// Canonical proposal, rendered by the separated ceremony client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProposalView {
     pub proposal: Rce<rtk_proto::Proposal>,
 }
@@ -220,7 +212,6 @@ pub struct ControllerStatementRequest {
 
 /// Canonical controller set and pending proposals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ControllerView {
     pub controller_set: Rce<rtk_proto::ControllerSet>,
     #[schemars(with = "Vec<Via<ProposalId>>")]
@@ -229,7 +220,6 @@ pub struct ControllerView {
 
 /// Canonical signed consent manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ConsentView {
     pub manifest: Rce<rtk_proto::Signed<rtk_proto::ConsentManifest>>,
 }
@@ -262,7 +252,6 @@ pub struct KeyRequest {
 
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct KeyView {
     pub key: ControllerKeyId,
     pub material: Rce<rtk_proto::KeyMaterial>,
@@ -299,7 +288,6 @@ pub struct RoleWriteRequest {
 
 /// Effective role document and version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RoleView {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -341,7 +329,6 @@ pub struct GrantRevokeRequest {
 
 /// Public grant scope and reference.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct GrantView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -375,7 +362,6 @@ pub struct DirectorySearchRequest {
 
 /// Published card, using the canonical wire record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CardResult {
     pub card: Rce<rtk_proto::Card>,
 }
@@ -389,7 +375,6 @@ pub struct HandleRequest {
 
 /// A publicly resolvable principal or space card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HandleResult {
     pub card: Rce<rtk_proto::Card>,
     pub canonical_handle: String,
@@ -407,7 +392,6 @@ pub struct RehearseRequest {
 
 /// Evidence describes what ran; it does not upgrade protocol review status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RehearseResult {
     pub passed: bool,
     pub scenarios: Vec<ScenarioResult>,
@@ -417,7 +401,6 @@ pub struct RehearseResult {
 
 /// A replayable scenario observation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ScenarioResult {
     pub scenario: String,
     pub seed: u64,
@@ -449,7 +432,6 @@ pub struct SecretMount {
 
 /// Started agent run and its earned class, not a claim of tool completion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RunResult {
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,

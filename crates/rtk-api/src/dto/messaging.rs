@@ -36,7 +36,6 @@ pub struct SpaceCreateRequest {
 
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SpaceView {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -103,7 +102,6 @@ pub struct ThreadRequest {
 
 /// A thread visible to this member.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ThreadView {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -185,7 +183,6 @@ pub struct MessageSendRequest {
 
 /// Sequenced message and the separately reported wake result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SendResult {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
@@ -199,7 +196,6 @@ pub struct SendResult {
 
 /// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct MessageView {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
@@ -221,7 +217,6 @@ pub struct MessageView {
 
 /// Attachment metadata; content is read by message reference and index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AttachmentInfo {
     pub index: u32,
     pub name: String,
@@ -242,7 +237,6 @@ pub struct AttachmentReadRequest {
 
 /// Decrypted attachment range; offset allows explicit caller-controlled continuation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AttachmentChunk {
     pub offset: u64,
     #[serde(with = "base64_bytes")]
@@ -306,7 +300,6 @@ pub struct InboxRequest {
 
 /// Validated inbox items; a cursor does not grant authority.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct InboxPage {
     pub messages: Vec<MessageView>,
     pub next_cursor: Option<String>,
@@ -339,7 +332,6 @@ pub struct RequestSubmitRequest {
 
 /// Operational lifecycle, acceptance and dispute are separate observations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RequestView {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -371,7 +363,6 @@ pub struct ClaimRequest {
 
 /// One valid claim generation, with an explicit lease expiry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ClaimResult {
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
@@ -506,7 +497,6 @@ pub struct CheckpointRequest {
 
 /// Canonical signed checkpoint for independent verification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CheckpointResult {
     pub checkpoint: Rce<rtk_proto::Signed<rtk_proto::Checkpoint>>,
 }
@@ -536,7 +526,6 @@ pub struct StateWriteRequest {
 
 /// Current or historical register version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct StateValue {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -561,7 +550,6 @@ pub struct LocateRequest {
 
 /// Non-authorizing opaque locator and optional home-broker URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LocateResult {
     pub locator: Rce<rtk_proto::Locator>,
     pub url: Option<String>,
@@ -595,7 +583,6 @@ pub struct BundleImportRequest {
 
 /// Bundle progress and exact per-item outcomes, including stale history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BundleResult {
     pub accepted: u64,
     pub history: u64,
@@ -691,7 +678,6 @@ fn blob_length<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> 
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BlobStatus {
     #[schemars(with = "Via<RequestId>")]
     pub upload: RequestId,

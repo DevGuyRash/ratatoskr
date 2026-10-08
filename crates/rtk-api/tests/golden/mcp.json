@@ -5,13 +5,11 @@
     "inputSchema": {
       "$defs": {
         "Empty": {
-          "additionalProperties": false,
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.evidence:request",
+      "$id": "urn:ratatoskr:cli.json.evidence/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -216,7 +214,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.policy.set_envelope:request",
+      "$id": "urn:ratatoskr:cli.json.space.policy.set_envelope/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -330,7 +328,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.legal_hold.apply:request",
+      "$id": "urn:ratatoskr:cli.json.space.legal_hold.apply/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -400,7 +398,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.set_speaking_mode:request",
+      "$id": "urn:ratatoskr:cli.json.call.set_speaking_mode/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -475,7 +473,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.approval.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.approval.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -530,7 +528,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.subscription.request:request",
+      "$id": "urn:ratatoskr:cli.json.subscription.request/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -597,7 +595,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.inspect:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.inspect/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -688,7 +686,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reputation.respond:request",
+      "$id": "urn:ratatoskr:cli.json.reputation.respond/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -735,7 +733,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.issue:request",
+      "$id": "urn:ratatoskr:cli.json.handle.issue/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -801,7 +799,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.rename:request",
+      "$id": "urn:ratatoskr:cli.json.handle.rename/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -861,7 +859,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up:request",
+      "$id": "urn:ratatoskr:cli.json.up/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -904,7 +902,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.install:request",
+      "$id": "urn:ratatoskr:cli.json.install/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Install the signed distribution; system installation requires OS consent.",
@@ -956,7 +954,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1008,7 +1006,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -1032,13 +1030,11 @@
     "inputSchema": {
       "$defs": {
         "Empty": {
-          "additionalProperties": false,
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -1111,7 +1107,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run:request",
+      "$id": "urn:ratatoskr:cli.json.run/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
@@ -1520,7 +1516,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -1655,7 +1651,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.list:request",
+      "$id": "urn:ratatoskr:cli.json.space.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -1714,7 +1710,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.get:request",
+      "$id": "urn:ratatoskr:cli.json.space.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2144,7 +2140,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -2286,7 +2282,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.leave:request",
+      "$id": "urn:ratatoskr:cli.json.space.leave/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2334,7 +2330,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.invite:request",
+      "$id": "urn:ratatoskr:cli.json.space.invite/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scope membership decisions to one principal in a space.",
@@ -2387,7 +2383,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.remove:request",
+      "$id": "urn:ratatoskr:cli.json.space.remove/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scope membership decisions to one principal in a space.",
@@ -2838,7 +2834,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -2921,7 +2917,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.create:request",
+      "$id": "urn:ratatoskr:cli.json.thread.create/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an opaque thread with sealed title and optional retention.",
@@ -2995,7 +2991,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.list:request",
+      "$id": "urn:ratatoskr:cli.json.thread.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3063,7 +3059,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.follow:request",
+      "$id": "urn:ratatoskr:cli.json.thread.follow/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address an existing thread.",
@@ -3116,7 +3112,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.thread.unfollow:request",
+      "$id": "urn:ratatoskr:cli.json.thread.unfollow/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address an existing thread.",
@@ -3143,14 +3139,74 @@
     "description": "List available space templates.",
     "inputSchema": {
       "$defs": {
-        "Empty": {
+        "PageRequest": {
           "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
           "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.list:request",
+      "$id": "urn:ratatoskr:cli.json.template.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
       "type": "object"
     },
     "annotations": {
@@ -3182,7 +3238,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.get:request",
+      "$id": "urn:ratatoskr:cli.json.template.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Inspect a registered, capability-identified space template.",
@@ -3590,7 +3646,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -3687,7 +3743,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm:request",
+      "$id": "urn:ratatoskr:cli.json.dm/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
@@ -3729,7 +3785,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.pair:request",
+      "$id": "urn:ratatoskr:cli.json.pair/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Pairing is unavailable under D1. Discard arguments without retaining a pairing code.",
       "type": "object"
@@ -3748,7 +3804,6 @@
           "type": "string"
         },
         "JoinRequest": {
-          "additionalProperties": false,
           "description": "Request space admission, including signed consent; no bearer in a URL.",
           "properties": {
             "consent": {
@@ -3810,9 +3865,8 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join:request",
+      "$id": "urn:ratatoskr:cli.json.join/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "description": "Request space admission, including signed consent; no bearer in a URL.",
       "properties": {
         "consent": {
@@ -3883,7 +3937,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join.approve:request",
+      "$id": "urn:ratatoskr:cli.json.join.approve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Approve or decline a pending join request with any required ceremony.",
@@ -4438,7 +4492,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -4605,7 +4659,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -4685,7 +4739,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.edit:request",
+      "$id": "urn:ratatoskr:cli.json.message.edit/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Text edits supersede an existing message; requests cannot be edited.",
@@ -4791,7 +4845,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.cross-post:request",
+      "$id": "urn:ratatoskr:cli.json.message.cross-post/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Re-encrypt selected messages into another space with provenance and author consent.",
@@ -4899,7 +4953,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -5000,7 +5054,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.attachment.read:request",
+      "$id": "urn:ratatoskr:cli.json.attachment.read/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a bounded attachment range after the domain burn/visibility gates.",
@@ -5108,7 +5162,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -5210,7 +5264,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -5291,7 +5345,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ack:request",
+      "$id": "urn:ratatoskr:cli.json.ack/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Record an explicit member acknowledgment.",
@@ -5418,7 +5472,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.submit:request",
+      "$id": "urn:ratatoskr:cli.json.request.submit/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
@@ -5519,7 +5573,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -5575,7 +5629,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.cancel:request",
+      "$id": "urn:ratatoskr:cli.json.request.cancel/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cancel a request tree with cooperative cleanup, not an assertion that effects were undone.",
@@ -5751,7 +5805,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.dispute:request",
+      "$id": "urn:ratatoskr:cli.json.request.dispute/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or resolve an accountable dispute.",
@@ -5934,7 +5988,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.resolve:request",
+      "$id": "urn:ratatoskr:cli.json.request.resolve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open or resolve an accountable dispute.",
@@ -5997,7 +6051,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.redrive:request",
+      "$id": "urn:ratatoskr:cli.json.request.redrive/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6073,7 +6127,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim:request",
+      "$id": "urn:ratatoskr:cli.json.claim/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6164,7 +6218,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim.renew:request",
+      "$id": "urn:ratatoskr:cli.json.claim.renew/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6255,7 +6309,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.claim.release:request",
+      "$id": "urn:ratatoskr:cli.json.claim.release/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Acquire, renew or release work under a fencing generation.",
@@ -6542,7 +6596,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.result:request",
+      "$id": "urn:ratatoskr:cli.json.result/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Return the canonical result payload under the claim generation.",
@@ -6714,7 +6768,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.accept:request",
+      "$id": "urn:ratatoskr:cli.json.accept/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Requester or named authority accepts with evidence; acceptance does not prove correctness.",
@@ -6783,7 +6837,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.approve:request",
+      "$id": "urn:ratatoskr:cli.json.approve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare or submit an approval; only canonical signed decisions authorize consumption.",
@@ -6851,7 +6905,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -6902,7 +6956,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.proposal.get:request",
+      "$id": "urn:ratatoskr:cli.json.proposal.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Fetch or act on a pending proposal; a proposal ID alone is never confirmation.",
@@ -6946,7 +7000,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reconcile:request",
+      "$id": "urn:ratatoskr:cli.json.reconcile/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve an ambiguous attempt through the canonical signed reconciliation record.",
@@ -7045,7 +7099,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reaction.send:request",
+      "$id": "urn:ratatoskr:cli.json.reaction.send/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical reaction; never carries operation authority.",
@@ -7113,7 +7167,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.progress.send:request",
+      "$id": "urn:ratatoskr:cli.json.progress.send/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Progress on a request; sealed content only.",
@@ -7169,7 +7223,6 @@
         "ExplainTarget": {
           "oneOf": [
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RequestId"
@@ -7186,7 +7239,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/MessageRef"
@@ -7203,7 +7255,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/MessageRef"
@@ -7220,7 +7271,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RevocationId"
@@ -7237,7 +7287,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/DeviceId"
@@ -7254,7 +7303,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/PrincipalId"
@@ -7271,7 +7319,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/ControllerKeyId"
@@ -7288,7 +7335,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/LinkId"
@@ -7305,7 +7351,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RegistrationId"
@@ -7322,7 +7367,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RegistrationId"
@@ -7339,7 +7383,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RegistrationId"
@@ -7356,7 +7399,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/SecretHandleId"
@@ -7373,7 +7415,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/Rce"
@@ -7390,7 +7431,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/RequestId"
@@ -7407,7 +7447,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/PrincipalId"
@@ -7424,7 +7463,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/LedgerId"
@@ -7441,7 +7479,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "id": {
                   "$ref": "#/$defs/Param"
@@ -7592,7 +7629,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.explain:request",
+      "$id": "urn:ratatoskr:cli.json.explain/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read-only explanation of any of the seventeen PRD target kinds.",
@@ -8410,7 +8447,6 @@
           "type": "object"
         },
         "NotifySpace": {
-          "additionalProperties": false,
           "description": "A recipient-chosen local alias; never another principal's display name.",
           "properties": {
             "space": {
@@ -9292,7 +9328,6 @@
         "WebhookStance": {
           "oneOf": [
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "e3-at-most-once",
@@ -9305,7 +9340,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "duplicate-tolerant",
@@ -9318,7 +9352,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "e2",
@@ -9364,7 +9397,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -9429,7 +9462,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.rehearse:request",
+      "$id": "urn:ratatoskr:cli.json.rehearse/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
@@ -9505,7 +9538,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.list:request",
+      "$id": "urn:ratatoskr:cli.json.role.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -9569,7 +9602,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.get:request",
+      "$id": "urn:ratatoskr:cli.json.role.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read one role document.",
@@ -9662,7 +9695,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -9783,7 +9816,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -9904,7 +9937,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10039,7 +10072,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.issue:request",
+      "$id": "urn:ratatoskr:cli.json.grant.issue/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Issue a scoped grant; returned tokens use the credential channel and never JSON.",
@@ -10130,7 +10163,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.grant.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Revoke an identified grant reference, not an exposed bearer value.",
@@ -10194,7 +10227,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.list:request",
+      "$id": "urn:ratatoskr:cli.json.grant.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -10268,7 +10301,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.list:request",
+      "$id": "urn:ratatoskr:cli.json.consent.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read the consent projection for a principal and optional space.",
@@ -10322,7 +10355,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.narrow:request",
+      "$id": "urn:ratatoskr:cli.json.consent.narrow/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Device-signed narrowing; cannot loosen controller policy.",
@@ -10366,7 +10399,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.loosen:request",
+      "$id": "urn:ratatoskr:cli.json.consent.loosen/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10410,7 +10443,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.replace:request",
+      "$id": "urn:ratatoskr:cli.json.consent.replace/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10454,7 +10487,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in:request",
+      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10498,7 +10531,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.withdraw:request",
+      "$id": "urn:ratatoskr:cli.json.consent.withdraw/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Device-signed narrowing; cannot loosen controller policy.",
@@ -10542,7 +10575,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.answer:request",
+      "$id": "urn:ratatoskr:cli.json.consent.answer/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10586,7 +10619,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax:request",
+      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10626,7 +10659,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.get:request",
+      "$id": "urn:ratatoskr:cli.json.controller.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -10669,7 +10702,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.change:request",
+      "$id": "urn:ratatoskr:cli.json.controller.change/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10713,7 +10746,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.veto:request",
+      "$id": "urn:ratatoskr:cli.json.controller.veto/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10757,7 +10790,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.revert:request",
+      "$id": "urn:ratatoskr:cli.json.controller.revert/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -10961,7 +10994,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -11062,7 +11095,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -11122,7 +11155,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -11199,7 +11232,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -11267,7 +11300,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -11333,7 +11366,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.post:request",
+      "$id": "urn:ratatoskr:cli.json.link.post/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
@@ -11385,7 +11418,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.link.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -11571,7 +11604,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste:request",
+      "$id": "urn:ratatoskr:cli.json.paste/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -11675,7 +11708,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locate:request",
+      "$id": "urn:ratatoskr:cli.json.locate/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Seal a locator to an object visible to this member.",
@@ -11723,7 +11756,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -11790,7 +11823,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.read:request",
+      "$id": "urn:ratatoskr:cli.json.state.read/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -11885,7 +11918,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.write:request",
+      "$id": "urn:ratatoskr:cli.json.state.write/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Compare-and-set register write; the wire record owns the value and CAS token.",
@@ -11956,7 +11989,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.history:request",
+      "$id": "urn:ratatoskr:cli.json.state.history/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -12044,7 +12077,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.watch:request",
+      "$id": "urn:ratatoskr:cli.json.state.watch/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -12187,7 +12220,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
@@ -12247,7 +12280,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.list:request",
+      "$id": "urn:ratatoskr:cli.json.secret.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12306,7 +12339,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.get:request",
+      "$id": "urn:ratatoskr:cli.json.secret.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12377,7 +12410,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.use:request",
+      "$id": "urn:ratatoskr:cli.json.secret.use/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.",
@@ -12524,7 +12557,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",
@@ -12615,7 +12648,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reserve:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reserve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical sequenced-budget reservation request.",
@@ -12667,7 +12700,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.policy:request",
+      "$id": "urn:ratatoskr:cli.json.secret.policy/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Replace public policy metadata using a signed controller decision.",
@@ -12711,7 +12744,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.secret.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -12759,7 +12792,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.reveal:request",
+      "$id": "urn:ratatoskr:cli.json.secret.reveal/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose a separated reveal; the result is a ceremony proposal, never JSON secret material.",
@@ -12972,7 +13005,6 @@
         "WebhookStance": {
           "oneOf": [
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "e3-at-most-once",
@@ -12985,7 +13017,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "duplicate-tolerant",
@@ -12998,7 +13029,6 @@
               "type": "object"
             },
             {
-              "additionalProperties": false,
               "properties": {
                 "class": {
                   "const": "e2",
@@ -13021,7 +13051,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -13135,7 +13165,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13194,7 +13224,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13253,7 +13283,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.remove:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.remove/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13292,7 +13322,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13357,7 +13387,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -13448,7 +13478,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.redrive:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.redrive/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deliberate redrive rechecks authority and burn; never an automatic retry.",
@@ -13563,7 +13593,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -13637,7 +13667,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.detach:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.detach/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13696,7 +13726,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.list:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13768,7 +13798,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.link:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.link/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare the two-sided platform-account-linking ceremony.",
@@ -13834,7 +13864,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.confirm:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.confirm/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -13934,7 +13964,6 @@
           "type": "object"
         },
         "NotifySpace": {
-          "additionalProperties": false,
           "description": "A recipient-chosen local alias; never another principal's display name.",
           "properties": {
             "space": {
@@ -13974,7 +14003,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -14051,7 +14080,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.remove:request",
+      "$id": "urn:ratatoskr:cli.json.notify.remove/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -14110,7 +14139,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.list:request",
+      "$id": "urn:ratatoskr:cli.json.notify.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -14178,7 +14207,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.start:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.start/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start the reference gateway only with an explicit operator/infrastructure declaration.",
@@ -14214,13 +14243,11 @@
     "inputSchema": {
       "$defs": {
         "Empty": {
-          "additionalProperties": false,
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.status:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.status/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -14233,13 +14260,11 @@
     "inputSchema": {
       "$defs": {
         "Empty": {
-          "additionalProperties": false,
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.gateway.stop:request",
+      "$id": "urn:ratatoskr:cli.json.gateway.stop/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
       "type": "object"
     },
     "annotations": {
@@ -14312,7 +14337,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.create:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.create/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
@@ -14371,7 +14396,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -14423,7 +14448,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -14500,7 +14525,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -14569,7 +14594,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -14638,7 +14663,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -14719,7 +14744,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -14822,7 +14847,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.record:request",
+      "$id": "urn:ratatoskr:cli.json.call.record/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose recording/transcription as declared plaintext reception.",
@@ -14898,7 +14923,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.write:request",
+      "$id": "urn:ratatoskr:cli.json.blob.write/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The ID is caller-chosen for idempotency, scoped to authenticated peer and client token.\nThe daemon accepts contiguous chunks, checks quotas, seals on `complete`, and expires\nabandoned transfers. It never interprets a transfer ID or payload as a filesystem path.",
@@ -14968,7 +14993,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.read:request",
+      "$id": "urn:ratatoskr:cli.json.blob.read/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15020,7 +15045,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.blob.remove:request",
+      "$id": "urn:ratatoskr:cli.json.blob.remove/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15082,7 +15107,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.export:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.export/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Export bundles as caller-owned staged bytes; callers write files or render QR parts.",
@@ -15140,7 +15165,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bundle.import:request",
+      "$id": "urn:ratatoskr:cli.json.bundle.import/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Import caller-uploaded bytes through the normal validation pipeline.",
@@ -15247,7 +15272,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.post:request",
+      "$id": "urn:ratatoskr:cli.json.notice.post/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Post a scoped, expiring notice or its superseding version.",
@@ -15311,7 +15336,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15432,7 +15457,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.andon:request",
+      "$id": "urn:ratatoskr:cli.json.andon/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
@@ -15523,7 +15548,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.interrupt:request",
+      "$id": "urn:ratatoskr:cli.json.interrupt/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Cooperative two-phase interrupt, with a required deadline.",
@@ -15596,7 +15621,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn:request",
+      "$id": "urn:ratatoskr:cli.json.burn/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
@@ -15637,7 +15662,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.checkpoint:request",
+      "$id": "urn:ratatoskr:cli.json.checkpoint/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a signed chain checkpoint for the space.",
@@ -15706,7 +15731,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
@@ -15757,29 +15782,55 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "PrincipalRequest": {
+        "PrincipalPageRequest": {
           "additionalProperties": false,
           "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             }
           },
           "required": [
-            "principal"
+            "principal",
+            "limit"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.list:request",
+      "$id": "urn:ratatoskr:cli.json.device.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
         }
       },
       "required": [
-        "principal"
+        "principal",
+        "limit"
       ],
       "type": "object"
     },
@@ -15810,7 +15861,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.get:request",
+      "$id": "urn:ratatoskr:cli.json.device.get/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -15851,7 +15902,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.device.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -15892,7 +15943,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.rotate:request",
+      "$id": "urn:ratatoskr:cli.json.device.rotate/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -15919,29 +15970,55 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "PrincipalRequest": {
+        "PrincipalPageRequest": {
           "additionalProperties": false,
           "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             }
           },
           "required": [
-            "principal"
+            "principal",
+            "limit"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.list:request",
+      "$id": "urn:ratatoskr:cli.json.key.list/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
         }
       },
       "required": [
-        "principal"
+        "principal",
+        "limit"
       ],
       "type": "object"
     },
@@ -15975,7 +16052,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.bind:request",
+      "$id": "urn:ratatoskr:cli.json.key.bind/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -16025,7 +16102,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.revoke:request",
+      "$id": "urn:ratatoskr:cli.json.key.revoke/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
@@ -16081,7 +16158,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.recover:request",
+      "$id": "urn:ratatoskr:cli.json.recover/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare recovery without accepting a recovery code in the endpoint API.",
@@ -16172,7 +16249,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.report:request",
+      "$id": "urn:ratatoskr:cli.json.report/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Franked report, prepared by the endpoint and sent only to the named moderator.",
@@ -16240,7 +16317,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.introduction.send:request",
+      "$id": "urn:ratatoskr:cli.json.introduction.send/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Introduce one known principal to another without a people-search surface.",
@@ -16329,7 +16406,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.directory.search:request",
+      "$id": "urn:ratatoskr:cli.json.directory.search/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Search only published space cards, never people or contact discovery.",
@@ -16370,7 +16447,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.resolve:request",
+      "$id": "urn:ratatoskr:cli.json.handle.resolve/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Exact handle lookup only.",

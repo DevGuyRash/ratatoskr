@@ -140,7 +140,6 @@
         "type": "object"
       },
       "AttachmentChunk": {
-        "additionalProperties": false,
         "description": "Decrypted attachment range; offset allows explicit caller-controlled continuation.",
         "properties": {
           "complete": {
@@ -166,7 +165,6 @@
         "type": "object"
       },
       "AttachmentInfo": {
-        "additionalProperties": false,
         "description": "Attachment metadata; content is read by message reference and index.",
         "properties": {
           "index": {
@@ -375,7 +373,6 @@
         "type": "object"
       },
       "BlobStatus": {
-        "additionalProperties": false,
         "properties": {
           "complete": {
             "type": "boolean"
@@ -502,7 +499,6 @@
         ]
       },
       "BridgeView": {
-        "additionalProperties": false,
         "description": "A declared bridge attachment and its operator exposure.",
         "properties": {
           "infrastructure": {
@@ -539,7 +535,6 @@
         "type": "object"
       },
       "BudgetTrace": {
-        "additionalProperties": false,
         "description": "Reserved and settled budget accounting.",
         "properties": {
           "request": {
@@ -613,7 +608,6 @@
         "type": "object"
       },
       "BundleResult": {
-        "additionalProperties": false,
         "description": "Bundle progress and exact per-item outcomes, including stale history.",
         "properties": {
           "accepted": {
@@ -835,7 +829,6 @@
         "type": "object"
       },
       "CallView": {
-        "additionalProperties": false,
         "description": "Public call state, not media keys.",
         "properties": {
           "active": {
@@ -917,7 +910,6 @@
         "type": "string"
       },
       "CardResult": {
-        "additionalProperties": false,
         "description": "Published card, using the canonical wire record.",
         "properties": {
           "card": {
@@ -943,7 +935,6 @@
         "type": "object"
       },
       "CheckpointResult": {
-        "additionalProperties": false,
         "description": "Canonical signed checkpoint for independent verification.",
         "properties": {
           "checkpoint": {
@@ -987,7 +978,6 @@
         "type": "object"
       },
       "ClaimResult": {
-        "additionalProperties": false,
         "description": "One valid claim generation, with an explicit lease expiry.",
         "properties": {
           "executor": {
@@ -1019,7 +1009,6 @@
         "type": "string"
       },
       "ClassReport": {
-        "additionalProperties": false,
         "description": "Earned classes and their basis, computed only by the daemon platform classifier.",
         "properties": {
           "basis": {
@@ -1055,7 +1044,6 @@
         "type": "object"
       },
       "Committed": {
-        "additionalProperties": false,
         "properties": {
           "generation": {
             "$ref": "#/components/schemas/Generation"
@@ -1146,7 +1134,6 @@
         "type": "object"
       },
       "ConsentView": {
-        "additionalProperties": false,
         "description": "Canonical signed consent manifest.",
         "properties": {
           "manifest": {
@@ -1185,7 +1172,6 @@
         "type": "object"
       },
       "ControllerTrace": {
-        "additionalProperties": false,
         "description": "Canonical public controller set plus pending changes, vetoes and suspect ranges.",
         "properties": {
           "controller_set": {
@@ -1219,7 +1205,6 @@
         "type": "object"
       },
       "ControllerView": {
-        "additionalProperties": false,
         "description": "Canonical controller set and pending proposals.",
         "properties": {
           "controller_set": {
@@ -1282,7 +1267,6 @@
         "type": "string"
       },
       "DaemonStatus": {
-        "additionalProperties": false,
         "description": "Observed role state, without process credentials.",
         "properties": {
           "classes": {
@@ -1343,7 +1327,6 @@
         "type": "object"
       },
       "DelegateView": {
-        "additionalProperties": false,
         "description": "Public delegate scope and the ceremony/credential handoff reference.",
         "properties": {
           "class": {
@@ -1383,7 +1366,6 @@
         "type": "object"
       },
       "DenialTrace": {
-        "additionalProperties": false,
         "description": "Reason is present only when the underlying consent rule permits disclosure.",
         "properties": {
           "outcome": {
@@ -1462,7 +1444,6 @@
         "type": "object"
       },
       "DeviceView": {
-        "additionalProperties": false,
         "description": "Canonical signed device certificate.",
         "properties": {
           "certificate": {
@@ -1591,7 +1572,6 @@
         "type": "string"
       },
       "Empty": {
-        "additionalProperties": false,
         "type": "object"
       },
       "EnforcementClass": {
@@ -1640,7 +1620,6 @@
         "type": "object"
       },
       "EnrollmentResult": {
-        "additionalProperties": false,
         "description": "Public enrollment proposal, device and credential; secrets stay on the ceremony channel.",
         "properties": {
           "credential": {
@@ -1726,7 +1705,6 @@
         "type": "object"
       },
       "EpochExposure": {
-        "additionalProperties": false,
         "properties": {
           "epochs": {
             "items": {
@@ -2001,7 +1979,6 @@
         "type": "object"
       },
       "ExplainResult": {
-        "additionalProperties": false,
         "description": "Authorized trace and optional locally rendered Mermaid source; never a secret value.",
         "properties": {
           "attempts": {
@@ -2145,7 +2122,6 @@
       "ExplainTarget": {
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RequestId"
@@ -2162,7 +2138,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/MessageRef"
@@ -2179,7 +2154,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/MessageRef"
@@ -2196,7 +2170,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RevocationId"
@@ -2213,7 +2186,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/DeviceId"
@@ -2230,7 +2202,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/PrincipalId"
@@ -2247,7 +2218,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/ControllerKeyId"
@@ -2264,7 +2234,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/LinkId"
@@ -2281,7 +2250,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RegistrationId"
@@ -2298,7 +2266,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RegistrationId"
@@ -2315,7 +2282,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RegistrationId"
@@ -2332,7 +2298,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/SecretHandleId"
@@ -2349,7 +2314,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/Rce"
@@ -2366,7 +2330,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/RequestId"
@@ -2383,7 +2346,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/PrincipalId"
@@ -2400,7 +2362,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/LedgerId"
@@ -2417,7 +2378,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "id": {
                 "$ref": "#/components/schemas/Param"
@@ -2491,7 +2451,6 @@
         "type": "object"
       },
       "GatewayView": {
-        "additionalProperties": false,
         "description": "Public gateway declaration and delegates, never their credentials.",
         "properties": {
           "delegates": {
@@ -2593,7 +2552,6 @@
         "type": "object"
       },
       "GrantView": {
-        "additionalProperties": false,
         "description": "Public grant scope and reference.",
         "properties": {
           "capability_ref": {
@@ -2695,7 +2653,6 @@
         "type": "object"
       },
       "HandleResult": {
-        "additionalProperties": false,
         "description": "A publicly resolvable principal or space card.",
         "properties": {
           "canonical_handle": {
@@ -2724,7 +2681,6 @@
         "type": "string"
       },
       "InboxPage": {
-        "additionalProperties": false,
         "description": "Validated inbox items; a cursor does not grant authority.",
         "properties": {
           "messages": {
@@ -2933,7 +2889,6 @@
         "type": "string"
       },
       "JoinRequest": {
-        "additionalProperties": false,
         "description": "Request space admission, including signed consent; no bearer in a URL.",
         "properties": {
           "consent": {
@@ -2977,7 +2932,6 @@
         "type": "object"
       },
       "KeyView": {
-        "additionalProperties": false,
         "description": "Public key material and its declared roles, never private material.",
         "properties": {
           "bindings": {
@@ -3047,7 +3001,6 @@
         "type": "string"
       },
       "LabelHistoryEntry": {
-        "additionalProperties": false,
         "description": "An earned label at a known sequenced point.",
         "properties": {
           "label": {
@@ -3260,7 +3213,6 @@
         ]
       },
       "LinkView": {
-        "additionalProperties": false,
         "description": "Public link metadata. Key fragments and bearer credentials never enter this serializable type.",
         "properties": {
           "credential_proposal": {
@@ -3324,7 +3276,6 @@
         "type": "object"
       },
       "LocateResult": {
-        "additionalProperties": false,
         "description": "Non-authorizing opaque locator and optional home-broker URL.",
         "properties": {
           "locator": {
@@ -3668,7 +3619,6 @@
         "type": "object"
       },
       "MessageView": {
-        "additionalProperties": false,
         "description": "Authorized rendered content. Secret messages carry a handle, never an envelope or value.",
         "properties": {
           "at": {
@@ -3833,7 +3783,6 @@
         "type": "object"
       },
       "NotifySpace": {
-        "additionalProperties": false,
         "description": "A recipient-chosen local alias; never another principal's display name.",
         "properties": {
           "space": {
@@ -3851,7 +3800,6 @@
         "type": "object"
       },
       "NotifyView": {
-        "additionalProperties": false,
         "description": "Own notification registration and its visible space destinations.",
         "properties": {
           "cadence": {
@@ -4226,7 +4174,6 @@
         ]
       },
       "Page": {
-        "additionalProperties": false,
         "properties": {
           "items": {
             "items": {
@@ -4247,7 +4194,26 @@
         "type": "object"
       },
       "Page10": {
-        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SecretView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page11": {
         "properties": {
           "items": {
             "items": {
@@ -4267,8 +4233,7 @@
         ],
         "type": "object"
       },
-      "Page11": {
-        "additionalProperties": false,
+      "Page12": {
         "properties": {
           "items": {
             "items": {
@@ -4288,8 +4253,7 @@
         ],
         "type": "object"
       },
-      "Page12": {
-        "additionalProperties": false,
+      "Page13": {
         "properties": {
           "items": {
             "items": {
@@ -4309,8 +4273,47 @@
         ],
         "type": "object"
       },
-      "Page13": {
-        "additionalProperties": false,
+      "Page14": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeviceView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page15": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/KeyView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page16": {
         "properties": {
           "items": {
             "items": {
@@ -4331,7 +4334,6 @@
         "type": "object"
       },
       "Page2": {
-        "additionalProperties": false,
         "properties": {
           "items": {
             "items": {
@@ -4352,7 +4354,6 @@
         "type": "object"
       },
       "Page3": {
-        "additionalProperties": false,
         "properties": {
           "items": {
             "items": {
@@ -4373,7 +4374,26 @@
         "type": "object"
       },
       "Page4": {
-        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TemplateView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Page5": {
         "properties": {
           "items": {
             "items": {
@@ -4393,8 +4413,7 @@
         ],
         "type": "object"
       },
-      "Page5": {
-        "additionalProperties": false,
+      "Page6": {
         "properties": {
           "items": {
             "items": {
@@ -4414,8 +4433,7 @@
         ],
         "type": "object"
       },
-      "Page6": {
-        "additionalProperties": false,
+      "Page7": {
         "properties": {
           "items": {
             "items": {
@@ -4435,8 +4453,7 @@
         ],
         "type": "object"
       },
-      "Page7": {
-        "additionalProperties": false,
+      "Page8": {
         "properties": {
           "items": {
             "items": {
@@ -4456,33 +4473,11 @@
         ],
         "type": "object"
       },
-      "Page8": {
-        "additionalProperties": false,
+      "Page9": {
         "properties": {
           "items": {
             "items": {
               "$ref": "#/components/schemas/StateValue"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page9": {
-        "additionalProperties": false,
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/SecretView"
             },
             "type": "array"
           },
@@ -4882,7 +4877,6 @@
         "type": "object"
       },
       "PreflightResult": {
-        "additionalProperties": false,
         "description": "Advisory, side-effect-free assessment of a named snapshot.",
         "properties": {
           "advisory": {
@@ -5000,6 +4994,31 @@
         "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
       },
+      "PrincipalPageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint32",
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "limit"
+        ],
+        "type": "object"
+      },
       "PrincipalRequest": {
         "additionalProperties": false,
         "properties": {
@@ -5100,7 +5119,6 @@
         "type": "object"
       },
       "ProposalView": {
-        "additionalProperties": false,
         "description": "Canonical proposal, rendered by the separated ceremony client.",
         "properties": {
           "proposal": {
@@ -5175,7 +5193,6 @@
         "type": "string"
       },
       "RecipientPrediction": {
-        "additionalProperties": false,
         "description": "Unpublished consent produces unknown; no hidden-rule reason is exposed.",
         "properties": {
           "flagged": {
@@ -5364,7 +5381,6 @@
         ]
       },
       "RegistrationPrediction": {
-        "additionalProperties": false,
         "description": "Disclosure and author opt-in effects of a proposed registration.",
         "properties": {
           "disclosure": {
@@ -5439,7 +5455,6 @@
         "type": "object"
       },
       "RegistrationTrace": {
-        "additionalProperties": false,
         "description": "Registration lifecycle and observed disclosure detail.",
         "properties": {
           "coarse_ip_classes": {
@@ -5556,7 +5571,6 @@
         "type": "object"
       },
       "RehearseResult": {
-        "additionalProperties": false,
         "description": "Evidence describes what ran; it does not upgrade protocol review status.",
         "properties": {
           "evidence": {
@@ -5659,7 +5673,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/EvidenceResult"
@@ -5676,7 +5689,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -5734,7 +5746,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/RunResult"
@@ -5751,7 +5762,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -5809,7 +5819,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/SpaceView"
@@ -5826,7 +5835,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -5884,7 +5892,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/Page2"
@@ -5901,7 +5908,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -5959,7 +5965,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ProposalView"
@@ -5976,7 +5981,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6034,7 +6038,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ThreadView"
@@ -6051,7 +6054,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6109,7 +6111,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/Page3"
@@ -6126,7 +6127,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6184,13 +6184,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/TemplateView"
-                },
-                "type": "array"
+                "$ref": "#/components/schemas/Page4"
               },
               "status": {
                 "const": "completed",
@@ -6204,7 +6200,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6226,12 +6221,13 @@
                 ]
               },
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/TemplateView"
-                },
-                "type": [
-                  "array",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page4"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "retry_after": {
@@ -6261,7 +6257,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/TemplateView"
@@ -6278,7 +6273,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6336,7 +6330,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/RequestView"
@@ -6353,7 +6346,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6411,7 +6403,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/MessageView"
@@ -6428,7 +6419,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6486,7 +6476,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/Committed"
@@ -6503,7 +6492,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6561,7 +6549,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "items": {
@@ -6581,7 +6568,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6638,10 +6624,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page4"
+                "$ref": "#/components/schemas/Page5"
               },
               "status": {
                 "const": "completed",
@@ -6655,7 +6640,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6679,7 +6663,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page4"
+                    "$ref": "#/components/schemas/Page5"
                   },
                   {
                     "type": "null"
@@ -6713,7 +6697,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/AttachmentChunk"
@@ -6730,7 +6713,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6788,7 +6770,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/InboxPage"
@@ -6805,7 +6786,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6863,7 +6843,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ClaimResult"
@@ -6880,7 +6859,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -6938,7 +6916,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ExplainResult"
@@ -6955,7 +6932,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7013,7 +6989,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/PreflightResult"
@@ -7030,7 +7005,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7088,7 +7062,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/RehearseResult"
@@ -7105,7 +7078,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7163,10 +7135,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page5"
+                "$ref": "#/components/schemas/Page6"
               },
               "status": {
                 "const": "completed",
@@ -7180,7 +7151,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7204,7 +7174,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page5"
+                    "$ref": "#/components/schemas/Page6"
                   },
                   {
                     "type": "null"
@@ -7238,7 +7208,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/RoleView"
@@ -7255,7 +7224,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7313,7 +7281,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ApprovalRevocationResult"
@@ -7330,7 +7297,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7388,7 +7354,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/GrantView"
@@ -7405,7 +7370,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7463,10 +7427,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page6"
+                "$ref": "#/components/schemas/Page7"
               },
               "status": {
                 "const": "completed",
@@ -7480,7 +7443,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7504,7 +7466,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page6"
+                    "$ref": "#/components/schemas/Page7"
                   },
                   {
                     "type": "null"
@@ -7538,7 +7500,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ConsentView"
@@ -7555,7 +7516,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7613,7 +7573,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/ControllerView"
@@ -7630,7 +7589,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7688,7 +7646,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/LinkView"
@@ -7705,7 +7662,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7763,10 +7719,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page7"
+                "$ref": "#/components/schemas/Page8"
               },
               "status": {
                 "const": "completed",
@@ -7780,7 +7735,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7804,7 +7758,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page7"
+                    "$ref": "#/components/schemas/Page8"
                   },
                   {
                     "type": "null"
@@ -7838,7 +7792,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/LocateResult"
@@ -7855,7 +7808,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7913,7 +7865,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/StateValue"
@@ -7930,7 +7881,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -7988,10 +7938,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page8"
+                "$ref": "#/components/schemas/Page9"
               },
               "status": {
                 "const": "completed",
@@ -8005,7 +7954,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8029,7 +7977,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page8"
+                    "$ref": "#/components/schemas/Page9"
                   },
                   {
                     "type": "null"
@@ -8063,7 +8011,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/SecretIngestPlan"
@@ -8080,7 +8027,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8138,7 +8084,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/SendResult"
@@ -8155,7 +8100,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8213,10 +8157,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page9"
+                "$ref": "#/components/schemas/Page10"
               },
               "status": {
                 "const": "completed",
@@ -8230,7 +8173,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8254,7 +8196,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page9"
+                    "$ref": "#/components/schemas/Page10"
                   },
                   {
                     "type": "null"
@@ -8288,7 +8230,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/SecretView"
@@ -8305,7 +8246,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8363,7 +8303,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/SecretUseResult"
@@ -8380,7 +8319,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8438,7 +8376,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/WebhookView"
@@ -8455,7 +8392,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8513,10 +8449,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page10"
+                "$ref": "#/components/schemas/Page11"
               },
               "status": {
                 "const": "completed",
@@ -8530,7 +8465,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8554,7 +8488,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page10"
+                    "$ref": "#/components/schemas/Page11"
                   },
                   {
                     "type": "null"
@@ -8588,7 +8522,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/BridgeView"
@@ -8605,7 +8538,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8663,10 +8595,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page11"
+                "$ref": "#/components/schemas/Page12"
               },
               "status": {
                 "const": "completed",
@@ -8680,7 +8611,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8704,7 +8634,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page11"
+                    "$ref": "#/components/schemas/Page12"
                   },
                   {
                     "type": "null"
@@ -8738,7 +8668,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/NotifyView"
@@ -8755,7 +8684,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8813,10 +8741,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page12"
+                "$ref": "#/components/schemas/Page13"
               },
               "status": {
                 "const": "completed",
@@ -8830,7 +8757,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8854,7 +8780,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page12"
+                    "$ref": "#/components/schemas/Page13"
                   },
                   {
                     "type": "null"
@@ -8888,7 +8814,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/GatewayView"
@@ -8905,7 +8830,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -8963,7 +8887,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/Page"
@@ -8980,7 +8903,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9038,7 +8960,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/DelegateView"
@@ -9055,7 +8976,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9113,7 +9033,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/CallView"
@@ -9130,7 +9049,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9188,7 +9106,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/BlobStatus"
@@ -9205,7 +9122,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9263,7 +9179,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/BundleResult"
@@ -9280,7 +9195,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9338,7 +9252,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/CheckpointResult"
@@ -9355,7 +9268,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9413,7 +9325,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/EnrollmentResult"
@@ -9430,7 +9341,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9488,13 +9398,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/DeviceView"
-                },
-                "type": "array"
+                "$ref": "#/components/schemas/Page14"
               },
               "status": {
                 "const": "completed",
@@ -9508,7 +9414,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9530,12 +9435,13 @@
                 ]
               },
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/DeviceView"
-                },
-                "type": [
-                  "array",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page14"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "retry_after": {
@@ -9565,7 +9471,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/DeviceView"
@@ -9582,7 +9487,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9640,13 +9544,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/KeyView"
-                },
-                "type": "array"
+                "$ref": "#/components/schemas/Page15"
               },
               "status": {
                 "const": "completed",
@@ -9660,7 +9560,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9682,12 +9581,13 @@
                 ]
               },
               "result": {
-                "items": {
-                  "$ref": "#/components/schemas/KeyView"
-                },
-                "type": [
-                  "array",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page15"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "retry_after": {
@@ -9717,10 +9617,9 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
-                "$ref": "#/components/schemas/Page13"
+                "$ref": "#/components/schemas/Page16"
               },
               "status": {
                 "const": "completed",
@@ -9734,7 +9633,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9758,7 +9656,7 @@
               "result": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/Page13"
+                    "$ref": "#/components/schemas/Page16"
                   },
                   {
                     "type": "null"
@@ -9792,7 +9690,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/HandleResult"
@@ -9809,7 +9706,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9867,7 +9763,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/UpResult"
@@ -9884,7 +9779,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -9942,7 +9836,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/Empty"
@@ -9959,7 +9852,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -10017,7 +9909,6 @@
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "result": {
                 "$ref": "#/components/schemas/DaemonStatus"
@@ -10034,7 +9925,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "outcome": {
                 "$ref": "#/components/schemas/Outcome"
@@ -10255,7 +10145,6 @@
         "type": "object"
       },
       "RequestView": {
-        "additionalProperties": false,
         "description": "Operational lifecycle, acceptance and dispute are separate observations.",
         "properties": {
           "accepted": {
@@ -11620,7 +11509,6 @@
         "type": "string"
       },
       "RevocationTrace": {
-        "additionalProperties": false,
         "description": "The three distinct revocation consequences required by §4.7 and §21.1.",
         "properties": {
           "advice": {
@@ -11720,7 +11608,6 @@
         "type": "object"
       },
       "RoleView": {
-        "additionalProperties": false,
         "description": "Effective role document and version.",
         "properties": {
           "parents": {
@@ -11827,7 +11714,6 @@
         "type": "object"
       },
       "RunResult": {
-        "additionalProperties": false,
         "description": "Started agent run and its earned class, not a claim of tool completion.",
         "properties": {
           "enforcement": {
@@ -11844,7 +11730,6 @@
         "type": "object"
       },
       "ScenarioResult": {
-        "additionalProperties": false,
         "description": "A replayable scenario observation.",
         "properties": {
           "outcome": {
@@ -11922,7 +11807,6 @@
         "type": "string"
       },
       "SecretIngestPlan": {
-        "additionalProperties": false,
         "description": "Custodian handoff only. Completed means the plan exists, not that the value has been ingested.",
         "properties": {
           "custodian_socket": {
@@ -12064,7 +11948,6 @@
         "type": "object"
       },
       "SecretPrediction": {
-        "additionalProperties": false,
         "description": "Recipient-specific use mode and refusal, never a value.",
         "properties": {
           "mode": {
@@ -12167,7 +12050,6 @@
         "type": "object"
       },
       "SecretTrace": {
-        "additionalProperties": false,
         "description": "Secret explanation is metadata only, including uses, relays, creation and echo records.",
         "properties": {
           "budget_mode": {
@@ -12255,7 +12137,6 @@
         "type": "object"
       },
       "SecretUseResult": {
-        "additionalProperties": false,
         "description": "Projected adapter output and accounted use class; values stay at the custodian.",
         "properties": {
           "attempt": {
@@ -12288,7 +12169,6 @@
         "type": "object"
       },
       "SecretUseTrace": {
-        "additionalProperties": false,
         "description": "Accounted handle use without request/response secret bytes.",
         "properties": {
           "at": {
@@ -12319,7 +12199,6 @@
         "type": "object"
       },
       "SecretView": {
-        "additionalProperties": false,
         "description": "The canonical non-secret handle, never its envelope or value.",
         "properties": {
           "handle": {
@@ -12332,7 +12211,6 @@
         "type": "object"
       },
       "SendResult": {
-        "additionalProperties": false,
         "description": "Sequenced message and the separately reported wake result.",
         "properties": {
           "granted": {
@@ -12616,7 +12494,6 @@
         "type": "object"
       },
       "SpaceView": {
-        "additionalProperties": false,
         "description": "Current visible space and its earned label.",
         "properties": {
           "confidentiality": {
@@ -12710,7 +12587,6 @@
         "type": "object"
       },
       "StateValue": {
-        "additionalProperties": false,
         "description": "Current or historical register version.",
         "properties": {
           "author": {
@@ -12779,7 +12655,6 @@
         "type": "object"
       },
       "SuspectRange": {
-        "additionalProperties": false,
         "description": "A declared suspect interval for a controller key.",
         "properties": {
           "end": {
@@ -12982,7 +12857,6 @@
         "type": "object"
       },
       "TemplateView": {
-        "additionalProperties": false,
         "description": "Visible template parameters; additional policy remains signed in its own document.",
         "properties": {
           "confidentiality": {
@@ -13067,7 +12941,6 @@
         "type": "object"
       },
       "ThreadView": {
-        "additionalProperties": false,
         "description": "A thread visible to this member.",
         "properties": {
           "space": {
@@ -13105,7 +12978,6 @@
         "type": "string"
       },
       "TraceStep": {
-        "additionalProperties": false,
         "description": "Observed lifecycle stage and timestamp, not an inferred success.",
         "properties": {
           "at": {
@@ -13132,7 +13004,6 @@
         "type": "object"
       },
       "UnavailableGuarantee": {
-        "additionalProperties": false,
         "description": "Name the bound or condition behind each unavailable guarantee.",
         "properties": {
           "capability": {
@@ -13182,7 +13053,6 @@
         "type": "object"
       },
       "UpResult": {
-        "additionalProperties": false,
         "description": "Bootstrap result; no recovery code or private key is serialized.",
         "properties": {
           "classes": {
@@ -13247,7 +13117,6 @@
         "type": "string"
       },
       "WakeTrace": {
-        "additionalProperties": false,
         "description": "Requested and granted wake are never conflated.",
         "properties": {
           "granted": {
@@ -13423,7 +13292,6 @@
       "WebhookStance": {
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "class": {
                 "const": "e3-at-most-once",
@@ -13436,7 +13304,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "class": {
                 "const": "duplicate-tolerant",
@@ -13449,7 +13316,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "class": {
                 "const": "e2",
@@ -13482,7 +13348,6 @@
         "type": "string"
       },
       "WebhookView": {
-        "additionalProperties": false,
         "description": "Public registration state, without signing secrets.",
         "properties": {
           "generation": {
@@ -13674,7 +13539,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.accept"
+                          "const": "cli.json.accept/1"
                         }
                       }
                     }
@@ -13699,7 +13564,7 @@
         },
         "summary": "Accept a result with signed, referenced evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.accept",
+        "x-rtk-json-capability": "cli.json.accept/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -13860,7 +13725,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.ack"
+                          "const": "cli.json.ack/1"
                         }
                       }
                     }
@@ -13885,7 +13750,7 @@
         },
         "summary": "Record a member acknowledgment.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.ack",
+        "x-rtk-json-capability": "cli.json.ack/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14010,7 +13875,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.andon"
+                          "const": "cli.json.andon/1"
                         }
                       }
                     }
@@ -14035,7 +13900,7 @@
         },
         "summary": "Pause, resume or force-close a scope with canonical control data.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.andon",
+        "x-rtk-json-capability": "cli.json.andon/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14160,7 +14025,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.approval.revoke"
+                          "const": "cli.json.approval.revoke/1"
                         }
                       }
                     }
@@ -14185,7 +14050,7 @@
         },
         "summary": "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.approval.revoke",
+        "x-rtk-json-capability": "cli.json.approval.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14309,7 +14174,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.approve"
+                          "const": "cli.json.approve/1"
                         }
                       }
                     }
@@ -14334,7 +14199,7 @@
         },
         "summary": "Propose or submit an approval; absent ceremony returns a proposal ID.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.approve",
+        "x-rtk-json-capability": "cli.json.approve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14458,7 +14323,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.attachment.read"
+                          "const": "cli.json.attachment.read/1"
                         }
                       }
                     }
@@ -14483,7 +14348,7 @@
         },
         "summary": "Read an authorized attachment range.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.attachment.read",
+        "x-rtk-json-capability": "cli.json.attachment.read/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14606,7 +14471,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.read"
+                          "const": "cli.json.blob.read/1"
                         }
                       }
                     }
@@ -14631,7 +14496,7 @@
         },
         "summary": "Read a bounded range of the caller's staged export; an ID is never authority across callers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.read",
+        "x-rtk-json-capability": "cli.json.blob.read/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14751,7 +14616,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.remove"
+                          "const": "cli.json.blob.remove/1"
                         }
                       }
                     }
@@ -14776,7 +14641,7 @@
         },
         "summary": "Discard the caller's staged transfer; the daemon also expires abandoned transfers.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.remove",
+        "x-rtk-json-capability": "cli.json.blob.remove/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -14900,7 +14765,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.blob.write"
+                          "const": "cli.json.blob.write/1"
                         }
                       }
                     }
@@ -14925,7 +14790,7 @@
         },
         "summary": "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.blob.write",
+        "x-rtk-json-capability": "cli.json.blob.write/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -15049,7 +14914,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach"
+                          "const": "cli.json.bridge.attach/1"
                         }
                       }
                     }
@@ -15074,7 +14939,7 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach",
+        "x-rtk-json-capability": "cli.json.bridge.attach/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -15199,7 +15064,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.confirm"
+                          "const": "cli.json.bridge.confirm/1"
                         }
                       }
                     }
@@ -15224,7 +15089,7 @@
         },
         "summary": "Confirm a bridge-proposed operation on the principal's enrolled device.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.confirm",
+        "x-rtk-json-capability": "cli.json.bridge.confirm/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -15352,7 +15217,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.detach"
+                          "const": "cli.json.bridge.detach/1"
                         }
                       }
                     }
@@ -15377,7 +15242,7 @@
         },
         "summary": "Detach a bridge journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.detach",
+        "x-rtk-json-capability": "cli.json.bridge.detach/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -15502,7 +15367,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.link"
+                          "const": "cli.json.bridge.link/1"
                         }
                       }
                     }
@@ -15527,7 +15392,7 @@
         },
         "summary": "Prepare a two-sided platform-account-linking ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.link",
+        "x-rtk-json-capability": "cli.json.bridge.link/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -15655,7 +15520,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.list"
+                          "const": "cli.json.bridge.list/1"
                         }
                       }
                     }
@@ -15680,7 +15545,7 @@
         },
         "summary": "List visible bridge attachments and plaintext recipients.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.list",
+        "x-rtk-json-capability": "cli.json.bridge.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -15800,7 +15665,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.export"
+                          "const": "cli.json.bundle.export/1"
                         }
                       }
                     }
@@ -15825,7 +15690,7 @@
         },
         "summary": "Export signed numbered bundles with freshness stamps.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.export",
+        "x-rtk-json-capability": "cli.json.bundle.export/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
@@ -15953,7 +15818,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bundle.import"
+                          "const": "cli.json.bundle.import/1"
                         }
                       }
                     }
@@ -15978,7 +15843,7 @@
         },
         "summary": "Import bounded bundles idempotently through the normal validators.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bundle.import",
+        "x-rtk-json-capability": "cli.json.bundle.import/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "bundle-stale",
@@ -16106,7 +15971,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.burn"
+                          "const": "cli.json.burn/1"
                         }
                       }
                     }
@@ -16131,7 +15996,7 @@
         },
         "summary": "Request an authorized burn without asserting third-party deletion.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.burn",
+        "x-rtk-json-capability": "cli.json.burn/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -16276,7 +16141,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end"
+                          "const": "cli.json.call.end/1"
                         }
                       }
                     }
@@ -16301,7 +16166,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end",
+        "x-rtk-json-capability": "cli.json.call.end/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -16425,7 +16290,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join"
+                          "const": "cli.json.call.join/1"
                         }
                       }
                     }
@@ -16450,7 +16315,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join",
+        "x-rtk-json-capability": "cli.json.call.join/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -16574,7 +16439,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave"
+                          "const": "cli.json.call.leave/1"
                         }
                       }
                     }
@@ -16599,7 +16464,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave",
+        "x-rtk-json-capability": "cli.json.call.leave/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -16723,7 +16588,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute"
+                          "const": "cli.json.call.mute/1"
                         }
                       }
                     }
@@ -16748,7 +16613,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute",
+        "x-rtk-json-capability": "cli.json.call.mute/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -16872,7 +16737,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.record"
+                          "const": "cli.json.call.record/1"
                         }
                       }
                     }
@@ -16897,7 +16762,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.record",
+        "x-rtk-json-capability": "cli.json.call.record/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -17021,7 +16886,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.set_speaking_mode"
+                          "const": "cli.json.call.set_speaking_mode/1"
                         }
                       }
                     }
@@ -17046,7 +16911,7 @@
         },
         "summary": "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.set_speaking_mode",
+        "x-rtk-json-capability": "cli.json.call.set_speaking_mode/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -17170,7 +17035,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start"
+                          "const": "cli.json.call.start/1"
                         }
                       }
                     }
@@ -17195,7 +17060,7 @@
         },
         "summary": "Execute the call operation; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start",
+        "x-rtk-json-capability": "cli.json.call.start/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -17319,7 +17184,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.checkpoint"
+                          "const": "cli.json.checkpoint/1"
                         }
                       }
                     }
@@ -17344,7 +17209,7 @@
         },
         "summary": "Create a signed chain checkpoint.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.checkpoint",
+        "x-rtk-json-capability": "cli.json.checkpoint/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -17468,7 +17333,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim"
+                          "const": "cli.json.claim/1"
                         }
                       }
                     }
@@ -17493,7 +17358,7 @@
         },
         "summary": "Claim work with a fenced generation and lease.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim",
+        "x-rtk-json-capability": "cli.json.claim/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -17654,7 +17519,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim.release"
+                          "const": "cli.json.claim.release/1"
                         }
                       }
                     }
@@ -17679,7 +17544,7 @@
         },
         "summary": "Release a claim under its current generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim.release",
+        "x-rtk-json-capability": "cli.json.claim.release/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -17840,7 +17705,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.claim.renew"
+                          "const": "cli.json.claim.renew/1"
                         }
                       }
                     }
@@ -17865,7 +17730,7 @@
         },
         "summary": "Renew the current claim without reviving a stale holder.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.claim.renew",
+        "x-rtk-json-capability": "cli.json.claim.renew/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -18026,7 +17891,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.confirm"
+                          "const": "cli.json.confirm/1"
                         }
                       }
                     }
@@ -18051,7 +17916,7 @@
         },
         "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.confirm",
+        "x-rtk-json-capability": "cli.json.confirm/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -18179,7 +18044,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.answer"
+                          "const": "cli.json.consent.answer/1"
                         }
                       }
                     }
@@ -18204,7 +18069,7 @@
         },
         "summary": "Answer an airlock ask with the canonical controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.answer",
+        "x-rtk-json-capability": "cli.json.consent.answer/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -18332,7 +18197,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.bridge-opt-in"
+                          "const": "cli.json.consent.bridge-opt-in/1"
                         }
                       }
                     }
@@ -18357,7 +18222,7 @@
         },
         "summary": "Opt into a named bridge under controller threshold and expiry rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in",
+        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -18485,7 +18350,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.derivative-relax"
+                          "const": "cli.json.consent.derivative-relax/1"
                         }
                       }
                     }
@@ -18510,7 +18375,7 @@
         },
         "summary": "Authorize a relaxation for future derivatives only.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.derivative-relax",
+        "x-rtk-json-capability": "cli.json.consent.derivative-relax/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -18638,7 +18503,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.list"
+                          "const": "cli.json.consent.list/1"
                         }
                       }
                     }
@@ -18663,7 +18528,7 @@
         },
         "summary": "Read a visible signed consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.list",
+        "x-rtk-json-capability": "cli.json.consent.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -18783,7 +18648,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.loosen"
+                          "const": "cli.json.consent.loosen/1"
                         }
                       }
                     }
@@ -18808,7 +18673,7 @@
         },
         "summary": "Apply a controller-signed consent loosening through ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.loosen",
+        "x-rtk-json-capability": "cli.json.consent.loosen/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -18936,7 +18801,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.narrow"
+                          "const": "cli.json.consent.narrow/1"
                         }
                       }
                     }
@@ -18961,7 +18826,7 @@
         },
         "summary": "Apply a device-signed consent narrowing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.narrow",
+        "x-rtk-json-capability": "cli.json.consent.narrow/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19089,7 +18954,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.replace"
+                          "const": "cli.json.consent.replace/1"
                         }
                       }
                     }
@@ -19114,7 +18979,7 @@
         },
         "summary": "Compare-and-set a controller consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.replace",
+        "x-rtk-json-capability": "cli.json.consent.replace/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19242,7 +19107,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.withdraw"
+                          "const": "cli.json.consent.withdraw/1"
                         }
                       }
                     }
@@ -19267,7 +19132,7 @@
         },
         "summary": "Withdraw future consent without claiming recall of previous disclosures.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.withdraw",
+        "x-rtk-json-capability": "cli.json.consent.withdraw/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19395,7 +19260,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.change"
+                          "const": "cli.json.controller.change/1"
                         }
                       }
                     }
@@ -19420,7 +19285,7 @@
         },
         "summary": "Propose or commit a threshold-verified controller-set change.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.change",
+        "x-rtk-json-capability": "cli.json.controller.change/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19548,7 +19413,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.get"
+                          "const": "cli.json.controller.get/1"
                         }
                       }
                     }
@@ -19573,7 +19438,7 @@
         },
         "summary": "Read public controller keys, thresholds and pending proposals.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.get",
+        "x-rtk-json-capability": "cli.json.controller.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -19693,7 +19558,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.revert"
+                          "const": "cli.json.controller.revert/1"
                         }
                       }
                     }
@@ -19718,7 +19583,7 @@
         },
         "summary": "Revert a suspect controller range under recovery policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.revert",
+        "x-rtk-json-capability": "cli.json.controller.revert/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19846,7 +19711,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.veto"
+                          "const": "cli.json.controller.veto/1"
                         }
                       }
                     }
@@ -19871,7 +19736,7 @@
         },
         "summary": "Veto a pending controller change with the canonical statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.veto",
+        "x-rtk-json-capability": "cli.json.controller.veto/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19999,7 +19864,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start"
+                          "const": "cli.json.daemon.start/1"
                         }
                       }
                     }
@@ -20024,7 +19889,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start",
+        "x-rtk-json-capability": "cli.json.daemon.start/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20152,7 +20017,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status"
+                          "const": "cli.json.daemon.status/1"
                         }
                       }
                     }
@@ -20177,7 +20042,7 @@
         },
         "summary": "Read daemon roles and earned platform classes.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status",
+        "x-rtk-json-capability": "cli.json.daemon.status/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -20297,7 +20162,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop"
+                          "const": "cli.json.daemon.stop/1"
                         }
                       }
                     }
@@ -20322,7 +20187,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop",
+        "x-rtk-json-capability": "cli.json.daemon.stop/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -20446,7 +20311,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.delegate.create"
+                          "const": "cli.json.delegate.create/1"
                         }
                       }
                     }
@@ -20471,7 +20336,7 @@
         },
         "summary": "Create a scoped delegate and separated credential handoff.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.delegate.create",
+        "x-rtk-json-capability": "cli.json.delegate.create/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20599,7 +20464,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.delegate.revoke"
+                          "const": "cli.json.delegate.revoke/1"
                         }
                       }
                     }
@@ -20624,7 +20489,7 @@
         },
         "summary": "Revoke a delegate and its future actions.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.delegate.revoke",
+        "x-rtk-json-capability": "cli.json.delegate.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20752,7 +20617,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.get"
+                          "const": "cli.json.device.get/1"
                         }
                       }
                     }
@@ -20777,7 +20642,7 @@
         },
         "summary": "Read a signed device certificate.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.get",
+        "x-rtk-json-capability": "cli.json.device.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -20812,7 +20677,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PrincipalRequest"
+                "$ref": "#/components/schemas/PrincipalPageRequest"
               }
             }
           },
@@ -20897,7 +20762,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.list"
+                          "const": "cli.json.device.list/1"
                         }
                       }
                     }
@@ -20922,7 +20787,7 @@
         },
         "summary": "List canonical signed device certificates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.list",
+        "x-rtk-json-capability": "cli.json.device.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -21042,7 +20907,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.revoke"
+                          "const": "cli.json.device.revoke/1"
                         }
                       }
                     }
@@ -21067,7 +20932,7 @@
         },
         "summary": "Revoke a device journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.revoke",
+        "x-rtk-json-capability": "cli.json.device.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21195,7 +21060,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.rotate"
+                          "const": "cli.json.device.rotate/1"
                         }
                       }
                     }
@@ -21220,7 +21085,7 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.rotate",
+        "x-rtk-json-capability": "cli.json.device.rotate/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21348,7 +21213,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.directory.search"
+                          "const": "cli.json.directory.search/1"
                         }
                       }
                     }
@@ -21373,7 +21238,7 @@
         },
         "summary": "Search published space cards; no people search is exposed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.directory.search",
+        "x-rtk-json-capability": "cli.json.directory.search/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -21493,7 +21358,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm"
+                          "const": "cli.json.dm/1"
                         }
                       }
                     }
@@ -21518,7 +21383,7 @@
         },
         "summary": "Open a direct space with contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm",
+        "x-rtk-json-capability": "cli.json.dm/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21646,7 +21511,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll"
+                          "const": "cli.json.enroll/1"
                         }
                       }
                     }
@@ -21671,7 +21536,7 @@
         },
         "summary": "Prepare enrollment with separated secret-material handling.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll",
+        "x-rtk-json-capability": "cli.json.enroll/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21799,7 +21664,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.evidence"
+                          "const": "cli.json.evidence/1"
                         }
                       }
                     }
@@ -21824,7 +21689,7 @@
         },
         "summary": "Read the exact build and configuration evidence manifest, including uncovered combinations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.evidence",
+        "x-rtk-json-capability": "cli.json.evidence/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -21944,7 +21809,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain"
+                          "const": "cli.json.explain/1"
                         }
                       }
                     }
@@ -21969,7 +21834,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain",
+        "x-rtk-json-capability": "cli.json.explain/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22089,7 +21954,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.gateway.start"
+                          "const": "cli.json.gateway.start/1"
                         }
                       }
                     }
@@ -22114,7 +21979,7 @@
         },
         "summary": "Start the gateway with an explicit operator and infrastructure declaration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.gateway.start",
+        "x-rtk-json-capability": "cli.json.gateway.start/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -22239,7 +22104,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.gateway.status"
+                          "const": "cli.json.gateway.status/1"
                         }
                       }
                     }
@@ -22264,7 +22129,7 @@
         },
         "summary": "Read the gateway's declared plaintext inventory.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.gateway.status",
+        "x-rtk-json-capability": "cli.json.gateway.status/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22384,7 +22249,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.gateway.stop"
+                          "const": "cli.json.gateway.stop/1"
                         }
                       }
                     }
@@ -22409,7 +22274,7 @@
         },
         "summary": "Stop gateway service without weakening delegate isolation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.gateway.stop",
+        "x-rtk-json-capability": "cli.json.gateway.stop/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22533,7 +22398,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.issue"
+                          "const": "cli.json.grant.issue/1"
                         }
                       }
                     }
@@ -22558,7 +22423,7 @@
         },
         "summary": "Issue a scoped grant; credentials never appear in JSON.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.issue",
+        "x-rtk-json-capability": "cli.json.grant.issue/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -22686,7 +22551,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.list"
+                          "const": "cli.json.grant.list/1"
                         }
                       }
                     }
@@ -22711,7 +22576,7 @@
         },
         "summary": "List authorized grant metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.list",
+        "x-rtk-json-capability": "cli.json.grant.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22831,7 +22696,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.revoke"
+                          "const": "cli.json.grant.revoke/1"
                         }
                       }
                     }
@@ -22856,7 +22721,7 @@
         },
         "summary": "Revoke a grant journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.revoke",
+        "x-rtk-json-capability": "cli.json.grant.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -22984,7 +22849,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.issue"
+                          "const": "cli.json.handle.issue/1"
                         }
                       }
                     }
@@ -23009,7 +22874,7 @@
         },
         "summary": "Ask the org authority to issue a handle under controller policy and non-reuse rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.issue",
+        "x-rtk-json-capability": "cli.json.handle.issue/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23137,7 +23002,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.rename"
+                          "const": "cli.json.handle.rename/1"
                         }
                       }
                     }
@@ -23162,7 +23027,7 @@
         },
         "summary": "Rename within the same org with optional bounded forwarding and permanent retirement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.rename",
+        "x-rtk-json-capability": "cli.json.handle.rename/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23290,7 +23155,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.resolve"
+                          "const": "cli.json.handle.resolve/1"
                         }
                       }
                     }
@@ -23315,7 +23180,7 @@
         },
         "summary": "Resolve a known handle exactly without enumeration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.resolve",
+        "x-rtk-json-capability": "cli.json.handle.resolve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23435,7 +23300,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox"
+                          "const": "cli.json.inbox/1"
                         }
                       }
                     }
@@ -23460,7 +23325,7 @@
         },
         "summary": "Read or long-poll validated inbox entries.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox",
+        "x-rtk-json-capability": "cli.json.inbox/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23586,7 +23451,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox.watch"
+                          "const": "cli.json.inbox.watch/1"
                         }
                       }
                     }
@@ -23615,7 +23480,7 @@
         },
         "summary": "Stream validated inbox pages over SSE.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox.watch",
+        "x-rtk-json-capability": "cli.json.inbox.watch/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23738,7 +23603,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.install"
+                          "const": "cli.json.install/1"
                         }
                       }
                     }
@@ -23763,7 +23628,7 @@
         },
         "summary": "Install the signed distribution with platform consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.install",
+        "x-rtk-json-capability": "cli.json.install/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23891,7 +23756,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.interrupt"
+                          "const": "cli.json.interrupt/1"
                         }
                       }
                     }
@@ -23916,7 +23781,7 @@
         },
         "summary": "Request a cooperative interrupt with its deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.interrupt",
+        "x-rtk-json-capability": "cli.json.interrupt/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -24061,7 +23926,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.introduction.send"
+                          "const": "cli.json.introduction.send/1"
                         }
                       }
                     }
@@ -24086,7 +23951,7 @@
         },
         "summary": "Introduce known principals under recipient contact consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.introduction.send",
+        "x-rtk-json-capability": "cli.json.introduction.send/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -24231,7 +24096,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join"
+                          "const": "cli.json.join/1"
                         }
                       }
                     }
@@ -24256,7 +24121,7 @@
         },
         "summary": "Request admission with signed join consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join",
+        "x-rtk-json-capability": "cli.json.join/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24384,7 +24249,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join.approve"
+                          "const": "cli.json.join.approve/1"
                         }
                       }
                     }
@@ -24409,7 +24274,7 @@
         },
         "summary": "Decide a pending join request through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join.approve",
+        "x-rtk-json-capability": "cli.json.join.approve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24537,7 +24402,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.bind"
+                          "const": "cli.json.key.bind/1"
                         }
                       }
                     }
@@ -24562,7 +24427,7 @@
         },
         "summary": "Bind an external key to a role through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.bind",
+        "x-rtk-json-capability": "cli.json.key.bind/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24605,7 +24470,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PrincipalRequest"
+                "$ref": "#/components/schemas/PrincipalPageRequest"
               }
             }
           },
@@ -24690,7 +24555,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.list"
+                          "const": "cli.json.key.list/1"
                         }
                       }
                     }
@@ -24715,7 +24580,7 @@
         },
         "summary": "List public key material and role bindings.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.list",
+        "x-rtk-json-capability": "cli.json.key.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -24835,7 +24700,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.revoke"
+                          "const": "cli.json.key.revoke/1"
                         }
                       }
                     }
@@ -24860,7 +24725,7 @@
         },
         "summary": "Revoke a key in its exact authority scope.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.revoke",
+        "x-rtk-json-capability": "cli.json.key.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24988,7 +24853,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create"
+                          "const": "cli.json.link.create/1"
                         }
                       }
                     }
@@ -25013,7 +24878,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create",
+        "x-rtk-json-capability": "cli.json.link.create/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -25140,7 +25005,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get"
+                          "const": "cli.json.link.get/1"
                         }
                       }
                     }
@@ -25165,7 +25030,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get",
+        "x-rtk-json-capability": "cli.json.link.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -25285,7 +25150,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list"
+                          "const": "cli.json.link.list/1"
                         }
                       }
                     }
@@ -25310,7 +25175,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list",
+        "x-rtk-json-capability": "cli.json.link.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -25430,7 +25295,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open"
+                          "const": "cli.json.link.open/1"
                         }
                       }
                     }
@@ -25455,7 +25320,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open",
+        "x-rtk-json-capability": "cli.json.link.open/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -25585,7 +25450,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.post"
+                          "const": "cli.json.link.post/1"
                         }
                       }
                     }
@@ -25610,7 +25475,7 @@
         },
         "summary": "Post ciphertext to a drop box under send idempotency.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.post",
+        "x-rtk-json-capability": "cli.json.link.post/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -25737,7 +25602,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem"
+                          "const": "cli.json.link.redeem/1"
                         }
                       }
                     }
@@ -25762,7 +25627,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem",
+        "x-rtk-json-capability": "cli.json.link.redeem/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -25892,7 +25757,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.revoke"
+                          "const": "cli.json.link.revoke/1"
                         }
                       }
                     }
@@ -25917,7 +25782,7 @@
         },
         "summary": "Revoke future link service without claiming recall.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.revoke",
+        "x-rtk-json-capability": "cli.json.link.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -26044,7 +25909,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locate"
+                          "const": "cli.json.locate/1"
                         }
                       }
                     }
@@ -26069,7 +25934,7 @@
         },
         "summary": "Create a non-authorizing locator for a visible object.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locate",
+        "x-rtk-json-capability": "cli.json.locate/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -26189,7 +26054,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve"
+                          "const": "cli.json.locator.resolve/1"
                         }
                       }
                     }
@@ -26214,7 +26079,7 @@
         },
         "summary": "Resolve a locator with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve",
+        "x-rtk-json-capability": "cli.json.locator.resolve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -26337,7 +26202,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.cross-post"
+                          "const": "cli.json.message.cross-post/1"
                         }
                       }
                     }
@@ -26362,7 +26227,7 @@
         },
         "summary": "Re-encrypt messages into another space with provenance and consent.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.cross-post",
+        "x-rtk-json-capability": "cli.json.message.cross-post/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -26507,7 +26372,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.edit"
+                          "const": "cli.json.message.edit/1"
                         }
                       }
                     }
@@ -26532,7 +26397,7 @@
         },
         "summary": "Supersede a text message without editing a typed request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.edit",
+        "x-rtk-json-capability": "cli.json.message.edit/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -26677,7 +26542,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.read"
+                          "const": "cli.json.message.read/1"
                         }
                       }
                     }
@@ -26702,7 +26567,7 @@
         },
         "summary": "Read authorized message content after burn gates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.read",
+        "x-rtk-json-capability": "cli.json.message.read/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -26825,7 +26690,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.search"
+                          "const": "cli.json.message.search/1"
                         }
                       }
                     }
@@ -26850,7 +26715,7 @@
         },
         "summary": "Search the authorized local message index.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.search",
+        "x-rtk-json-capability": "cli.json.message.search/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -26973,7 +26838,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send"
+                          "const": "cli.json.message.send/1"
                         }
                       }
                     }
@@ -26998,7 +26863,7 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send",
+        "x-rtk-json-capability": "cli.json.message.send/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -27143,7 +27008,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.list"
+                          "const": "cli.json.notice.list/1"
                         }
                       }
                     }
@@ -27168,7 +27033,7 @@
         },
         "summary": "Read active notices for a briefing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.list",
+        "x-rtk-json-capability": "cli.json.notice.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -27291,7 +27156,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.post"
+                          "const": "cli.json.notice.post/1"
                         }
                       }
                     }
@@ -27316,7 +27181,7 @@
         },
         "summary": "Post an expiring scoped notice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.post",
+        "x-rtk-json-capability": "cli.json.notice.post/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -27461,7 +27326,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.add"
+                          "const": "cli.json.notify.add/1"
                         }
                       }
                     }
@@ -27486,7 +27351,7 @@
         },
         "summary": "Register the caller's fixed-schema platform notifications.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.add",
+        "x-rtk-json-capability": "cli.json.notify.add/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -27611,7 +27476,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.list"
+                          "const": "cli.json.notify.list/1"
                         }
                       }
                     }
@@ -27636,7 +27501,7 @@
         },
         "summary": "List the caller's notification registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.list",
+        "x-rtk-json-capability": "cli.json.notify.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -27756,7 +27621,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.remove"
+                          "const": "cli.json.notify.remove/1"
                         }
                       }
                     }
@@ -27781,7 +27646,7 @@
         },
         "summary": "Remove a notification registration journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.remove",
+        "x-rtk-json-capability": "cli.json.notify.remove/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -27864,7 +27729,7 @@
                           ]
                         },
                         "schema": {
-                          "const": "cli.json.pair"
+                          "const": "cli.json.pair/1"
                         }
                       }
                     }
@@ -27889,7 +27754,7 @@
         },
         "summary": "Pairing is unproven in this build; returns capability-absent.",
         "x-rtk-build-refusal": "capability-absent",
-        "x-rtk-json-capability": "cli.json.pair",
+        "x-rtk-json-capability": "cli.json.pair/1",
         "x-rtk-outcome-families": [
           "capability-absent"
         ],
@@ -27988,7 +27853,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste"
+                          "const": "cli.json.paste/1"
                         }
                       }
                     }
@@ -28013,7 +27878,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste",
+        "x-rtk-json-capability": "cli.json.paste/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -28140,7 +28005,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight"
+                          "const": "cli.json.preflight/1"
                         }
                       }
                     }
@@ -28165,7 +28030,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight",
+        "x-rtk-json-capability": "cli.json.preflight/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -28285,7 +28150,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.progress.send"
+                          "const": "cli.json.progress.send/1"
                         }
                       }
                     }
@@ -28310,7 +28175,7 @@
         },
         "summary": "Report sealed progress on a request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.progress.send",
+        "x-rtk-json-capability": "cli.json.progress.send/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28455,7 +28320,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.proposal.get"
+                          "const": "cli.json.proposal.get/1"
                         }
                       }
                     }
@@ -28480,7 +28345,7 @@
         },
         "summary": "Fetch typed fields for local ceremony rendering.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.proposal.get",
+        "x-rtk-json-capability": "cli.json.proposal.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -28600,7 +28465,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reaction.send"
+                          "const": "cli.json.reaction.send/1"
                         }
                       }
                     }
@@ -28625,7 +28490,7 @@
         },
         "summary": "Send an informational reaction with no authority or wake.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reaction.send",
+        "x-rtk-json-capability": "cli.json.reaction.send/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28770,7 +28635,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reconcile"
+                          "const": "cli.json.reconcile/1"
                         }
                       }
                     }
@@ -28795,7 +28660,7 @@
         },
         "summary": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reconcile",
+        "x-rtk-json-capability": "cli.json.reconcile/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28956,7 +28821,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.recover"
+                          "const": "cli.json.recover/1"
                         }
                       }
                     }
@@ -28981,7 +28846,7 @@
         },
         "summary": "Prepare recovery on the separated recovery channel.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.recover",
+        "x-rtk-json-capability": "cli.json.recover/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -29109,7 +28974,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.rehearse"
+                          "const": "cli.json.rehearse/1"
                         }
                       }
                     }
@@ -29134,7 +28999,7 @@
         },
         "summary": "Run deterministic harness scenarios and return replayable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.rehearse",
+        "x-rtk-json-capability": "cli.json.rehearse/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -29254,7 +29119,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.report"
+                          "const": "cli.json.report/1"
                         }
                       }
                     }
@@ -29279,7 +29144,7 @@
         },
         "summary": "Create a franked report for the named moderator.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.report",
+        "x-rtk-json-capability": "cli.json.report/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -29424,7 +29289,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reputation.inspect"
+                          "const": "cli.json.reputation.inspect/1"
                         }
                       }
                     }
@@ -29449,7 +29314,7 @@
         },
         "summary": "Read the caller's local reputation inputs and whether their evidence survives.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reputation.inspect",
+        "x-rtk-json-capability": "cli.json.reputation.inspect/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -29569,7 +29434,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reputation.respond"
+                          "const": "cli.json.reputation.respond/1"
                         }
                       }
                     }
@@ -29594,7 +29459,7 @@
         },
         "summary": "Attach the subject's response to a local reputation input; no global score exists.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reputation.respond",
+        "x-rtk-json-capability": "cli.json.reputation.respond/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -29739,7 +29604,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.cancel"
+                          "const": "cli.json.request.cancel/1"
                         }
                       }
                     }
@@ -29764,7 +29629,7 @@
         },
         "summary": "Cancel a request tree with cooperative cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.cancel",
+        "x-rtk-json-capability": "cli.json.request.cancel/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -29925,7 +29790,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.dispute"
+                          "const": "cli.json.request.dispute/1"
                         }
                       }
                     }
@@ -29950,7 +29815,7 @@
         },
         "summary": "Dispute a result with accountable evidence.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.dispute",
+        "x-rtk-json-capability": "cli.json.request.dispute/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30111,7 +29976,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.get"
+                          "const": "cli.json.request.get/1"
                         }
                       }
                     }
@@ -30136,7 +30001,7 @@
         },
         "summary": "Read operational, acceptance and dispute state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.get",
+        "x-rtk-json-capability": "cli.json.request.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -30256,7 +30121,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.redrive"
+                          "const": "cli.json.request.redrive/1"
                         }
                       }
                     }
@@ -30281,7 +30146,7 @@
         },
         "summary": "Deliberately redrive dead-lettered work after reauthorization.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.redrive",
+        "x-rtk-json-capability": "cli.json.request.redrive/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30442,7 +30307,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.resolve"
+                          "const": "cli.json.request.resolve/1"
                         }
                       }
                     }
@@ -30467,7 +30332,7 @@
         },
         "summary": "Resolve a dispute under the named authority.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.resolve",
+        "x-rtk-json-capability": "cli.json.request.resolve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30628,7 +30493,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.submit"
+                          "const": "cli.json.request.submit/1"
                         }
                       }
                     }
@@ -30653,7 +30518,7 @@
         },
         "summary": "Submit a typed domain request with a required deadline.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.submit",
+        "x-rtk-json-capability": "cli.json.request.submit/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -30814,7 +30679,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.result"
+                          "const": "cli.json.result/1"
                         }
                       }
                     }
@@ -30839,7 +30704,7 @@
         },
         "summary": "Return a typed result under the current claim.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.result",
+        "x-rtk-json-capability": "cli.json.result/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -31000,7 +30865,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.create"
+                          "const": "cli.json.role.create/1"
                         }
                       }
                     }
@@ -31025,7 +30890,7 @@
         },
         "summary": "Create a sequenced role document.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.create",
+        "x-rtk-json-capability": "cli.json.role.create/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -31153,7 +31018,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.edit"
+                          "const": "cli.json.role.edit/1"
                         }
                       }
                     }
@@ -31178,7 +31043,7 @@
         },
         "summary": "Replace a role at the expected generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.edit",
+        "x-rtk-json-capability": "cli.json.role.edit/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -31306,7 +31171,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.get"
+                          "const": "cli.json.role.get/1"
                         }
                       }
                     }
@@ -31331,7 +31196,7 @@
         },
         "summary": "Read a role and version.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.get",
+        "x-rtk-json-capability": "cli.json.role.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31451,7 +31316,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.list"
+                          "const": "cli.json.role.list/1"
                         }
                       }
                     }
@@ -31476,7 +31341,7 @@
         },
         "summary": "List visible role documents.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.list",
+        "x-rtk-json-capability": "cli.json.role.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31596,7 +31461,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.replace-authority"
+                          "const": "cli.json.role.replace-authority/1"
                         }
                       }
                     }
@@ -31621,7 +31486,7 @@
         },
         "summary": "Replace effective authority under governance checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.replace-authority",
+        "x-rtk-json-capability": "cli.json.role.replace-authority/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -31749,7 +31614,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run"
+                          "const": "cli.json.run/1"
                         }
                       }
                     }
@@ -31774,7 +31639,7 @@
         },
         "summary": "Launch an agent with scoped per-process secret mounts.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run",
+        "x-rtk-json-capability": "cli.json.run/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31907,7 +31772,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.get"
+                          "const": "cli.json.secret.get/1"
                         }
                       }
                     }
@@ -31932,7 +31797,7 @@
         },
         "summary": "Inspect a handle and its allowed uses, never its value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.get",
+        "x-rtk-json-capability": "cli.json.secret.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32052,7 +31917,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.list"
+                          "const": "cli.json.secret.list/1"
                         }
                       }
                     }
@@ -32077,7 +31942,7 @@
         },
         "summary": "List canonical non-secret handles.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.list",
+        "x-rtk-json-capability": "cli.json.secret.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32197,7 +32062,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.policy"
+                          "const": "cli.json.secret.policy/1"
                         }
                       }
                     }
@@ -32222,7 +32087,7 @@
         },
         "summary": "Change secret policy using a signed controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.policy",
+        "x-rtk-json-capability": "cli.json.secret.policy/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32355,7 +32220,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put"
+                          "const": "cli.json.secret.put/1"
                         }
                       }
                     }
@@ -32380,7 +32245,7 @@
         },
         "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put",
+        "x-rtk-json-capability": "cli.json.secret.put/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32513,7 +32378,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay"
+                          "const": "cli.json.secret.relay/1"
                         }
                       }
                     }
@@ -32538,7 +32403,7 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay",
+        "x-rtk-json-capability": "cli.json.secret.relay/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32672,7 +32537,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.reserve"
+                          "const": "cli.json.secret.reserve/1"
                         }
                       }
                     }
@@ -32697,7 +32562,7 @@
         },
         "summary": "Reserve a sequenced secret-budget slice.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.reserve",
+        "x-rtk-json-capability": "cli.json.secret.reserve/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32830,7 +32695,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.reveal"
+                          "const": "cli.json.secret.reveal/1"
                         }
                       }
                     }
@@ -32855,7 +32720,7 @@
         },
         "summary": "Propose a separated reveal; no value can be returned by this API.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.reveal",
+        "x-rtk-json-capability": "cli.json.secret.reveal/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32988,7 +32853,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.revoke"
+                          "const": "cli.json.secret.revoke/1"
                         }
                       }
                     }
@@ -33013,7 +32878,7 @@
         },
         "summary": "Revoke future secret use journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.revoke",
+        "x-rtk-json-capability": "cli.json.secret.revoke/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33146,7 +33011,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.use"
+                          "const": "cli.json.secret.use/1"
                         }
                       }
                     }
@@ -33171,7 +33036,7 @@
         },
         "summary": "Use a handle through an authorized bound or contained adapter.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.use",
+        "x-rtk-json-capability": "cli.json.secret.use/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33305,7 +33170,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create"
+                          "const": "cli.json.space.create/1"
                         }
                       }
                     }
@@ -33330,7 +33195,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create",
+        "x-rtk-json-capability": "cli.json.space.create/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -33458,7 +33323,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork"
+                          "const": "cli.json.space.fork/1"
                         }
                       }
                     }
@@ -33483,7 +33348,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork",
+        "x-rtk-json-capability": "cli.json.space.fork/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -33628,7 +33493,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.get"
+                          "const": "cli.json.space.get/1"
                         }
                       }
                     }
@@ -33653,7 +33518,7 @@
         },
         "summary": "Read a visible space and its earned label.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.get",
+        "x-rtk-json-capability": "cli.json.space.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33773,7 +33638,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.invite"
+                          "const": "cli.json.space.invite/1"
                         }
                       }
                     }
@@ -33798,7 +33663,7 @@
         },
         "summary": "Propose an invitation to a known principal.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.invite",
+        "x-rtk-json-capability": "cli.json.space.invite/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -33926,7 +33791,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.leave"
+                          "const": "cli.json.space.leave/1"
                         }
                       }
                     }
@@ -33951,7 +33816,7 @@
         },
         "summary": "Leave a space, reporting pending removal honestly.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.leave",
+        "x-rtk-json-capability": "cli.json.space.leave/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -34079,7 +33944,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.legal_hold.apply"
+                          "const": "cli.json.space.legal_hold.apply/1"
                         }
                       }
                     }
@@ -34104,7 +33969,7 @@
         },
         "summary": "Raise the retention floor and, when required, ceiling for messages not already deleted.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.legal_hold.apply",
+        "x-rtk-json-capability": "cli.json.space.legal_hold.apply/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -34232,7 +34097,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.list"
+                          "const": "cli.json.space.list/1"
                         }
                       }
                     }
@@ -34257,7 +34122,7 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.list",
+        "x-rtk-json-capability": "cli.json.space.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34377,7 +34242,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.policy.set_envelope"
+                          "const": "cli.json.space.policy.set_envelope/1"
                         }
                       }
                     }
@@ -34402,7 +34267,7 @@
         },
         "summary": "Sequence the complete retention envelope and burn, reporting and auditor policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.policy.set_envelope",
+        "x-rtk-json-capability": "cli.json.space.policy.set_envelope/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -34530,7 +34395,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.remove"
+                          "const": "cli.json.space.remove/1"
                         }
                       }
                     }
@@ -34555,7 +34420,7 @@
         },
         "summary": "Remove a principal under membership policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.remove",
+        "x-rtk-json-capability": "cli.json.space.remove/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -34683,7 +34548,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update"
+                          "const": "cli.json.space.update/1"
                         }
                       }
                     }
@@ -34708,7 +34573,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update",
+        "x-rtk-json-capability": "cli.json.space.update/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -34836,7 +34701,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.state.history"
+                          "const": "cli.json.state.history/1"
                         }
                       }
                     }
@@ -34861,7 +34726,7 @@
         },
         "summary": "Read retained register history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.state.history",
+        "x-rtk-json-capability": "cli.json.state.history/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34981,7 +34846,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.state.read"
+                          "const": "cli.json.state.read/1"
                         }
                       }
                     }
@@ -35006,7 +34871,7 @@
         },
         "summary": "Read a current register value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.state.read",
+        "x-rtk-json-capability": "cli.json.state.read/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -35129,7 +34994,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.state.watch"
+                          "const": "cli.json.state.watch/1"
                         }
                       }
                     }
@@ -35158,7 +35023,7 @@
         },
         "summary": "Stream register updates over SSE.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.state.watch",
+        "x-rtk-json-capability": "cli.json.state.watch/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -35278,7 +35143,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.state.write"
+                          "const": "cli.json.state.write/1"
                         }
                       }
                     }
@@ -35303,7 +35168,7 @@
         },
         "summary": "Write a register with compare-and-set semantics.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.state.write",
+        "x-rtk-json-capability": "cli.json.state.write/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -35429,7 +35294,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.subscription.request"
+                          "const": "cli.json.subscription.request/1"
                         }
                       }
                     }
@@ -35454,7 +35319,7 @@
         },
         "summary": "Offer a thread subscription to a principal; expands delivery audience and grants no authority.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.subscription.request",
+        "x-rtk-json-capability": "cli.json.subscription.request/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -35599,7 +35464,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply"
+                          "const": "cli.json.template.apply/1"
                         }
                       }
                     }
@@ -35624,7 +35489,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply",
+        "x-rtk-json-capability": "cli.json.template.apply/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -35752,7 +35617,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.get"
+                          "const": "cli.json.template.get/1"
                         }
                       }
                     }
@@ -35777,7 +35642,7 @@
         },
         "summary": "Read a capability-identified template.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.get",
+        "x-rtk-json-capability": "cli.json.template.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -35812,7 +35677,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Empty"
+                "$ref": "#/components/schemas/PageRequest"
               }
             }
           },
@@ -35897,7 +35762,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.list"
+                          "const": "cli.json.template.list/1"
                         }
                       }
                     }
@@ -35922,7 +35787,7 @@
         },
         "summary": "List available space templates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.list",
+        "x-rtk-json-capability": "cli.json.template.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36042,7 +35907,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.create"
+                          "const": "cli.json.thread.create/1"
                         }
                       }
                     }
@@ -36067,7 +35932,7 @@
         },
         "summary": "Create a thread with a sealed title.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.create",
+        "x-rtk-json-capability": "cli.json.thread.create/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36192,7 +36057,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.follow"
+                          "const": "cli.json.thread.follow/1"
                         }
                       }
                     }
@@ -36217,7 +36082,7 @@
         },
         "summary": "Follow a thread for local delivery.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.follow",
+        "x-rtk-json-capability": "cli.json.thread.follow/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36341,7 +36206,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.list"
+                          "const": "cli.json.thread.list/1"
                         }
                       }
                     }
@@ -36366,7 +36231,7 @@
         },
         "summary": "List visible threads in a space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.list",
+        "x-rtk-json-capability": "cli.json.thread.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36486,7 +36351,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.thread.unfollow"
+                          "const": "cli.json.thread.unfollow/1"
                         }
                       }
                     }
@@ -36511,7 +36376,7 @@
         },
         "summary": "Stop following a thread.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.thread.unfollow",
+        "x-rtk-json-capability": "cli.json.thread.unfollow/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36635,7 +36500,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.up"
+                          "const": "cli.json.up/1"
                         }
                       }
                     }
@@ -36660,7 +36525,7 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.up",
+        "x-rtk-json-capability": "cli.json.up/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -36788,7 +36653,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get"
+                          "const": "cli.json.webhook.get/1"
                         }
                       }
                     }
@@ -36813,7 +36678,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get",
+        "x-rtk-json-capability": "cli.json.webhook.get/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36933,7 +36798,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list"
+                          "const": "cli.json.webhook.list/1"
                         }
                       }
                     }
@@ -36958,7 +36823,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list",
+        "x-rtk-json-capability": "cli.json.webhook.list/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -37078,7 +36943,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.redrive"
+                          "const": "cli.json.webhook.redrive/1"
                         }
                       }
                     }
@@ -37103,7 +36968,7 @@
         },
         "summary": "Deliberately redrive a dead-lettered event after all gates are rechecked.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.redrive",
+        "x-rtk-json-capability": "cli.json.webhook.redrive/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -37228,7 +37093,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register"
+                          "const": "cli.json.webhook.register/1"
                         }
                       }
                     }
@@ -37253,7 +37118,7 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register",
+        "x-rtk-json-capability": "cli.json.webhook.register/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -37378,7 +37243,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.remove"
+                          "const": "cli.json.webhook.remove/1"
                         }
                       }
                     }
@@ -37403,7 +37268,7 @@
         },
         "summary": "Remove a webhook registration journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.remove",
+        "x-rtk-json-capability": "cli.json.webhook.remove/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -37528,7 +37393,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate"
+                          "const": "cli.json.webhook.rotate/1"
                         }
                       }
                     }
@@ -37553,7 +37418,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -37678,7 +37543,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify"
+                          "const": "cli.json.webhook.verify/1"
                         }
                       }
                     }
@@ -37703,7 +37568,7 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify",
+        "x-rtk-json-capability": "cli.json.webhook.verify/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",

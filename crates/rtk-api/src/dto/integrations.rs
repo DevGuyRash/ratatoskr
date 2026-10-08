@@ -61,7 +61,6 @@ pub struct LinkPostRequest {
 
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LinkView {
     #[schemars(with = "Via<LinkId>")]
     pub link: LinkId,
@@ -100,7 +99,6 @@ pub struct SecretPutRequest {
 
 /// Custodian handoff only. Completed means the plan exists, not that the value has been ingested.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretIngestPlan {
     pub custodian_socket: String,
     #[schemars(with = "Via<RequestId>")]
@@ -111,7 +109,6 @@ pub struct SecretIngestPlan {
 
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretView {
     pub handle: Rce<SecretHandle>,
 }
@@ -134,7 +131,6 @@ pub struct SecretUseRequest {
 
 /// Projected adapter output and accounted use class; values stay at the custodian.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SecretUseResult {
     #[schemars(with = "Via<SecretHandleId>")]
     pub handle: SecretHandleId,
@@ -216,7 +212,6 @@ pub struct IngestProfile {
 
 /// Public registration state, without signing secrets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WebhookView {
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
@@ -273,7 +268,6 @@ pub struct BridgeAttachRequest {
 
 /// A declared bridge attachment and its operator exposure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BridgeView {
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
@@ -316,7 +310,6 @@ pub struct NotifyAddRequest {
 
 /// A recipient-chosen local alias; never another principal's display name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NotifySpace {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
@@ -327,7 +320,6 @@ pub struct NotifySpace {
 
 /// Own notification registration and its visible space destinations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NotifyView {
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
@@ -351,7 +343,6 @@ pub struct GatewayRequest {
 
 /// Public gateway declaration and delegates, never their credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct GatewayView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -379,7 +370,6 @@ pub struct DelegateCreateRequest {
 
 /// Public delegate scope and the ceremony/credential handoff reference.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DelegateView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
@@ -410,7 +400,6 @@ pub struct CallRequest {
 
 /// Public call state, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CallView {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
@@ -488,7 +477,7 @@ pub enum DigestCadence {
     Daily,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "class", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(tag = "class", rename_all = "kebab-case")]
 pub enum WebhookStance {
     E3AtMostOnce,
     DuplicateTolerant,

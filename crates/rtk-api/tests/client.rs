@@ -645,3 +645,30 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
         .unwrap();
     assert_eq!(json!(reply)["reply"]["reason"], "no-vetting-record:cpace");
 }
+
+#[tokio::test]
+async fn additive_response_fields_preserve_a_completed_mutation() {
+    let reply = ops::ThreadFollow::response(Reply::Completed { result: Empty {} }).unwrap();
+    let mut wire_reply = json!(reply);
+    wire_reply["future_metadata"] = json!(true);
+    wire_reply["reply"]["future_metadata"] = json!(true);
+    wire_reply["reply"]["result"]["future_metadata"] = json!(true);
+    let server = Server::raw(wire(
+        200,
+        "application/json",
+        &serde_json::to_vec(&wire_reply).unwrap(),
+    ));
+    let result = server
+        .client()
+        .call::<ops::ThreadFollow>(
+            &ThreadRequest {
+                space: SpaceId::from_bytes([1; 16]),
+                thread: rtk_types::ThreadId::from_bytes([2; 16]),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.reply.exit_code(), 0);
+    server.finish().await;
+}
