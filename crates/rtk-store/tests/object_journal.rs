@@ -206,3 +206,49 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 }
 #[path = "common/qualified_journal.rs"]
 mod qualified;
+
+#[tokio::test]
+async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+    use rtk_types::HasOutcome;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new(client, &endpoint, sign)
+        .await
+        .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    state
+        .lose_head_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = journal
+        .append_cas(
+            Scope::Deployment,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([1; 32]),
+            vec![1],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    assert!(matches!(
+        journal
+            .append_cas(
+                Scope::Deployment,
+                1,
+                lease,
+                EntryHash::GENESIS,
+                DedupKey([1; 32]),
+                vec![1]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    task.abort();
+    let _ = task.await;
+}

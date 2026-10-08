@@ -34,7 +34,10 @@ impl SqlitePrimaryStore {
     }
     /// Sets a space's relative service weight. Idle queues are removed after draining.
     pub fn set_weight(&self, space: SpaceId, weight: std::num::NonZeroU16) -> StoreResult<()> {
-        let mut weights = self.weights.lock().map_err(|_| StoreError::Unavailable)?;
+        let mut weights = self
+            .weights
+            .lock()
+            .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?;
         if weight.get() == 1 {
             weights.remove(&space);
         } else {
@@ -134,7 +137,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         let weight = *self
             .weights
             .lock()
-            .map_err(|_| StoreError::Unavailable)?
+            .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?
             .get(&space)
             .unwrap_or(&1);
         let session = self
@@ -353,12 +356,12 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.session
             .call(move |db| {
                 rtk_env::failpoint!("sequenced.before_commit")
-                    .map_err(|_| StoreError::Unavailable)?;
+                    .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?;
                 check_fence(db, s, lease)
             })
             .await?;
         self.session.commit().await?;
-        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::Unavailable)?;
+        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         Ok(self.items)
     }
 }

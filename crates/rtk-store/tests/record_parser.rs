@@ -22,3 +22,11 @@ fn invalid_claim_interval_is_rejected_before_persistence() {
     claim.closed_at = Some(rtk_types::Timestamp::UNIX_EPOCH);
     assert!(claim.to_record().is_err());
 }
+
+proptest::proptest! {
+    #[test]
+    fn restore_gate_rejects_unknown_strings(value in ".*") {
+        let result=rtk_store::restore_refusal_from_record(Some(&value));
+        proptest::prop_assert_eq!(result.is_ok(),value=="journal-unavailable" || value=="outcome-unknown: evidence-gap");
+    }
+}

@@ -49,6 +49,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 .collect()
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -58,6 +59,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 load_head(guard, scope, &key)
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn read_from(
@@ -102,7 +104,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 }
                 Ok(entries)
             })
-            .await
+            .await.map_err(journal_failure)
     }
 
     async fn advance_generation(
@@ -151,6 +153,7 @@ impl crate::JournalStore for SqliteJournalStore {
                 Ok(())
             })
             .await
+            .map_err(journal_failure)
     }
 
     async fn append_cas(
@@ -351,4 +354,11 @@ fn decode_entry(
 
 fn sqlite_error(_: rusqlite::Error) -> StoreError {
     StoreError::Unavailable
+}
+
+fn journal_failure(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Backend(_) => StoreError::Unavailable,
+        other => other,
+    }
 }

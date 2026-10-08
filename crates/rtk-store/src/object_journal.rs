@@ -236,11 +236,14 @@ where
                 "custodian must authenticate the original object request".into(),
             ));
         }
-        let mut response = self
-            .client
-            .execute(signed)
-            .await
-            .map_err(|_| StoreError::Unavailable)?;
+        let commit_write = method == Method::PUT && key.ends_with("/head");
+        let mut response = self.client.execute(signed).await.map_err(|error| {
+            if commit_write && !error.is_connect() && !error.is_builder() {
+                StoreError::CommitUnknown
+            } else {
+                StoreError::Unavailable
+            }
+        })?;
         if response.url() != &url || response.status().is_redirection() {
             return Err(StoreError::Invalid("object redirect refused".into()));
         }
@@ -261,11 +264,13 @@ where
             .transpose()
             .map_err(|_| StoreError::Invalid("object ETag is not text".into()))?;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| StoreError::Unavailable)?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            if commit_write {
+                StoreError::CommitUnknown
+            } else {
+                StoreError::Unavailable
+            }
+        })? {
             if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
                 return Err(StoreError::Invalid(
                     "object response exceeds journal limit".into(),
@@ -277,7 +282,15 @@ where
             && let Some(until) = retain_until
         {
             // GET exposes the retention of the stored version (PUT need not echo it).
-            let stored = Box::pin(self.request(Method::GET, key, None, None)).await?;
+            let stored = Box::pin(self.request(Method::GET, key, None, None))
+                .await
+                .map_err(|error| {
+                    if commit_write {
+                        StoreError::CommitUnknown
+                    } else {
+                        error
+                    }
+                })?;
             let version = stored
                 .headers
                 .get("x-amz-version-id")
@@ -299,9 +312,13 @@ where
                 || mode != Some("COMPLIANCE")
                 || retained.is_none_or(|v| v < until)
             {
-                return Err(StoreError::Invalid(
-                    "object store did not retain a compliance-locked version".into(),
-                ));
+                return Err(if commit_write {
+                    StoreError::CommitUnknown
+                } else {
+                    StoreError::Invalid(
+                        "object store did not retain a compliance-locked version".into(),
+                    )
+                });
             }
         }
         Ok(Object {
@@ -374,6 +391,7 @@ where
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
             s if s.is_success() => Ok(()),
+            s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
     }

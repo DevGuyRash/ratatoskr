@@ -13,6 +13,7 @@ pub struct FakeStore {
     pub ignore_cas: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
+    pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
     retention: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
@@ -157,6 +158,7 @@ pub async fn fake_s3() -> (
                     };
                     (status, response_body, tag)
                 };
+                if method=="PUT" && path.ends_with("/head") && state.lose_head_ack.swap(false,std::sync::atomic::Ordering::SeqCst) { return; }
                 let mut response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     response_body.len()

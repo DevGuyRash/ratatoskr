@@ -93,9 +93,13 @@ pub enum StoreError {
     /// The lease generation or holder is no longer current.
     #[error("fenced")]
     Fenced,
-    /// The independent journal or primary could not be reached.
+    /// The independent journal could not be reached before its commit point.
     #[error("journal-unavailable")]
     Unavailable,
+    /// A commit may have become durable, but its result was not received. Reconcile or
+    /// retry with the same deduplication key; never treat this as a definite failure.
+    #[error("outcome-unknown")]
+    CommitUnknown,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
     #[error("E1 unavailable: acknowledged writes may be lost on failover")]
     E1Unavailable,
@@ -135,6 +139,7 @@ impl HasOutcome for StoreError {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
             },
             Self::Unavailable => Outcome::JournalUnavailable,
+            Self::CommitUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },

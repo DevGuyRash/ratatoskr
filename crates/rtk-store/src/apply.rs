@@ -124,7 +124,7 @@ where
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
             apply(tx, &entry).await?;
             rtk_env::failpoint!("journal.after_domain_write")
-                .map_err(|_| StoreError::Unavailable)?;
+                .map_err(|_| StoreError::Backend("primary apply interrupted".into()))?;
             tx.record_applied(&entry).await?;
         }
         if tx.head().position == start.position {
@@ -195,17 +195,19 @@ where
     let outcome = journal
         .append_cas(scope, position, lease, head.hash, key, body)
         .await?;
-    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::Unavailable)?;
+    rtk_env::failpoint!("journal.after_append").map_err(|_| StoreError::CommitUnknown)?;
     let committed_head = match &outcome {
         AppendOutcome::Committed(head) => *head,
         AppendOutcome::Deduplicated(entry) => entry.head(),
     };
     if committed_head.position > tx.head().position {
-        apply_to_head(&mut tx, journal, committed_head, apply).await?;
+        apply_to_head(&mut tx, journal, committed_head, apply)
+            .await
+            .map_err(|_| StoreError::CommitUnknown)?;
     }
 
-    tx.commit().await?;
-    rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::Unavailable)?;
+    tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+    rtk_env::failpoint!("journal.after_apply").map_err(|_| StoreError::CommitUnknown)?;
     Ok(outcome)
 }
 
