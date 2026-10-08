@@ -955,6 +955,183 @@ fn sequenced_last_slot_is_shared_across_independent_custodian_states() {
 }
 
 #[test]
+fn sequenced_use_rejects_a_winner_from_another_policy() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(5),
+        slices: vec![],
+    };
+    let mut other = p.clone();
+    other.generation = Generation(7);
+    let mut foreign_register = SpendRegister::new(&other).unwrap();
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    let foreign = reserve_use(&mut foreign_register, &p, 1, c.custodian).unwrap();
+    c.register = Some(&foreign);
+    let mut state = UseState::new(&p, now()).unwrap();
+    let before = rtk_codec::to_vec(&state).unwrap();
+    let mut l = ledger();
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+    assert_eq!(l, ledger());
+    let mut register = SpendRegister::new(&p).unwrap();
+    let won = reserve_use(&mut register, &p, 1, c.custodian).unwrap();
+    c.register = Some(&won);
+    run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+}
+
+#[test]
+fn sequenced_relay_requires_a_winner_for_the_exact_transferred_count() {
+    let mut p = policy();
+    p.budget = BudgetPolicy {
+        mode: BudgetMode::Sequenced,
+        count: Some(5),
+        slices: vec![],
+    };
+    let mut rng = SeededRng::from_u64(82);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let credential = PolicyCredential::mint(
+        p.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        p.expires,
+        &mut rng,
+    )
+    .unwrap();
+    let mut check = verification(&key);
+    check.relay = true;
+    let verified = credential.verify(issuer.root().unwrap(), &check).unwrap();
+    let grant = SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 4,
+    };
+    let mut child = p.clone();
+    child.depth = 1;
+    child.recipients = vec![Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: grant.custodian,
+    }];
+    child.budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(4),
+        slices: vec![grant.clone()],
+    };
+    for uses in [1, 2, 4] {
+        let mut register = SpendRegister::new(&p).unwrap();
+        let won = register
+            .reserve(
+                CustodianId([1; 32]),
+                child.digest().unwrap(),
+                None,
+                Seq(1),
+                uses,
+                true,
+            )
+            .unwrap();
+        let input = RelayContext {
+            observed_capabilities: &OBSERVED,
+            leakage: LeakTransfer {
+                source: SliceId([1; 16]),
+                child: SliceId([2; 16]),
+                bits: 12,
+            },
+            role_membership_verified: false,
+            target: &rtk_proto::RelayTarget::Principal(principal(3)),
+            share_authorized: true,
+            consent: true,
+            source_custodian: CustodianId([1; 32]),
+            source_slice: SliceId([1; 16]),
+            grant: grant.clone(),
+            register: Some(&won),
+            revocation_as_of: now(),
+            path: recipient_path(),
+        };
+        let mut state = UseState::new(&p, now()).unwrap();
+        let before = rtk_codec::to_vec(&state).unwrap();
+        let mut l = ledger();
+        let result = state.relay(&verified, &child, &input, &mut l, now());
+        if uses < 4 {
+            assert_eq!(
+                result.err().unwrap().outcome(),
+                Outcome::SecretUseDenied { reason: None }
+            );
+            assert_eq!(rtk_codec::to_vec(&state).unwrap(), before);
+            assert_eq!(l, ledger());
+        } else {
+            let decision = result.unwrap();
+            assert_eq!(decision.transferred, 4);
+            assert_eq!(decision.policy.budget.count, Some(4));
+            assert_eq!(l.slice_cap(SliceId([1; 16])), Some(36));
+            assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
+        }
+        assert_eq!(register.remaining(), 5 - uses);
+    }
+}
+
+#[test]
+fn signing_key_cannot_use_a_non_key_bound_mra3_adapter() {
+    let mut p = policy();
+    p.evidence.kind = SecretKind::SigningKey;
+    let observed = p.evidence.clone();
+    let d = destination();
+    let mut a = adapter();
+    a.crypto_output = None;
+    let mut c = context(&d, &a);
+    c.observed_capabilities = &observed;
+    c.custody.class = CustodianClass::Sc1;
+    let mut state = UseState::new(&p, now()).unwrap();
+    let mut l = ledger();
+    assert_eq!(
+        run(&p, &mut state, &mut l, &c, 1, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretUseDenied { reason: None }
+    );
+    assert_eq!(state.counts().total_remaining(), Some(100));
+    assert_eq!(l, ledger());
+    a.key_bound = true;
+    a.crypto_output = Some(custody::CryptoOutput::PublicSignature);
+    let mut c = context(&d, &a);
+    c.observed_capabilities = &observed;
+    c.custody.class = CustodianClass::Sc1;
+    run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+}
+
+#[test]
+fn tier_l_verifier_read_is_reveal_equivalent_at_admission() {
+    let p = policy();
+    let d = destination();
+    for (entropy, reads_own_verifier) in [(20, true), (20, false), (128, true)] {
+        let mut a = adapter();
+        a.crypto_output = None;
+        a.reads_own_verifier = reads_own_verifier;
+        let c = context(&d, &a);
+        let mut state = UseState::new(&p, now()).unwrap();
+        let mut l = LeakageLedger::new(p.lineage, entropy, 80, None).unwrap();
+        let admitted = run(&p, &mut state, &mut l, &c, 1, now()).unwrap();
+        let reveal_equivalent = entropy < 80 && reads_own_verifier;
+        assert_eq!(admitted.reveal_equivalent(), reveal_equivalent);
+        assert_eq!(
+            state.revealed_agents().contains(&principal(2)),
+            reveal_equivalent
+        );
+        assert_eq!(state.rotate_at_source(), reveal_equivalent);
+        assert_eq!(state.counts().total_remaining(), Some(99));
+    }
+}
+
+#[test]
 fn sequenced_handles_show_last_known_count_across_out_of_order_winners() {
     let mut p = policy();
     p.budget = BudgetPolicy {

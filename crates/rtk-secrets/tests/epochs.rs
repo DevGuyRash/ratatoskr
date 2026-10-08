@@ -270,6 +270,43 @@ fn operator_label_counts_only_actual_current_independent_cosigners() {
 }
 
 #[test]
+fn anchored_commit_rejects_a_fenced_out_custodian_without_redeeming_authorization() {
+    let mut v = VerifierState::new(set()).unwrap();
+    let mut anchor = AnchorGuard::new(AnchoredHead {
+        epoch: v.epoch(),
+        sequence: Seq(0),
+        digest: [0; 32],
+        fencing: 1,
+    });
+    anchor.takeover(1, 2, true).unwrap();
+    let before = anchor.head().clone();
+    let digest = [3; 32];
+    let command = anchor.commit_command(digest, v.epoch()).unwrap();
+    let proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    let auth = v
+        .authorize(AuthorizationId([1; 16]), command, None, Some(&proof))
+        .unwrap();
+    assert_eq!(
+        anchor
+            .commit(1, digest, &mut v, &auth, Some(&proof))
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(anchor.head(), &before);
+    anchor
+        .commit(2, digest, &mut v, &auth, Some(&proof))
+        .unwrap();
+    assert_eq!(anchor.head().digest, digest);
+    assert_eq!(anchor.head().sequence, Seq(1));
+    assert_eq!(anchor.head().fencing, 2);
+}
+
+#[test]
 fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
     use rtk_secrets::ledger::*;
     use std::collections::BTreeMap;
