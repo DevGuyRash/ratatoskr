@@ -76,6 +76,37 @@ impl ReplayCache {
             capacity,
         })
     }
+    /// Save in authenticated local storage before acknowledging the protected request.
+    /// The record contains public key identifiers, nonces and their absolute expiry only.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        rtk_codec::to_vec(&self.entries).map_err(|_| Error::malformed("replay cache encoding"))
+    }
+    /// Reload a trusted snapshot without extending any nonce lifetime. If storage is lost,
+    /// rotate the admitted holder/session key instead of creating an empty cache for it.
+    pub fn restore(bytes: &[u8], capacity: usize, now: Timestamp) -> Result<Self> {
+        let mut cache = Self::new(capacity)?;
+        let mut entries: BTreeMap<(String, String), Timestamp> = rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: capacity
+                    .saturating_mul(600)
+                    .min(rtk_codec::Limits::DEFAULT.max_size),
+                max_depth: 8,
+                max_seq_len: capacity.max(2),
+            },
+        )
+        .map_err(|_| Error::malformed("replay cache record"))?;
+        if entries.len() > capacity
+            || entries.keys().any(|(key, nonce)| {
+                key.is_empty() || key.len() > 256 || nonce.is_empty() || nonce.len() > 256
+            })
+        {
+            return Err(Error::malformed("replay cache identity"));
+        }
+        entries.retain(|_, until| now <= *until);
+        cache.entries = entries;
+        Ok(cache)
+    }
     pub(crate) fn accept(
         &mut self,
         proof: &Verified,

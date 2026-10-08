@@ -215,6 +215,8 @@ fn holder_signature_binds_all_request_parts_and_rejects_replay() {
         now(),
     )
     .unwrap();
+    let snapshot = replay.snapshot().unwrap();
+    replay = hs::ReplayCache::restore(&snapshot, 1, now()).unwrap();
     assert!(
         hs::verify(
             &req,
@@ -322,6 +324,7 @@ proptest::proptest! {
         let _ = parse_signature_header(&text);
         let _ = parse_timestamp(&text);
         let _ = Ed25519VerifyingKey::from_prefixed(&text);
+        let _ = hs::ReplayCache::restore(text.as_bytes(), 8, now());
         let _ = hs::signature_base(&hs::Request { method: &http::Method::POST, uri: &"https://example.com/".parse().unwrap(), headers: &http::HeaderMap::new(), body: b"" }, &text, "rtk");
     }
 }
