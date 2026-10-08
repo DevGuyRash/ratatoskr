@@ -295,7 +295,7 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     if submit.token.holder != caller.key.to_bytes()
-        || submit.token.audience != shared.broker_id().to_string()
+        || submit.token.audience != format!("{:?}", shared.broker_id())
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }

@@ -69,7 +69,7 @@ pub fn consent_token(
             rtk_policy::Right::new(name).unwrap()
         })
         .collect::<Vec<_>>();
-    let audience = broker.to_string();
+    let audience = format!("{:?}", broker);
     let claims = rtk_policy::CapabilityClaims::new(
         identity.principal.to_string(),
         audience.clone(),
