@@ -329,31 +329,6 @@ proptest::proptest! {
     }
 }
 
-#[test]
-fn data_free_cloudevents_are_valid_but_dual_data_is_not() {
-    use rtk_webhooks::cloudevents::CloudEvent;
-    CloudEvent::from_json(
-        br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping"}"#,
-    )
-    .unwrap();
-    assert!(CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":{},"data_base64":"eA=="}"#).is_err());
-}
-
-#[test]
-fn cloudevents_null_data_is_present_and_extensions_are_ce_typed() {
-    use rtk_webhooks::cloudevents::CloudEvent;
-    let event = CloudEvent::from_json(
-        br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":null}"#,
-    )
-    .unwrap();
-    assert_eq!(event.data, Some(serde_json::Value::Null));
-    assert!(CloudEvent::from_json(br#"{"specversion":"1.0","id":"1","source":"https://x.example","type":"ping","data":null,"data_base64":"eA=="}"#).is_err());
-    assert!(
-        event
-            .with_extension("fraction", serde_json::json!(1.5))
-            .is_err()
-    );
-}
 #[tokio::test]
 async fn signing_size_limit_precedes_the_custodian_call() {
     let signer = WebhookSigner::CompatHmac(SecretHandleId::from_bytes([1; 16]));

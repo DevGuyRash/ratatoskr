@@ -3,8 +3,6 @@
 use crate::error::{Error, Result};
 use rtk_types::{MessageRef, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// The structured JSON media type required for CloudEvents HTTP delivery.
@@ -12,167 +10,64 @@ pub const CONTENT_TYPE: &str = "application/cloudevents+json; charset=utf-8";
 /// The Ratatoskr ping event type.
 pub const ACTIVITY_TYPE: &str = "ratatoskr.activity";
 
-/// A CloudEvents 1.0 structured JSON event. Extension attributes are kept in a separate map so
-/// callers cannot accidentally put registrant-controlled fields into the fixed envelope.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CloudEvent {
-    /// CloudEvents version.
-    pub specversion: String,
-    /// Event identity, unique within `source`.
-    pub id: String,
-    /// URI-reference identifying the producer.
-    pub source: String,
-    /// Event type.
+/// The fixed §17.3 activity envelope; no arbitrary CloudEvents extensions.
+#[derive(Serialize)]
+pub struct PingEvent {
+    specversion: &'static str,
+    id: String,
+    source: String,
     #[serde(rename = "type")]
-    pub event_type: String,
-    /// Optional content type for `data`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub datacontenttype: Option<String>,
-    /// Optional schema URI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dataschema: Option<String>,
-    /// Optional subject.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    /// Optional RFC 3339 creation time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time: Option<String>,
-    /// JSON event data. This and `data_base64` are mutually exclusive; both can be absent.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_data"
-    )]
-    pub data: Option<Value>,
-    /// Binary event data represented by standard padded base64.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present_base64"
-    )]
-    pub data_base64: Option<String>,
-    /// Lowercase extension attributes.
-    #[serde(flatten)]
-    pub extensions: BTreeMap<String, Value>,
+    event_type: &'static str,
+    time: String,
+    data: PingData,
+}
+impl PingEvent {
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| Error::malformed("ping serialization"))
+    }
 }
 
-impl CloudEvent {
-    /// Construct a JSON-data CloudEvent with an injected creation time.
-    pub fn new<D: Serialize>(
-        id: impl Into<String>,
-        source: impl Into<String>,
-        event_type: impl Into<String>,
-        time: Timestamp,
-        data: D,
-    ) -> Result<Self> {
-        let data = serde_json::to_value(data).map_err(|_| Error::malformed("event data"))?;
-        let event = Self {
-            specversion: "1.0".to_owned(),
-            id: id.into(),
-            source: source.into(),
-            event_type: event_type.into(),
-            datacontenttype: None,
-            dataschema: None,
-            subject: None,
-            time: Some(format_timestamp(time)?),
-            data: Some(data),
-            data_base64: None,
-            extensions: BTreeMap::new(),
-        };
-        event.validate()?;
-        Ok(event)
-    }
-
-    /// Construct a binary-data CloudEvent. The envelope remains JSON while `data_base64` carries
-    /// the exact bytes.
-    pub fn with_base64(
-        id: impl Into<String>,
-        source: impl Into<String>,
-        event_type: impl Into<String>,
-        time: Timestamp,
-        data: &[u8],
-    ) -> Result<Self> {
-        let event = Self {
-            specversion: "1.0".to_owned(),
-            id: id.into(),
-            source: source.into(),
-            event_type: event_type.into(),
-            datacontenttype: None,
-            dataschema: None,
-            subject: None,
-            time: Some(format_timestamp(time)?),
-            data: None,
-            data_base64: Some(data_encoding::BASE64.encode(data)),
-            extensions: BTreeMap::new(),
-        };
-        event.validate()?;
-        Ok(event)
-    }
-
-    /// Add one CloudEvents extension attribute. Names and JSON value types are checked now.
-    pub fn with_extension(mut self, name: impl Into<String>, value: Value) -> Result<Self> {
-        let name = name.into();
-        validate_extension(&name, &value)?;
-        self.extensions.insert(name, value);
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Validate the CloudEvents required attributes and data exclusivity.
-    pub fn validate(&self) -> Result<()> {
-        if self.specversion != "1.0"
-            || self.id.is_empty()
-            || self.source.is_empty()
-            || self.event_type.is_empty()
-            || self.id.len() > 512
-            || self.source.len() > 2048
-            || self.event_type.len() > 256
-            || self
-                .source
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            || url::Url::parse("https://cloudevents.invalid/")
-                .and_then(|base| base.join(&self.source))
-                .is_err()
-        {
-            return Err(Error::malformed("invalid CloudEvents required attribute"));
-        }
-        if self.data.is_some() && self.data_base64.is_some() {
-            return Err(Error::malformed("CloudEvents data must be exclusive"));
-        }
-        if let Some(time) = &self.time {
-            parse_timestamp(time)?;
-        }
-        if self
-            .data_base64
-            .as_ref()
-            .is_some_and(|value| data_encoding::BASE64.decode(value.as_bytes()).is_err())
-        {
-            return Err(Error::malformed("CloudEvents binary data"));
-        }
-        for (name, value) in &self.extensions {
-            validate_extension(name, value)?;
-        }
-        Ok(())
-    }
-
-    /// Serialize the validated envelope once. The returned bytes are the immutable bytes to
-    /// journal and sign; callers must not parse and reserialize them between attempts.
+/// The fixed §17.3 plaintext export envelope.
+#[derive(Serialize)]
+pub struct EgressEvent {
+    specversion: &'static str,
+    id: String,
+    source: String,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    time: String,
+    data: EgressData,
+}
+impl EgressEvent {
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        serde_json::to_vec(self).map_err(|_| Error::malformed("CloudEvents serialization"))
+        serde_json::to_vec(self).map_err(|_| Error::malformed("egress serialization"))
     }
-
-    /// Parse a structured JSON envelope without changing the received body used for signatures.
-    pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > rtk_types::defaults::INGEST_BODY_DECLARED_MAX as usize {
-            return Err(Error::bound(rtk_types::Param::IngestBodyMaxSize));
-        }
-        let event: Self =
-            serde_json::from_slice(bytes).map_err(|_| Error::malformed("CloudEvents JSON"))?;
-        event.validate()?;
-        Ok(event)
+}
+fn validate_attributes(id: &str, source: &str) -> Result<()> {
+    crate::signing::validate_event_id(id)?;
+    if source.is_empty()
+        || source.len() > 2048
+        || source.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::malformed("event source"));
     }
+    Ok(())
+}
+pub fn egress_event(
+    id: &str,
+    source: &str,
+    created: Timestamp,
+    data: EgressData,
+) -> Result<EgressEvent> {
+    validate_attributes(id, source)?;
+    Ok(EgressEvent {
+        specversion: "1.0",
+        id: id.into(),
+        source: source.into(),
+        event_type: "ratatoskr.message",
+        time: format_timestamp(created)?,
+        data,
+    })
 }
 
 /// The content-free data carried by a ping. Burn-classed pings leave `cursor` and `kind` absent.
@@ -200,13 +95,23 @@ pub fn ping_event(
     time: Timestamp,
     data: PingData,
     burned: bool,
-) -> Result<CloudEvent> {
+) -> Result<PingEvent> {
     let mut data = data;
     if burned {
         data.cursor = None;
         data.kind = None;
     }
-    CloudEvent::new(event_id, broker_source, ACTIVITY_TYPE, time, data)
+    let id = event_id.into();
+    let source = broker_source.into();
+    validate_attributes(&id, &source)?;
+    Ok(PingEvent {
+        specversion: "1.0",
+        id,
+        source,
+        event_type: ACTIVITY_TYPE,
+        time: format_timestamp(time)?,
+        data,
+    })
 }
 
 /// Egress data shape. The message text is explicitly untrusted and the ledger reference is
@@ -255,12 +160,6 @@ impl EgressData {
         self.burn_by = Some(format_timestamp(time)?);
         Ok(self)
     }
-
-    /// Add an attachment handle; the handle is opaque and no bytes are read here.
-    pub fn with_attachment_handle(mut self, handle: impl Into<String>) -> Self {
-        self.attachment_handles.push(handle.into());
-        self
-    }
 }
 
 /// Format an injected Ratatoskr timestamp as CloudEvents RFC 3339 UTC.
@@ -286,59 +185,6 @@ pub fn parse_timestamp(value: &str) -> Result<Timestamp> {
     Ok(Timestamp::from_millis(millis))
 }
 
-fn validate_extension(name: &str, value: &Value) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        || matches!(
-            name,
-            "specversion"
-                | "id"
-                | "source"
-                | "type"
-                | "datacontenttype"
-                | "dataschema"
-                | "subject"
-                | "time"
-                | "data"
-                | "data_base64"
-        )
-        || !match value {
-            Value::String(_) | Value::Bool(_) => true,
-            Value::Number(n) => n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
-            _ => false,
-        }
-    {
-        return Err(Error::malformed("invalid CloudEvents extension"));
-    }
-    Ok(())
-}
-
-/// Convert a JSON object to an extension map while checking all keys and values.
-pub fn extensions_from_object(object: &Map<String, Value>) -> Result<BTreeMap<String, Value>> {
-    object
-        .iter()
-        .map(|(name, value)| {
-            validate_extension(name, value)?;
-            Ok((name.clone(), value.clone()))
-        })
-        .collect()
-}
-
-fn present_data<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> core::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
-fn present_base64<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> core::result::Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +206,7 @@ mod tests {
         )
         .unwrap();
         let bytes = event.to_json().unwrap();
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["type"], ACTIVITY_TYPE);
         assert!(parsed["data"]["cursor"].is_null());
         assert!(parsed["data"]["kind"].is_null());

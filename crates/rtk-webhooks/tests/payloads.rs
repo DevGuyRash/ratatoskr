@@ -267,8 +267,7 @@ async fn rotation_keeps_pins_and_queued_keys_until_both_conditions_hold() {
 
 proptest::proptest! {
     #[test]
-    fn cloud_event_and_profile_parsers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..10000)) {
-        let _ = cloudevents::CloudEvent::from_json(&bytes);
+    fn stored_event_and_profile_parsers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..10000)) {
         let _ = FrozenEvent::restore(&bytes, [0; 32]);
         let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(6), rtk_crypto::KeyClass::Device);
         let _ = ingest::VerifiedProfile::decode_signed(&bytes, &key.verifying_key());

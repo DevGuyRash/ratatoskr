@@ -2,7 +2,7 @@
 //! retry and redrive only borrow the resulting bytes and their stored digest.
 use crate::{
     Error, Result,
-    cloudevents::{self, CloudEvent, PingData},
+    cloudevents::{self, PingData},
     registration::EffectScope,
 };
 use rtk_proto::LedgerId;
@@ -137,13 +137,8 @@ impl FrozenEvent {
         if let Some(by) = input.burn_by {
             data = data.with_burn_by(by)?;
         }
-        let event = CloudEvent::new(
-            input.id.as_str(),
-            input.source,
-            "ratatoskr.message",
-            input.created,
-            data,
-        )?;
+        let event =
+            cloudevents::egress_event(input.id.as_str(), input.source, input.created, data)?;
         let mut bytes = Zeroizing::new(event.to_json()?);
         if bytes.len() > defaults::EGRESS_EVENT_MAX_SIZE as usize {
             return Err(Error::bound(Param::EgressEventMaxSize));
