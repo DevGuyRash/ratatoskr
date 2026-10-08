@@ -80,7 +80,9 @@ impl Custodian {
     /// Open or create the custodian's state, verify it against the anchored head, and detect
     /// this custodian's own restoration (§4.6) before it serves anything: a database older than
     /// the key store's monotonic counter discards every partitioned slice this custodian holds
-    /// and marks its leakage ledgers unverifiable.
+    /// and marks its leakage ledgers unverifiable. A charged release a crash left open is then
+    /// settled: committed as `sealed` if it never committed (its reservation stays charged) and
+    /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
         let CustodianConfig {
             store,
@@ -175,6 +177,10 @@ impl Custodian {
                     Ok(())
                 })
                 .await?;
+        }
+        if !halted {
+            // CI-4′: a release reserved before a crash is settled before anything else runs.
+            custodian.settle_open_releases().await?;
         }
         Ok(custodian)
     }

@@ -3,6 +3,7 @@
 //! another device, a relayed child, and rotation to a newer generation (R-CONT for a
 //! non-independent rotation, R-IND′ for an independent replacement, which freezes the old
 //! lineage). A carrier that is not the final recipient holds no key that opens the envelope.
+use crate::cells::leak_slice;
 use crate::commit::authorize;
 use crate::custodian::Custodian;
 use crate::envelope::PolicyBundle;
@@ -18,15 +19,6 @@ use rtk_secrets::registry::{Fingerprint, Registration};
 use rtk_secrets::{CustodianId, SliceId};
 use rtk_types::{LineageId, MraClass, Outcome, SecretHandle, UseClass, defaults};
 use std::collections::BTreeSet;
-
-/// This custodian's slice of a lineage's leakage budget.
-fn leak_slice(lineage: LineageId, custodian: CustodianId) -> SliceId {
-    let digest = rtk_proto::tagged_digest("ratatoskr.secret.leak-slice", &(lineage, custodian))
-        .unwrap_or([0; 32]);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&digest[..16]);
-    SliceId(id)
-}
 
 /// Whether `activation` is the creator's separate ceremony over this exact import: confirmed on
 /// a separated channel by the device whose key KT names, over the rendered activation digest.

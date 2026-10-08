@@ -24,7 +24,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_secrets::ledger::Charge;
 use rtk_secrets::machine::AdmittedUse;
 use rtk_secrets::release::{Admission, Channel, ChargeSource};
-use rtk_secrets::{CellId, ReleaseId};
+use rtk_secrets::{CellId, CustodianId, ReleaseId, SliceId};
 use rtk_types::{LineageId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -173,7 +173,6 @@ impl Custodian {
         record: &crate::state::HandleRecord,
         admitted: &AdmittedUse,
         channel: Channel,
-        source: ChargeSource,
         compute: F,
     ) -> Result<[u8; 16]>
     where
@@ -182,17 +181,19 @@ impl Custodian {
         let cell = CellId(self.random());
         let lineage = record.lineage;
         let owner = self.inner.keys.statement_key();
+        let me = self.inner.keys.custodian_id();
         self.transact(|txn, _| {
             // Its only release is the admitted one, already reserved: no further need.
             txn.releases_mut().create_cell(cell, Charge::bits(0)?, 1)?;
             let (releases, ledgers) = txn.releases_and_ledgers();
+            let sources = charge_sources(releases, cell, lineage, me)?;
             releases.deliver(
                 cell,
                 1,
                 lineage,
                 rtk_secrets::release::Provenance::Veiled,
                 ledgers,
-                &sources(lineage, source.clone()),
+                &sources,
             )?;
             txn.put_cell(
                 cell,
@@ -210,7 +211,7 @@ impl Custodian {
         })
         .await?;
         let observable = self
-            .charged_release(cell, admitted, channel, sources(lineage, source), compute)
+            .charged_release(cell, admitted, channel, lineage, compute)
             .await;
         self.destroy_cell(cell).await?;
         observable
@@ -224,7 +225,7 @@ impl Custodian {
         cell: CellId,
         admitted: &AdmittedUse,
         channel: Channel,
-        sources: BTreeMap<LineageId, ChargeSource>,
+        lineage: LineageId,
         compute: F,
     ) -> Result<[u8; 16]>
     where
@@ -232,6 +233,7 @@ impl Custodian {
     {
         let release = admitted.release();
         let handle = admitted.handle();
+        let me = self.inner.keys.custodian_id();
         let (admission, fence) = self
             .transact(|txn, _| {
                 let fence = txn
@@ -239,6 +241,9 @@ impl Custodian {
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown cell"))?
                     .fence;
                 let (releases, ledgers) = txn.releases_and_ledgers();
+                // The full charge is reserved against every lineage in the cell's label Λ and
+                // the use's own lineage, each from this custodian's slice.
+                let sources = charge_sources(releases, cell, lineage, me)?;
                 let admission = releases.reserve_use(
                     cell,
                     fence,
@@ -374,12 +379,38 @@ pub(crate) fn release_id(cell_key: &VerifyingKey, nonce: &[u8; 32]) -> Result<Re
     Ok(ReleaseId(id))
 }
 
-/// The charge sources of a use: this custodian's slice of the use's lineage.
-pub(crate) fn sources(
+/// This custodian's slice of a lineage's leakage budget.
+pub(crate) fn leak_slice(lineage: LineageId, custodian: CustodianId) -> SliceId {
+    let digest = rtk_proto::tagged_digest("ratatoskr.secret.leak-slice", &(lineage, custodian))
+        .unwrap_or([0; 32]);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    SliceId(id)
+}
+
+/// The charge sources of a release or delivery into `cell`: this custodian's slice of every
+/// lineage in the cell's label Λ and of `lineage`.
+pub(crate) fn charge_sources(
+    releases: &rtk_secrets::release::ReleaseBook,
+    cell: CellId,
     lineage: LineageId,
-    source: ChargeSource,
-) -> BTreeMap<LineageId, ChargeSource> {
-    BTreeMap::from([(lineage, source)])
+    me: CustodianId,
+) -> Result<BTreeMap<LineageId, ChargeSource>> {
+    Ok(releases
+        .lineages(cell)?
+        .iter()
+        .copied()
+        .chain([lineage])
+        .map(|l| {
+            (
+                l,
+                ChargeSource {
+                    slice: leak_slice(l, me),
+                    custodian: me,
+                },
+            )
+        })
+        .collect())
 }
 
 /// A channel of `symbols` values in one bucket, emitted `delay_ms` after `at`.

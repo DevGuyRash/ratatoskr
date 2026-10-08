@@ -105,6 +105,12 @@ impl Custodian {
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
                 Err(Error::new(e.outcome(), NOT_SENT))
             }
+            // The destination answered with a status other than success (a redirect, which is
+            // never followed, included): that answer is definite, and it is the adapter's one
+            // fixed typed error.
+            Err(e) if e.response_status.is_some_and(|s| !(200..300).contains(&s)) => {
+                Err(crate::adapter::schema::fixed_error())
+            }
             Err(_) => Err(Error::unknown(
                 "the request may have reached the destination",
             )),

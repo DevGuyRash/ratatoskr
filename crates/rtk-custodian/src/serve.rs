@@ -81,13 +81,13 @@ pub struct ServeConfig {
     pub creators: CreatorTokens,
 }
 
-/// Serve both APIs until `shutdown` completes. Settles any release a crash left open first.
+/// Serve both APIs until `shutdown` completes (`Custodian::open` already settled any release
+/// a crash left open).
 pub async fn serve(
     custodian: Custodian,
     config: ServeConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    custodian.settle_open_releases().await?;
     let ingest = UnixIpcListener::bind(
         &config.ingest_socket,
         PeerAuthorization::new(config.ingest_uid, config.ingest_tokens.clone()),

@@ -14,7 +14,7 @@
 use crate::adapter::{
     BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult, schema::outside,
 };
-use crate::cells::{channel, release_id, sources};
+use crate::cells::{channel, charge_sources, release_id};
 use crate::custodian::Custodian;
 use crate::envelope;
 use crate::error::{Error, Result};
@@ -33,7 +33,7 @@ use rtk_secrets::policy::{
     ControllerEvidence, Destination, PolicyCredential, PolicyVerification, UseClause, UseForm,
     VerifiedControllerGrant,
 };
-use rtk_secrets::release::{ChargeSource, ObservationClass};
+use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
 use std::collections::BTreeMap;
@@ -637,10 +637,6 @@ impl Custodian {
                     .await?
             }
         };
-        let source = ChargeSource {
-            slice: record.leak_slice,
-            custodian: self.inner.keys.custodian_id(),
-        };
         let class = admitted.class();
         // Veiled local execution: provision the value into a fresh L cell and release one
         // charged C1 symbol (T-CELL).
@@ -657,7 +653,7 @@ impl Custodian {
             )?;
             let backend = self.inner.cells.clone();
             let observable = self
-                .veiled_run(record, &admitted, channel, source, async move {
+                .veiled_run(record, &admitted, channel, async move {
                     backend.run(digest, &value, arguments, symbols)
                 })
                 .await?;
@@ -690,25 +686,19 @@ impl Custodian {
             )?;
             let deadline = predicate.delay_ms.saturating_sub(50);
             let observable = self
-                .charged_release(
-                    cell_id,
-                    &admitted,
-                    channel,
-                    sources(record.lineage, source),
-                    async {
-                        let run =
-                            self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
-                        match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
-                            .await
-                        {
-                            Ok(Ok(projection)) => u64::from(matches!(
-                                projection.get(predicate.field),
-                                Some(crate::adapter::ProjectedValue::Boolean(true))
-                            )),
-                            _ => 0,
-                        }
-                    },
-                )
+                .charged_release(cell_id, &admitted, channel, record.lineage, async {
+                    let run =
+                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
+                        .await
+                    {
+                        Ok(Ok(projection)) => u64::from(matches!(
+                            projection.get(predicate.field),
+                            Some(crate::adapter::ProjectedValue::Boolean(true))
+                        )),
+                        _ => 0,
+                    }
+                })
                 .await?;
             return self
                 .finish_use(
@@ -745,10 +735,20 @@ impl Custodian {
                         }
                         _ => rtk_secrets::release::Provenance::UncertifiedMediated,
                     };
-                    self.deliver_into_cell(cell_id, record, source, provenance)
-                        .await?;
+                    self.deliver_into_cell(cell_id, record, provenance).await?;
                     let scrubber = Scrubber::new(value.expose());
-                    let output = projection.release(|_| true);
+                    // Fields a persistent twin mismatch dropped for this secret never leave,
+                    // including through the MRA-3 fallback the quarantine leaves the read at.
+                    let dropped = self
+                        .read(|state, _| {
+                            Ok(state
+                                .twins
+                                .get(&request.handle)
+                                .map(|gate| gate.dropped().clone())
+                                .unwrap_or_default())
+                        })
+                        .await?;
+                    let output = projection.release(|name| !dropped.contains(name));
                     let (output, echo) =
                         scrubber.scrub(&output, request.handle.to_string().as_bytes());
                     Ok((output, echo))
@@ -869,10 +869,10 @@ impl Custodian {
         &self,
         cell: CellId,
         record: &HandleRecord,
-        source: ChargeSource,
         provenance: rtk_secrets::release::Provenance,
     ) -> Result<()> {
         let lineage = record.lineage;
+        let me = self.inner.keys.custodian_id();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
         for _ in 0..100 {
@@ -883,14 +883,9 @@ impl Custodian {
                         .ok_or_else(|| Error::new(Outcome::NotFound, "unknown cell"))?
                         .fence;
                     let (releases, ledgers) = txn.releases_and_ledgers();
-                    let delivery = releases.deliver(
-                        cell,
-                        fence,
-                        lineage,
-                        provenance,
-                        ledgers,
-                        &sources(lineage, source.clone()),
-                    )?;
+                    let sources = charge_sources(releases, cell, lineage, me)?;
+                    let delivery =
+                        releases.deliver(cell, fence, lineage, provenance, ledgers, &sources)?;
                     Ok(delivery != rtk_secrets::release::Delivery::Queued)
                 })
                 .await?;
