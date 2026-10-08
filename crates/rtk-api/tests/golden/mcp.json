@@ -6989,7 +6989,7 @@
   },
   {
     "name": "reconcile",
-    "description": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
+    "description": "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.",
     "inputSchema": {
       "$defs": {
         "AttemptId": {
@@ -6998,24 +6998,38 @@
         },
         "ReconcileRequest": {
           "additionalProperties": false,
-          "description": "Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,\ndevice and timestamp from authenticated state and signs the reconciliation record.",
+          "description": "Resolve a request's outstanding attempt. An explicit attempt must belong to the request.\nThe endpoint derives the effect, next epoch, device and timestamp from authenticated\nstate and signs the reconciliation record.",
           "properties": {
             "attempt": {
-              "$ref": "#/$defs/AttemptId"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttemptId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "note": {
               "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
             },
             "resolution": {
               "$ref": "#/$defs/Resolution"
             }
           },
           "required": [
-            "attempt",
+            "request",
             "resolution",
             "note"
           ],
           "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Resolution": {
           "enum": [
@@ -7025,23 +7039,33 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.reconcile/2:request",
+      "$id": "urn:ratatoskr:cli.json.reconcile/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,\ndevice and timestamp from authenticated state and signs the reconciliation record.",
+      "description": "Resolve a request's outstanding attempt. An explicit attempt must belong to the request.\nThe endpoint derives the effect, next epoch, device and timestamp from authenticated\nstate and signs the reconciliation record.",
       "properties": {
         "attempt": {
-          "$ref": "#/$defs/AttemptId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "note": {
           "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/RequestId"
         },
         "resolution": {
           "$ref": "#/$defs/Resolution"
         }
       },
       "required": [
-        "attempt",
+        "request",
         "resolution",
         "note"
       ],

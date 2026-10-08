@@ -542,7 +542,7 @@ catalogue! {
     Approve: "approve", 1, ApproveRequest => ProposalView, Write, false, "Propose or submit an approval; absent ceremony returns a proposal ID.";
     Confirm: "confirm", 1, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path.";
     ProposalGet: "proposal.get", 1, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
-    Reconcile: "reconcile", 2, ReconcileRequest => Committed, Request, false, "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.";
+    Reconcile: "reconcile", 3, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
     ReactionSend: "reaction.send", 1, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 1, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 2, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";

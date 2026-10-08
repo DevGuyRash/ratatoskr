@@ -7903,7 +7903,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.reconcile/2"
+    "schema": "cli.json.reconcile/3"
   },
   "recover": {
     "operation": "recover",

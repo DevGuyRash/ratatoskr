@@ -437,13 +437,16 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
-/// Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,
-/// device and timestamp from authenticated state and signs the reconciliation record.
+/// Resolve a request's outstanding attempt. An explicit attempt must belong to the request.
+/// The endpoint derives the effect, next epoch, device and timestamp from authenticated
+/// state and signs the reconciliation record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileRequest {
-    #[schemars(with = "Via<AttemptId>")]
-    pub attempt: AttemptId,
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Option<Via<AttemptId>>")]
+    pub attempt: Option<AttemptId>,
     #[schemars(with = "Via<rtk_proto::Resolution>")]
     pub resolution: rtk_proto::Resolution,
     pub note: String,

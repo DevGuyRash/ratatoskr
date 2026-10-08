@@ -75,7 +75,7 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
     for resolution in ["confirmed-done", "confirmed-not-done", "abandoned"] {
         check(
             "reconcile",
-            json!({"attempt":rtk_types::AttemptId::from_bytes([2;16]),"resolution":resolution,"note":"Checked with the recipient"}),
+            json!({"request":RequestId::from_bytes([3;16]),"attempt":rtk_types::AttemptId::from_bytes([2;16]),"resolution":resolution,"note":"Checked with the recipient"}),
         );
     }
     let changes = json!([
@@ -116,6 +116,46 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
         "secret.relay",
         json!({"relay":{"handle":rtk_types::SecretHandleId::from_bytes([5;16]),"to":{"principal":PrincipalId::from_bytes([6;16])},"uses":2,"narrowing":policy,"request_id":RequestId::from_bytes([7;16])}}),
     );
+}
+
+#[test]
+fn reconcile_accepts_the_visible_request_id_without_decoding_an_attempt_record() {
+    use rtk_api::{Request, dto::ReconcileRequest};
+    let corpus: Value = serde_json::from_str(include_str!("golden/responses.json")).unwrap();
+    let request = corpus["request.get"]["reply"]["result"]["request"].clone();
+    let spec = operation("reconcile").unwrap();
+    let validator = jsonschema::validator_for(&spec.request_schema()).unwrap();
+    for resolution in ["confirmed-done", "confirmed-not-done", "abandoned"] {
+        let mut args =
+            json!({"request":request,"resolution":resolution,"note":"Checked the recipient"});
+        for attempt in [
+            None,
+            Some(Value::Null),
+            Some(json!(rtk_types::AttemptId::from_bytes([2; 16]))),
+        ] {
+            if let Some(attempt) = attempt {
+                args["attempt"] = attempt;
+            }
+            spec.decode_request(&serde_json::to_vec(&args).unwrap())
+                .unwrap();
+            assert!(validator.is_valid(&args));
+            let decoded: ReconcileRequest = serde_json::from_value(args.clone()).unwrap();
+            assert_eq!(json!(decoded)["request"], request);
+            let envelope = json!({"operation":"reconcile","arguments":args});
+            Request::from_json(&serde_json::to_vec(&envelope).unwrap()).unwrap();
+        }
+    }
+    for args in [
+        json!({"attempt":rtk_types::AttemptId::from_bytes([2;16]),"resolution":"abandoned","note":"missing request"}),
+        json!({"request":rtk_types::AttemptId::from_bytes([2;16]),"resolution":"abandoned","note":"wrong ID type"}),
+        json!({"request":request,"attempt":request,"resolution":"abandoned","note":"wrong attempt type"}),
+    ] {
+        assert!(
+            spec.decode_request(&serde_json::to_vec(&args).unwrap())
+                .is_err()
+        );
+        assert!(!validator.is_valid(&args));
+    }
 }
 
 #[test]

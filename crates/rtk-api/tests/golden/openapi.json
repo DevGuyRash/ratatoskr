@@ -5679,20 +5679,30 @@
       },
       "ReconcileRequest": {
         "additionalProperties": false,
-        "description": "Resolve an ambiguous attempt. The endpoint derives the effect, request, next epoch,\ndevice and timestamp from authenticated state and signs the reconciliation record.",
+        "description": "Resolve a request's outstanding attempt. An explicit attempt must belong to the request.\nThe endpoint derives the effect, next epoch, device and timestamp from authenticated\nstate and signs the reconciliation record.",
         "properties": {
           "attempt": {
-            "$ref": "#/components/schemas/AttemptId"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttemptId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "note": {
             "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
           },
           "resolution": {
             "$ref": "#/components/schemas/Resolution"
           }
         },
         "required": [
-          "attempt",
+          "request",
           "resolution",
           "note"
         ],
@@ -29573,7 +29583,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.reconcile/2"
+                          "const": "cli.json.reconcile/3"
                         }
                       }
                     }
@@ -29596,9 +29606,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Record confirmed-done, confirmed-not-done or abandoned in the canonical signed record.",
+        "summary": "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.reconcile/2",
+        "x-rtk-json-capability": "cli.json.reconcile/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
