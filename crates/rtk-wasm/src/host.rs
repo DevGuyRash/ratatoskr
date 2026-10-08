@@ -151,19 +151,19 @@ impl HostContext {
         let serial = u64::try_from(serial).map_err(|_| Error::StaleHandle)?;
         Ok(Handle {
             instance: self.inner.id,
-            generation: self.generation,
-            serial,
+            generation: Generation(serial >> 32),
+            serial: serial & u64::from(u32::MAX),
         })
     }
     fn resource(&mut self, cap: Capability, resource: Resource) -> Result<i64> {
         self.meter.charge(MeterAxis::Handles, 1)?;
         self.meter.charge(MeterAxis::HostAllocation, 128)?;
         let serial = self.inner.serial()?;
-        if serial > i64::MAX as u64 {
+        if serial > u64::from(u32::MAX) || self.generation.0 > i32::MAX as u64 {
             return Err(Error::Host);
         }
         self.handles.insert_serial(serial, cap, resource)?;
-        Ok(serial as i64)
+        Ok(((self.generation.0 << 32) | serial) as i64)
     }
     pub fn call(
         &mut self,

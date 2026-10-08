@@ -2,9 +2,8 @@ mod common;
 use common::*;
 use proptest::prelude::*;
 use rtk_crypto::sha256;
-use rtk_types::{EffectClass, Generation, HasOutcome, Outcome, RegistrationId};
+use rtk_types::{EffectClass, HasOutcome, Outcome};
 use rtk_wasm::*;
-use zeroize::Zeroizing;
 
 #[test]
 fn signed_manifest_and_module_are_both_pinned() {
@@ -55,39 +54,6 @@ fn broker_cannot_declare_plaintext_and_egress_is_explicit() {
     m.capabilities.insert(Capability::Log);
     m.validate().unwrap();
     assert!(m.has_egress());
-}
-#[test]
-fn stale_handles_cannot_survive_close_revocation_or_rollback() {
-    let id = RegistrationId::from_bytes([1; 16]);
-    let mut t = HandleTable::new(id, Generation(1), 4);
-    let first = t
-        .insert(
-            Capability::Resources,
-            Resource::Buffer(Zeroizing::new(vec![1])),
-        )
-        .unwrap();
-    t.remove(first).unwrap();
-    let second = t
-        .insert(
-            Capability::Resources,
-            Resource::Buffer(Zeroizing::new(vec![2])),
-        )
-        .unwrap();
-    assert_ne!(first, second);
-    assert!(t.get(first).is_err());
-    t.revoke_capability(&Capability::Resources);
-    assert!(t.get(second).is_err());
-    let timer = t
-        .insert(
-            Capability::Timer,
-            Resource::Timer(rtk_types::DurationMs::from_millis(1)),
-        )
-        .unwrap();
-    t.advance(Generation(2)).unwrap();
-    t.advance(Generation(3)).unwrap();
-    assert_eq!(t.get(timer).err().unwrap().outcome(), Outcome::Fenced);
-    assert!(t.advance(Generation(1)).is_err());
-    assert!(t.is_empty());
 }
 proptest! {
     #[test]

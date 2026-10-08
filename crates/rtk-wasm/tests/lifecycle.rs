@@ -443,3 +443,38 @@ fn stateless_swap_also_requires_a_healthy_candidate() {
         7
     );
 }
+
+#[test]
+fn swapped_guest_cannot_reuse_buffer_or_timer_handles_from_state() {
+    for host in runtimes() {
+        for (create, consume, cap) in [("buffer_new", "buffer_read", Capability::Resources), ("timer_new", "timer_wait", Capability::Timer)] {
+            let mut m = state_manifest();
+            m.capabilities.insert(cap.clone());
+            let wat = format!(r#"(module
+                (import "rtk" "{create}" (func $new (param i64 i64 i64) (result i64)))
+                (import "rtk" "{consume}" (func $use (param i64 i64 i64) (result i64)))
+                (import "rtk" "state_len" (func $len (param i64 i64 i64) (result i64)))
+                (import "rtk" "state_read" (func $read (param i64 i64 i64) (result i64)))
+                (import "rtk" "state_write" (func $write (param i64 i64 i64) (result i64)))
+                (memory (export "memory") 1)
+                (func (export "run") (result i32)
+                    i64.const 0 i64.const 0 i64.const 0 call $len i64.eqz
+                    if
+                        i32.const 0 i64.const 1 i64.const 0 i64.const 0 call $new i64.store
+                        i64.const 0 i64.const 8 i64.const 0 call $write drop
+                    else
+                        i64.const 0 i64.const 0 i64.const 8 call $read drop
+                        i32.const 0 i64.load i64.const 16 i64.const 1 call $use drop
+                    end i32.const 0)
+                (func (export "export_state") (result i32) i32.const 0)
+                (func (export "migrate") (result i32) i32.const 0)
+                (func (export "health_check") (result i32) i32.const 0))"#);
+            let instance = install(&*host, m.clone(), &wat, Budgets::default());
+            authorize(&instance, [Capability::State, cap.clone()]);
+            instance.invoke(scope(), InvocationInput::Empty).unwrap();
+            let (a, grants) = grant_set(Generation(2), [Capability::State, cap]);
+            instance.hot_swap(compiled(&*host, m, &wat), grants.into_iter().map(|g| (a.clone(), g)).collect(), None, DurationMs::ZERO).unwrap();
+            assert_eq!(instance.invoke(scope(), InvocationInput::Empty).err().unwrap().outcome(), Outcome::Fenced);
+        }
+    }
+}
