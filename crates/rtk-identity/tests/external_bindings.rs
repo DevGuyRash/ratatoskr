@@ -133,6 +133,22 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             ),
             Ok(BindingState::Live)
         );
+        let mut renewed = binding.clone();
+        renewed
+            .renew(
+                at(1),
+                at(1000),
+                renewed.attestation().clone(),
+                &set,
+                &authorization,
+                &key,
+                certificate,
+                at(2),
+                at(2),
+                DurationMs::from_hours(1),
+                None,
+            )
+            .unwrap();
         let forged = IdentityAttestation::from_signatures(
             principal(),
             key.clone(),

@@ -1019,7 +1019,8 @@ impl ExternalRoleBinding {
         attestation: IdentityAttestation,
         controller_set: &rtk_proto::ControllerSet,
         authorization: &SignedControllerStatement,
-        external_key: &VerifyingKey,
+        external_key: &KeyMaterial,
+        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1030,7 +1031,7 @@ impl ExternalRoleBinding {
             || self.revoked_at.is_some()
             || validity_start != attestation.validity_start
             || expiry != attestation.expiry
-            || attestation.key != KeyMaterial::Ed25519(*external_key)
+            || attestation.key != *external_key
         {
             return Err(IdentityError::PolicyDenied);
         }
@@ -1057,7 +1058,7 @@ impl ExternalRoleBinding {
                 .verify_ed25519(controller_key)
                 .unwrap_or(false)
                 && attestation
-                    .verify_ed25519(controller_key, external_key)
+                    .verify_external(key, None, external_openpgp)
                     .is_ok()
             {
                 verified = true;
