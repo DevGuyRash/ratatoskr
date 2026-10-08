@@ -857,7 +857,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     let corr = frame.corr;
+    let started = tokio::time::Instant::now();
     let result = dispatch_inner(shared, sessions, router, session, frame).await;
+    if matches!(result, Err(BrokerError::Refused(Outcome::NotFound))) {
+        // The uniform not-found also takes uniform time (§13.9): an identifier that does not
+        // exist, one that is private, and one the caller may not see are answered alike.
+        tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
+    }
     let mut frames = match result {
         Ok(frames) => frames,
         Err(error) => vec![refusal(&error)],
@@ -867,6 +873,10 @@ where
     }
     frames
 }
+
+/// Every not-found answer is held until at least this long after the request arrived, so its
+/// timing does not tell an unknown identifier from a private one (§13.9).
+pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
 pub(crate) fn refusal(error: &BrokerError) -> Frame {
@@ -1070,6 +1080,16 @@ where
         (AUTHORITY_CAP, wire::ops::REVOKE) => {
             let revoke: wire::RevokeSubmit = frame.open()?;
             let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
+            let publish: wire::CardPublish = frame.open()?;
+            let ack = crate::authority::publish_card(shared, &caller, publish).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
+            let unlist: wire::CardUnlist = frame.open()?;
+            let ack = crate::authority::unlist(shared, &caller, unlist).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::CONSENT_FILTER) => {

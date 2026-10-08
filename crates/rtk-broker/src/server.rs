@@ -243,6 +243,24 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let started = tokio::time::Instant::now();
+    let response = route_inner(server, request, ip, exporter).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        tokio::time::sleep_until(started + crate::session::NOT_FOUND_FLOOR).await;
+    }
+    response
+}
+
+async fn route_inner<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+    exporter: [u8; 32],
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     let session_path = matches!(
