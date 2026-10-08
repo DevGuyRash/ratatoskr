@@ -120,7 +120,7 @@ pub struct Registration {
 }
 impl Registration {
     pub async fn propose(
-        config: Config,
+        mut config: Config,
         checks: RegistrationChecks,
         network: &Network,
         now: Timestamp,
@@ -143,6 +143,11 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
+        if matches!(&config.stance, Stance::E2 { idempotency_window, .. }
+            if *idempotency_window <= defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW))
+        {
+            config.stance = Stance::AtMostOnce;
+        }
         if config.kind == Kind::Egress {
             checks
                 .standing_approval
@@ -162,9 +167,6 @@ impl Registration {
         } = &config.stance
         {
             let horizon = defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW);
-            if *idempotency_window <= horizon {
-                return Err(Error::policy("E2 retention too short"));
-            }
             defaults::check_dedup_retention(
                 *idempotency_window,
                 horizon,

@@ -18,6 +18,24 @@ fn keys() -> SigningKeys {
 }
 
 #[tokio::test]
+async fn short_e2_window_is_registered_as_e3_at_most_once() {
+    let f = Fixture::new().await;
+    let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);
+    cfg.stance = Stance::E2 {
+        lookup_url: f.origin.url.clone(),
+        idempotency_window: DurationMs::from_days(8),
+    };
+    let reg = f.with_config(cfg).await;
+    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    let mut signing = keys();
+    let job = f.job(&reg, 1, &mut signing).await;
+    assert_eq!(
+        job.machine().effect().classification().class(),
+        EffectClass::E3
+    );
+}
+
+#[tokio::test]
 async fn approval_discloses_compat_forgeability_and_human_expiry() {
     let f = Fixture::new().await;
     let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);
