@@ -1890,7 +1890,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     let principal = PrincipalId::from_bytes([130; 16]);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal,
         key.clone(),

@@ -275,9 +275,10 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
         return Ok(false);
     }
     match (key, signature) {
-        (KeyMaterial::Ed25519(key), ControllerSignature::Ed25519(signature)) => {
-            Ok(key.verify(class, value, signature).is_ok())
-        }
+        (
+            KeyMaterial::Ed25519(key) | KeyMaterial::ExternalEd25519(key),
+            ControllerSignature::Ed25519(signature),
+        ) => Ok(key.verify(class, value, signature).is_ok()),
         (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
             let public = rtk_crypto::SshPublicKey::from_openssh(public)
                 .map_err(|_| IdentityError::SignatureInvalid)?;
@@ -437,7 +438,7 @@ pub fn apply_controller_change(
     let mut keys = set.keys().to_vec();
     match change {
         ControllerSetChange::AddKey(key) => {
-            if let KeyMaterial::Ed25519(candidate) = key
+            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = key
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);
@@ -458,7 +459,7 @@ pub fn apply_controller_change(
             }
         }
         ControllerSetChange::ReplaceKey { old, new } => {
-            if let KeyMaterial::Ed25519(candidate) = new
+            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = new
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);

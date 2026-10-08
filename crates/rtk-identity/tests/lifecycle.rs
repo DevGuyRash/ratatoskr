@@ -88,7 +88,7 @@ fn fixture() -> Fixture {
         devices,
     )
     .unwrap();
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal_id(),
         key.clone(),
@@ -156,7 +156,7 @@ fn renewal(
     start: u64,
     expiry: u64,
 ) -> (IdentityAttestation, SignedControllerStatement) {
-    let key = KeyMaterial::Ed25519(f.external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(f.external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal_id(),
         key.clone(),
@@ -231,7 +231,7 @@ fn revoke_and_check_no_authority(f: &mut Fixture, sequenced: u64) {
     assert_eq!(f.binding.revoked_at(), Some(at(sequenced)));
     let set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(f.external.verifying_key())],
+        vec![KeyMaterial::ExternalEd25519(f.external.verifying_key())],
         1,
         1,
     )
@@ -450,10 +450,10 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
     let mut f = fixture();
     let mut rng = SeededRng::from_u64(811);
     let new_external = SigningKey::generate(&mut rng, KeyClass::Controller);
-    let material = KeyMaterial::Ed25519(new_external.verifying_key());
+    let material = KeyMaterial::ExternalEd25519(new_external.verifying_key());
     let set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(f.external.verifying_key())],
+        vec![KeyMaterial::ExternalEd25519(f.external.verifying_key())],
         1,
         1,
     )
@@ -1059,3 +1059,50 @@ fn reidentification_can_revoke_after_the_principal_credential_expires() {
         .unwrap();
     assert_eq!(f.binding.revoked_at(), Some(at(101)));
 }
+
+#[test]
+fn omitted_binding_never_restores_an_external_ed25519_controller() {
+    let mut f = fixture();
+    let set = ControllerSet::new(1, vec![f.binding.key().clone()], 1, 1).unwrap();
+    let signed = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(10),
+            body: ControllerStatementBody::Reveal {
+                secret: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            },
+        },
+        &[&f.external],
+    )
+    .unwrap();
+    let count = |bindings: &[ExternalRoleBinding]| {
+        valid_controller_signature_count(
+            &set,
+            &signed,
+            bindings,
+            at(20),
+            at(20),
+            at(20),
+            DurationMs::from_hours(1),
+        )
+    };
+    assert_eq!(count(std::slice::from_ref(&f.binding)), Ok(1));
+    let revoke = f.binding.revocation_statement(None).unwrap();
+    f.binding
+        .revoke_by_controllers(
+            &revoke,
+            &proof(&f.controller, &revoke),
+            &f.controllers,
+            &[],
+            at(15),
+            at(20),
+            at(20),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(count(std::slice::from_ref(&f.binding)), Ok(0));
+    let before = (f.binding.clone(), set.clone());
+    assert_eq!(count(&[]), Ok(0));
+    assert_eq!((f.binding, set), before);
+}
+

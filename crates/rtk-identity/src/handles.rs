@@ -629,7 +629,10 @@ fn verify_attestation_signature(
     openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
 ) -> Result<(), IdentityError> {
     match (signature, key) {
-        (AttestationSignature::Ed25519(signature), KeyMaterial::Ed25519(key)) => key
+        (
+            AttestationSignature::Ed25519(signature),
+            KeyMaterial::Ed25519(key) | KeyMaterial::ExternalEd25519(key),
+        ) => key
             .verify(IDENTITY_ATTESTATION, body, signature)
             .map_err(|_| IdentityError::SignatureInvalid),
         (AttestationSignature::Sshsig(armored), KeyMaterial::Ssh(public)) => {
@@ -731,7 +734,8 @@ fn validate_role_binding(
     let ControllerStatementBody::RoleBinding(binding) = &authorization.body else {
         return Err(IdentityError::PolicyDenied);
     };
-    if binding.key != attestation.key
+    if matches!(binding.key, KeyMaterial::Ed25519(_))
+        || binding.key != attestation.key
         || binding.validity_start != attestation.validity_start
         || binding.expiry != attestation.expiry
     {
@@ -1097,7 +1101,7 @@ impl ExternalRoleBinding {
         Ok(())
     }
 
-    /// Creates a role binding only after both native Ed25519 attestation directions verify.
+    /// Creates an external Ed25519 role binding only after both attestation directions verify.
     #[allow(clippy::too_many_arguments)]
     pub fn new_verified_ed25519(
         principal: PrincipalId,
@@ -1112,7 +1116,7 @@ impl ExternalRoleBinding {
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
     ) -> Result<Self, IdentityError> {
-        if attestation.key != KeyMaterial::Ed25519(*external_key) {
+        if attestation.key != KeyMaterial::ExternalEd25519(*external_key) {
             return Err(IdentityError::PolicyDenied);
         }
         authorize_role_binding(

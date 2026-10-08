@@ -37,7 +37,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
     let mut rng = SeededRng::from_u64(706);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let set = ControllerSet::new(
         1,
         vec![KeyMaterial::Ed25519(controller.verifying_key())],
@@ -85,7 +85,7 @@ fn renewal_requires_exact_signed_interval_and_a_still_live_binding() {
             500,
             500,
             principal(),
-            KeyMaterial::Ed25519(other.verifying_key()),
+            KeyMaterial::ExternalEd25519(other.verifying_key()),
             &other,
         ),
         (1000, 1000, principal(), key.clone(), &external),
@@ -306,7 +306,7 @@ fn role_binding_can_be_authorized_by_an_active_device_and_current_recovery_signe
         2,
     )
     .unwrap();
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal(),
         key.clone(),
