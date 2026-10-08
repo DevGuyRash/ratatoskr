@@ -136,33 +136,60 @@ mod unix {
     // and erases its one-use input. It cannot be used as a stream cipher or general RNG.
     struct TokenEntropy {
         bytes: Zeroizing<[u8; 32]>,
-        used: bool,
+        consumed: usize,
     }
     impl RngCore for TokenEntropy {
         fn next_u32(&mut self) -> u32 {
-            unreachable!("token mint uses try_fill_bytes only")
+            rand_core::impls::next_u32_via_fill(self)
         }
         fn next_u64(&mut self) -> u64 {
-            unreachable!("token mint uses try_fill_bytes only")
+            rand_core::impls::next_u64_via_fill(self)
         }
-        fn fill_bytes(&mut self, _: &mut [u8]) {
-            unreachable!("token mint uses try_fill_bytes only")
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            // RngCore's infallible methods may panic on exhaustion. The sole consumer mints
+            // one 32-byte token; reading it in words or chunks must work just as a single fill.
+            self.try_fill_bytes(dest)
+                .expect("one token's entropy exhausted");
         }
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
-            if self.used || dest.len() != 32 {
+            if dest.len() > self.bytes.len() - self.consumed {
                 return Err(rand_core::Error::from(std::num::NonZeroU32::MIN));
             }
-            dest.copy_from_slice(&*self.bytes);
-            self.bytes.zeroize();
-            self.used = true;
+            let end = self.consumed + dest.len();
+            dest.copy_from_slice(&self.bytes[self.consumed..end]);
+            self.bytes[self.consumed..end].zeroize();
+            self.consumed = end;
             Ok(())
         }
     }
     impl CryptoRng for TokenEntropy {}
     fn token_from_entropy(bytes: Zeroizing<[u8; 32]>) -> Result<(TokenRegistry, ClientToken)> {
         let registry = TokenRegistry::new();
-        let token = registry.mint(&mut TokenEntropy { bytes, used: false })?;
+        let token = registry.mint(&mut TokenEntropy { bytes, consumed: 0 })?;
         Ok((registry, token))
+    }
+
+    #[cfg(test)]
+    mod entropy_tests {
+        use super::*;
+
+        #[test]
+        fn a_token_draw_can_be_consumed_through_every_rng_method() {
+            let mut entropy = TokenEntropy {
+                bytes: Zeroizing::new(std::array::from_fn(|n| n as u8)),
+                consumed: 0,
+            };
+            assert_eq!(entropy.next_u32(), 0x0302_0100);
+            assert_eq!(entropy.next_u64(), 0x0b0a_0908_0706_0504);
+            let mut middle = [0; 4];
+            entropy.fill_bytes(&mut middle);
+            assert_eq!(middle, [12, 13, 14, 15]);
+            let mut tail = [0; 16];
+            entropy.try_fill_bytes(&mut tail).unwrap();
+            assert_eq!(tail, std::array::from_fn(|n| 16 + n as u8));
+            assert_eq!(*entropy.bytes, [0; 32]);
+            assert!(entropy.try_fill_bytes(&mut [0; 1]).is_err());
+        }
     }
 
     struct RevokeOnDrop {
