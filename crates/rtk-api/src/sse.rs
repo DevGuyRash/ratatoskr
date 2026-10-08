@@ -4,7 +4,6 @@ use crate::{
     dto::{MAX_JSON_BYTES, Response},
 };
 use serde::Serialize;
-use std::sync::Arc;
 
 /// A clean local API stream ends explicitly; a socket close alone is ambiguous.
 pub const SSE_END: &str = "event: end\ndata: {}\n\n";
@@ -22,18 +21,14 @@ pub fn encode_sse_response<T: Serialize>(response: &Response<T>) -> Result<Strin
     Ok(event)
 }
 
-/// One SSE event. `id` is the last event ID, as specified by SSE. Neither `id` nor
-/// `retry` causes this crate to reconnect or repeat a request.
+/// One local API response or end event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
     pub event: String,
     pub data: String,
-    /// Shared until the next id field, so repeated small events cannot amplify a large ID.
-    pub id: Arc<str>,
-    pub retry: Option<u64>,
 }
 
-/// UTF-8, LF/CRLF/CR, comments, multi-line data and split input are supported.
+/// UTF-8, LF/CRLF, comments, multi-line data and split input are supported.
 /// Input chunks and event blocks (including ignored fields) are at most 8 MiB.
 /// The caller discards this decoder after an error. No input is retained in errors.
 #[derive(Default)]
@@ -41,11 +36,7 @@ pub struct SseDecoder {
     line: Vec<u8>,
     data: String,
     event: String,
-    id: Arc<str>,
-    retry: Option<u64>,
     block_bytes: usize,
-    saw_first_line: bool,
-    after_cr: bool,
 }
 
 impl SseDecoder {
@@ -59,21 +50,12 @@ impl SseDecoder {
         }
         let mut result = Vec::new();
         for &byte in bytes {
-            if self.after_cr {
-                self.after_cr = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
             self.block_bytes += 1;
             if self.block_bytes > MAX_JSON_BYTES {
                 return Err(invalid());
             }
             match byte {
-                b'\r' | b'\n' => {
-                    self.end_line(&mut result)?;
-                    self.after_cr = byte == b'\r';
-                }
+                b'\n' => self.end_line(&mut result)?,
                 _ => self.line.push(byte),
             }
         }
@@ -82,12 +64,7 @@ impl SseDecoder {
 
     fn end_line(&mut self, result: &mut Vec<SseEvent>) -> Result<(), ApiError> {
         let line = std::str::from_utf8(&self.line).map_err(|_| invalid())?;
-        let line = if self.saw_first_line {
-            line
-        } else {
-            line.strip_prefix('\u{feff}').unwrap_or(line)
-        };
-        self.saw_first_line = true;
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             if !self.data.is_empty() {
                 self.data.pop(); // Every data field appends exactly one LF.
@@ -98,12 +75,9 @@ impl SseDecoder {
                         std::mem::take(&mut self.event)
                     },
                     data: std::mem::take(&mut self.data),
-                    id: self.id.clone(),
-                    retry: self.retry.take(),
                 });
             }
             self.event.clear();
-            self.retry = None;
             self.block_bytes = 0;
         } else if !line.starts_with(':') {
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
@@ -117,26 +91,11 @@ impl SseDecoder {
                     self.event.clear();
                     self.event.push_str(value);
                 }
-                "id" if !value.contains('\0') => {
-                    self.id = Arc::from(value);
-                }
-                "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                    self.retry = value.parse().ok()
-                }
                 _ => {}
             }
         }
         self.line.clear();
         Ok(())
-    }
-
-    /// Refuse a truncated event rather than dispatching partial JSON at EOF.
-    pub fn finish(&self) -> Result<(), ApiError> {
-        if self.line.is_empty() && self.data.is_empty() && self.event.is_empty() {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
     }
 }
 
