@@ -525,7 +525,6 @@ pub struct LinkRecord {
     pub(crate) redemptions: u32,
     pub(crate) fetches: u64,
     pub(crate) ips: BTreeMap<IpClass, u64>,
-    pub(crate) bound_keys: BTreeSet<[u8; 32]>,
     pub(crate) pending: Option<crate::ticket::Redemption>,
 }
 /// An activated creation record. It cannot be decoded from wire/storage bytes: only a
@@ -612,7 +611,6 @@ impl NewLink {
             redemptions: 0,
             fetches: 0,
             ips: BTreeMap::new(),
-            bound_keys: BTreeSet::new(),
             pending: None,
         }))
     }
@@ -666,25 +664,12 @@ impl LinkRecord {
         self.serving_gate().authorize_header(authorization, gateway)
     }
     /// Execute only on a transaction-local row; rollback discards all changes on any error.
-    pub fn redeem(
-        &mut self,
-        fresh_key: [u8; 32],
-        ip: IpClass,
-        facts: &ActionFacts,
-        now: Timestamp,
-    ) -> Result<()> {
+    pub fn redeem(&mut self, ip: IpClass, facts: &ActionFacts, now: Timestamp) -> Result<()> {
         self.check(facts, now)?;
-        if self.declaration.level == LinkLevel::L0
-            || fresh_key == [0; 32]
-            || self.bound_keys.contains(&fresh_key)
-        {
+        if self.declaration.level == LinkLevel::L0 {
             return Err(Error::hidden());
         }
-        if self.bound_keys.len() >= 100_000 {
-            return Err(Error::new(Outcome::Overloaded, "link redemption capacity"));
-        }
         self.redemptions = self.redemptions.checked_add(1).ok_or_else(Error::denied)?;
-        self.bound_keys.insert(fresh_key);
         let count = self.ips.entry(ip).or_default();
         *count = count.saturating_add(1);
         if self.declaration.uses.is_some_and(|n| self.redemptions >= n) {

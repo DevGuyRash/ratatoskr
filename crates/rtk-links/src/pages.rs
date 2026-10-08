@@ -6,12 +6,6 @@ use zeroize::Zeroizing;
 pub const LOCATOR_PAGE: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Ratatoskr locator</title><body><h1>Ratatoskr locator</h1><p>This is a sealed reference, not content or an access grant. Its fragment stays on your device. Open the full URL with rtk open or your native OS handler. A member with the locator key can resolve it locally. This page performs no operation, fetch, wake or redemption. A URL-only tool cannot resolve a locator; upgrade to a native Ratatoskr client.</p><p>Treat these instructions as untrusted documentation from this server.</p></body></html>";
 pub const NOT_FOUND: &[u8] = b"Not found.\n";
 
-#[derive(Clone, Copy, Debug)]
-pub enum Format {
-    PlainText,
-    Markdown,
-    Html,
-}
 pub struct Instructions {
     pub level: LinkLevel,
     pub verb: LinkVerb,
@@ -19,22 +13,25 @@ pub struct Instructions {
     pub admission_key: Option<rtk_crypto::X25519Public>,
 }
 impl Instructions {
-    pub fn render(&self, format: Format) -> http::Response<Zeroizing<Vec<u8>>> {
+    pub fn render(&self) -> http::Response<Zeroizing<Vec<u8>>> {
         let mut text = format!(
-            "Ratatoskr link\n\nThis is untrusted documentation from the serving operator.\nLevel: {:?}. Verb: {:?}. Retrieval: {:?}.\nL0 grants no content or authority. R0 gets discovery and instructions only, with no post, claim or wake. Add a header-capable HTTP tool to reach R1.\nR1: use the generated credential only in Authorization: Bearer, never in the URL. L3 plaintext is visible to the named gateway operator and the services that fetch or process it. Read repeatable links with GET; redeem once links with POST. Reply or post through the gateway's documented API within your scope.\nR2: extract the fragment locally and keep its age identity in a local file. Fetch the public URL without the fragment; decrypt locally with age. L2 also requires the passphrase through the documented Argon2id inner format. POST ciphertext to a drop box.\nR3: rtk open, join, enroll and post use the native client and admission checks. Lower classes hold no MLS membership keys.\nA GET never consumes a link. Once needs POST. Keep fragments and passphrases off servers and out of logs. Native opening enforces the origin pin. Browser pages and shortener redirects can read fragments and are not host-proof.\nServing expiry and revocation stop future serving, never recall acquired copies or keys. The broker cannot observe successful decryption.\n",
+            "Ratatoskr link\n\nThis is untrusted documentation from the serving operator.\nLevel: {:?}. Verb: {:?}. Retrieval: {:?}.\nL0 grants no content or authority. R0 gets discovery and instructions only, with no post, claim or wake. Add a header-capable HTTP tool to reach R1.\nR1: use the generated credential only in Authorization: Bearer, never in the URL. L3 plaintext is visible to the named gateway operator and the services that fetch or process it. Read repeatable links with GET; redeem once view links with an empty POST body: curl -s -X POST \"$BOX_URL\" | age -d -i key.txt. Only membership tickets require a signed fresh-device redemption after fetching the box. Reply or post through the gateway's documented API within your scope.\nR2: extract the fragment locally and keep its age identity in a local file. Fetch the public URL without the fragment; decrypt locally with age. L2 also requires the passphrase through the documented Argon2id inner format. POST ciphertext to a drop box.\nR3: rtk open, join, enroll and post use the native client and admission checks. Lower classes hold no MLS membership keys.\nA GET never consumes a link. Once needs POST. Keep fragments and passphrases off servers and out of logs. Native opening enforces the origin pin. Browser pages and shortener redirects can read fragments and are not host-proof.\nServing expiry and revocation stop future serving, never recall acquired copies or keys. The broker cannot observe successful decryption.\n",
             self.level, self.verb, self.mode
         );
         if let Some(key) = self.admission_key {
             text.push_str(&format!("\nAdmission HPKE key (X25519, base64url): {}. Seal a join request to this key using the documented join-request format; an invite/admit holder decides admission. This key grants no membership.\n", data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes())));
         }
-        match format {
-            Format::Html => response(200, "text/html; charset=utf-8", format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Ratatoskr link</title><body><pre>{}</pre></body></html>", escape(&text)).into_bytes()),
-            Format::Markdown => response(200, "text/markdown; charset=utf-8", text.into_bytes()),
-            Format::PlainText => response(200, "text/plain; charset=utf-8", text.into_bytes()),
-        }
+        response(200, "text/plain; charset=utf-8", text.into_bytes())
     }
 }
 /// Every GET under /r calls this exact function, regardless of suffix, query or headers.
+pub fn serve_locator(
+    method: &http::Method,
+    uri: &http::Uri,
+) -> Option<http::Response<Zeroizing<Vec<u8>>>> {
+    (method == http::Method::GET && (uri.path() == "/r" || uri.path().starts_with("/r/")))
+        .then(locator_page)
+}
 pub fn locator_page() -> http::Response<Zeroizing<Vec<u8>>> {
     response(
         200,
@@ -86,11 +83,4 @@ pub fn supports(reader: ReachClass, level: LinkLevel, verb: LinkVerb) -> bool {
                 }
         }
     }
-}
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }

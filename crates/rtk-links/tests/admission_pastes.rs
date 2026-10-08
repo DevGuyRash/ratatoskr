@@ -617,10 +617,10 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 ServeRequest {
                     link: id(n),
                     method: Method::Post,
-                    fresh_key: Some(key.verifying_key().to_bytes()),
+
                     authorization: None,
                     gateway: None,
-                    reader: ReachClass::R3,
+
                     ip: IpClass::Public,
                 },
                 &facts(),

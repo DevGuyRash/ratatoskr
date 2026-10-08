@@ -167,7 +167,7 @@ fn sealed_drop_boxes_require_a_holder_factor() {
 }
 
 #[test]
-fn ledger_precedes_activation_and_n_times_replay_is_refused() {
+fn ledger_precedes_activation_and_post_quota_is_enforced() {
     let mut s = spec(1, LinkLevel::L1, LinkVerb::View);
     s.uses = Some(2);
     let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
@@ -186,16 +186,28 @@ fn ledger_precedes_activation_and_n_times_replay_is_refused() {
     let mut row = NewLink::new(live, Some(cipher()), None)
         .unwrap()
         .into_record();
-    row.redeem([1; 32], IpClass::Public, &facts(), NOW).unwrap();
-    assert!(row.redeem([1; 32], IpClass::Public, &facts(), NOW).is_err());
+    row.redeem(IpClass::Public, &facts(), NOW).unwrap();
     assert_eq!(row.redemptions(), 1);
-    row.redeem([2; 32], IpClass::Public, &facts(), NOW).unwrap();
+    row.redeem(IpClass::Public, &facts(), NOW).unwrap();
     assert_eq!(row.state(NOW), State::Consumed);
     assert!(!row.ciphertext_present());
     assert_eq!(
-        row.redeem([3; 32], IpClass::Public, &facts(), NOW)
+        row.redeem(IpClass::Public, &facts(), NOW)
             .unwrap_err()
             .outcome(),
         Outcome::NotFound
     );
+}
+
+#[test]
+fn repeatable_view_posts_keep_constant_size_state() {
+    let (new, _) = row(44, LinkLevel::L1, RetrievalMode::Repeatable);
+    let mut record = new.into_record();
+    let initial_size = rtk_codec::to_vec(&record).unwrap().len();
+    for _ in 0..100_001 {
+        record.redeem(IpClass::Public, &facts(), NOW).unwrap();
+    }
+    assert_eq!(record.redemptions(), 100_001);
+    assert_eq!(record.state(NOW), State::Live);
+    assert!(rtk_codec::to_vec(&record).unwrap().len() < initial_size + 64);
 }

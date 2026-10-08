@@ -9,14 +9,14 @@ use rtk_store::*;
 use rtk_types::*;
 use zeroize::Zeroizing;
 
-fn request(n: u8, method: Method, key: u8) -> ServeRequest<'static> {
+fn request(n: u8, method: Method, _key: u8) -> ServeRequest<'static> {
     ServeRequest {
         link: id(n),
         method,
-        fresh_key: Some([key; 32]),
+
         authorization: None,
         gateway: None,
-        reader: ReachClass::R3,
+
         ip: IpClass::Public,
     }
 }
@@ -103,10 +103,8 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .unwrap();
         drop(before);
         for _ in 0..2 {
-            let response = store
-                .serve(request(n, Method::Get, 1), &f, &broker, None)
-                .await
-                .unwrap();
+            let get = request(n, Method::Get, 1);
+            let response = store.serve(get, &f, &broker, None).await.unwrap();
             assert_eq!(response.status(), 200);
             assert!(response.body().starts_with(b"age-encryption.org/v1\n"));
         }
@@ -138,8 +136,9 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         assert_eq!(response.status(), 200);
         assert!(!response.body().starts_with(b"age-encryption.org"));
     }
+    let bare_post = request(4, Method::Post, 1);
     let (a, b) = tokio::join!(
-        store.serve(request(4, Method::Post, 1), &f, &broker, None),
+        store.serve(bare_post, &f, &broker, None),
         store.serve(request(4, Method::Post, 2), &f, &broker, None)
     );
     let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
@@ -223,8 +222,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     let (r, credential) = row(6, LinkLevel::L3, RetrievalMode::Once);
     let declaration = r.declaration().clone();
     store.create(r, vec![1]).await.unwrap();
-    let mut r0 = request(6, Method::Get, 1);
-    r0.reader = ReachClass::R0;
+    let r0 = request(6, Method::Get, 1);
     assert_eq!(
         store.serve(r0, &f, &broker, None).await.unwrap().status(),
         200
@@ -466,18 +464,6 @@ async fn exercise_deposits<P: JournalApplier, J: JournalStore>(
             let row = NewLink::dropbox(live, descriptor).unwrap();
             // Retain the client's fragment for opening below, never send it to storage.
             store.create(row, vec![1]).await.unwrap();
-            let mut metadata = request(n, Method::Get, 1);
-            metadata.reader = ReachClass::R0;
-            assert!(
-                String::from_utf8_lossy(
-                    store
-                        .serve(metadata, &facts(), broker, None)
-                        .await
-                        .unwrap()
-                        .body()
-                )
-                .contains("R0 gets discovery")
-            );
             let acquisition = if mode == RetrievalMode::Once {
                 Method::Post
             } else {
@@ -582,17 +568,12 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
     credential: Option<&rtk_links::dropbox::DepositCredential>,
     authorization: Option<&str>,
 ) {
-    let request = |key| ServeRequest {
+    let request = |_key: u8| ServeRequest {
         link: id(n),
         method: Method::Post,
-        fresh_key: Some([key; 32]),
+
         authorization,
         gateway: d.gateway.as_ref().map(|g| g.principal),
-        reader: if d.level == LinkLevel::L3 {
-            ReachClass::R1
-        } else {
-            ReachClass::R2
-        },
         ip: IpClass::Public,
     };
     let screen = || screen_deposit(d, deposit, vec![n; 10]);
@@ -650,21 +631,6 @@ async fn deposit_checks<P: JournalApplier, J: JournalStore>(
         assert_eq!(
             receipt.statement.kind(),
             rtk_proto::ReceiptKind::LinkRedeemed
-        );
-        assert_eq!(
-            store
-                .deposit(
-                    request(key),
-                    deposit,
-                    screen(),
-                    credential,
-                    &facts(),
-                    broker
-                )
-                .await
-                .unwrap_err()
-                .outcome(),
-            Outcome::NotFound
         );
     }
     assert_eq!(

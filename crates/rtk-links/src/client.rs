@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 pub async fn fetch_box(
     network: &Network,
     url: &mut OpenUrl,
-    fresh_key: Option<[u8; 32]>,
+    redeem: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let limits = Limits {
         response_bytes: linkbox::MAX_BOX_BYTES,
@@ -21,21 +21,12 @@ pub async fn fetch_box(
         url.redirect(&location)?;
     }
     url.verify_final_origin()?;
-    let method = if fresh_key.is_some() {
+    let method = if redeem {
         http::Method::POST
     } else {
         http::Method::GET
     };
-    let body = match fresh_key {
-        Some(key) if key != [0; 32] => rtk_codec::to_vec(&key)?,
-        Some(_) => return Err(Error::malformed()),
-        None => vec![],
-    };
-    let mut request = HttpRequest::new(method, url.destination().clone(), Zeroizing::new(body));
-    request.headers.insert(
-        http::header::ACCEPT,
-        http::HeaderValue::from_static("application/octet-stream"),
-    );
+    let request = HttpRequest::new(method, url.destination().clone(), Zeroizing::new(vec![]));
     let response = network
         .send(request, limits, SendProgress::default())
         .await?;

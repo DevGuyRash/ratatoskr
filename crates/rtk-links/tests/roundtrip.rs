@@ -200,7 +200,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         loop {
             let (tcp, _) = tokio::select! { _ = &mut stopped => break, accepted = listener.accept() => accepted.unwrap() };
             let mut stream = acceptor.accept(tcp).await.unwrap();
-            let (headers, body) = net::read_http(&mut stream).await;
+            let (headers, _body) = net::read_http(&mut stream).await;
             let mut line = headers.lines().next().unwrap().split_whitespace();
             let method = if line.next().unwrap() == "POST" {
                 Method::Post
@@ -218,18 +218,11 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                         .map(|(_, v)| v.trim())
                 })
             };
-            let reader = if header("accept") == Some("application/octet-stream") {
-                ReachClass::R2
-            } else {
-                ReachClass::R1
-            };
             let request = ServeRequest {
                 link: parsed.id(),
                 method,
-                fresh_key: (!body.is_empty()).then(|| rtk_codec::from_slice(&body).unwrap()),
                 authorization: header("authorization"),
                 gateway: Some(PrincipalId::from_bytes([4; 16])),
-                reader,
                 ip: IpClass::Public,
             };
             let response = store
@@ -268,7 +261,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     assert!(response.headers.get("set-cookie").is_none());
     for index in [1, 2] {
         let mut url = OpenUrl::parse(&urls[index]).unwrap();
-        let fresh = (index == 1).then_some([13; 32]);
+        let fresh = index == 1;
         let ciphertext = client::fetch_box(&network, &mut url, fresh).await.unwrap();
         let cert = cert.clone();
         let opened = pool()
@@ -290,7 +283,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     }
     let mut once = OpenUrl::parse(&urls[1]).unwrap();
     assert_eq!(
-        client::fetch_box(&network, &mut once, Some([14; 32]))
+        client::fetch_box(&network, &mut once, true)
             .await
             .err()
             .unwrap()
@@ -321,7 +314,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     store.revoke(id(103), true, false).await.unwrap();
     let mut repeated = OpenUrl::parse(&urls[2]).unwrap();
     assert_eq!(
-        client::fetch_box(&network, &mut repeated, None)
+        client::fetch_box(&network, &mut repeated, false)
             .await
             .err()
             .unwrap()

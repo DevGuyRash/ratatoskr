@@ -215,12 +215,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
         }
-        if request.reader == rtk_types::ReachClass::R0 && request.method == Method::Post {
-            return Err(Error::new(
-                Outcome::UnsupportedForReachClass,
-                "R0 cannot POST",
-            ));
-        }
         let mut tx = self.current().await?;
         let now = self.clock.now();
         let gate: ServingGate = decode(
@@ -231,9 +225,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         gate.check(facts, now)?;
         // GET for once links and R0 are intentionally metadata-only. A repeatable L3
         // read must reject a bad header before decoding its potentially large scope.
-        if request.reader != rtk_types::ReachClass::R0
-            && (request.method == Method::Post || gate.mode == RetrievalMode::Repeatable)
-        {
+        if request.method == Method::Post || gate.mode == RetrievalMode::Repeatable {
             gate.authorize_header(request.authorization, request.gateway)?;
         }
         let bytes = tx
@@ -242,17 +234,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .ok_or_else(Error::hidden)?;
         let mut row: LinkRecord = decode(&bytes)?;
         row.check(facts, now)?;
-        if request.reader == rtk_types::ReachClass::R0
-            || (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
+        if (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
             || row.declaration.level == LinkLevel::L0
         {
             return Ok(instructions(&row));
-        }
-        if !crate::pages::supports(request.reader, row.declaration.level, row.declaration.verb) {
-            return Err(Error::new(
-                Outcome::UnsupportedForReachClass,
-                "reader cannot retrieve content",
-            ));
         }
         let ticket_acquisition =
             matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
@@ -262,12 +247,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         let descriptor_acquisition = ticket_acquisition || deposit_descriptor;
         if row.declaration.verb != LinkVerb::View && !descriptor_acquisition {
             return Ok(instructions(&row));
-        }
-        if descriptor_acquisition
-            && request.method == Method::Post
-            && request.fresh_key.is_none_or(|key| key == [0; 32])
-        {
-            return Err(Error::malformed());
         }
         // Authentication already passed on the small projection above. The same storage
         // fence protects that projection and this row throughout the response transaction.
@@ -300,15 +279,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             }
         };
         if request.method == Method::Post && !descriptor_acquisition {
-            row.redeem(
-                request.fresh_key.ok_or_else(Error::malformed)?,
-                request.ip,
-                facts,
-                now,
-            )?;
+            row.redeem(request.ip, facts, now)?;
             record_receipt(&mut tx, &row, request.ip, now, broker).await?;
         } else {
-            observe_fetch(&mut tx, request.link, request.ip, now).await?;
+            observe_fetch(&mut tx, request.link, request.ip).await?;
         }
         if !row.ciphertext_available {
             tx.delete(box_key(request.link)).await?;
@@ -475,7 +449,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         {
             return Err(Error::hidden());
         }
-        row.redeem(grant.redemption.public_key.to_bytes(), ip, facts, now)?;
+        row.redeem(ip, facts, now)?;
         row.pending = None;
         tx.delete(box_key(id)).await?;
         record_receipt(&mut tx, &row, ip, now, broker).await?;
@@ -518,22 +492,11 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         {
             return Err(Error::hidden());
         }
-        if !pages::supports(request.reader, row.declaration.level, LinkVerb::Post) {
-            return Err(Error::new(
-                Outcome::UnsupportedForReachClass,
-                "deposit reader",
-            ));
-        }
         deposit.check(&row.declaration)?;
         if screened.link != request.link || screened.digest != deposit.digest()? {
             return Err(Error::denied());
         }
-        row.redeem(
-            request.fresh_key.ok_or_else(Error::malformed)?,
-            request.ip,
-            facts,
-            now,
-        )?;
+        row.redeem(request.ip, facts, now)?;
         if !row.ciphertext_available {
             tx.delete(box_key(request.link)).await?;
         }
@@ -555,12 +518,7 @@ struct FetchObservations {
     count: u64,
     ips: std::collections::BTreeMap<IpClass, u64>,
 }
-async fn observe_fetch<T: ApplyTxn>(
-    tx: &mut T,
-    id: LinkId,
-    ip: IpClass,
-    now: Timestamp,
-) -> Result<()> {
+async fn observe_fetch<T: ApplyTxn>(tx: &mut T, id: LinkId, ip: IpClass) -> Result<()> {
     let mut observations: FetchObservations = match tx
         .get_sequenced(StateTable::Receipts, fetch_key(id))
         .await?
@@ -574,12 +532,6 @@ async fn observe_fetch<T: ApplyTxn>(
         .ok_or_else(Error::denied)?;
     let count = observations.ips.entry(ip).or_default();
     *count = count.saturating_add(1);
-    let event = DedupKey(rtk_proto::tagged_digest(
-        "ratatoskr.link.fetch/1",
-        &(id, observations.count),
-    )?);
-    tx.put_sequenced(StateTable::Receipts, event, encode(&(id, ip, now))?)
-        .await?;
     tx.put_sequenced(StateTable::Receipts, fetch_key(id), encode(&observations)?)
         .await?;
     Ok(())
@@ -596,10 +548,8 @@ pub enum Method {
 pub struct ServeRequest<'a> {
     pub link: LinkId,
     pub method: Method,
-    pub fresh_key: Option<[u8; 32]>,
     pub authorization: Option<&'a str>,
     pub gateway: Option<PrincipalId>,
-    pub reader: rtk_types::ReachClass,
     pub ip: IpClass,
 }
 pub struct BrokerSigner<'a> {
@@ -717,7 +667,7 @@ fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
         mode: row.declaration.mode,
         admission_key: row.declaration.admission_key,
     }
-    .render(pages::Format::PlainText)
+    .render()
 }
 async fn record_receipt<T: ApplyTxn>(
     tx: &mut T,

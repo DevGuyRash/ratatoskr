@@ -43,6 +43,24 @@ impl Fake {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(tcp).await.unwrap();
                 let (headers, body) = net::read_http(&mut stream).await;
+                let mut line = headers.lines().next().unwrap().split_whitespace();
+                let method: http::Method = line.next().unwrap().parse().unwrap();
+                let uri: http::Uri = line.next().unwrap().parse().unwrap();
+                if let Some(response) = pages::serve_locator(&method, &uri) {
+                    let headers: Vec<_> = response
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+                        .collect();
+                    net::write_http(
+                        &mut stream,
+                        response.status().as_u16(),
+                        &headers,
+                        response.body(),
+                    )
+                    .await;
+                    continue;
+                }
                 let (status, location, response, lose) = {
                     let mut state = shared.lock().unwrap();
                     let mut line = headers.lines().next().unwrap().split_whitespace();
@@ -67,8 +85,6 @@ impl Fake {
                         } else {
                             (200, state.box_.clone())
                         }
-                    } else if path == "/r" || path.starts_with("/r/") {
-                        (200, pages::LOCATOR_PAGE.as_bytes().to_vec())
                     } else if !path.starts_with("/rest/") {
                         let slug = path.trim_start_matches('/');
                         if let Some((_, row)) = state.rows.get(slug) {
@@ -411,12 +427,12 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
     let fragment = Fragment::generate(server.origin.clone());
     let url = fragment.share(short.as_str()).unwrap();
     let mut open = OpenUrl::parse(&url).unwrap();
-    let fetched = client::fetch_box(&network, &mut open, None).await;
+    let fetched = client::fetch_box(&network, &mut open, false).await;
     // Shared-origin shorteners still resolve a noncanonical slug to the pinned /l path.
     assert!(fetched.is_ok());
     let url = fragment.share(long.as_str()).unwrap();
     let mut open = OpenUrl::parse(&url).unwrap();
-    client::fetch_box(&network, &mut open, None).await.unwrap();
+    client::fetch_box(&network, &mut open, false).await.unwrap();
     assert!(
         server
             .state
@@ -430,7 +446,7 @@ async fn shlink_journal_boundary_retries_key_isolation_and_native_fragment_hygie
     // Broker revocation wins even while the short mapping remains.
     server.state.lock().unwrap().revoked = true;
     assert_eq!(
-        client::fetch_box(&network, &mut open, None)
+        client::fetch_box(&network, &mut open, false)
             .await
             .err()
             .unwrap()
@@ -536,9 +552,18 @@ async fn locator_pages_are_byte_identical_over_real_tls() {
         std::slice::from_ref(&server.origin),
         net::FakeDns::loopback(),
     );
-    for path in ["/r", "/r/anything"] {
+    for path in ["/r", "/r/anything", "/r?ignored=yes"] {
         let response = probe(&network, &server.origin, http::Method::GET, path, "").await;
         assert_eq!(response.body.as_slice(), pages::LOCATOR_PAGE.as_bytes());
+        assert_eq!(response.status, http::StatusCode::OK);
+        assert_eq!(response.headers["referrer-policy"], "no-referrer");
+        assert_eq!(response.headers["cache-control"], "no-store");
+        assert_eq!(response.headers["x-robots-tag"], "noindex");
+        assert_eq!(
+            response.headers["content-security-policy"],
+            pages::locator_page().headers()["content-security-policy"]
+        );
+        assert!(!response.headers.contains_key("set-cookie"));
     }
     server.stop().await;
 }
