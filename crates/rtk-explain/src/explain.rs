@@ -137,15 +137,20 @@ impl Denial {
 
     fn normalized(&self) -> Self {
         match self {
-            Self::Outcome(
-                outcome @ (Outcome::DeclinedByRecipientPolicy
+            Self::Outcome(outcome)
+            | Self::Recipient {
+                outcome,
+                revealed_rule: None,
+            } => match outcome {
+                Outcome::DeclinedByRecipientPolicy
                 | Outcome::WakeDenied {
                     reason: Some(WakeReason::RecipientPolicy),
                 }
-                | Outcome::NotNotifiedRecipientPolicy),
-            ) => Self::Recipient {
-                outcome: outcome.clone(),
-                revealed_rule: None,
+                | Outcome::NotNotifiedRecipientPolicy => Self::Recipient {
+                    outcome: outcome.clone(),
+                    revealed_rule: None,
+                },
+                _ => Self::Outcome(outcome.clone()),
             },
             other => other.clone(),
         }

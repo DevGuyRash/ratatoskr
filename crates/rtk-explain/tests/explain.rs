@@ -1045,35 +1045,48 @@ fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
             hide_until_floor: false,
         },
     });
+    let render = |denial| {
+        assemble(
+            SnapshotId([1; 32]),
+            now(),
+            Visibility::Object,
+            &item,
+            &Trace {
+                denials: vec![denial],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let encodings = |report: &ExplainReport| {
+        (
+            serde_json::to_vec(report).unwrap(),
+            format!("{report:?}"),
+            rtk_explain::diagram::mermaid(report).unwrap(),
+            rtk_codec::to_vec(report).unwrap(),
+        )
+    };
     for action in [
         ConsentAction::Contact,
         ConsentAction::Wake,
         ConsentAction::Mention,
         ConsentAction::ReplyNotification,
         ConsentAction::Dispatch,
+        ConsentAction::Secrets,
     ] {
-        for reveal in [false, true] {
+        for (decision, reveal) in [
+            (ConsentDecision::Deny, false),
+            (ConsentDecision::Ask, false),
+            (ConsentDecision::Deny, true),
+        ] {
             let view = ConsentView::evaluate(
                 principal(2),
-                Some(&publication(ConsentDecision::Deny, reveal)),
+                Some(&publication(decision, reveal)),
                 now(),
                 action,
                 &Default::default(),
                 PrincipalKind::Human,
             );
-            let render = |denial| {
-                assemble(
-                    SnapshotId([1; 32]),
-                    now(),
-                    Visibility::Object,
-                    &item,
-                    &Trace {
-                        denials: vec![denial],
-                        ..Default::default()
-                    },
-                )
-                .unwrap()
-            };
             let consent = render(Denial::from_consent(&view).unwrap());
             let json = serde_json::to_value(&consent).unwrap();
             assert!(!json.to_string().contains("published"));
@@ -1085,11 +1098,14 @@ fn recipient_denials_hide_the_cause_unless_the_rule_allows_reveal() {
                 );
             } else {
                 // Role and rate-limit denials carry only this same recipient-policy outcome.
-                let other = render(Denial::Outcome(view.outcome().unwrap().clone()));
-                assert_eq!(
-                    serde_json::to_vec(&consent).unwrap(),
-                    serde_json::to_vec(&other).unwrap()
-                );
+                let outcome = view.outcome().unwrap().clone();
+                let other = render(Denial::Outcome(outcome.clone()));
+                let gathered = render(Denial::Recipient {
+                    outcome,
+                    revealed_rule: None,
+                });
+                assert_eq!(encodings(&consent), encodings(&other));
+                assert_eq!(encodings(&gathered), encodings(&other));
             }
         }
     }
