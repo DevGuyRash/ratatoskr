@@ -31,10 +31,7 @@ pub use instance::*;
 pub use rtk_types::MeterAxis;
 #[cfg(feature = "wasmtime")]
 pub use runtime::WasmtimeHost;
-pub use runtime::{
-    CompiledExtension, ExtensionHost, Runtime, ValidatedImport, WasmiHost, select_runtime,
-    validate_module,
-};
+pub use runtime::{CompiledExtension, ExtensionHost, Runtime, WasmiHost, select_runtime};
 pub use services::*;
 
 pub mod ipc;

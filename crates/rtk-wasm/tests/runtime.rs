@@ -242,16 +242,16 @@ fn modules_are_validated_before_instantiation() {
         "(module (memory 5000) (func (export \"run\") (result i32) i32.const 0))",
     ] {
         let bytes = wat::parse_str(w).unwrap();
-        assert!(validate_module(&bytes, &manifest([])).is_err());
+        assert!(compile_bytes(bytes).is_err());
     }
-    assert!(validate_module(b"(module)", &manifest([])).is_err());
-    assert!(validate_module(&vec![0; MAX_MODULE_BYTES + 1], &manifest([])).is_err());
+    assert!(compile_bytes(b"(module)".to_vec()).is_err());
+    assert!(compile_bytes(vec![0; MAX_MODULE_BYTES + 1]).is_err());
 }
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
     fn arbitrary_modules_and_host_offsets_never_panic(bytes in proptest::collection::vec(any::<u8>(),0..4096),ptr in any::<i64>(),len in any::<i64>(),kind in any::<i64>()){
-        let _=validate_module(&bytes,&manifest([]));
+        let _=compile_bytes(bytes);
         let w=module(&["emit"],&format!("i64.const {ptr} i64.const {len} i64.const {kind} call $emit drop i32.const 0"));
         let instance=install(&WasmiHost::new(),manifest([Capability::Output]),&w,Budgets::default());authorize(&instance,[Capability::Output]);let _=instance.invoke(scope(),InvocationInput::Empty);
     }
@@ -410,4 +410,11 @@ fn broker_input_contains_only_scoped_public_metadata() {
             .outcome(),
         Outcome::TargetMismatch
     );
+}
+
+fn compile_bytes(bytes: Vec<u8>) -> Result<CompiledExtension> {
+    let key = signer();
+    let pin = rtk_crypto::sha256(&bytes);
+    let p = ExtensionPackage::sign(manifest([]), bytes, &key)?;
+    WasmiHost::new().compile(&p, &key.verifying_key(), pin, Placement::Endpoint)
 }

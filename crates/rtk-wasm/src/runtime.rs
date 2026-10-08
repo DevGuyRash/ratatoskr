@@ -208,26 +208,6 @@ impl HostFunction {
     }
 }
 
-/// Shared admission validator: core WASM 2 only, no start, imported memory/WASI,
-/// threads, memory64, SIMD, components, tail calls, GC or unbounded structure counts.
-pub fn validate_module(bytes: &[u8], manifest: &Manifest) -> Result<Vec<ValidatedImport>> {
-    validate_inner(bytes, manifest).map(|fs| {
-        fs.into_iter()
-            .map(|f| ValidatedImport { function: f })
-            .collect()
-    })
-}
-/// Describes a validated import without exposing runtime-specific types.
-#[derive(Clone, Copy, Debug)]
-pub struct ValidatedImport {
-    function: HostFunction,
-}
-impl ValidatedImport {
-    pub fn name(&self) -> &'static str {
-        self.function.name()
-    }
-}
-
 fn validate_inner(bytes: &[u8], manifest: &Manifest) -> Result<Vec<HostFunction>> {
     manifest.validate()?;
     if bytes.len() > MAX_MODULE_BYTES {
