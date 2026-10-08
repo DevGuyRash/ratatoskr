@@ -154,13 +154,20 @@ pub struct BrokerConsentFilter {
     audience: String,
 }
 
-/// A manifest projection explicitly marked for publication. Private manifests never need this
-/// wrapper and therefore cannot be accidentally passed to the published evaluator.
+/// A manifest projection explicitly marked for publication by the caller.
+///
+/// This marker does not filter rules: publication selection belongs to the endpoint that owns
+/// the private manifest (§12.9, spec 10 invariant 82). `reveal` controls denial explanations,
+/// not publication, so this crate cannot infer which rules the principal chose to publish.
 #[derive(Clone, Copy)]
 pub struct PublishedConsent<'a>(Option<&'a ConsentManifest>);
 
 impl<'a> PublishedConsent<'a> {
-    /// Mark a manifest projection as published at the caller's projection boundary.
+    /// Mark an already-filtered manifest projection as published. The caller must exclude every
+    /// unpublished rule before calling this constructor; passing the full private manifest would
+    /// disclose its decisions through preflight. Use [`evaluate_private_consent`] for private
+    /// endpoint evaluation. `None` marks an explicitly published empty projection, using defaults;
+    /// an absent `PublishedConsent` means unpublished and evaluates to `Unknown`.
     pub fn new(manifest: Option<&'a ConsentManifest>) -> Self {
         Self(manifest)
     }
