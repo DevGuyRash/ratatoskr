@@ -3636,3 +3636,27 @@ fn object_counts_follow_identity_even_when_a_registration_path_changes() {
         2
     );
 }
+
+#[test]
+fn unavailable_confidentiality_answer_emits_no_weaker_assurance_label() {
+    let mut input = base_input();
+    input.violated_bounds.insert(Param::Argon2idMemory);
+    let label = labels::evaluate(&input, Timestamp::UNIX_EPOCH);
+    let ledger = DisclosureLedger::new(SpaceId::from_bytes([1; 16]));
+    let answer = rtk_labels::SecurityAnswer::confidentiality(
+        &label,
+        &LabelHistory::new(),
+        "declared".into(),
+        &ledger.exported_objects(Timestamp::UNIX_EPOCH),
+        &rtk_labels::CryptographicMembershipInventory::new(Epoch(1), vec![]),
+    );
+    let rtk_labels::TypedAnswer::Confidentiality(answer) = answer.answer() else {
+        panic!("UX-3")
+    };
+    assert_eq!(answer.label, None);
+    assert!(
+        answer
+            .label_text
+            .starts_with("Host-confidential unavailable: bound-violated:")
+    );
+}

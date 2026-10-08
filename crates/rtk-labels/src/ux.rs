@@ -77,7 +77,8 @@ pub struct PreSendAnswer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidentialityAnswer {
     pub roster: CryptographicMembershipInventory,
-    pub label: ConfidentialityLabel,
+    /// No assurance label is emitted when a required security bound is unavailable.
+    pub label: Option<ConfidentialityLabel>,
     pub label_text: String,
     pub open_paths: Vec<String>,
     pub history: String,
@@ -513,7 +514,7 @@ impl SecurityAnswer {
             question: QuestionId::Ux3,
             answer: TypedAnswer::Confidentiality(ConfidentialityAnswer {
                 roster: roster.clone(),
-                label: label.label,
+                label: label.presentable_label(),
                 label_text: label.render(),
                 open_paths: label
                     .open_paths
