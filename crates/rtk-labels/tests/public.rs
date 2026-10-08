@@ -705,7 +705,7 @@ fn host_operated_effects_append_an_exposure_mark_before_effect_execution() {
 }
 
 #[test]
-fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
+fn combination_predicates_use_snapshot_facts_and_evaluate_every_rule() {
     assert_eq!(combinations::PROHIBITED.len(), 83);
     assert_eq!(combinations::LABEL_REDUCING.len(), 23);
     assert!(
@@ -733,13 +733,21 @@ fn combination_predicates_use_snapshot_facts_and_delegate_unknown_rules() {
     facts.live_join_link_without_approval = true;
     let reductions = combinations::validate(&facts).reductions;
     assert!(reductions.iter().any(|r| r.id.as_str() == "LR-07"));
-    assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-23"));
-    assert!(combinations::DELEGATED_PROHIBITED.contains(&"PC-73"));
+    assert!(report.not_evaluated.is_empty());
+    assert_eq!(
+        combinations::reject(&ConfigFacts {
+            broker_extension_reads_sealed: true,
+            ..ConfigFacts::default()
+        })
+        .unwrap_err()
+        .outcome()
+        .to_string(),
+        "prohibited-combination:PC-23"
+    );
     assert!(
         combinations::validate(&ConfigFacts::default())
             .not_evaluated
-            .iter()
-            .any(|id| id == "PC-23")
+            .is_empty()
     );
 }
 
