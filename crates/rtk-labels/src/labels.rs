@@ -1,0 +1,567 @@
+//! The four disclosure paths, current labels, and immutable history (§3.4–3.5).
+use crate::{
+    Epoch, Error,
+    inventory::{Destination, Member, PlaintextInventory},
+    ledger::ExportedObjects,
+};
+use rtk_proto::{Admitter, DisclosedObject, LedgerId};
+use rtk_types::{
+    ClientClass, ConfidentialityLabel, DeviceId, DurationMs, Generation, OperatingParty, Outcome,
+    Param, Seq, Timestamp, defaults::Value,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisclosurePath {
+    FraudulentDevice,
+    HostSatisfiableAdmission,
+    HostServedClient,
+    HostOperatedPlaintextService,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionPolicy {
+    HostIndependent,
+    Open,
+    HostedProviderOrg,
+    HostOperatedAgent,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinPath {
+    pub approve_on_redeem: bool,
+    pub expires_at: Timestamp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtStatus {
+    pub head_at: Option<Timestamp>,
+    pub max_staleness: DurationMs,
+    pub required_witnesses: u64,
+    /// Independently operated witnesses already authenticated and de-duplicated by the KT driver.
+    pub independent_witnesses: u64,
+}
+impl KtStatus {
+    pub fn fresh(&self, now: Timestamp) -> bool {
+        self.head_at
+            .and_then(|at| now.checked_since(at))
+            .is_some_and(|age| age <= self.max_staleness)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorStatementEffects {
+    /// Logged statement references for the sequencer and every route broker.
+    pub statements: Vec<String>,
+    pub declares_release_signer: bool,
+    pub declares_enrollment_service: bool,
+    pub declares_plaintext_services: Vec<String>,
+}
+/// Explicit current inputs. Past marks are deliberately absent from this type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelInputs {
+    pub broker_readable: bool,
+    pub admission: AdmissionPolicy,
+    pub join_links: Vec<JoinPath>,
+    pub roster: Vec<Member>,
+    pub plaintext_services: Vec<Destination>,
+    pub host_parties: BTreeSet<OperatingParty>,
+    pub standing_host_readable_paths: Vec<String>,
+    pub host_readable_exports_enabled: bool,
+    pub kt: KtStatus,
+    pub release_trust_independent: bool,
+    pub member_embedded_sequencer: bool,
+    pub operator: OperatorStatementEffects,
+    /// Results from other §3.9 bound evaluators. Only security-bound parameters belong here.
+    pub violated_bounds: BTreeSet<Param>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPath {
+    pub path: Option<DisclosurePath>,
+    pub description: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelDecision {
+    pub label: ConfidentialityLabel,
+    pub open_paths: Vec<OpenPath>,
+    pub unavailable_bounds: BTreeSet<Param>,
+    pub operator_statements: Vec<String>,
+    pub member_embedded_without_witnesses: bool,
+}
+impl LabelDecision {
+    /// The assurance label is withheld when a security bound it depends on is outside §3.9.
+    pub fn presentable_label(&self) -> Option<ConfidentialityLabel> {
+        if self.bound_unavailable_for_label() {
+            None
+        } else {
+            Some(self.label)
+        }
+    }
+    pub fn render(&self) -> String {
+        if self.bound_unavailable_for_label() {
+            return format!(
+                "Host-confidential unavailable: {}.",
+                self.unavailable_bounds
+                    .iter()
+                    .map(|p| format!("bound-violated:{p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if self.member_embedded_without_witnesses && self.label == ConfidentialityLabel::Sealed {
+            return "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses.".into();
+        }
+        match self.label {
+            ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
+            ConfidentialityLabel::Sealed => format!("Encrypted end to end. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
+            ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
+            ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
+        }
+    }
+
+    fn bound_unavailable_for_label(&self) -> bool {
+        !self.unavailable_bounds.is_empty()
+            && matches!(
+                self.label,
+                ConfidentialityLabel::HostConfidential | ConfidentialityLabel::Sealed
+            )
+    }
+
+    /// Render all three lines carried with a sealed label. The current line comes from
+    /// inputs 1–3; history and exported objects come only from append-only records.
+    pub fn render_lines(
+        &self,
+        history: &LabelHistory,
+        inventory: &PlaintextInventory,
+        objects: &ExportedObjects,
+    ) -> RenderedLabel {
+        RenderedLabel {
+            label: self.render(),
+            declared_destinations: inventory.render(),
+            history: history.render(),
+            exported_objects: objects.render(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderedLabel {
+    pub label: String,
+    pub declared_destinations: String,
+    pub history: String,
+    pub exported_objects: String,
+}
+pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
+    let mut paths = vec![];
+    let mut add = |path, description: String| paths.push(OpenPath { path, description });
+    let admission_open = input.admission != AdmissionPolicy::HostIndependent
+        || input
+            .join_links
+            .iter()
+            .any(|p| !p.approve_on_redeem && now < p.expires_at)
+        || input.roster.iter().any(|m| m.admission.host_satisfiable());
+    if admission_open {
+        add(
+            Some(DisclosurePath::HostSatisfiableAdmission),
+            "host-satisfiable-admission".into(),
+        );
+    }
+    for member in &input.roster {
+        if member.certificate.client_class == ClientClass::HostTrusting {
+            add(
+                Some(DisclosurePath::HostServedClient),
+                format!("host-trusting device {}", member.certificate.device),
+            );
+        }
+        if member.admission.enrollment_host_operated {
+            add(
+                Some(DisclosurePath::FraudulentDevice),
+                format!(
+                    "admitted by {} enrollment (same party as host)",
+                    admitter_text(member.certificate.admitted_by)
+                ),
+            );
+        }
+    }
+    for service in &input.plaintext_services {
+        if service.placement.host_operated(&input.host_parties) {
+            add(
+                Some(DisclosurePath::HostOperatedPlaintextService),
+                format!("host-operated {}", service.name),
+            );
+        }
+    }
+    for path in &input.standing_host_readable_paths {
+        add(
+            Some(DisclosurePath::HostOperatedPlaintextService),
+            path.clone(),
+        );
+    }
+    if input.host_readable_exports_enabled {
+        add(
+            Some(DisclosurePath::HostOperatedPlaintextService),
+            "policy enables host-readable exports".into(),
+        );
+    }
+    if !input.release_trust_independent || input.operator.declares_release_signer {
+        add(
+            Some(DisclosurePath::HostServedClient),
+            "release trust: same party as host".into(),
+        );
+    }
+    if input.operator.declares_enrollment_service {
+        add(
+            Some(DisclosurePath::FraudulentDevice),
+            "operator statement: host operates enrollment service".into(),
+        );
+    }
+    for name in &input.operator.declares_plaintext_services {
+        add(
+            Some(DisclosurePath::HostOperatedPlaintextService),
+            format!("operator statement: host operates {name}"),
+        );
+    }
+    if !input.kt.fresh(now) {
+        add(None, "KT is stale or missing".into());
+    }
+    if input.kt.independent_witnesses < input.kt.required_witnesses {
+        add(
+            None,
+            "fewer than k independent witnesses; host confidentiality unavailable".into(),
+        );
+    }
+    let mut bounds = input
+        .violated_bounds
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, Param::KtMaxStaleness | Param::KtWitnessK))
+        .collect::<BTreeSet<_>>();
+    for (p, v) in [
+        (
+            Param::KtMaxStaleness,
+            Value::Duration(input.kt.max_staleness),
+        ),
+        (Param::KtWitnessK, Value::Count(input.kt.required_witnesses)),
+    ] {
+        if p.check(v).is_err() {
+            bounds.insert(p);
+        }
+    }
+    for parameter in &bounds {
+        add(None, format!("bound-violated:{parameter}"));
+    }
+    let label = if input.broker_readable {
+        ConfidentialityLabel::Transparent
+    } else if admission_open {
+        ConfidentialityLabel::OpenSealed
+    } else if paths.is_empty() {
+        ConfidentialityLabel::HostConfidential
+    } else {
+        ConfidentialityLabel::Sealed
+    };
+    LabelDecision {
+        label,
+        open_paths: paths,
+        unavailable_bounds: bounds,
+        operator_statements: input.operator.statements.clone(),
+        member_embedded_without_witnesses: input.member_embedded_sequencer
+            && input.kt.independent_witnesses == 0,
+    }
+}
+
+fn weakening_devices(input: &LabelInputs) -> BTreeSet<DeviceId> {
+    input
+        .roster
+        .iter()
+        .filter(|member| {
+            member.admission.host_satisfiable()
+                || member.certificate.client_class == ClientClass::HostTrusting
+        })
+        .map(|member| member.certificate.device)
+        .collect()
+}
+
+fn admitter_text(admitter: Admitter) -> String {
+    match admitter {
+        Admitter::Device(device) => format!("device {device}"),
+        Admitter::RecoverySigner(principal) => format!("recovery signer {principal}"),
+        Admitter::OrgEnrollment(org) => format!("org enrollment {org}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Position {
+    pub epoch: Epoch,
+    pub seq: Seq,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRecord {
+    pub from: Position,
+    pub generation: Generation,
+    pub at: Timestamp,
+    pub decision: LabelDecision,
+    pub host_exports_enabled: bool,
+    /// Present roster devices whose provenance can open a host-readable path.
+    pub weakening_devices: BTreeSet<DeviceId>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureMark {
+    pub ledger: LedgerId,
+    pub object: DisclosedObject,
+    pub time: Timestamp,
+    pub possible: bool,
+}
+/// An append-only record may be disproved by a later reconciler event, never edited or removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExposureRecord {
+    Mark(ExposureMark),
+    ConfirmedNotOccurred { ledger: LedgerId, at: Timestamp },
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelHistory {
+    ranges: Vec<HistoryRecord>,
+    exposures: Vec<ExposureRecord>,
+    /// Latest observed state, even when the label range coalesces.
+    last_advance: Option<(Position, Generation, Timestamp)>,
+    regain_after_epoch: Option<Epoch>,
+}
+impl LabelHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn ranges(&self) -> &[HistoryRecord] {
+        &self.ranges
+    }
+    pub fn exposures(&self) -> &[ExposureRecord] {
+        &self.exposures
+    }
+    /// The current range; its generation and position name the beginning of that range.
+    pub fn current(&self) -> Option<&HistoryRecord> {
+        self.ranges.last()
+    }
+    pub fn current_generation(&self) -> Option<Generation> {
+        self.last_advance.map(|(_, generation, _)| generation)
+    }
+    /// Apply an observed sequenced state. A driver cannot replace an earlier range through this API.
+    pub fn advance(
+        &mut self,
+        from: Position,
+        generation: Generation,
+        input: &LabelInputs,
+        now: Timestamp,
+    ) -> Result<&HistoryRecord, Error> {
+        let mut decision = evaluate(input, now);
+        let weakening_devices = weakening_devices(input);
+        let mut regain_after_epoch = self.regain_after_epoch.filter(|epoch| from.epoch <= *epoch);
+        if let Some((position, previous_generation, at)) = self.last_advance {
+            if from.seq <= position.seq
+                || from.epoch < position.epoch
+                || generation < previous_generation
+                || now < at
+            {
+                return Err(Error::new(
+                    Outcome::Fenced,
+                    "label history must advance monotonically",
+                ));
+            }
+            let previous = self
+                .current()
+                .ok_or_else(|| Error::invalid("empty label history"))?;
+            if previous.decision.label == ConfidentialityLabel::HostConfidential
+                && decision.label != ConfidentialityLabel::HostConfidential
+                && input.host_readable_exports_enabled
+                && generation <= previous_generation
+            {
+                return Err(Error::prohibited("PC-05"));
+            }
+            let removed_weakening_device = previous.weakening_devices.iter().any(|device| {
+                !input
+                    .roster
+                    .iter()
+                    .any(|member| member.certificate.device == *device)
+            });
+            if removed_weakening_device && from.epoch == position.epoch {
+                regain_after_epoch = Some(from.epoch);
+            }
+        }
+        if decision.label == ConfidentialityLabel::HostConfidential && regain_after_epoch.is_some()
+        {
+            decision.label = ConfidentialityLabel::Sealed;
+            decision.open_paths.push(OpenPath {
+                path: None,
+                description: "MLS epoch must advance after removal of the weakening cause".into(),
+            });
+        }
+        self.last_advance = Some((from, generation, now));
+        self.regain_after_epoch = regain_after_epoch;
+        let should_coalesce = self.current().is_some_and(|previous| {
+            previous.decision == decision
+                && previous.host_exports_enabled == input.host_readable_exports_enabled
+                && previous.weakening_devices == weakening_devices
+        });
+        if should_coalesce {
+            return self
+                .current()
+                .ok_or_else(|| Error::invalid("empty label history"));
+        }
+        self.ranges.push(HistoryRecord {
+            from,
+            generation,
+            at: now,
+            decision,
+            host_exports_enabled: input.host_readable_exports_enabled,
+            weakening_devices,
+        });
+        self.current()
+            .ok_or_else(|| Error::invalid("empty label history"))
+    }
+    /// Check immediately before an external disclosure, under the driver's current policy generation.
+    pub fn check_disclosure(
+        &self,
+        host_readable: bool,
+        generation: Generation,
+    ) -> Result<(), Error> {
+        let current = self
+            .current()
+            .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "no sequenced label"))?;
+        if Some(generation) != self.current_generation() {
+            return Err(Error::new(
+                Outcome::Fenced,
+                "disclosure uses another policy generation",
+            ));
+        }
+        if host_readable && current.decision.label == ConfidentialityLabel::HostConfidential {
+            return Err(Error::prohibited("PC-05"));
+        }
+        if host_readable && !current.host_exports_enabled {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "host-readable exports are disabled by policy",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn mark(&mut self, mark: ExposureMark) {
+        let same = self.exposures.iter().rev().find_map(|entry| match entry {
+            ExposureRecord::Mark(existing) if existing.ledger == mark.ledger => {
+                Some(existing == &mark)
+            }
+            _ => None,
+        });
+        if same != Some(true) {
+            self.exposures.push(ExposureRecord::Mark(mark));
+        }
+    }
+    pub(crate) fn not_occurred(&mut self, ledger: LedgerId, at: Timestamp) {
+        self.exposures
+            .push(ExposureRecord::ConfirmedNotOccurred { ledger, at });
+    }
+    pub fn render(&self) -> String {
+        let Some(last) = self.current() else {
+            return "No sequenced label history.".into();
+        };
+        let mut out = String::new();
+        let current_start = self
+            .ranges
+            .iter()
+            .rev()
+            .take_while(|r| r.decision.label == last.decision.label)
+            .last()
+            .unwrap_or(last);
+        let qualified = self
+            .ranges
+            .iter()
+            .any(|r| r.decision.label != ConfidentialityLabel::HostConfidential)
+            || !self.exposures.is_empty();
+        if last.decision.label == ConfidentialityLabel::HostConfidential {
+            out = if qualified {
+                format!(
+                    "Host-confidential since epoch {}.",
+                    current_start.from.epoch.0
+                )
+            } else {
+                "Host-confidential.".into()
+            };
+        }
+        for pair in self.ranges.windows(2) {
+            if let [a, b] = pair {
+                out.push_str(&format!(
+                    " Epochs {} to {} (seq {} to {}): {}. {}",
+                    a.from.epoch.0,
+                    b.from.epoch.0.saturating_sub(1).max(a.from.epoch.0),
+                    a.from.seq.0,
+                    b.from.seq.0.saturating_sub(1),
+                    a.decision.label,
+                    a.decision
+                        .open_paths
+                        .iter()
+                        .map(|p| p.description.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+        }
+        let mut latest_marks = BTreeMap::new();
+        let mut not_occurred = Vec::new();
+        for exposure in &self.exposures {
+            match exposure {
+                ExposureRecord::Mark(mark) => {
+                    latest_marks.insert(mark.ledger, mark);
+                }
+                ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
+            }
+        }
+        for mark in latest_marks.values() {
+            out.push_str(&format!(
+                " {} {}delivered to a host-operated destination on {}.",
+                object_text(&mark.object),
+                if mark.possible { "possibly " } else { "was " },
+                date_text(mark.time)
+            ));
+        }
+        for ledger in not_occurred {
+            out.push_str(&format!(
+                " Reconciler confirmed ledger {} did not occur; the original exposure record is retained.",
+                ledger_text(ledger)
+            ));
+        }
+        out.trim().to_owned()
+    }
+}
+
+fn object_text(object: &DisclosedObject) -> String {
+    match object {
+        DisclosedObject::Message(message) => {
+            format!("message {} sequence {}", message.space, message.seq.0)
+        }
+        DisclosedObject::ThreadRange { thread, from, to } => {
+            format!("thread {thread} (sequences {}–{})", from.0, to.0)
+        }
+        DisclosedObject::Space => "space".into(),
+    }
+}
+
+fn ledger_text(ledger: LedgerId) -> String {
+    let mut text = String::with_capacity(32);
+    for byte in ledger.as_bytes() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn date_text(timestamp: Timestamp) -> String {
+    let days = timestamp.as_millis() / DurationMs::from_days(1).as_millis();
+    let Ok(days) = i64::try_from(days) else {
+        return "far-future".into();
+    };
+    // Howard Hinnant's civil-from-days conversion, with the Unix epoch as day zero.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}")
+}

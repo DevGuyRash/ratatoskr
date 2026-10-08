@@ -1,0 +1,662 @@
+//! MLS leaves and signed, sealed member declarations (§7.5). Signatures authenticate the
+//! statement's issuer, never the truth of its plaintext-path claims.
+use crate::{Epoch, Error};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey, sha256};
+use rtk_proto::{BridgeMode, DeviceCertificate, Signed, Statement};
+use rtk_types::{
+    CustodianClass, DelegateClass, DeviceId, DurationMs, EnforcementClass, Generation,
+    OperatingParty, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.chars().all(|ch| !forbidden_text_char(ch))
+}
+
+fn forbidden_text_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn escaped_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if forbidden_text_char(ch) { '�' } else { ch })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DestinationId(pub [u8; 16]);
+
+/// Endpoint-local is a placement in the member's trust domain, not a hosting claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Placement {
+    EndpointLocal,
+    Service {
+        operator: Option<OperatingParty>,
+        infrastructure: Option<OperatingParty>,
+    },
+}
+impl Placement {
+    /// Missing declarations fail closed. The driver includes controlled parties in `host`.
+    pub fn host_operated(&self, host: &BTreeSet<OperatingParty>) -> bool {
+        match self {
+            Self::EndpointLocal => false,
+            Self::Service {
+                operator,
+                infrastructure,
+            } => {
+                (operator.is_none() && infrastructure.is_none())
+                    || operator.as_ref().is_some_and(|p| host.contains(p))
+                    || infrastructure.as_ref().is_some_and(|p| host.contains(p))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DestinationKind {
+    ModelProvider {
+        fallback: bool,
+        speech_or_realtime: bool,
+    },
+    CredentialProxy,
+    SecretCustodian {
+        class: CustodianClass,
+    },
+    PlaintextExtension,
+    Delegate {
+        class: DelegateClass,
+    },
+    Gateway,
+    FetchService,
+    Projection {
+        space: SpaceId,
+    },
+    Bridge {
+        mode: BridgeMode,
+        platform: String,
+    },
+    Notify {
+        platform: String,
+        event_types: BTreeSet<String>,
+    },
+    Telemetry,
+    Moderator,
+    Link,
+    EgressWebhook,
+    IngestRelay,
+    Shortener,
+    OpaqueServer,
+    Archive,
+    SearchIndexer,
+    Summarizer,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    pub id: DestinationId,
+    pub name: String,
+    pub kind: DestinationKind,
+    pub placement: Placement,
+}
+impl Destination {
+    /// Destination IDs are content-addressed so an approved ID cannot be reused for a different
+    /// name, kind, operator, or infrastructure.
+    pub fn expected_id(&self) -> Result<DestinationId, Error> {
+        let bytes = rtk_codec::to_vec(&(&self.name, &self.kind, &self.placement))
+            .map_err(|_| Error::invalid("destination identity encoding"))?;
+        let digest = sha256(&bytes);
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        Ok(DestinationId(id))
+    }
+
+    pub fn display_name(&self) -> String {
+        match &self.kind {
+            DestinationKind::Bridge { mode, platform } => match mode {
+                BridgeMode::Mirror => format!(
+                    "{} workspace \"{}\" via mirror bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+                BridgeMode::RelaySealed => format!(
+                    "{} \"{}\" via relay-sealed bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+                BridgeMode::Notify => format!(
+                    "{} \"{}\" via notify bridge",
+                    escaped_text(platform),
+                    escaped_text(&self.name)
+                ),
+            },
+            DestinationKind::Projection { space } => format!("projection to {space}"),
+            DestinationKind::CredentialProxy => {
+                format!("org proxy \"{}\"", escaped_text(&self.name))
+            }
+            _ => escaped_text(&self.name),
+        }
+    }
+}
+
+/// One leaf, using the tier-0 certificate rather than a second device identity model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub certificate: DeviceCertificate,
+    pub custodian_class: CustodianClass,
+    pub admission: AdmissionProvenance,
+}
+
+/// The cryptographic membership inventory is deliberately a different value from the
+/// plaintext exposure inventory. It is derived from the MLS leaf set and never inferred from
+/// declarations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CryptographicMembershipInventory {
+    pub epoch: Epoch,
+    pub members: Vec<Member>,
+}
+impl CryptographicMembershipInventory {
+    pub fn new(epoch: Epoch, members: Vec<Member>) -> Self {
+        Self { epoch, members }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionProvenance {
+    pub admitted_at: Epoch,
+    pub path: String,
+    host_satisfiable: bool,
+    pub enrollment_host_operated: bool,
+    reattestations: Vec<Signed<Reattestation>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reattestation {
+    pub space: SpaceId,
+    pub device: DeviceId,
+    pub inviter: DeviceId,
+    pub epoch: Epoch,
+    pub out_of_band_verified: bool,
+}
+impl Statement for Reattestation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.admission-reattestation", KeyClass::Device)
+    }
+}
+impl AdmissionProvenance {
+    pub fn new(
+        epoch: Epoch,
+        path: String,
+        host_independent: bool,
+        enrollment_host_operated: bool,
+    ) -> Self {
+        Self {
+            admitted_at: epoch,
+            path,
+            host_satisfiable: !host_independent,
+            enrollment_host_operated,
+            reattestations: vec![],
+        }
+    }
+    pub fn host_satisfiable(&self) -> bool {
+        self.host_satisfiable && self.reattestations.is_empty()
+    }
+    pub fn reattestations(&self) -> &[Signed<Reattestation>] {
+        &self.reattestations
+    }
+    /// The identity/policy driver must establish that `key` belongs to `inviter` and has invite.
+    pub fn reattest(
+        &mut self,
+        record: Signed<Reattestation>,
+        key: &VerifyingKey,
+        has_invite: bool,
+        space: SpaceId,
+        device: DeviceId,
+    ) -> Result<(), Error> {
+        let r = record.verify(key).map_err(|e| {
+            Error::new(
+                rtk_types::HasOutcome::outcome(&e),
+                "reattestation signature",
+            )
+        })?;
+        if !has_invite
+            || !r.out_of_band_verified
+            || r.space != space
+            || r.device != device
+            || r.epoch < self.admitted_at
+            || self
+                .reattestations
+                .last()
+                .is_some_and(|p| p.statement.epoch > r.epoch)
+        {
+            return Err(Error::new(
+                Outcome::NotAdmitted,
+                "re-attestation needs invite authority and out-of-band verification of this device",
+            ));
+        }
+        self.reattestations.push(record);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressDeclaration {
+    pub space: SpaceId,
+    pub member: PrincipalId,
+    pub device: DeviceId,
+    pub policy_generation: Generation,
+    pub issued_at: Timestamp,
+    pub refresh_interval: DurationMs,
+    /// Includes all providers, fallbacks, delegates' known services, and every path in §7.5.
+    pub destinations: Vec<Destination>,
+    pub persists_plaintext_to_disk: bool,
+    pub user_backup: bool,
+    pub backup_includes_custodian_keys: bool,
+    pub unmediated_paths: Vec<String>,
+    pub unknown_paths: Vec<String>,
+}
+impl Statement for EgressDeclaration {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.egress-declaration", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgEgressAttestation {
+    pub org: OrgId,
+    pub declaration_digest: [u8; 32],
+}
+impl Statement for OrgEgressAttestation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.egress-org-attestation", KeyClass::OrgRoot)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EgressAssurance {
+    Declared,
+    LocallyEnforced,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeclarationFreshness {
+    Current,
+    Stale,
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SequencedDeclaration {
+    declaration: Signed<EgressDeclaration>,
+    sequence: Seq,
+    assurance: EgressAssurance,
+}
+impl SequencedDeclaration {
+    /// Call only after the declaration's sealed control message has been sequenced.
+    /// The key-to-device binding and optional org's authority come from the identity driver.
+    pub fn verify(
+        declaration: Signed<EgressDeclaration>,
+        key: &VerifyingKey,
+        sequence: Seq,
+        local: Option<(
+            &Signed<OrgEgressAttestation>,
+            &VerifyingKey,
+            EnforcementClass,
+            bool,
+            &OrgId,
+        )>,
+    ) -> Result<Self, Error> {
+        let d = declaration
+            .verify(key)
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "egress declaration"))?;
+        if d.refresh_interval == DurationMs::ZERO
+            || d.refresh_interval > DurationMs::from_days(30)
+            || d.destinations.len() > 64
+            || d.unmediated_paths.len() > 64
+            || d.unknown_paths.len() > 64
+            || d.destinations
+                .iter()
+                .map(|d| d.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != d.destinations.len()
+        {
+            return Err(Error::invalid(
+                "declaration limits or duplicate destination",
+            ));
+        }
+        for destination in &d.destinations {
+            if destination.expected_id()? != destination.id || !valid_text(&destination.name, 256) {
+                return Err(Error::invalid("destination identity or name is invalid"));
+            }
+            match &destination.kind {
+                DestinationKind::Bridge { platform, .. }
+                | DestinationKind::Notify { platform, .. }
+                    if !valid_text(platform, 128) =>
+                {
+                    return Err(Error::invalid("destination platform is invalid"));
+                }
+                DestinationKind::Notify { event_types, .. } if event_types.len() > 32 => {
+                    return Err(Error::invalid("too many notify event types"));
+                }
+                DestinationKind::Notify { event_types, .. }
+                    if event_types.iter().any(|event| !valid_text(event, 64)) =>
+                {
+                    return Err(Error::invalid("notify event type is invalid"));
+                }
+                _ => {}
+            }
+        }
+        if d.unmediated_paths
+            .iter()
+            .chain(d.unknown_paths.iter())
+            .any(|path| !valid_text(path, 256))
+        {
+            return Err(Error::invalid("declaration path is invalid"));
+        }
+        let assurance =
+            if let Some((attestation, org_key, class, org_managed, managing_org)) = local {
+                let a = attestation
+                    .verify(org_key)
+                    .map_err(|_| Error::new(Outcome::SignatureInvalid, "org egress attestation"))?;
+                let digest = rtk_proto::tagged_digest("ratatoskr.egress-declaration", d)
+                    .map_err(|_| Error::invalid("declaration digest"))?;
+                if a.org != *managing_org
+                    || a.declaration_digest != digest
+                    || class != EnforcementClass::X2
+                    || !org_managed
+                {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "locally-enforced needs X2 and an org-managed policy co-signed by that org",
+                    ));
+                }
+                EgressAssurance::LocallyEnforced
+            } else {
+                EgressAssurance::Declared
+            };
+        Ok(Self {
+            declaration,
+            sequence,
+            assurance,
+        })
+    }
+    pub fn declaration(&self) -> &EgressDeclaration {
+        &self.declaration.statement
+    }
+    pub fn sequence(&self) -> Seq {
+        self.sequence
+    }
+    pub fn assurance(&self) -> EgressAssurance {
+        self.assurance
+    }
+    pub fn freshness(&self, generation: Generation, now: Timestamp) -> DeclarationFreshness {
+        let d = self.declaration();
+        if d.policy_generation == generation
+            && now
+                .checked_since(d.issued_at)
+                .is_some_and(|age| age <= d.refresh_interval)
+        {
+            DeclarationFreshness::Current
+        } else {
+            DeclarationFreshness::Stale
+        }
+    }
+    pub fn authorize_destination(
+        &self,
+        destination: DestinationId,
+        generation: Generation,
+        now: Timestamp,
+        approved: Option<&BTreeSet<DestinationId>>,
+    ) -> Result<(), Error> {
+        if self.freshness(generation, now) != DeclarationFreshness::Current {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "egress declaration expired or generation changed",
+            ));
+        }
+        if !self
+            .declaration()
+            .destinations
+            .iter()
+            .any(|d| d.id == destination)
+            || approved.is_some_and(|a| !a.contains(&destination))
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "destination not declared or not approved",
+            ));
+        }
+        Ok(())
+    }
+    pub fn check_admission(&self, approved: &BTreeSet<DestinationId>) -> Result<(), Error> {
+        if self
+            .declaration()
+            .destinations
+            .iter()
+            .all(|d| approved.contains(&d.id))
+        {
+            Ok(())
+        } else {
+            Err(Error::new(Outcome::NotAdmitted, "destination-not-approved"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpansionPolicy {
+    Notify,
+    Hold,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressExpansion {
+    pub event: String,
+    pub added: BTreeSet<DestinationId>,
+    pub sends_paused: bool,
+    pub outcome: Option<Outcome>,
+}
+pub fn expansion(
+    before: &BTreeSet<DestinationId>,
+    after: &BTreeSet<DestinationId>,
+    policy: ExpansionPolicy,
+    confirmed: bool,
+) -> EgressExpansion {
+    let added: BTreeSet<_> = after.difference(before).copied().collect();
+    let paused = !added.is_empty() && policy == ExpansionPolicy::Hold && !confirmed;
+    EgressExpansion {
+        event: "egress-expansion".into(),
+        added,
+        sends_paused: paused,
+        outcome: paused.then_some(Outcome::CeremonyRequired),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeclarationView {
+    pub member: PrincipalId,
+    pub device: DeviceId,
+    pub freshness: DeclarationFreshness,
+    pub age: Option<DurationMs>,
+    pub assurance: Option<EgressAssurance>,
+    pub unknown_paths: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DestinationCount {
+    pub destination: String,
+    pub members: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlaintextInventory {
+    pub destinations: Vec<DestinationCount>,
+    pub notify: Vec<DestinationCount>,
+    pub members: Vec<DeclarationView>,
+}
+impl PlaintextInventory {
+    pub fn render(&self) -> String {
+        let list = self
+            .destinations
+            .iter()
+            .map(|d| format!("{} ({})", d.destination, d.members))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut text = format!(
+            "Members declare that content in this space reaches: {}.",
+            if list.is_empty() {
+                "no declared destinations"
+            } else {
+                &list
+            }
+        );
+        for n in &self.notify {
+            text.push_str(&format!(
+                " Activity of this space is reported to {} for {} member{} (notify).",
+                escaped_text(&n.destination),
+                n.members,
+                if n.members == 1 { "" } else { "s" }
+            ));
+        }
+        let missing = self
+            .members
+            .iter()
+            .filter(|m| m.freshness != DeclarationFreshness::Current)
+            .count();
+        if missing > 0 {
+            text.push_str(&format!(
+                " {missing} member{} ha{} no current declaration.",
+                if missing == 1 { "" } else { "s" },
+                if missing == 1 { "s" } else { "ve" }
+            ));
+        }
+        for m in &self.members {
+            let state = match m.freshness {
+                DeclarationFreshness::Current => "current",
+                DeclarationFreshness::Stale => "stale",
+                DeclarationFreshness::Missing => "missing",
+            };
+            let age = m.age.map_or_else(|| "unknown age".into(), age_text);
+            text.push_str(&format!(
+                " Member {}/{}: {state} ({age}).",
+                m.member, m.device
+            ));
+            if !m.unknown_paths.is_empty() {
+                text.push_str(&format!(
+                    " Unknown paths for {}: {}.",
+                    m.member,
+                    m.unknown_paths
+                        .iter()
+                        .map(|path| escaped_text(path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        text.push_str(" Declarations are statements by members, not verified facts. A malicious member can lie in its declaration; an approved provider can still receive a secret hidden inside an ordinary-looking prompt (sealed secrets exist so that real credentials never need to be in a prompt at all); the approved-destination list only works against members who declare honestly.");
+        text
+    }
+}
+
+fn age_text(age: DurationMs) -> String {
+    let hours = age.as_millis() / DurationMs::from_hours(1).as_millis();
+    if hours >= 24 {
+        let days = hours / 24;
+        format!("{days} day{} old", if days == 1 { "" } else { "s" })
+    } else {
+        format!("{hours} hour{} old", if hours == 1 { "" } else { "s" })
+    }
+}
+/// No declaration mutates `roster`. Unknown declarations cannot inject extra members.
+pub fn plaintext_inventory(
+    space: SpaceId,
+    roster: &[Member],
+    declarations: &[SequencedDeclaration],
+    generations: &BTreeMap<(PrincipalId, DeviceId), Generation>,
+    now: Timestamp,
+) -> PlaintextInventory {
+    let mut destinations: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
+    let mut notify: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
+    let mut members = vec![];
+    for (member, device) in roster
+        .iter()
+        .map(|m| (m.certificate.principal, m.certificate.device))
+        .collect::<BTreeSet<_>>()
+    {
+        let current = declarations
+            .iter()
+            .filter(|d| {
+                let declaration = d.declaration();
+                declaration.space == space
+                    && declaration.member == member
+                    && declaration.device == device
+            })
+            .max_by_key(|d| d.sequence);
+        let mut view = DeclarationView {
+            member,
+            device,
+            freshness: DeclarationFreshness::Missing,
+            age: None,
+            assurance: None,
+            unknown_paths: vec![],
+        };
+        if let Some(d) = current {
+            let raw = d.declaration();
+            view.freshness = generations
+                .get(&(member, device))
+                .map_or(DeclarationFreshness::Stale, |g| d.freshness(*g, now));
+            view.age = now.checked_since(raw.issued_at);
+            view.assurance = Some(d.assurance);
+            view.unknown_paths = raw.unknown_paths.clone();
+            // Stale declarations remain visible, explicitly marked stale, never silently erase paths.
+            for dest in &raw.destinations {
+                if let DestinationKind::Notify { platform, .. } = &dest.kind {
+                    notify.entry(platform.clone()).or_default().insert(member);
+                } else {
+                    destinations
+                        .entry(dest.display_name())
+                        .or_default()
+                        .insert(member);
+                }
+            }
+            if raw.user_backup {
+                destinations
+                    .entry(
+                        if raw.backup_includes_custodian_keys {
+                            "secret custody backup"
+                        } else {
+                            "user backup"
+                        }
+                        .into(),
+                    )
+                    .or_default()
+                    .insert(member);
+            }
+            if raw.persists_plaintext_to_disk {
+                destinations
+                    .entry("plaintext on disk".into())
+                    .or_default()
+                    .insert(member);
+            }
+        }
+        members.push(view);
+    }
+    let counts = |map: BTreeMap<String, BTreeSet<PrincipalId>>| {
+        map.into_iter()
+            .map(|(destination, m)| DestinationCount {
+                destination,
+                members: m.len(),
+            })
+            .collect()
+    };
+    PlaintextInventory {
+        destinations: counts(destinations),
+        notify: counts(notify),
+        members,
+    }
+}

@@ -1,0 +1,974 @@
+//! Assurance and guarantee records (§3.2, §3.6, §3.9, §23.2).
+use crate::{
+    Error,
+    evidence::{EvidenceRequirement, VerifiedManifest},
+};
+use rtk_proto::BridgeMode;
+use rtk_types::{EnforcementClass, EvidenceStatus, Outcome, Param};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AssuranceLevel {
+    Enforced,
+    EnforcedConditional,
+    Verified,
+    Advisory,
+    NotProvided,
+    Unavailable,
+}
+
+/// The authority presentation changes for X0 because the endpoint cannot enforce tool use.
+pub fn authority_presentation(class: EnforcementClass) -> (AssuranceLevel, &'static str) {
+    match class {
+        EnforcementClass::X0 => (AssuranceLevel::Advisory, "advisory, no bound"),
+        EnforcementClass::X1 | EnforcementClass::X2 => (
+            AssuranceLevel::Enforced,
+            "enforced at the controlled boundary",
+        ),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalKeyAssurance {
+    pub signature_valid: bool,
+    pub algorithm_allowed: bool,
+    pub openpgp_back_signature_valid: bool,
+    pub webauthn_user_presence_or_verification: bool,
+    pub role_binding_live_at_fresh_kt_head: bool,
+    pub hardware_provenance_claimed: bool,
+    pub external_revocation_verified: bool,
+    pub people_statements_advisory: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssuranceProperty {
+    pub name: String,
+    pub assurance: AssuranceLevel,
+    pub holds: bool,
+}
+impl ExternalKeyAssurance {
+    pub fn all_currently_hold(&self) -> bool {
+        self.properties().iter().all(|property| property.holds)
+    }
+
+    pub fn properties(&self) -> Vec<AssuranceProperty> {
+        vec![
+            AssuranceProperty {
+                name: "signature valid".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.signature_valid,
+            },
+            AssuranceProperty {
+                name: "algorithm allowed".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.algorithm_allowed,
+            },
+            AssuranceProperty {
+                name: "OpenPGP back-signature valid".into(),
+                assurance: AssuranceLevel::Verified,
+                holds: self.openpgp_back_signature_valid,
+            },
+            AssuranceProperty {
+                name: "WebAuthn user presence or verification".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.webauthn_user_presence_or_verification,
+            },
+            AssuranceProperty {
+                name: "role binding live at a fresh KT head".into(),
+                assurance: AssuranceLevel::Enforced,
+                holds: self.role_binding_live_at_fresh_kt_head,
+            },
+            AssuranceProperty {
+                name: "hardware provenance".into(),
+                assurance: AssuranceLevel::NotProvided,
+                holds: self.hardware_provenance_claimed,
+            },
+            AssuranceProperty {
+                name: "external revocation verified".into(),
+                assurance: AssuranceLevel::Verified,
+                holds: self.external_revocation_verified,
+            },
+            AssuranceProperty {
+                name: "people statements".into(),
+                assurance: AssuranceLevel::Advisory,
+                holds: self.people_statements_advisory,
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeAssurance {
+    pub mode: BridgeMode,
+    pub host_operated: bool,
+    pub statement: String,
+    pub plaintext_recipients: Vec<String>,
+    pub properties: Vec<AssuranceProperty>,
+}
+pub fn bridge_assurance(
+    mode: BridgeMode,
+    host_operated: bool,
+    platform: impl Into<String>,
+) -> BridgeAssurance {
+    let platform = platform.into();
+    let statement = match mode {
+        BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
+        BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
+        BridgeMode::RelaySealed => format!(
+            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"
+        ),
+    };
+    let plaintext_recipients = match mode {
+        BridgeMode::Notify => vec![],
+        BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
+        BridgeMode::RelaySealed => vec!["bridge operator".into()],
+    };
+    let mut properties = vec![
+        AssuranceProperty {
+            name: match mode {
+                BridgeMode::Notify => "What the platform receives: no more than the fixed notice schema",
+                BridgeMode::RelaySealed => "What the platform receives: ciphertext plus the listed unprotected fields",
+                BridgeMode::Mirror => "What the platform receives: declared exposure; no confidentiality from the platform",
+            }.into(),
+            assurance: if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
+            holds: mode != BridgeMode::Mirror,
+        },
+        AssuranceProperty {
+            name: "Per-author platform opt-in, identity ceilings, and command confirmation at compliant endpoints".into(),
+            assurance: AssuranceLevel::Enforced,
+            holds: true,
+        },
+        AssuranceProperty {
+            name: "Deletion on a platform: advisory, no bound".into(),
+            assurance: AssuranceLevel::Advisory,
+            holds: false,
+        },
+    ];
+    if matches!(mode, BridgeMode::Mirror | BridgeMode::RelaySealed) {
+        properties.push(AssuranceProperty {
+            name: "Confidentiality from the bridge operator: none".into(),
+            assurance: AssuranceLevel::NotProvided,
+            holds: false,
+        });
+    }
+    BridgeAssurance {
+        mode,
+        host_operated,
+        statement,
+        plaintext_recipients,
+        properties,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportingMode {
+    Enabled,
+    DeniabilityKept,
+}
+pub fn reporting_label(mode: ReportingMode) -> &'static str {
+    match mode {
+        ReportingMode::Enabled => "reporting enabled; moderator reports are verifiable",
+        ReportingMode::DeniabilityKept => "reporting disabled; deniability kept",
+    }
+}
+impl AssuranceLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforced => "enforced",
+            Self::EnforcedConditional => "enforced-conditional",
+            Self::Verified => "verified",
+            Self::Advisory => "advisory",
+            Self::NotProvided => "not-provided",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+impl std::fmt::Display for AssuranceLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl std::str::FromStr for AssuranceLevel {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "enforced" => Ok(Self::Enforced),
+            "enforced-conditional" => Ok(Self::EnforcedConditional),
+            "verified" => Ok(Self::Verified),
+            "advisory" => Ok(Self::Advisory),
+            "not-provided" => Ok(Self::NotProvided),
+            "unavailable" => Ok(Self::Unavailable),
+            _ => Err("AssuranceLevel"),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuaranteeRecord {
+    pub id: String,
+    pub scope: String,
+    pub issuer: String,
+    pub failure_mode: String,
+    pub assurance: AssuranceLevel,
+    pub statement: String,
+    pub bounds: BTreeSet<Param>,
+    pub component: String,
+    pub conditions: Vec<Condition>,
+    pub detector: String,
+    pub procedure: String,
+    pub detection_latency: String,
+    pub detection_does_not_cover: String,
+    pub maximum_overshoot: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Condition {
+    pub id: ConditionId,
+    pub name: String,
+    pub holds: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ConditionId {
+    Parameter(Param),
+    Named(String),
+}
+impl ConditionId {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::Named(name.into())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableReason {
+    pub reason: String,
+    pub outcome: Option<Outcome>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuaranteeView {
+    pub record: GuaranteeRecord,
+    pub assurance: Option<AssuranceLevel>,
+    pub unavailable: Option<UnavailableReason>,
+    pub evidence: EvidenceStatus,
+    pub evidence_label: String,
+}
+impl GuaranteeView {
+    pub fn label(&self) -> Option<AssuranceLevel> {
+        self.assurance
+    }
+    pub fn is_unavailable(&self) -> bool {
+        self.unavailable.is_some()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub violated: BTreeSet<Param>,
+}
+impl Bounds {
+    pub fn ok() -> Self {
+        Self {
+            violated: BTreeSet::new(),
+        }
+    }
+    pub fn violated(params: impl IntoIterator<Item = Param>) -> Self {
+        Self {
+            violated: params.into_iter().collect(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub id: &'static str,
+    pub assurance: AssuranceLevel,
+    pub statement: &'static str,
+    pub scope: &'static str,
+    pub issuer: &'static str,
+    pub failure_mode: &'static str,
+    pub component: &'static str,
+    pub conditions: &'static [&'static str],
+    pub detector: &'static str,
+    pub procedure: &'static str,
+    pub detection_latency: &'static str,
+    pub detection_does_not_cover: &'static str,
+    pub maximum_overshoot: &'static str,
+    pub bounds: &'static [Param],
+    pub capabilities: &'static [&'static str],
+}
+
+pub const GUARANTEES: &[CatalogEntry] = &[
+    CatalogEntry {
+        id: "confidentiality",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Content sealed in epoch *E* is readable only by devices that were members in *E*, and every party those devices pass plaintext to. History policy may extend to newcomers (§7.3). Former members keep what they already received.",
+        scope: "sealed message content within an MLS epoch and its declared plaintext recipients",
+        issuer: "the sending and receiving endpoints",
+        failure_mode: "a member device or declared plaintext recipient is compromised",
+        component: "MLS encryption and endpoint admission validation",
+        conditions: &["the MLS group state and device keys remain valid"],
+        detector: "endpoint members",
+        procedure: "verify the signed MLS sender chain and membership state",
+        detection_latency: "on each commit and message validation",
+        detection_does_not_cover: "content already passed to a plaintext recipient",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["core.signature-binding", "core.admission-validation"],
+    },
+    CatalogEntry {
+        id: "host-confidentiality",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Only under §3.4 and §3.5 conditions, with §3.9 bounds, only for the history range the label names. **Unavailable** in a deployment without the independent witnesses §7.6 requires.",
+        scope: "new content in a space during the history range named by its label",
+        issuer: "the compliant endpoint and its witnessed KT inputs",
+        failure_mode: "the host controls an admission or plaintext path",
+        component: "endpoint admission, MLS sealing, KT witness verification, and label evaluation",
+        conditions: &[
+            "host-independent admission",
+            "fresh KT head",
+            "k independent witnesses",
+            "no host-operated plaintext path",
+            "independent release trust",
+        ],
+        detector: "KT witnesses and space members",
+        procedure: "compare witnessed KT heads and re-evaluate the four disclosure paths",
+        detection_latency: "at each sequenced head and within the configured KT staleness bound",
+        detection_does_not_cover: "content sent during an earlier weaker range or to a declared plaintext recipient",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::KtMaxStaleness, Param::KtWitnessK],
+        capabilities: &[
+            "core.admission-validation",
+            "core.signature-binding",
+            "core.security-bounds",
+        ],
+    },
+    CatalogEntry {
+        id: "admission",
+        assurance: AssuranceLevel::Enforced,
+        statement: "No compliant endpoint encrypts to a device it has not validated (§4.3).",
+        scope: "device admission to an MLS group",
+        issuer: "each compliant admitting endpoint",
+        failure_mode: "an unvalidated or fraudulent device is admitted",
+        component: "the endpoint admission validator",
+        conditions: &["the admission credential and join consent are valid"],
+        detector: "the admitting endpoint and other members",
+        procedure: "verify the certificate, consent, authority, and freshness checks",
+        detection_latency: "before the commit is accepted",
+        detection_does_not_cover: "a malicious endpoint that lies after admission",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::KtMaxStaleness, Param::KtWitnessK],
+        capabilities: &["core.admission-validation"],
+    },
+    CatalogEntry {
+        id: "direct-space-lock",
+        assurance: AssuranceLevel::Enforced,
+        statement: "A direct space never admits a device of a third principal, and never admits a bridge (§6.11).",
+        scope: "membership and bridge composition of a direct space",
+        issuer: "the two direct-space member endpoints",
+        failure_mode: "a third principal or bridge is admitted",
+        component: "the direct-space policy validator",
+        conditions: &["the space remains a direct space"],
+        detector: "the direct-space members",
+        procedure: "compare the authenticated roster and policy generation",
+        detection_latency: "at each membership commit",
+        detection_does_not_cover: "behavior of a compromised member endpoint",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["space.direct"],
+    },
+    CatalogEntry {
+        id: "authenticity",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Every message is signed by the sending device, and its header is bound to its body.",
+        scope: "sender identity and header/body binding of each message",
+        issuer: "the sending device and receiving endpoint",
+        failure_mode: "a forged signature or mismatched body is accepted",
+        component: "the signed rtk-proto header and body verifier",
+        conditions: &["the device signing key remains uncompromised"],
+        detector: "every receiving endpoint",
+        procedure: "verify the domain-separated device signature and header digest",
+        detection_latency: "before dispatch or decryption",
+        detection_does_not_cover: "a signer that deliberately sends misleading but valid content",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["core.signature-binding"],
+    },
+    CatalogEntry {
+        id: "completeness",
+        assurance: AssuranceLevel::Verified,
+        statement: "Sender chains detect a gap once a later message or checkpoint arrives. Cannot detect a withheld final message until the next checkpoint exchange. Cannot detect a conversation hidden from every member. Verification states in §7.7.",
+        scope: "the observed sender chain and checkpoints",
+        issuer: "space members and checkpoint witnesses",
+        failure_mode: "a withheld or missing message is not detected until a later comparison",
+        component: "the sender-chain and checkpoint verifier",
+        conditions: &["a later message or checkpoint arrives"],
+        detector: "space members",
+        procedure: "compare sequence continuity and witnessed checkpoints",
+        detection_latency: "when the next later message or checkpoint arrives",
+        detection_does_not_cover: "a final message withheld from every member",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["core.verification-states"],
+    },
+    CatalogEntry {
+        id: "authority",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Consequential typed operations are validated before injection or action (§6.4, §12). For members in enforcement class **X0**: **advisory, no bound**.",
+        scope: "typed operations at controlled dispatch boundaries",
+        issuer: "the endpoint dispatch gate",
+        failure_mode: "an operation is injected or acted on without the required authority",
+        component: "the typed operation registry and dispatch gate",
+        conditions: &["the endpoint enforcement class supports the operation"],
+        detector: "the endpoint and its policy evaluator",
+        procedure: "validate the operation, rights, consent, and generation immediately before action",
+        detection_latency: "at every action boundary",
+        detection_does_not_cover: "actions by an uncontrolled X0 endpoint",
+        maximum_overshoot: "not applicable",
+        bounds: &[
+            Param::CapabilityTokenLifetime,
+            Param::CapabilityTokenLifetimeSensitive,
+        ],
+        capabilities: &["core.typed-outcomes"],
+    },
+    CatalogEntry {
+        id: "consent",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Applied wherever Ratatoskr controls what is delivered into the principal's context (every tier). Consent about what other principals' endpoints do with a principal's content is enforced only on their mediated paths, and only against a policy those endpoints hold fresh (§12.9). Loosening a consent manifest is enforced only where the controller key is separated from the agent.",
+        scope: "delivery and mediated effects governed by a consent manifest",
+        issuer: "the recipient's endpoint and separated controller",
+        failure_mode: "a stale or unauthorized consent loosening is applied",
+        component: "the consent manifest evaluator and controller-key gate",
+        conditions: &[
+            "the consent projection is fresh",
+            "controller separation exists for loosening",
+        ],
+        detector: "the recipient endpoint",
+        procedure: "evaluate the signed consent projection and generation",
+        detection_latency: "at delivery and effect dispatch",
+        detection_does_not_cover: "what another endpoint does after receiving plaintext",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::ConsentFreshness, Param::ControllerObjectionWindow],
+        capabilities: &["consent.manifest", "consent.bridge-opt-in"],
+    },
+    CatalogEntry {
+        id: "secrets-containment",
+        assurance: AssuranceLevel::Enforced,
+        statement: "A secret's value is never placed in a model context, a tool argument, a log, a header, a URL, a ledger, a journal, or any derivative by compliant software outside the authorized use itself (the sidecar placing the credential into declared positions of requests it builds, or a veiled cell holding the value with no egress). Protects against accidental exposure; does not bound what an agent learns through declared use channels (the ledger does).",
+        scope: "secret values outside the authorized custodian gate",
+        issuer: "the custodian and endpoint boundary",
+        failure_mode: "a value is copied into context, logs, metadata, or durable evidence",
+        component: "the custodian handle gate and typed effect boundary",
+        conditions: &["the value stays inside the authorized use"],
+        detector: "the custodian and runtime canary tests",
+        procedure: "inspect boundary records and run the no-value canary suite",
+        detection_latency: "for every use and crash-recovery path",
+        detection_does_not_cover: "a destination's authorized use of the value",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["core.secret-handle-gate"],
+    },
+    CatalogEntry {
+        id: "secrets-opacity-veiled",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Agent code holds the value only in a no-egress, no-persistent-write cell; every released observation is charged against the per-lineage ledger with atomic admission. At most the ledger bound per live lineage.",
+        scope: "veiled cell releases for one live secret lineage",
+        issuer: "the custodian leak ledger",
+        failure_mode: "charged output exceeds the lineage bound",
+        component: "the no-egress cell and atomic lineage ledger",
+        conditions: &["the V or hardware rollback anchor is available"],
+        detector: "the custodian and independent verifier",
+        procedure: "verify reserve-before-release and the signed monotone ledger",
+        detection_latency: "before each release",
+        detection_does_not_cover: "side channels outside the modeled ledger",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::QL, Param::VQuorum],
+        capabilities: &["secret.s2.bound"],
+    },
+    CatalogEntry {
+        id: "secrets-opacity-mediated-key-bound",
+        assurance: AssuranceLevel::Enforced,
+        statement: "By construction.",
+        scope: "key-bound mediated adapter operations",
+        issuer: "the reviewed bound-use adapter",
+        failure_mode: "the agent receives a credential or destination can use an unbound key",
+        component: "the typed adapter request builder",
+        conditions: &["the adapter and reflection declaration are reviewed"],
+        detector: "the adapter review gate",
+        procedure: "verify the typed request schema and reflection evidence",
+        detection_latency: "at adapter admission and each use",
+        detection_does_not_cover: "destination behavior outside the reviewed operation",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::RevocationFeedFreshness],
+        capabilities: &["secret.s2.bound"],
+    },
+    CatalogEntry {
+        id: "secrets-opacity-mediated-bearer-read-twin-gated",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "The p_f bound; 2^−m for near-uniform compared fields.",
+        scope: "twin-gated bearer-read projections",
+        issuer: "the twin gate and custodian",
+        failure_mode: "a reflecting or colluding destination defeats the probabilistic bound",
+        component: "the twin comparison and reissue gate",
+        conditions: &[
+            "the twin is distinct and independent",
+            "the compared field meets its coverage bound",
+        ],
+        detector: "the twin-gate verifier",
+        procedure: "compare projections and quarantine on mismatch",
+        detection_latency: "per paired use and reissue",
+        detection_does_not_cover: "identity-canonicalizing collusion and unmodeled fields",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::TwinGateReissue, Param::TwinComparisonCoverage],
+        capabilities: &["secret.s2.bound"],
+    },
+    CatalogEntry {
+        id: "secrets-opacity-mediated-bearer-write-or-twinless-read",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "On reviewed non-reflection (T-DNR).",
+        scope: "mediated bearer writes and twinless reads",
+        issuer: "the reviewed adapter and destination",
+        failure_mode: "the destination reflects a credential-derived value",
+        component: "the reviewed adapter reflection declaration",
+        conditions: &["the adapter's non-reflection review remains current"],
+        detector: "the adapter review process",
+        procedure: "run the reflecting-fake rehearsal and record the projection",
+        detection_latency: "at adapter review and each release",
+        detection_does_not_cover: "a destination side effect or unprojected reflection",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::OrpMonitorCadence],
+        capabilities: &["secret.s2.bound"],
+    },
+    CatalogEntry {
+        id: "secrets-opacity-pass-through",
+        assurance: AssuranceLevel::NotProvided,
+        statement: "Reveal-equivalent, acknowledged by the creator, and labeled.",
+        scope: "pass-through secret uses",
+        issuer: "the creator and destination",
+        failure_mode: "the agent can extract the value by design",
+        component: "no opacity boundary is provided",
+        conditions: &["creator acknowledged reveal-equivalence"],
+        detector: "the disclosure ledger",
+        procedure: "render the reveal-equivalent wording before use",
+        detection_latency: "before each use",
+        detection_does_not_cover: "all extraction through the unrestricted request surface",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["secret.s2.contained"],
+    },
+    CatalogEntry {
+        id: "secrets-shared-basis",
+        assurance: AssuranceLevel::Advisory,
+        statement: "In every mediated class the agent never holds the value (**I-NOCRED**). A bearer or symmetric value is held by its destination, which can disclose it. Every class rests on the attested custodian boundary, the reviewed closed operation set, and the ledger's crash-safe accounting.",
+        scope: "the common assumptions of mediated secret use",
+        issuer: "the custodian boundary",
+        failure_mode: "custodian compromise or incorrect operation classification",
+        component: "the attested custodian and operation registry",
+        conditions: &[
+            "the custodian is in the declared class",
+            "the operation is in the reviewed closed set",
+        ],
+        detector: "the custodian and review gate",
+        procedure: "check attestation, operation admission, and ledger state",
+        detection_latency: "at admission and use",
+        detection_does_not_cover: "physical and microarchitectural side channels",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &["secret.s2.bound"],
+    },
+    CatalogEntry {
+        id: "secrets-use-policy-and-destination-pinning",
+        assurance: AssuranceLevel::Enforced,
+        statement: "At the gate and sidecar; every use carries a **passport** the custodian validates (caller-bound proof, policy clause, nonce, attestation). Pinning extends to objects where operations address attacker-influenceable targets.",
+        scope: "secret use requests and pinned destinations",
+        issuer: "the custodian use gate",
+        failure_mode: "a use reaches an unnamed destination or operation",
+        component: "the passport validator and destination pinning policy",
+        conditions: &[
+            "the passport is caller-bound and current",
+            "the destination matches the creator's policy",
+        ],
+        detector: "the custodian",
+        procedure: "validate passport, policy clause, nonce, attestation, and resolved destination",
+        detection_latency: "before the first byte",
+        detection_does_not_cover: "a destination's behavior after authorized receipt",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::RevocationFeedFreshness],
+        capabilities: &["core.secret-handle-gate"],
+    },
+    CatalogEntry {
+        id: "secrets-budgets",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Per-lineage bit ledgers with atomic reserve-before-release, **enforced** at each custodian; lineage lifetime caps **enforced** across rotation and relay; use counts in `partitioned`/`sequenced` modes, with rollback and equivocation **verified** through the use ledger and checkpoints. Commit layer (L-keyed atomic state machine, one-time leases, V-at-commit authorizations, authenticated COMMIT) makes accounting survive host rollback and concurrent retriers.",
+        scope: "per-lineage bits and counted secret uses",
+        issuer: "the custodian and independent spend register",
+        failure_mode: "concurrent or rolled-back custodians overspend",
+        component: "the atomic reserve and sequenced spend ledger",
+        conditions: &["the independent V quorum or hardware counter is available"],
+        detector: "the spend register and checkpoints",
+        procedure: "replay the anchored ledger and compare total reservations",
+        detection_latency: "at each reservation and restore",
+        detection_does_not_cover: "a compromised custodian boundary",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::QL, Param::VQuorum],
+        capabilities: &["secret.budget.partitioned", "secret.budget.sequenced"],
+    },
+    CatalogEntry {
+        id: "locators",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Reveal nothing to a non-member or the host; resolve only for those who can already see the target (§6.12).",
+        scope: "locator resolution for sealed objects",
+        issuer: "the endpoint resolver",
+        failure_mode: "a non-member learns a target or resolution performs an action",
+        component: "the locator access check",
+        conditions: &["the requester already sees the target"],
+        detector: "the resolving endpoint",
+        procedure: "compare membership and object visibility before resolving",
+        detection_latency: "for each resolution",
+        detection_does_not_cover: "metadata visible to the broker",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["locator"],
+    },
+    CatalogEntry {
+        id: "non-discoverability",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Identifiers are unguessable; unknown and private identifiers return the same response; KT does not enumerate; the directory contains only what was deliberately listed (§13.9). It is not hiding from the host.",
+        scope: "private identifiers and directory lookups",
+        issuer: "the compliant broker and gateway",
+        failure_mode: "unknown and private identifiers receive distinguishable responses",
+        component: "the uniform probe response",
+        conditions: &["identifiers are unguessable", "listing is explicit"],
+        detector: "the probe test harness",
+        procedure: "compare response class and body for unknown and private IDs",
+        detection_latency: "on every lookup",
+        detection_does_not_cover: "traffic analysis by the host",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["locator"],
+    },
+    CatalogEntry {
+        id: "effects",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "No unconditional exactly-once claim. Evidence that an attempt happened survives broker restoration (§10.3, §19).",
+        scope: "external effects and their attempt evidence",
+        issuer: "the effect runner and independent evidence journal",
+        failure_mode: "an effect is acknowledged without a durable attempt or is silently retried",
+        component: "the journal-first effect protocol",
+        conditions: &["the independent evidence journal is reachable"],
+        detector: "the reconciler and evidence journal",
+        procedure: "replay attempt, outcome, and reconciliation records",
+        detection_latency: "at append and restore",
+        detection_does_not_cover: "the external system's own transaction semantics",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::DedupRetention],
+        capabilities: &["journal.evidence"],
+    },
+    CatalogEntry {
+        id: "authority-journal",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "An authority event is committed exactly when durable in the independent authority journal; the primary store is derived from it; a crash or restore can neither lose a committed revocation nor apply an uncommitted one (§19).",
+        scope: "authority events and primary-store application",
+        issuer: "the independent authority journal",
+        failure_mode: "a committed revocation is lost or an uncommitted event is applied",
+        component: "journal-first authority commit and replay",
+        conditions: &["the independent journal is durable"],
+        detector: "the restore driver and journal witnesses",
+        procedure: "append, apply past applied_through, and compare witnessed heads",
+        detection_latency: "at commit and restore",
+        detection_does_not_cover: "events after an unavailable or gapped journal",
+        maximum_overshoot: "not applicable",
+        bounds: &[Param::VQuorum],
+        capabilities: &["journal.authority.first"],
+    },
+    CatalogEntry {
+        id: "receipts",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Each receipt names who issued it and what that issuer observed. No receipt implies another (§9.2).",
+        scope: "issuer-labeled protocol receipts",
+        issuer: "the receipt issuer",
+        failure_mode: "a receipt is interpreted as evidence of another issuer's observation",
+        component: "rtk-proto receipt kind and issuer checks",
+        conditions: &["the signing key matches the issuer role"],
+        detector: "the receiving endpoint",
+        procedure: "verify receipt signature, kind, subject, and issuer",
+        detection_latency: "on receipt ingestion",
+        detection_does_not_cover: "what the issuer did not observe",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "budgets-cost-14-3",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Enforced-conditional with controlled credentials; advisory with **no bound** with uncontrolled credentials.",
+        scope: "operation cost budgets",
+        issuer: "the policy and delivery budget evaluator",
+        failure_mode: "an uncontrolled credential is presented as bounded",
+        component: "the cost budget evaluator",
+        conditions: &["the credential is controlled by Ratatoskr"],
+        detector: "the policy evaluator",
+        procedure: "classify credential control before applying a budget",
+        detection_latency: "at policy admission",
+        detection_does_not_cover: "overshoot for uncontrolled credentials",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "burn-and-expiry",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Burn = compliant deletion, signed deletion claims, and cryptographic erasure conditional on all key copies destroyed. **Never** deletion provable against a hostile host. Managed-quote deletion converges for compliant endpoints that sync the burn feed, and is bounded by a staleness window otherwise (§8.5), within §3.9's bound.",
+        scope: "burn, expiry, and managed copies",
+        issuer: "compliant endpoints and the burn feed",
+        failure_mode: "a hostile host retains a copy despite a deletion claim",
+        component: "burn feed synchronization and endpoint deletion",
+        conditions: &["endpoints sync within the configured freshness bound"],
+        detector: "members and burn-feed checkpoints",
+        procedure: "verify signed burn notices and endpoint state",
+        detection_latency: "within the burn-sync bound",
+        detection_does_not_cover: "host-held copies and unsynced endpoints",
+        maximum_overshoot: "no bound",
+        bounds: &[Param::BurnSyncMaxStaleness],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "exposure",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Every link, webhook, bridge delivery, notify notice, and gateway read Ratatoskr creates is declared and recorded before it takes effect. Cannot record a copy a member makes by other means (§7.10).",
+        scope: "Ratatoskr-created links, webhooks, bridges, notices, and reads",
+        issuer: "the disclosure ledger",
+        failure_mode: "an external effect starts without an intent recorded first",
+        component: "ledger-before-effect and disclosure-path registry",
+        conditions: &["the ledger journal is durable"],
+        detector: "the ledger and reconciler",
+        procedure: "replay intent, possible, outcome, and reconciliation states",
+        detection_latency: "before the first byte and after restore",
+        detection_does_not_cover: "copies made outside Ratatoskr's paths",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["journal.evidence"],
+    },
+    CatalogEntry {
+        id: "human-ceremonies",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "A decision that needs a human is complete only when confirmed on a channel the agent cannot drive; otherwise the dependent guarantee is unavailable (§20.1).",
+        scope: "human-needed policy decisions",
+        issuer: "a conforming ceremony client",
+        failure_mode: "an agent-driven confirmation is accepted as human consent",
+        component: "the ceremony channel and signed rendered digest",
+        conditions: &["the confirmation channel is outside the agent's control"],
+        detector: "the ceremony verifier",
+        procedure: "verify proposal digest, wording, channel, and confirmation signature",
+        detection_latency: "before the decision takes effect",
+        detection_does_not_cover: "a compromised human or conforming client",
+        maximum_overshoot: "not applicable",
+        bounds: &[],
+        capabilities: &["ceremony.cli"],
+    },
+    CatalogEntry {
+        id: "wake",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Endpoints enforce semantic dispatch. The broker can suppress, delay, downgrade (visibly), and generate content-free traffic.",
+        scope: "wake requests and broker grants",
+        issuer: "the endpoint dispatch gate",
+        failure_mode: "a broker downgrade is hidden or a wake is mistaken for semantic dispatch",
+        component: "wake grant and endpoint semantic-dispatch checks",
+        conditions: &["the endpoint validates the message before dispatch"],
+        detector: "the endpoint",
+        procedure: "compare requested, granted, and dispatched wake levels",
+        detection_latency: "on every wake",
+        detection_does_not_cover: "broker availability and timing",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "metadata",
+        assurance: AssuranceLevel::Advisory,
+        statement: "No hiding from the host, no sender privacy. Minimized via padding buckets, header minimalism, sealed references, optional oblivious relays for unauthenticated reads. No anonymity claim. What the host says it keeps is advisory; that its statement changed is verified (§3.8).",
+        scope: "broker-visible metadata in sealed spaces",
+        issuer: "the protocol headers and operator statement",
+        failure_mode: "metadata is mistaken for hidden content or anonymity",
+        component: "header minimization and padding",
+        conditions: &["the host-visible list is followed"],
+        detector: "members and monitoring clients",
+        procedure: "compare emitted metadata with the HostVisibleMetadata registry",
+        detection_latency: "on each protocol change",
+        detection_does_not_cover: "traffic analysis and host-visible sender identity",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+];
+pub fn catalog() -> impl Iterator<Item = &'static CatalogEntry> {
+    GUARANTEES.iter()
+}
+pub fn lookup(id: &str) -> Option<&'static CatalogEntry> {
+    catalog().find(|g| g.id == id)
+}
+fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
+    match level {
+        AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
+            EvidenceRequirement::SecurityGuarantee
+        }
+        AssuranceLevel::Verified => EvidenceRequirement::VerifiedClaim,
+        AssuranceLevel::Advisory | AssuranceLevel::NotProvided | AssuranceLevel::Unavailable => {
+            EvidenceRequirement::None
+        }
+    }
+}
+
+fn condition_id(name: &str) -> ConditionId {
+    match name {
+        "fresh KT head" => ConditionId::Parameter(Param::KtMaxStaleness),
+        "k independent witnesses" => ConditionId::Parameter(Param::KtWitnessK),
+        "the V or hardware rollback anchor is available" => ConditionId::Parameter(Param::VQuorum),
+        "endpoints sync within the configured freshness bound" => {
+            ConditionId::Parameter(Param::BurnSyncMaxStaleness)
+        }
+        "the consent projection is fresh" => ConditionId::Parameter(Param::ConsentFreshness),
+        "the compared field meets its coverage bound" => {
+            ConditionId::Parameter(Param::TwinComparisonCoverage)
+        }
+        _ => ConditionId::Named(name.into()),
+    }
+}
+
+/// A condition or bound failure wins over evidence and never degrades to a weaker label.
+/// Unmet conditions must name a condition or bound of the selected guarantee.
+pub fn evaluate(
+    id: &str,
+    bounds: &Bounds,
+    unmet_conditions: &BTreeSet<ConditionId>,
+    manifest: Option<&VerifiedManifest>,
+) -> Result<GuaranteeView, Error> {
+    let def = lookup(id).ok_or_else(|| Error::new(Outcome::NotFound, "guarantee"))?;
+    let dependencies: BTreeSet<Param> = def.bounds.iter().copied().collect();
+    let record = GuaranteeRecord {
+        id: def.id.into(),
+        scope: def.scope.into(),
+        issuer: def.issuer.into(),
+        failure_mode: def.failure_mode.into(),
+        assurance: def.assurance,
+        statement: def.statement.into(),
+        bounds: dependencies.clone(),
+        component: def.component.into(),
+        conditions: def
+            .conditions
+            .iter()
+            .map(|name| {
+                let condition = condition_id(name);
+                let holds = !unmet_conditions.contains(&condition)
+                    && match condition {
+                        ConditionId::Parameter(parameter) => !bounds.violated.contains(&parameter),
+                        ConditionId::Named(_) => true,
+                    };
+                Condition {
+                    id: condition,
+                    name: (*name).into(),
+                    holds,
+                }
+            })
+            .collect(),
+        detector: def.detector.into(),
+        procedure: def.procedure.into(),
+        detection_latency: def.detection_latency.into(),
+        detection_does_not_cover: def.detection_does_not_cover.into(),
+        maximum_overshoot: def.maximum_overshoot.into(),
+    };
+    if unmet_conditions.iter().any(|condition| {
+        !record.conditions.iter().any(|known| &known.id == condition)
+            && !matches!(condition, ConditionId::Parameter(parameter) if dependencies.contains(parameter))
+    }) {
+        return Err(Error::invalid("unknown condition"));
+    }
+    let required = requirement(def.assurance);
+    let (evidence, proven) = if required == EvidenceRequirement::None {
+        (EvidenceStatus::ImplementedUnproven, true)
+    } else {
+        manifest.map_or((EvidenceStatus::ImplementedUnproven, false), |m| {
+            let mut status = EvidenceStatus::OperationallyTested;
+            let mut proven = true;
+            for capability in def.capabilities {
+                let (candidate, candidate_proven) = m.evidence_for(capability, required);
+                if candidate < status {
+                    status = candidate;
+                }
+                proven &= candidate_proven;
+            }
+            if def.capabilities.is_empty() {
+                (EvidenceStatus::Unimplemented, false)
+            } else {
+                (status, proven)
+            }
+        })
+    };
+    if let Some(p) = bounds.violated.iter().find(|p| dependencies.contains(p)) {
+        return Ok(GuaranteeView {
+            record,
+            assurance: None,
+            unavailable: Some(UnavailableReason {
+                reason: format!("bound-violated:{p}"),
+                outcome: Some(Outcome::BoundViolated { parameter: *p }),
+            }),
+            evidence,
+            evidence_label: "unavailable".into(),
+        });
+    }
+    let unmet = record
+        .conditions
+        .iter()
+        .find(|condition| !condition.holds)
+        .map(|condition| condition.name.clone())
+        .or_else(|| {
+            unmet_conditions
+                .iter()
+                .find_map(|condition| match condition {
+                    ConditionId::Parameter(parameter) if dependencies.contains(parameter) => {
+                        Some(parameter.to_string())
+                    }
+                    _ => None,
+                })
+        });
+    if let Some(condition) = unmet {
+        let unavailable = UnavailableReason {
+            reason: format!("condition unmet: {condition}"),
+            outcome: (id == "human-ceremonies").then_some(Outcome::CeremonyRequired),
+        };
+        return Ok(GuaranteeView {
+            record,
+            assurance: None,
+            unavailable: Some(unavailable),
+            evidence,
+            evidence_label: "unavailable".into(),
+        });
+    }
+    if def.assurance == AssuranceLevel::Unavailable {
+        return Ok(GuaranteeView {
+            record,
+            assurance: None,
+            unavailable: Some(UnavailableReason {
+                reason: "capability is unavailable in this configuration".into(),
+                outcome: Some(Outcome::CapabilityAbsent),
+            }),
+            evidence,
+            evidence_label: "unavailable".into(),
+        });
+    }
+    let allowed = proven
+        && (required == EvidenceRequirement::None
+            || !matches!(
+                evidence,
+                EvidenceStatus::Unimplemented
+                    | EvidenceStatus::ImplementedUnproven
+                    | EvidenceStatus::Unreviewed
+            ));
+    Ok(GuaranteeView {
+        record,
+        assurance: allowed.then_some(def.assurance),
+        unavailable: (!allowed).then_some(UnavailableReason {
+            reason: "unproven in this build".into(),
+            outcome: None,
+        }),
+        evidence,
+        evidence_label: if allowed {
+            def.assurance.to_string()
+        } else {
+            "unproven in this build".into()
+        },
+    })
+}
