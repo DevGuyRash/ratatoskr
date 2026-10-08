@@ -238,7 +238,7 @@ fn generated_rule() -> impl Strategy<Value = ConsentRule> {
         })
 }
 fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
-    manifest(
+    let mut narrowed = manifest(
         2,
         base.rules
             .iter()
@@ -277,8 +277,31 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
                 .unwrap()
             })
             .collect(),
-    )
+    );
+    let extra = choices.last().copied().unwrap_or(0);
+    if extra % 3 == 0 {
+        narrowed.rules.push(
+            ConsentRule::new(
+                subject(extra / 3),
+                [
+                    ConsentAction::Contact,
+                    ConsentAction::Wake,
+                    ConsentAction::Mention,
+                ][usize::from((extra / 3) % 3)],
+                ConsentDecision::Deny,
+                None,
+                scope(extra / 7),
+                Some(Timestamp::from_millis(150)),
+                extra % 2 == 0,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    narrowed
 }
+
 fn evaluations(m: &ConsentManifest) -> Vec<ConsentResult> {
     let mut results = Vec::new();
     for i in 0u8..32 {
