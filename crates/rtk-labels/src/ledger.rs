@@ -411,6 +411,9 @@ impl DisclosureLedger {
     /// state transitions are still checked. An attempt with no outcome is conservatively possible.
     /// Rebuild exposure history alongside the ledger, using the journaled attempt time for
     /// possible exposures whose actual start time is unknown after a crash.
+    /// An authorized attempt rejected before `start` made no live exposure mark. Replay cannot
+    /// distinguish that case from a started attempt and conservatively retains a possible mark
+    /// even after `Rejected`; only a reconciler can record that the exposure did not occur.
     pub fn replay(
         &mut self,
         event: EvidenceEvent,

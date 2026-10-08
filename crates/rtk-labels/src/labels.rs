@@ -504,17 +504,20 @@ impl LabelHistory {
         for exposure in &self.exposures {
             match exposure {
                 ExposureRecord::Mark(mark) => {
-                    latest_marks.insert(mark.ledger, mark);
+                    latest_marks
+                        .entry(mark.ledger)
+                        .and_modify(|(latest, _)| *latest = mark)
+                        .or_insert((mark, mark.time));
                 }
                 ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
             }
         }
-        for mark in latest_marks.values() {
+        for (mark, first_at) in latest_marks.values() {
             out.push_str(&format!(
                 " {} {}delivered to a host-operated destination on {}.",
                 object_text(&mark.object),
                 if mark.possible { "possibly " } else { "was " },
-                date_text(mark.time)
+                date_text(*first_at)
             ));
         }
         for ledger in not_occurred {

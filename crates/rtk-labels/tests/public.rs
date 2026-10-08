@@ -1965,7 +1965,7 @@ fn rejected_disclosures_never_claim_delivery() {
         let id = event.disclosure().unwrap().statement.ledger_id;
         let authorized = ledger
             .authorize_intent(
-                event,
+                event.clone(),
                 &key.verifying_key(),
                 &history,
                 Generation(1),
@@ -1992,23 +1992,24 @@ fn rejected_disclosures_never_claim_delivery() {
                 )
                 .unwrap();
         }
+        let outcome = Signed::sign(
+            OutcomeRecord {
+                attempt_id: attempt.attempt_id,
+                effect_id: attempt.effect_id,
+                request_id: attempt.request_id,
+                claim_generation: attempt.claim_generation,
+                executor: attempt.executor,
+                time: Timestamp::from_millis(2_000),
+                status: OutcomeStatus::FailedDefinite,
+                details_seq: None,
+                disclosure_state: Some(DisclosureState::Rejected),
+            },
+            &key,
+        )
+        .unwrap();
         ledger
             .record_outcome(
-                Signed::sign(
-                    OutcomeRecord {
-                        attempt_id: attempt.attempt_id,
-                        effect_id: attempt.effect_id,
-                        request_id: attempt.request_id,
-                        claim_generation: attempt.claim_generation,
-                        executor: attempt.executor,
-                        time: Timestamp::from_millis(2_000),
-                        status: OutcomeStatus::FailedDefinite,
-                        details_seq: None,
-                        disclosure_state: Some(DisclosureState::Rejected),
-                    },
-                    &key,
-                )
-                .unwrap(),
+                outcome.clone(),
                 &key.verifying_key(),
                 JournalAppend::Durable {
                     position: Seq(2),
@@ -2017,6 +2018,26 @@ fn rejected_disclosures_never_claim_delivery() {
                 &mut history,
             )
             .unwrap();
+        let mut replayed = DisclosureLedger::new(space);
+        let mut replayed_history = history.clone();
+        replayed
+            .replay(
+                rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+                Seq(1),
+                &mut replayed_history,
+            )
+            .unwrap();
+        replayed
+            .replay(
+                rtk_proto::EvidenceEvent::Outcome(outcome),
+                Seq(2),
+                &mut replayed_history,
+            )
+            .unwrap();
+        // D8: restore cannot know the attempt never started; its conservative mark survives.
+        assert_eq!(replayed_history.exposures().len(), 1);
+        assert_eq!(history.exposures().is_empty(), !started);
+        assert!(replayed_history.render().contains("possibly delivered"));
         assert!(!history.render().contains("was delivered"));
         assert_eq!(history.render().contains("possibly delivered"), started);
         assert_eq!(history.exposures().len(), usize::from(started));
@@ -2233,7 +2254,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     request_id: a.request_id,
                     resolution,
                     reconciler: a.executor,
-                    time: Timestamp::from_millis(3_000),
+                    time: Timestamp::from_millis(3 * 86_400_000),
                     next_attempt_epoch: None,
                 },
                 &key,
@@ -2268,12 +2289,14 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     Resolution::ConfirmedDone => {
                         assert!(rendered.contains("was delivered to a host-operated destination"));
                         assert!(!rendered.contains("possibly delivered"));
+                        assert!(rendered.contains("on 1970-01-01."), "{rendered}");
+                        assert!(!rendered.contains("on 1970-01-04."));
                         assert_eq!(reconciled_history.exposures().len(), 2);
                         assert_eq!(reconciled_history.exposures()[0], history.exposures()[0]);
                         assert!(matches!(
                             reconciled_history.exposures().last(),
                             Some(labels::ExposureRecord::Mark(mark))
-                                if !mark.possible && mark.time == Timestamp::from_millis(3_000)
+                                if !mark.possible && mark.time == Timestamp::from_millis(3 * 86_400_000)
                         ));
                     }
                     Resolution::ConfirmedNotDone => {
@@ -2329,7 +2352,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
             request_id: a.request_id,
             resolution: Resolution::ConfirmedDone,
             reconciler: a.executor,
-            time: Timestamp::from_millis(3_000),
+            time: Timestamp::from_millis(3 * 86_400_000),
             next_attempt_epoch: None,
         },
         &key,
@@ -2667,4 +2690,80 @@ fn notify_ledger_paths_accept_the_closed_notice_event_set() {
         );
     }
     assert!(rtk_labels::catalog::path_for(&DisclosurePath::Notify("activity".into())).is_err());
+}
+
+#[test]
+fn independent_destinations_gain_no_mark_when_attempt_outcome_and_reconciliation_replay() {
+    let mut rng = SeededRng::from_u64(309);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([93; 16]);
+    for path in [
+        DisclosurePath::Webhook,
+        DisclosurePath::Link(rtk_types::LinkLevel::L1),
+    ] {
+        let event = disclosure_event(&key, 94, space, path, false);
+        let a = event.record().statement.clone();
+        let mut history = LabelHistory::new();
+        let mut ledger = DisclosureLedger::new(space);
+        ledger
+            .replay(
+                rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+                Seq(1),
+                &mut history,
+            )
+            .unwrap();
+        assert!(history.exposures().is_empty());
+        ledger
+            .replay(
+                rtk_proto::EvidenceEvent::Outcome(
+                    Signed::sign(
+                        OutcomeRecord {
+                            attempt_id: a.attempt_id,
+                            effect_id: a.effect_id,
+                            request_id: a.request_id,
+                            claim_generation: a.claim_generation,
+                            executor: a.executor,
+                            time: Timestamp::from_millis(2_000),
+                            status: OutcomeStatus::Unknown,
+                            details_seq: None,
+                            disclosure_state: Some(DisclosureState::Possible),
+                        },
+                        &key,
+                    )
+                    .unwrap(),
+                ),
+                Seq(2),
+                &mut history,
+            )
+            .unwrap();
+        assert!(history.exposures().is_empty());
+        ledger
+            .replay(
+                rtk_proto::EvidenceEvent::Reconciliation(
+                    Signed::sign(
+                        ReconciliationRecord {
+                            attempt_id: a.attempt_id,
+                            effect_id: a.effect_id,
+                            request_id: a.request_id,
+                            resolution: Resolution::ConfirmedDone,
+                            reconciler: a.executor,
+                            time: Timestamp::from_millis(3 * 86_400_000),
+                            next_attempt_epoch: None,
+                        },
+                        &key,
+                    )
+                    .unwrap(),
+                ),
+                Seq(3),
+                &mut history,
+            )
+            .unwrap();
+        assert!(history.exposures().is_empty());
+        assert_eq!(
+            ledger
+                .exported_objects(Timestamp::from_millis(3 * 86_400_000))
+                .host_readable_disclosures,
+            0
+        );
+    }
 }
