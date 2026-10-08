@@ -857,20 +857,19 @@ pub fn merge_narrowings(
             return Err(PolicyError::CasConflict);
         }
     }
-    // A leftover allowance could restore a domain that the other side removed. Only independent
-    // denies may be added; every ceiling and expiry must be carried by a matched replacement.
+    // An unmatched allowance could restore a domain the other side removed. Only independent
+    // denies may be added. Keep every matched non-allow too: a concurrent shorter allowance
+    // must not make a deny lapse to ask before that deny's own expiry.
     for (used, rule) in left_used
         .iter()
         .zip(&left.rules)
         .chain(right_used.iter().zip(&right.rules))
     {
-        if !used {
-            if rule.decision() != ConsentDecision::Deny {
-                return Err(PolicyError::CasConflict);
-            }
-            if !rules.contains(rule) {
-                rules.push(rule.clone());
-            }
+        if !used && rule.decision() != ConsentDecision::Deny {
+            return Err(PolicyError::CasConflict);
+        }
+        if rule.decision() != ConsentDecision::Allow && !rules.contains(rule) {
+            rules.push(rule.clone());
         }
     }
     let mut merged = base.clone();

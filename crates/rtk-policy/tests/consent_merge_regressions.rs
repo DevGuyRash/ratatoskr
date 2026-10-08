@@ -330,3 +330,64 @@ fn different_base_expiries_with_the_same_key_are_ambiguous() {
         );
     }
 }
+
+#[test]
+fn a_shorter_allow_does_not_lapse_a_concurrent_deny_early() {
+    let base = manifest(
+        1,
+        vec![mention_rule(
+            ConsentSubject::Anyone,
+            ConsentScope::Global,
+            None,
+            200,
+        )],
+    );
+    let left = manifest(
+        2,
+        vec![mention_rule(
+            ConsentSubject::Anyone,
+            ConsentScope::Global,
+            None,
+            50,
+        )],
+    );
+    let right = manifest(
+        2,
+        vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Mention,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                Some(Timestamp::from_millis(200)),
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+    );
+    let merged = merge_narrowings(&base, &left, &right).unwrap();
+    for (time, expected) in [
+        (
+            100,
+            rtk_policy::ConsentResult::Deny {
+                revealed_rule: None,
+            },
+        ),
+        (201, rtk_policy::ConsentResult::Ask),
+    ] {
+        assert_eq!(
+            evaluate_private_consent(
+                Timestamp::from_millis(time),
+                Some(&merged),
+                ConsentAction::Mention,
+                &ConsentWorld::default(),
+                PrincipalKind::Human,
+                None,
+            ),
+            expected
+        );
+    }
+}
