@@ -248,6 +248,9 @@ impl<'a> HandleNamespace<'a> {
         let Some(old_record) = self.records.get(&old_handle.as_str()) else {
             return Err(IdentityError::NotAdmitted);
         };
+        if old_record.status == HandleStatus::Reserved {
+            return Err(IdentityError::NotAdmitted);
+        }
         if matches!(old_record.status, HandleStatus::Retired { .. }) {
             return Err(IdentityError::HandleRetired);
         }
@@ -289,22 +292,7 @@ impl<'a> HandleNamespace<'a> {
         now: Timestamp,
         duration: DurationMs,
     ) -> Result<(), IdentityError> {
-        self.publish_cross_org_forward(old, principal, &self.org.clone(), now, duration)
-    }
-
-    /// Publishes a bounded forward to a successor in another organization after the old principal
-    /// has opted in. The old namespace remains permanently retired.
-    pub fn publish_cross_org_forward(
-        &mut self,
-        old: &str,
-        principal: PrincipalId,
-        successor_org: &str,
-        now: Timestamp,
-        duration: DurationMs,
-    ) -> Result<(), IdentityError> {
-        // Cross-org forwarding requires the two authenticated controller directions and the
-        // signed, absolute opt-in deadline supplied to publish_successor_forward.
-        if duration > DurationMs::from_days(90) || successor_org != self.org {
+        if duration > DurationMs::from_days(90) {
             return Err(IdentityError::PolicyDenied);
         }
         let handle = self.parse_own(old)?;
@@ -318,7 +306,7 @@ impl<'a> HandleNamespace<'a> {
             } if former_principal.is_some_and(|id| id == principal) => {
                 *forward = Some(HandleForward {
                     principal,
-                    org: successor_org.to_ascii_lowercase(),
+                    org: self.org.clone(),
                     until: now.saturating_add(duration),
                 });
                 Ok(())

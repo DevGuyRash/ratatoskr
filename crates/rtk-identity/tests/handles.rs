@@ -32,6 +32,13 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
         root.pin_namespace(&bad),
         Err(IdentityError::SignatureInvalid)
     );
+    let bad = Signed::sign(bad.statement, &root_key).unwrap();
+    let before = root.clone();
+    assert_eq!(
+        root.pin_namespace(&bad).unwrap_err().outcome().to_string(),
+        "policy-denied"
+    );
+    assert_eq!(root, before);
     root.pin_namespace(&namespace).unwrap();
     let authority = IdentityAuthorityKeyCertificate::sign(
         org,
@@ -155,6 +162,29 @@ fn handles_bind_the_root_and_return_exact_collision_retired_and_unknown_outcomes
             );
         }
         if status == 0 {
+            let before = namespace.resolve("alice@org.example", at(2));
+            assert_eq!(
+                namespace
+                    .rename(
+                        "alice@org.example",
+                        "new@org.example",
+                        principal.id(),
+                        RenameInitiator::PrincipalController
+                    )
+                    .unwrap_err()
+                    .outcome()
+                    .to_string(),
+                "not-admitted"
+            );
+            assert_eq!(namespace.resolve("alice@org.example", at(2)), before);
+            assert_eq!(
+                namespace.resolve("new@org.example", at(2)),
+                HandleResolution::NotFound
+            );
+            assert_eq!(
+                namespace.issue("alice@org.example", principal.id()),
+                Err(IdentityError::HandleUnavailable)
+            );
             assert_eq!(
                 namespace.resolve("alice@org.example", at(2)),
                 namespace.resolve("unissued@org.example", at(2))
@@ -201,21 +231,56 @@ fn successor_is_two_way_informational_and_forward_deadlines_cannot_be_replayed_l
     let mut changed = signed.clone();
     changed.statement.to_principal = from.id();
     assert_eq!(verify(&changed, 3), Err(IdentityError::PolicyDenied));
+    let mut too_long = signed.statement.clone();
+    too_long.forward_until = Some(
+        too_long
+            .issued_at
+            .saturating_add(DurationMs::from_days(90))
+            .saturating_add(DurationMs::from_millis(1)),
+    );
+    too_long.expiry = too_long
+        .forward_until
+        .unwrap()
+        .saturating_add(DurationMs::from_millis(1));
+    let too_long =
+        SignedSuccessorAttestation::sign_ed25519(too_long, &[&old_controller], &[&new_controller])
+            .unwrap();
+    let before = (from.clone(), to.clone());
+    assert_eq!(
+        verify(&too_long, 3).unwrap_err().outcome().to_string(),
+        "policy-denied"
+    );
+    assert_eq!((from.clone(), to.clone()), before);
     assert_eq!(from.devices().active_devices().count(), 1);
     assert_eq!(to.devices().active_devices().count(), 1);
     let mut namespace = HandleNamespace::new("old.example", &root).unwrap();
     namespace.issue("alice@old.example", from.id()).unwrap();
     namespace.retire("alice@old.example").unwrap();
+    let before = namespace.resolve("alice@old.example", at(3));
     assert_eq!(
-        namespace.publish_cross_org_forward(
-            "alice@old.example",
-            from.id(),
-            "new.example",
-            at(3),
-            DurationMs::from_days(1)
-        ),
-        Err(IdentityError::PolicyDenied)
+        namespace
+            .publish_successor_forward("alice@old.example", &verified, at(4))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
     );
+    assert_eq!(namespace.resolve("alice@old.example", at(3)), before);
+    let mut other = HandleNamespace::new("old.example", &root).unwrap();
+    other
+        .issue("alice@old.example", PrincipalId::from_bytes([99; 16]))
+        .unwrap();
+    other.retire("alice@old.example").unwrap();
+    let before = other.resolve("alice@old.example", at(3));
+    assert_eq!(
+        other
+            .publish_successor_forward("alice@old.example", &verified, at(3))
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(other.resolve("alice@old.example", at(3)), before);
     namespace
         .publish_successor_forward("alice@old.example", &verified, at(3))
         .unwrap();
