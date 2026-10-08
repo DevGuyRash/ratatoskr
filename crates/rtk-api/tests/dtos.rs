@@ -62,7 +62,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
             data: vec![0, 1, 255],
         },
         AttachmentSource::Staged {
-            upload: RequestId::from_bytes([9; 16]),
+            upload: TransferId([9; 16]),
         },
         AttachmentSource::Stored { message, index: 0 },
     ] {
@@ -92,7 +92,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         idempotency_key: RequestId::from_bytes([4; 16]),
     }));
     assert_request(Request::BundleImport(BundleImportRequest {
-        upload: RequestId::from_bytes([9; 16]),
+        uploads: vec![TransferId([9; 16])],
     }));
 }
 
@@ -104,7 +104,23 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
         kind: SecretKind::Token,
         origin: rtk_proto::IngestOrigin::Generate,
         declared_entropy_bits: None,
-        policy: vec![],
+        policy: SecretPolicyInput {
+            bound_uses: vec![],
+            contained_uses: vec![],
+            veiled_uses: vec![],
+            relay_to: vec![],
+            max_relay_depth: 0,
+            budget: SecretBudgetInput {
+                mode: SecretBudgetMode::Partitioned,
+                uses: Some(5),
+            },
+            expiry: Timestamp::from_millis(5000),
+            reveal: SecretRevealPolicy::Never,
+            acknowledgments: vec![],
+            adapter_domain: None,
+            require_charged: true,
+            q_l: Some(16),
+        },
         recipients: vec![],
         value_len: 32,
     };
