@@ -1590,6 +1590,7 @@ where
                         caller,
                         selection: session.selection.clone(),
                         frame,
+                        authority: crate::context::authority(shared),
                     });
                     // A service never holds a request past shutdown.
                     tokio::select! {

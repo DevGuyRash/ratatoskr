@@ -164,3 +164,50 @@ where
         self.trust.iter().find(|anchor| anchor.org == org)
     }
 }
+
+/// The authority journal as the hosted services see it ([`crate::router::Authority`]).
+struct Hosted<P, J>(std::sync::Arc<Shared<P, J>>);
+
+impl<P, J> crate::router::AuthorityOps for Hosted<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn commit(
+        &self,
+        space: SpaceId,
+        event: rtk_proto::AuthorityEvent,
+    ) -> crate::router::Pending<'_, BrokerResult<crate::wire::AuthorityAck>> {
+        Box::pin(async move {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let retry = rtk_types::DurationMs::from_millis(self.0.limits.retry_after_ms);
+            crate::space::handle(&self.0, space)
+                .submit(crate::space::Command::Authority { event, reply }, retry)?;
+            response.await.map_err(|_| {
+                crate::error::BrokerError::refused(rtk_types::Outcome::TargetUnavailable)
+            })?
+        })
+    }
+
+    fn state(
+        &self,
+        space: SpaceId,
+        key: rtk_proto::DedupKey,
+    ) -> crate::router::Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            self.0
+                .journals
+                .authority_state(Scope::Space(space), key)
+                .await
+        })
+    }
+}
+
+/// The authority seam handed to a hosted service with each request.
+pub(crate) fn authority<P, J>(shared: &std::sync::Arc<Shared<P, J>>) -> crate::router::Authority
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    crate::router::Authority(std::sync::Arc::new(Hosted(shared.clone())))
+}

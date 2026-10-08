@@ -21,11 +21,107 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rtk_proto::{CapabilitySelection, Frame};
-use rtk_types::{CapabilityId, DeviceId};
+use rtk_proto::{CapabilitySelection, Frame, LinkEnd, RegistrationKind};
+use rtk_types::{CapabilityId, DeviceId, LinkId, RegistrationId, SpaceId};
 
 use crate::context::Caller;
 use crate::error::{BrokerError, BrokerResult};
+use crate::wire::AuthorityAck;
+
+/// A boxed future the seams return.
+pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The authority journal, for the services the broker hosts (§19 categories 10 and 11): they
+/// commit the authority events they own (a link's revocation or expiry, a webhook, bridge or
+/// notify registration's removal) journal-first through the sequencer of the space it belongs
+/// to, and read what is in force. A commit is durable in the authority journal and applied
+/// before it returns, and a restart or restore applies the journal before anything is served,
+/// so a service that checks here never serves a revoked link or delivers through a removed
+/// registration.
+#[derive(Clone)]
+pub struct Authority(pub(crate) Arc<dyn AuthorityOps>);
+
+impl std::fmt::Debug for Authority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Authority")
+    }
+}
+
+/// What [`Authority`] does, over the broker's stores.
+pub(crate) trait AuthorityOps: Send + Sync {
+    fn commit(
+        &self,
+        space: SpaceId,
+        event: rtk_proto::AuthorityEvent,
+    ) -> Pending<'_, BrokerResult<AuthorityAck>>;
+    fn state(
+        &self,
+        space: SpaceId,
+        key: rtk_proto::DedupKey,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>>;
+}
+
+impl Authority {
+    /// End `link` of `space` (`revoked` or `expired`). The space must be one this broker
+    /// sequences; any other is the uniform not-found.
+    pub async fn end_link(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+        end: LinkEnd,
+    ) -> BrokerResult<AuthorityAck> {
+        self.0
+            .commit(
+                space,
+                rtk_proto::AuthorityEvent::LinkEnded { space, link, end },
+            )
+            .await
+    }
+
+    /// Remove `registration` of `space`.
+    pub async fn remove_registration(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        kind: RegistrationKind,
+    ) -> BrokerResult<AuthorityAck> {
+        self.0
+            .commit(
+                space,
+                rtk_proto::AuthorityEvent::RegistrationRemoved {
+                    space,
+                    registration,
+                    kind,
+                },
+            )
+            .await
+    }
+
+    /// How `link` of `space` ended, if it did.
+    pub async fn link_ended(&self, space: SpaceId, link: LinkId) -> BrokerResult<Option<LinkEnd>> {
+        self.0
+            .state(space, crate::journal::link_ended_key(link))
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
+
+    /// Whether `registration` of `space` was removed, and what it was.
+    pub async fn registration_removed(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> BrokerResult<Option<RegistrationKind>> {
+        self.0
+            .state(
+                space,
+                crate::journal::registration_removed_key(registration),
+            )
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
+}
 
 /// One authenticated request for a registered service.
 #[derive(Clone, Debug)]
@@ -36,6 +132,8 @@ pub struct ServiceRequest {
     pub selection: CapabilitySelection,
     /// The request frame.
     pub frame: Frame,
+    /// The authority journal, for the events the service owns.
+    pub authority: Authority,
 }
 
 /// A service handling the frames of one or more `(capability, op)` pairs.
@@ -108,6 +206,8 @@ pub struct LinkRequest {
     pub accept: Option<String>,
     /// The body of a `POST` (a redeemer's fresh public key, a deposit's ciphertext).
     pub body: Bytes,
+    /// The authority journal: whether the link was revoked or expired, and ending it.
+    pub authority: Authority,
 }
 
 /// A link's answer, served with `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` and

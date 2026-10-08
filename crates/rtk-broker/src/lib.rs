@@ -28,7 +28,8 @@
 //! - The service seams: [`Router`] and [`FrameService`] (frames by `(capability, op)`),
 //!   [`LinkService`] (link fetches on `/l/<id>`), [`FrameSink`] with [`Broker::attach_sink`]
 //!   and [`SinkSession`] (socketless members), each kind of outbound work in its own
-//!   [`PoolClass`] pool.
+//!   [`PoolClass`] pool; [`Authority`], with every service request, commits the authority
+//!   events a service owns (link ends, registration removals) journal-first and reads them.
 //! - [`federation`]: peering settings ([`federation::FederationSettings`],
 //!   [`federation::Peer`]) and the link protocol ([`federation::PeerMessage`]).
 //! - The broker's domain frames and records ([`wire`], [`blob`]), its space policy
@@ -82,7 +83,8 @@ pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush};
 pub use router::{
-    FrameService, FrameSink, LinkRequest, LinkResponse, LinkService, Router, ServiceRequest,
+    Authority, FrameService, FrameSink, LinkRequest, LinkResponse, LinkService, Pending, Router,
+    ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use sink::SinkSession;

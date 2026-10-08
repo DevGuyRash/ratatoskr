@@ -25,6 +25,7 @@ on_both! {
     links_are_served_through_the_link_service_behind_one_uniform_not_found => links;
     every_locator_opens_one_static_page => locator_page;
     a_registered_service_is_negotiated_and_reached => frame_service;
+    services_commit_their_authority_events_journal_first => hosted_authority;
     a_socketless_member_gets_its_frames_through_a_sink => socketless_member;
     failing_sinks_hold_only_their_share_of_their_own_pool => pool_isolation;
 }
@@ -160,6 +161,178 @@ async fn frame_service(env: Env) {
         "an unregistered capability is never offered"
     );
     router.register(l1, "op", creator.clone()).unwrap();
+    broker.stop().await;
+}
+
+/// A link service double holding the `rtk-links` contract for revocation: it serves its links
+/// until the authority journal says they ended, and its frame service ends a link (or removes a
+/// webhook registration) through the broker's authority journal.
+struct Revocable {
+    links: Mutex<std::collections::BTreeMap<String, (SpaceId, rtk_types::LinkId)>>,
+}
+
+impl LinkService for Revocable {
+    fn serve(
+        &self,
+        request: LinkRequest,
+    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
+        Box::pin(async move {
+            let (space, link) = *self.links.lock().unwrap().get(&request.id)?;
+            match request.authority.link_ended(space, link).await {
+                Ok(None) => Some(LinkResponse {
+                    content_type: "text/plain".into(),
+                    body: Bytes::from_static(b"live"),
+                }),
+                // Ended, or its state cannot be read: never served.
+                _ => None,
+            }
+        })
+    }
+}
+
+impl rtk_broker::FrameService for Revocable {
+    fn handle(
+        &self,
+        request: rtk_broker::ServiceRequest,
+    ) -> Pin<Box<dyn Future<Output = Vec<Frame>> + Send + '_>> {
+        Box::pin(async move {
+            let (space, id): (SpaceId, [u8; 16]) =
+                rtk_codec::from_slice(&request.frame.body).unwrap();
+            let acked = match request.frame.op.as_str() {
+                "link.revoke" => {
+                    request
+                        .authority
+                        .end_link(
+                            space,
+                            rtk_types::LinkId::from_bytes(id),
+                            rtk_proto::LinkEnd::Revoked,
+                        )
+                        .await
+                }
+                _ => {
+                    request
+                        .authority
+                        .remove_registration(
+                            space,
+                            rtk_types::RegistrationId::from_bytes(id),
+                            rtk_proto::RegistrationKind::Webhook,
+                        )
+                        .await
+                }
+            };
+            let body = match acked {
+                Ok(ack) => rtk_codec::to_vec(&Some(ack.position)).unwrap(),
+                Err(error) => rtk_codec::to_vec(&Option::<u64>::None)
+                    .unwrap()
+                    .into_iter()
+                    .chain(
+                        rtk_types::HasOutcome::outcome(&error)
+                            .to_string()
+                            .into_bytes(),
+                    )
+                    .collect(),
+            };
+            vec![Frame {
+                cap: request.frame.cap.clone(),
+                op: "done".into(),
+                corr: 0,
+                body,
+            }]
+        })
+    }
+}
+
+/// A hosted service commits the authority events it owns through the broker (§19 categories
+/// 10 and 11): a link's revocation and a webhook registration's removal are journal-first in
+/// their space's scope, in force once acknowledged (the link is no longer served), and still in
+/// force after the broker restarts, from the journal; a space the broker does not sequence is
+/// the uniform not-found.
+async fn hosted_authority(env: Env) {
+    let l1: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    let service = Arc::new(Revocable {
+        links: Mutex::new(Default::default()),
+    });
+    let start = || Start {
+        links: Some(service.clone()),
+        services: vec![
+            (l1.clone(), "link.revoke", service.clone()),
+            (l1.clone(), "registration.remove", service.clone()),
+        ],
+        ..Start::default()
+    };
+    let broker = env.start(start()).await;
+    let owner_id = env.org.identity();
+    let mut owner =
+        Client::connect_offering(broker.addr, &env.ca, &owner_id, std::slice::from_ref(&l1)).await;
+    let space = create_space(&mut owner).await;
+    let link = rtk_types::LinkId::from_bytes(random16());
+    service
+        .links
+        .lock()
+        .unwrap()
+        .insert("revocable".into(), (space, link));
+    let https = Https::new(broker.addr, &env.ca);
+    assert_eq!(
+        https
+            .request("GET", "/l/revocable", Vec::new(), &[])
+            .await
+            .status,
+        200
+    );
+
+    let call = |client: &mut Client, op: &str, space: SpaceId, id: [u8; 16]| {
+        client.corr_frame(Frame {
+            cap: "link.l1".parse().unwrap(),
+            op: op.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&(space, id)).unwrap(),
+        })
+    };
+    let frame = call(&mut owner, "link.revoke", space, *link.as_bytes());
+    let reply = owner.call_frame(frame).await;
+    let position: Option<u64> = rtk_codec::from_slice(&reply.body).unwrap();
+    assert!(position.is_some(), "acknowledged once journaled");
+    let gone = https.request("GET", "/l/revocable", Vec::new(), &[]).await;
+    assert_eq!(gone.status, 404, "a revoked link is not served");
+    let registration = random16();
+    let frame = call(&mut owner, "registration.remove", space, registration);
+    let reply = owner.call_frame(frame).await;
+    let removed: Option<u64> = rtk_codec::from_slice(&reply.body).unwrap();
+    assert!(removed.is_some());
+    let elsewhere = call(
+        &mut owner,
+        "link.revoke",
+        SpaceId::from_bytes(random16()),
+        random16(),
+    );
+    let reply = owner.call_frame(elsewhere).await;
+    assert!(
+        String::from_utf8_lossy(&reply.body).contains("not-found"),
+        "a space this broker does not sequence"
+    );
+    let journaled = env
+        .query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            &[SqlParam::Bytes(
+                rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap(),
+            )],
+        )
+        .await;
+    assert_eq!(journaled, 3, "the policy, the link's end and the removal");
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env.start(start()).await;
+    let https = Https::new(broker.addr, &env.ca);
+    assert_eq!(
+        https
+            .request("GET", "/l/revocable", Vec::new(), &[])
+            .await
+            .status,
+        404,
+        "still revoked after a restart"
+    );
     broker.stop().await;
 }
 

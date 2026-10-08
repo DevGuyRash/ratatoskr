@@ -756,6 +756,18 @@ pub(crate) fn card_key() -> rtk_proto::DedupKey {
     state_key("card", &[])
 }
 
+/// The state key of a link's end (in its space's scope).
+pub(crate) fn link_ended_key(link: rtk_types::LinkId) -> rtk_proto::DedupKey {
+    state_key("link-ended", link.as_bytes())
+}
+
+/// The state key of a registration's removal (in its space's scope).
+pub(crate) fn registration_removed_key(
+    registration: rtk_types::RegistrationId,
+) -> rtk_proto::DedupKey {
+    state_key("registration-removed", registration.as_bytes())
+}
+
 /// The state key of a burn record.
 pub(crate) fn burn_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
     state_key("burn", &seq.0.to_be_bytes())
@@ -863,17 +875,13 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
                 tx.put(visibility_key(), store_encode(visibility)?).await
             }
             AuthorityEvent::LinkEnded { link, end, .. } => {
-                tx.put(state_key("link-ended", link.as_bytes()), store_encode(end)?)
-                    .await
+                tx.put(link_ended_key(*link), store_encode(end)?).await
             }
             AuthorityEvent::RegistrationRemoved {
                 registration, kind, ..
             } => {
-                tx.put(
-                    state_key("registration-removed", registration.as_bytes()),
-                    store_encode(kind)?,
-                )
-                .await
+                tx.put(registration_removed_key(*registration), store_encode(kind)?)
+                    .await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())

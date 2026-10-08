@@ -1134,6 +1134,7 @@ where
         id: id.clone(),
         accept,
         body,
+        authority: crate::context::authority(&shared),
     };
     let served = shared
         .pools

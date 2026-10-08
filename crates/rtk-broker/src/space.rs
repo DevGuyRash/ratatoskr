@@ -131,6 +131,12 @@ pub(crate) enum Command {
         event: EvidenceEvent,
         reply: oneshot::Sender<BrokerResult<AttemptAck>>,
     },
+    /// Commit an authority event a hosted service owns (a link's end, a registration's
+    /// removal) journal-first under this space's lease.
+    Authority {
+        event: rtk_proto::AuthorityEvent,
+        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+    },
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
@@ -302,7 +308,9 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
-        Command::Policy { reply, .. } | Command::Burn { reply, .. } => drop(reply.send(Err(error))),
+        Command::Policy { reply, .. }
+        | Command::Burn { reply, .. }
+        | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
         Command::Unsubscribe { .. } | Command::LeaseLost => {}
@@ -681,11 +689,35 @@ where
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
+            Command::Authority { event, reply } => {
+                let result = self.hosted_event(event).await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
             Command::LeaseLost => {
                 self.lease = None;
                 self.deposed = true;
             }
         }
+    }
+
+    /// Commit a hosted service's authority event for this space, journal-first (§19): the
+    /// service decided who may; the space must exist here.
+    async fn hosted_event(
+        &mut self,
+        event: rtk_proto::AuthorityEvent,
+    ) -> BrokerResult<AuthorityAck> {
+        self.shared.journals.require_not_fail_closed()?;
+        if !self.exists() || event.scope() != Scope::Space(self.space) {
+            return Err(BrokerError::not_found());
+        }
+        let lease = self.writable().await?;
+        let outcome = self
+            .shared
+            .journals
+            .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+            .await?;
+        Ok(ack(&outcome))
     }
 
     /// What the broker can tell a consent filter about a sender from the header and its own
