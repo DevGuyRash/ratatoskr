@@ -539,7 +539,51 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         )
         .unwrap();
     let outsider = SigningKey::generate(&mut rng, KeyClass::Device);
-    assert!(validate_device_link(&request(sas, outsider.verifying_key()), &device_set).is_err());
+    assert!(
+        validate_device_link(&request(sas.clone(), outsider.verifying_key()), &device_set).is_err()
+    );
+
+    let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered_digest(proposal, rendered).unwrap(),
+                channel: CeremonyChannel::SeparateDevice,
+                device: approving_device,
+                confirmed_at: Timestamp::from_millis(confirmed_at),
+            },
+            &approving_key,
+        )
+        .unwrap()
+    };
+    for (proposal, class, confirmed_at) in [
+        (proposal.clone(), CeremonyClass::DeviceLinking, 1000),
+        (proposal.clone(), CeremonyClass::DeviceLinking, 0),
+        (
+            Proposal {
+                principal: PrincipalId::from_bytes([215; 16]),
+                ..proposal.clone()
+            },
+            CeremonyClass::DeviceLinking,
+            2,
+        ),
+        (
+            Proposal {
+                class: CeremonyClass::HumanApproval,
+                ..proposal.clone()
+            },
+            CeremonyClass::DeviceLinking,
+            2,
+        ),
+    ] {
+        let mut altered = request(String::new(), approving_key.verifying_key());
+        altered.proposal = proposal.clone();
+        altered.confirmation = confirmation_for(&proposal, class, confirmed_at);
+        altered.presented_sas = sas.clone();
+        assert!(validate_device_link(&altered, &device_set).is_err());
+    }
 }
 
 #[test]
@@ -2000,6 +2044,58 @@ fn human_enrollment_requires_a_signed_first_device_ceremony() {
         ),
         Err(IdentityError::CeremonyRequired { proposal: id }) if id == proposal.id
     ));
+
+    let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered_digest(proposal, rendered).unwrap(),
+                channel: CeremonyChannel::SeparateDevice,
+                device: first_device,
+                confirmed_at: Timestamp::from_millis(confirmed_at),
+            },
+            &ceremony_key,
+        )
+        .unwrap()
+    };
+    for (proposal, class, confirmed_at) in [
+        (proposal.clone(), CeremonyClass::FirstDeviceEnrollment, 1000),
+        (proposal.clone(), CeremonyClass::FirstDeviceEnrollment, 0),
+        (
+            Proposal {
+                principal: PrincipalId::from_bytes([162; 16]),
+                ..proposal.clone()
+            },
+            CeremonyClass::FirstDeviceEnrollment,
+            2,
+        ),
+        (
+            Proposal {
+                class: CeremonyClass::HumanApproval,
+                ..proposal.clone()
+            },
+            CeremonyClass::FirstDeviceEnrollment,
+            2,
+        ),
+    ] {
+        let signed = confirmation_for(&proposal, class, confirmed_at);
+        assert!(
+            prepare_human_enrollment(
+                principal,
+                first_device,
+                working.verifying_key(),
+                recovery_controller.verifying_key(),
+                RecoveryCode::generate(&mut rng),
+                &proposal,
+                &signed,
+                &ceremony_key.verifying_key(),
+                rendered,
+            )
+            .is_err()
+        );
+    }
 }
 
 proptest::proptest! {

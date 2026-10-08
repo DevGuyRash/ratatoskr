@@ -324,10 +324,14 @@ pub fn prepare_human_enrollment(
         .verify(confirmation_key)
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmed.proposal != proposal.id
+        || proposal.principal != principal
+        || proposal.class != CeremonyClass::FirstDeviceEnrollment
+        || confirmed.class != proposal.class
         || confirmed.class != CeremonyClass::FirstDeviceEnrollment
         || confirmed.decision != CeremonyDecision::Confirm
         || confirmed.device != first_device
-        || confirmed.confirmed_at > proposal.expiry
+        || confirmed.confirmed_at < proposal.created_at
+        || confirmed.confirmed_at >= proposal.expiry
         || rendered_digest(proposal, rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmed.rendered
@@ -444,10 +448,14 @@ pub fn validate_device_link(
         .verify(&request.approving_key)
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmation.proposal != request.proposal.id
+        || request.proposal.principal != device_set.principal()
+        || request.proposal.class != CeremonyClass::DeviceLinking
+        || confirmation.class != request.proposal.class
         || confirmation.class != CeremonyClass::DeviceLinking
         || confirmation.decision != CeremonyDecision::Confirm
         || confirmation.device != request.approving_device
-        || confirmation.confirmed_at > request.proposal.expiry
+        || confirmation.confirmed_at < request.proposal.created_at
+        || confirmation.confirmed_at >= request.proposal.expiry
         || !matches!(
             confirmation.channel,
             CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
