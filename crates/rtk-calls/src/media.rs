@@ -4,7 +4,7 @@
 use crate::{
     BuildGate, Error,
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, FRAME_MILLIS, MediaCrypto},
-    machine::{Call, CallId, MAX_PARTICIPANTS, SpeakingMode},
+    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
 };
 use rtk_types::DeviceId;
 use serde::{Deserialize, Serialize};
@@ -672,7 +672,7 @@ fn mark_cbr(sdp: &str) -> String {
 
 /// Bounded join-profile parser, followed by str0m's SDP parser. Hidden offers must
 /// declare CBR/no DTX and cannot negotiate voice extensions, video or data channels.
-pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<(), Error> {
+pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
     if sdp.len() > MAX_SDP_BYTES || !(2..=MAX_PARTICIPANTS).contains(&cap) {
         return Err(Error::Malformed);
     }
@@ -680,6 +680,11 @@ pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<(), E
     let mut send = 0;
     let mut recv = 0;
     let mut cbr = 0;
+    let mut profile = SendProfile {
+        constant_bitrate: true,
+        dtx: false,
+        voice_metadata: false,
+    };
     for line in sdp.lines() {
         if line.starts_with("m=") {
             if line.starts_with("m=video ") {
@@ -702,27 +707,24 @@ pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<(), E
             if parameters.contains(&"cbr=1") && parameters.contains(&"usedtx=0") {
                 cbr += 1;
             }
-            if mode == SpeakingMode::Hidden
-                && parameters.iter().any(|p| {
-                    p.starts_with("usedtx=") && *p != "usedtx=0"
-                        || p.starts_with("cbr=") && *p != "cbr=1"
-                })
-            {
-                return Err(Error::Nonconforming);
-            }
+            profile.dtx |= parameters
+                .iter()
+                .any(|p| p.starts_with("usedtx=") && *p != "usedtx=0");
+            profile.constant_bitrate &= !parameters
+                .iter()
+                .any(|p| p.starts_with("cbr=") && *p != "cbr=1");
         }
-        if mode == SpeakingMode::Hidden
-            && line.starts_with("a=extmap:")
-            && !line.ends_with(" urn:ietf:params:rtp-hdrext:sdes:mid")
+        if line.starts_with("a=extmap:") && !line.ends_with(" urn:ietf:params:rtp-hdrext:sdes:mid")
         {
-            return Err(Error::Nonconforming);
+            profile.voice_metadata = true;
         }
     }
-    if media != cap || send != 1 || recv != cap - 1 || (mode == SpeakingMode::Hidden && cbr != cap)
-    {
+    if media != cap || send != 1 || recv != cap - 1 {
         return Err(Error::Nonconforming);
     }
-    Ok(())
+    profile.constant_bitrate &= cbr == cap;
+    profile.check(mode)?;
+    Ok(profile)
 }
 fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
     if sdp.len() > MAX_SDP_BYTES || !sdp.lines().any(|l| l == "a=ice-lite") {

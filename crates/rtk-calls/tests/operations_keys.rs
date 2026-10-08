@@ -120,36 +120,6 @@ fn lifecycle_denials_cap_and_recording_effects() {
         )
         .is_err()
     );
-    for profile in [
-        SendProfile {
-            dtx: true,
-            ..SendProfile::HIDDEN_AUDIO
-        },
-        SendProfile {
-            constant_bitrate: false,
-            ..SendProfile::HIDDEN_AUDIO
-        },
-        SendProfile {
-            voice_metadata: true,
-            ..SendProfile::HIDDEN_AUDIO
-        },
-    ] {
-        assert!(matches!(
-            c.join(BuildGate::for_test(), authority(id), profile),
-            Err(Error::Nonconforming)
-        ));
-    }
-    assert!(matches!(
-        c.join(
-            BuildGate::for_test(),
-            authority(id),
-            SendProfile {
-                video: true,
-                ..SendProfile::HIDDEN_AUDIO
-            }
-        ),
-        Err(Error::VideoUnavailable)
-    ));
     let stream = c
         .join(
             BuildGate::for_test(),

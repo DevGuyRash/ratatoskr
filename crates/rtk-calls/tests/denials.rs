@@ -195,6 +195,58 @@ fn admission_errors_preserve_typed_outcomes_and_local_reasons() {
 }
 
 #[test]
+fn machine_admission_uses_conformance_derived_from_the_offer() {
+    let mut fixture = CallFixture::new();
+    let (_, offer, _) = Endpoint::new(
+        BuildGate::for_test(),
+        fixture.keys(0),
+        3,
+        SpeakingMode::Hidden,
+        "127.0.0.1:45301".parse().unwrap(),
+        "127.0.0.1:45300".parse().unwrap(),
+        Instant::now(),
+    )
+    .unwrap();
+    let device = fixture.devices[0].certificate.device;
+    let authority = Authority {
+        device,
+        start: true,
+        join: true,
+        administer: false,
+    };
+    fixture.call.leave(device).unwrap();
+    for bad in [
+        offer.replace("cbr=1", "cbr=0"),
+        offer.replace("usedtx=0", "usedtx=1"),
+        offer.replace(
+            "urn:ietf:params:rtp-hdrext:sdes:mid",
+            "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        ),
+    ] {
+        // Visible-mode offers are valid profiles, but cannot authorize a hidden join.
+        let profile = validate_offer(&bad, 3, SpeakingMode::Visible).unwrap();
+        assert!(matches!(
+            fixture.call.join(BuildGate::for_test(), authority, profile),
+            Err(Error::Nonconforming)
+        ));
+        assert!(!fixture.call.participants().contains_key(&device));
+        assert!(matches!(
+            validate_offer(&bad, 3, SpeakingMode::Hidden),
+            Err(Error::Nonconforming)
+        ));
+    }
+    fixture
+        .call
+        .join(
+            BuildGate::for_test(),
+            authority,
+            validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap(),
+        )
+        .unwrap();
+    assert!(fixture.call.participants().contains_key(&device));
+}
+
+#[test]
 fn start_refuses_invalid_bandwidth_as_malformed() {
     let device = DeviceId::from_bytes([1; 16]);
     for bandwidth in [

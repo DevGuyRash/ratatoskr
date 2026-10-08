@@ -34,25 +34,27 @@ impl Bandwidth {
     }
 }
 
-/// Checked media configuration supplied by the authenticated endpoint controller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Media configuration derived by [`crate::media::validate_offer`] from SDP.
+///
+/// A profile cannot be deserialized from a caller's conformance claim.
+/// ```compile_fail
+/// let _: rtk_calls::machine::SendProfile = rtk_codec::from_slice(b"untrusted").unwrap();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendProfile {
-    pub constant_bitrate: bool,
-    pub dtx: bool,
-    pub voice_metadata: bool,
-    pub video: bool,
+    pub(crate) constant_bitrate: bool,
+    pub(crate) dtx: bool,
+    pub(crate) voice_metadata: bool,
 }
 impl SendProfile {
+    /// Synthetic fixture only; production profiles must come from SDP validation.
+    #[cfg(feature = "test-support")]
     pub const HIDDEN_AUDIO: Self = Self {
         constant_bitrate: true,
         dtx: false,
         voice_metadata: false,
-        video: false,
     };
     pub fn check(self, mode: SpeakingMode) -> Result<(), Error> {
-        if self.video {
-            return Err(Error::VideoUnavailable);
-        }
         if mode == SpeakingMode::Hidden
             && (!self.constant_bitrate || self.dtx || self.voice_metadata)
         {
