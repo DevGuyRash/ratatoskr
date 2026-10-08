@@ -108,3 +108,54 @@ async fn pending_limit_reports_the_earliest_owned_expiry() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn full_tables_report_the_first_expiry_and_recover_at_that_time() {
+    use rtk_authority::{MAX_PENDING_DEVICE_CODES, RequesterKey};
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    for n in 0..MAX_PENDING_DEVICE_CODES {
+        let mut requester = [0; 32];
+        requester[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        a.begin_device_code(
+            RequesterKey::from_bytes(requester),
+            PrincipalId::from_bytes([55; 16]),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
+    }
+    f.clock.advance(DurationMs::from_millis(12_345));
+    let requester = RequesterKey::from_bytes([66; 32]);
+    let target = PrincipalId::from_bytes([66; 16]);
+    let rate_full = a
+        .begin_device_code(requester, target, &mut f.rng)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(rate_full.outcome(), Outcome::Overloaded);
+    assert_eq!(
+        rate_full.retry_after(),
+        Some(DurationMs::from_millis(47_655))
+    );
+    f.clock.advance(rate_full.retry_after().unwrap());
+    let pending_full = a
+        .begin_device_code(requester, target, &mut f.rng)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(pending_full.outcome(), Outcome::Overloaded);
+    assert_eq!(
+        pending_full.retry_after(),
+        Some(DurationMs::from_millis(540_000))
+    );
+    f.clock.advance(pending_full.retry_after().unwrap());
+    a.begin_device_code(requester, target, &mut f.rng)
+        .await
+        .unwrap();
+}

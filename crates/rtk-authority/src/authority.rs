@@ -237,8 +237,8 @@ impl RequesterKey {
     }
 }
 
-// Each operation has independent bounded capacity. Unknown OPAQUE accounts must
-// never allocate in a registered principal's table.
+// Each operation has independent bounded capacity. OPAQUE account counters live
+// separately from these requester and authenticated-write buckets.
 #[derive(Clone, Copy)]
 pub(crate) enum RateTable {
     DeviceCode,

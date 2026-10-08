@@ -98,12 +98,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let ticket_copy = crate::persistence::decode(&encode(&ticket)?)?;
         let mut pending = self.pending_devices.lock().await;
         pending.retain(|_, entry| entry.ticket.expiry > self.clock.now());
-        let own: Vec<_> = pending
+        let own = pending
             .values()
-            .filter(|entry| entry.requester == requester_key)
-            .collect();
-        let next_expiry = if own.len() >= 5 {
-            own.iter().map(|entry| entry.ticket.expiry).min()
+            .filter(|entry| entry.requester == requester_key);
+        let next_expiry = if own.clone().count() >= 5 {
+            own.map(|entry| entry.ticket.expiry).min()
         } else if pending.len() >= MAX_PENDING_DEVICE_CODES {
             pending.values().map(|entry| entry.ticket.expiry).min()
         } else {
