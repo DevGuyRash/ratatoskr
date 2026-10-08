@@ -3561,3 +3561,41 @@ proptest! {
         let _ = rtk_codec::from_slice::<rtk_labels::SecurityAnswer>(&bytes);
     }
 }
+
+#[test]
+fn secret_explanations_select_catalog_limits_and_residuals_by_configured_use_classes() {
+    use rtk_labels::catalog::{secret_limits_for, secret_residuals_for};
+    use rtk_types::{MraClass, UseClass};
+    for (class, expected) in [
+        (UseClass::Veiled, vec!["L2", "L3", "L6", "L7", "L8"]),
+        (
+            UseClass::Mediated(MraClass::Mra2),
+            vec!["L1", "L3", "L4", "L6", "L7", "L8"],
+        ),
+        (
+            UseClass::Mediated(MraClass::Mra4),
+            vec!["L1", "L3", "L5", "L6", "L7", "L8"],
+        ),
+    ] {
+        assert_eq!(
+            secret_limits_for(&[class])
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let residuals = secret_residuals_for(&[class]).collect::<Vec<_>>();
+        assert_eq!(
+            residuals.iter().any(|r| r.id == "T-TWIN-DOS"),
+            class == UseClass::Mediated(MraClass::Mra2)
+        );
+        assert!(residuals.iter().all(|r| !r.assumption.is_empty()
+            && !r.breach.is_empty()
+            && !r.narrowed_by.is_empty()));
+    }
+    let mixed = [
+        UseClass::Veiled,
+        UseClass::Mediated(MraClass::Mra2),
+        UseClass::Mediated(MraClass::Mra4),
+    ];
+    assert_eq!(secret_limits_for(&mixed).count(), 8);
+}

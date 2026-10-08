@@ -141,6 +141,39 @@ pub enum SecretApplicability {
     TwinGated,
     PassThrough,
 }
+impl SecretApplicability {
+    /// Select catalog entries using the handle's configured use classes, supplied by its owner.
+    pub fn applies_to(self, classes: &[rtk_types::UseClass]) -> bool {
+        use rtk_types::{MraClass, UseClass};
+        match self {
+            Self::All => true,
+            Self::Mediated => classes
+                .iter()
+                .any(|class| matches!(class, UseClass::Mediated(_))),
+            Self::Veiled => classes.contains(&UseClass::Veiled),
+            Self::TwinGated => classes.contains(&UseClass::Mediated(MraClass::Mra2)),
+            Self::PassThrough => classes.contains(&UseClass::Mediated(MraClass::Mra4)),
+        }
+    }
+}
+
+/// The catalog's mode-specific limits plus its common limits, for `explain secret`.
+pub fn secret_limits_for(
+    classes: &[rtk_types::UseClass],
+) -> impl Iterator<Item = &'static SecretLimit> + '_ {
+    SECRET_LIMITS
+        .iter()
+        .filter(|limit| limit.applicability.applies_to(classes))
+}
+
+/// Named assumptions, breach consequences and mitigations remain separate fields.
+pub fn secret_residuals_for(
+    classes: &[rtk_types::UseClass],
+) -> impl Iterator<Item = &'static ResidualTrust> + '_ {
+    SECRET_RESIDUALS
+        .iter()
+        .filter(|residual| residual.applicability().applies_to(classes))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecretLimit {
