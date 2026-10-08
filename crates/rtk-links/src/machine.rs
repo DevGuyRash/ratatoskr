@@ -386,13 +386,12 @@ pub fn prepare(
     }
     let scope = ApprovalScope::Resolved(scope);
     let scope_digest = scope.digest()?;
-    if (authority.approval_required || (disclosure && operation.approval_required))
+    if (authority.approval_required || operation.approval_required)
         && authority.approved_scope != Some(scope_digest)
     {
         return Err(Error::denied());
     }
-    if disclosure && operation.ceremony_required && authority.confirmed_scope != Some(scope_digest)
-    {
+    if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
         return Err(Error::denied());
     }
     let request = LinkRequest {

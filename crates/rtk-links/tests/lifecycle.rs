@@ -241,19 +241,26 @@ fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
 
 #[test]
 fn descriptor_approval_ceremony_and_effect_class_are_enforced() {
-    let s = spec(75, LinkLevel::L1, LinkVerb::View);
-    let mut auth = authority();
-    auth.approved_scope = None;
-    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
-    auth = authority();
-    auth.confirmed_scope = None;
-    assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
-    let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
-    assert_eq!(plan.operation().effect_class, EffectClass::E2);
-    let event = plan
-        .disclosure_event(attempt(75), &effect_key(), &signer())
-        .unwrap();
-    assert_eq!(event.record().statement.effect_class, EffectClass::E2);
+    for verb in [
+        LinkVerb::View,
+        LinkVerb::Post,
+        LinkVerb::JoinGuest,
+        LinkVerb::Enroll,
+    ] {
+        let s = spec(75, LinkLevel::L1, verb);
+        let mut auth = authority();
+        auth.approved_scope = None;
+        assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
+        auth = authority();
+        auth.confirmed_scope = None;
+        assert!(prepare(s.clone(), &auth, NOW, &registry()).is_err());
+        let plan = prepare(s, &authority(), NOW, &registry()).unwrap();
+        assert_eq!(plan.operation().effect_class, EffectClass::E2);
+        let event = plan
+            .disclosure_event(attempt(75), &effect_key(), &signer())
+            .unwrap();
+        assert_eq!(event.record().statement.effect_class, EffectClass::E2);
+    }
 }
 
 #[test]
