@@ -315,7 +315,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** shared byte buffers across hyper, axum, tokio codecs and frames; `Bytes::from_owner` lets `rtk-net` keep zeroizing request storage as an HTTP body without another copy.
 - **Alternatives considered:** `Vec<u8>` everywhere (copies at every HTTP boundary).
 - **Attack surface:** privileged position — holds untrusted payloads; unsafe/native — 150 `unsafe` sites (reference-counted buffer internals); reachable code — buffer slicing; publishers — none beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std` (its only default; `hyper` and `http-body-util` enable it too).
+- **Features:** `default-features = false`; `std` (its only default; `hyper` and `http-body-util` enable it too). `rtk-ipc` uses it in its HTTP integration tests.
 
 ### `http`
 
@@ -328,10 +328,10 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `http-body-util`
 
 - **Version · license:** 0.1.5 · `MIT`
-- **Why:** `rtk-net`'s bounded body consumption (a body is collected only up to its limit, before allocation grows) and its full outbound bodies; the body combinators `hyper` interoperates with.
+- **Why:** `rtk-net`'s bounded body consumption (a body is collected only up to its limit, before allocation grows) and its full outbound bodies, plus the local API HTTP test service in `rtk-ipc`; the body combinators `hyper` interoperates with.
 - **Alternatives considered:** duplicating the body trait's frame handling in `rtk-net`.
 - **Attack surface:** privileged position — buffers untrusted bodies; unsafe/native — 1 `unsafe` site, no build script; reachable code — body collection and combinators; publishers — 6 crates beneath it; maintenance — active; ownership — hyperium.
-- **Features:** `default-features = false`; none.
+- **Features:** `default-features = false`; none. `rtk-ipc` uses it only as a dev-dependency for its HTTP integration tests.
 
 ### `axum`
 
@@ -355,7 +355,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07): its connection API takes `rtk-net`'s tracked TLS stream and keeps the driver owned by the request future, so GETs and effect-bearing requests share one first-application-write boundary.
 - **Alternatives considered:** a first-party HTTP parser (rejected by P16); `reqwest` for outbound effects (guessing write progress from its errors would misclassify ambiguous effects).
 - **Attack surface:** privileged position — parses HTTP from the internet; unsafe/native — 63 `unsafe` sites; `httparse` beneath; reachable code — request/response parsing and body framing; publishers — 24 crates beneath it; maintenance — very active, with a security policy; ownership — hyperium (Sean McArthur).
-- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed (`rtk-net` takes `client` and `http1`: no HTTP/2 or HTTP/3).
+- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed (`rtk-net` takes `client` and `http1`: no HTTP/2 or HTTP/3; `rtk-ipc` takes `server` and `http1` in dev-dependencies).
 
 ### `hyper-util`
 
@@ -363,7 +363,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker), and the adapter `rtk-net` hands `hyper` its stream through, so no first-party unsafe buffer translation.
 - **Alternatives considered:** copying the small adapters (they track hyper's traits closely).
 - **Attack surface:** privileged position — sits on the same untrusted connections as hyper; unsafe/native — 17 `unsafe` sites; reachable code — adapters, and the legacy client when enabled; publishers — 41 crates beneath it; maintenance — active; ownership — hyperium.
-- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed (`rtk-net` takes `tokio`).
+- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed (`rtk-net` takes `tokio`; `rtk-ipc` takes `tokio` in dev-dependencies).
 
 ### `tower`
 
