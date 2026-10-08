@@ -254,14 +254,14 @@ pub enum Input {
 impl Input {
     pub fn machine(&self) -> &'static str {
         match self {
-            Self::Reset => "rtk.trace.reset/1",
-            Self::Effect { .. } => "delivery.effect/1",
-            Self::Claim { .. } => "delivery.claim/1",
-            Self::Sequencer(_) => "delivery.sequencer/1",
-            Self::Copy { .. } => "retention.copy/1",
-            Self::WakeInit { .. } | Self::Wake(_) => "wake.grant/1",
-            Self::Labels(_) => "labels.evaluate/1",
-            Self::Restore(_) => "store.restore/1",
+            Self::Reset => "rtk.trace.reset",
+            Self::Effect { .. } => "delivery.effect",
+            Self::Claim { .. } => "delivery.claim",
+            Self::Sequencer(_) => "delivery.sequencer",
+            Self::Copy { .. } => "retention.copy",
+            Self::WakeInit { .. } | Self::Wake(_) => "wake.grant",
+            Self::Labels(_) => "labels.evaluate",
+            Self::Restore(_) => "store.restore",
         }
     }
 }

@@ -252,7 +252,7 @@ fn canary_scan_detects_raw_and_encoded_leaks_without_echoing_them() {
 proptest! {
     #[test]
     fn hostile_replay_input_never_panics(bytes in prop::collection::vec(any::<u8>(),0..4096)) {
-        let record=TraceRecord::new("delivery.effect/1",bytes,vec![],Timestamp::UNIX_EPOCH);
+        let record=TraceRecord::new("delivery.effect",bytes,vec![],Timestamp::UNIX_EPOCH);
         prop_assert!(check_trace(&[record],&ReplaySecrets::new()).is_err());
     }
 }
