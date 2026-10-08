@@ -30,6 +30,7 @@ on_both! {
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
+    an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
     push_pings_are_content_free_and_rate_limited => push_pings;
     push_without_provider_credentials_is_capability_absent => push_absent;
@@ -358,6 +359,47 @@ async fn wakes(env: Env) {
     assert_eq!(woken, 1, "one wake, five deliveries");
 
     for client in [owner, member, reader] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// Two-phase interrupts (§11.3, §14.6) stream over WSS like any wake but need their own right:
+/// the owner's interrupt is granted as asked and reaches the member as an interrupt; a member,
+/// whose ceiling is a normal wake, is downgraded with `no-right`.
+async fn interrupts(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let other_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &other_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member, &mut other]).await;
+
+    let stop = Spec::text().wake(WakeLevel::Interrupt, [member_id.principal]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &stop, b"stop").await).unwrap();
+    assert_eq!(accepted.wake, None, "granted as asked");
+    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Interrupt);
+    got.last()
+        .unwrap()
+        .annotation()
+        .verify(&broker.key)
+        .unwrap();
+
+    let attempt = Spec::text().wake(WakeLevel::Interrupt, [other_id.principal]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut member, space, &attempt, b"stop?").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-downgraded: no-right")
+    );
+    let got = items_through(&mut other, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Normal);
+
+    for client in [owner, member, other] {
         client.close().await;
     }
     broker.stop().await;
