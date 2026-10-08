@@ -86,8 +86,8 @@ pub struct Usage {
     pub concurrency: u64,
 }
 impl Usage {
-    fn field(&mut self, axis: MeterAxis) -> &mut u64 {
-        match axis {
+    fn field(&mut self, axis: MeterAxis) -> Option<&mut u64> {
+        Some(match axis {
             MeterAxis::Fuel => &mut self.fuel,
             MeterAxis::WallClock => &mut self.wall_clock_ms,
             MeterAxis::LinearMemory => &mut self.memory,
@@ -95,8 +95,8 @@ impl Usage {
             MeterAxis::Handles => &mut self.handles,
             MeterAxis::Output => &mut self.output,
             MeterAxis::Concurrency => &mut self.concurrency,
-            MeterAxis::ExternalRequests => unreachable!("external requests use window counters"),
-        }
+            MeterAxis::ExternalRequests => return None,
+        })
     }
 }
 impl Budget {
@@ -173,8 +173,8 @@ impl Meter {
     }
     pub fn charge(&mut self, axis: MeterAxis, amount: u64) -> Result<()> {
         let mut s = self.shared.lock().map_err(|_| Error::Host)?;
-        let local = self.usage.field(axis);
-        let global = s.usage.field(axis);
+        let local = self.usage.field(axis).ok_or(Error::Host)?;
+        let global = s.usage.field(axis).ok_or(Error::Host)?;
         if amount > self.budgets.invocation.limit(axis).saturating_sub(*local)
             || amount > self.budgets.instance.limit(axis).saturating_sub(*global)
         {
@@ -185,11 +185,15 @@ impl Meter {
         Ok(())
     }
     pub fn refund(&mut self, axis: MeterAxis, amount: u64) {
-        let amount = amount.min(*self.usage.field(axis));
-        *self.usage.field(axis) -= amount;
+        let Some(local) = self.usage.field(axis) else {
+            return;
+        };
+        let amount = amount.min(*local);
+        *local -= amount;
         let mut s = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-        let global = s.usage.field(axis);
-        *global = global.saturating_sub(amount);
+        if let Some(global) = s.usage.field(axis) {
+            *global = global.saturating_sub(amount);
+        }
     }
     /// Move a successfully committed state allocation to the instance owner.
     pub fn retain_allocation(&mut self, bytes: u64) -> Result<()> {
@@ -336,7 +340,7 @@ impl Drop for Meter {
             MeterAxis::Handles,
             MeterAxis::Concurrency,
         ] {
-            let n = *self.usage.field(axis);
+            let n = self.usage.field(axis).copied().unwrap_or(0);
             self.refund(axis, n);
         }
     }
