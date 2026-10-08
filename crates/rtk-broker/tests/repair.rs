@@ -232,6 +232,87 @@ async fn revocation_through_a_failed_apply(env: Env) {
     b.stop().await;
 }
 
+/// A peer's revocation that this broker could not apply for a passing reason (its journal was
+/// unavailable) is not dropped while the link stays up (§18.6): the link is reset, and the
+/// revocation sent again when the peer links up commits.
+async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
+    use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+    let f_org = Org::new(false);
+    let ca = PeerCa::new();
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(a_site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = rtk_broker::federation::Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        handle_domains: Default::default(),
+    };
+    let a = a_site
+        .start(
+            &env,
+            vec![pin],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key.clone(), None).await;
+    wait_peered(&a, fake.id).await;
+    let dave = f_org.identity();
+    let message = rtk_broker::federation::PeerMessage::Authority {
+        route: rtk_broker::federation::Route {
+            message: [7; 32],
+            path: vec![fake.id],
+            hops_left: rtk_broker::federation::MAX_HOPS,
+        },
+        credential: Box::new(dave.credential.clone()),
+        event: Box::new(rtk_proto::AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(dave.principal),
+            compromised_since: None,
+            at: now(),
+        }),
+    };
+    failpoints::set("journal.before_append", Action::Error);
+    fake.send(&message).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while a.running.peered(fake.id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a revocation that could not apply reset the link"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    failpoints::remove("journal.before_append");
+    drop(fake);
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key, None).await;
+    fake.send(&message).await;
+    let scope =
+        SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Principal(dave.principal)).unwrap());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while env
+        .query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            std::slice::from_ref(&scope),
+        )
+        .await
+        < 1
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sent again over the new link, it commits"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(fake);
+    a.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
@@ -240,6 +321,9 @@ async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_
         }
         if let Some(env) = Env::new(backend).await {
             revocation_through_a_failed_apply(env).await;
+        }
+        if let Some(env) = Env::new(backend).await {
+            foreign_revocation_through_an_unavailable_journal(env).await;
         }
     }
 }

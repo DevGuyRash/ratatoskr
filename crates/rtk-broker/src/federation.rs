@@ -294,6 +294,11 @@ struct Link {
     priority: mpsc::Sender<PeerMessage>,
     normal: mpsc::Sender<PeerMessage>,
     epoch: u64,
+    /// Ends the link. A revocation that cannot be handed over, or that the peer's side could
+    /// not apply for a passing reason, resets the link: when it comes up again, every
+    /// revocation of a homed principal is sent again in full (§18.6), so none is lost while
+    /// the link stays up.
+    reset: tokio_util::sync::CancellationToken,
 }
 
 /// A proxied session here and the device's home session it serves.
@@ -694,9 +699,12 @@ impl Federation {
             .cloned()
             .collect();
         for link in links {
-            if link.priority.try_send(message.clone()).is_err() {
-                // A full priority lane: the event goes again in full when the link comes back.
-                tracing::warn!("federation priority lane full; revocation resent on reconnect");
+            if let Err(mpsc::error::TrySendError::Full(_)) = link.priority.try_send(message.clone())
+            {
+                // A full priority lane: reset the link, which replays every revocation when it
+                // comes back up.
+                tracing::warn!("federation priority lane full; link reset to replay revocations");
+                link.reset.cancel();
             }
         }
     }
@@ -716,6 +724,32 @@ impl Drop for Forget<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
     }
+}
+
+/// Send `message` on the link; false when that fails or the link is reset first (a write blocked
+/// on a peer that stopped reading still ends with a reset, or at shutdown).
+async fn send_or_reset(
+    wire: &mut Wire,
+    message: &PeerMessage,
+    reset: &tokio_util::sync::CancellationToken,
+) -> bool {
+    tokio::select! {
+        sent = wire.send(message) => sent.is_ok(),
+        () = reset.cancelled() => false,
+    }
+}
+
+/// Whether an authority event's refusal may pass (an unavailable journal, backpressure, a lease
+/// moving), so the event can apply later; any other refusal is final.
+fn passing(error: &BrokerError) -> bool {
+    matches!(
+        error,
+        BrokerError::Overloaded { .. }
+            | BrokerError::Failed(_)
+            | BrokerError::Refused(
+                Outcome::JournalUnavailable | Outcome::TargetUnavailable | Outcome::Fenced
+            )
+    )
 }
 
 /// Check a route header of a message `from` a peer: it names the peer last, has hops left,
@@ -1100,6 +1134,7 @@ where
     let (priority, mut priority_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
     let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
+    let reset = shared.cancel.child_token();
     federation
         .links
         .lock()
@@ -1110,6 +1145,7 @@ where
                 priority: priority.clone(),
                 normal,
                 epoch,
+                reset: reset.clone(),
             },
         );
     tracing::info!(?peer, "peer link up");
@@ -1133,11 +1169,12 @@ where
     let (authority, mut authority_rx) = mpsc::channel::<ForeignEvent>(LANE);
     let worker = shared.clone();
     let sessions = federation.sessions.clone();
+    let worker_reset = reset.clone();
     shared.tracker.spawn(async move {
         loop {
             let next = tokio::select! {
                 next = authority_rx.recv() => next,
-                () = worker.cancel.cancelled() => None,
+                () = worker_reset.cancelled() => None,
             };
             let Some((credential, event)) = next else {
                 break;
@@ -1145,7 +1182,18 @@ where
             if let Err(error) =
                 crate::authority::apply_foreign(&worker, &sessions, &credential, event).await
             {
-                tracing::warn!(%error, ?peer, "a peer's authority event was not applied");
+                if passing(&error)
+                    && worker.journals.mode() == crate::journal::ServingMode::Serving
+                {
+                    // It may apply later: reset the link, and the peer sends it again (with
+                    // every other revocation) when the link comes back up.
+                    tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
+                    worker_reset.cancel();
+                    break;
+                }
+                // It can never apply (or this broker takes no authority event until its
+                // journals are reconciled, and links come up afresh after that).
+                tracing::warn!(%error, ?peer, "a peer's authority event was refused");
             }
         }
     });
@@ -1155,12 +1203,12 @@ where
     loop {
         tokio::select! {
             biased;
-            () = shared.cancel.cancelled() => break,
+            () = reset.cancelled() => break,
             Some(message) = priority_rx.recv() => {
-                if wire.send(&message).await.is_err() { break }
+                if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             Some(message) = normal_rx.recv() => {
-                if wire.send(&message).await.is_err() { break }
+                if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             message = wire.recv() => {
                 let Some(message) = message else { break };
@@ -1173,12 +1221,15 @@ where
                 }
             }
             _ = heartbeat.tick() => {
-                if last_heard.elapsed() > HEARTBEAT * 4 || wire.send(&PeerMessage::Ping).await.is_err() {
+                if last_heard.elapsed() > HEARTBEAT * 4
+                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
+                {
                     break;
                 }
             }
         }
     }
+    reset.cancel();
     // The link is gone: forget it (unless a newer one replaced it), end the proxied sessions it
     // carried, and end the home sessions whose devices used it; those devices resume from their
     // cursors.

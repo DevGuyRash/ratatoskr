@@ -183,6 +183,28 @@ impl Org {
         .unwrap()
     }
 
+    /// A principal credential valid from `issued_at` until `expiry`.
+    pub fn credential_between(
+        &self,
+        principal: PrincipalId,
+        issued_at: Timestamp,
+        expiry: Timestamp,
+    ) -> Signed<PrincipalCredential> {
+        Signed::sign(
+            PrincipalCredential {
+                principal_id: principal,
+                kind: PrincipalKind::Agent,
+                org: self.id,
+                handle: None,
+                controller_set: None,
+                issued_at,
+                expiry,
+            },
+            &self.authority,
+        )
+        .unwrap()
+    }
+
     /// A device certificate for `key`, admitted by this org's enrollment service.
     pub fn enrolled(
         &self,

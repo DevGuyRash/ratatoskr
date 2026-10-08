@@ -33,6 +33,8 @@ on_both! {
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
+    a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
+    a_peers_revocation_applies_with_an_expired_credential => expired_credential;
 }
 
 /// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
@@ -218,6 +220,166 @@ async fn unanswered_question(env: Env) {
         waited < Duration::from_secs(10),
         "the asker stopped waiting with the link, after {waited:?}"
     );
+    a.stop().await;
+}
+
+/// No revocation is lost on a link that stays up (§18.6): with the link backed up by a peer that
+/// stopped reading, more revocations than the priority lane holds are committed; the one that
+/// finds the lane full resets the link, and when the peer links up again every revocation of
+/// the homed principal is sent to it.
+async fn priority_lane_full(env: Env) {
+    let f_org = Org::new(false);
+    let ca = PeerCa::new();
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(a_site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [f_org.id].into(),
+        handle_domains: BTreeSet::new(),
+    };
+    let a = a_site
+        .start(
+            &env,
+            vec![pin],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key.clone(), Some(4_096)).await;
+    wait_peered(&a, fake.id).await;
+    let alice_id = env.org.identity();
+    let dave = f_org.identity();
+    let erin_id = env.org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&dave]).await;
+    let resume = Frame::wrap(
+        7,
+        &SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        },
+    )
+    .unwrap();
+    fake.send(&forwarded(
+        1,
+        route(fake.id, 1),
+        SessionId::from_bytes(random16()),
+        &dave,
+        resume,
+    ))
+    .await;
+    assert!(response(&mut fake, 1).await[0].open::<Accepted>().is_ok());
+
+    // The peer stops reading; the link backs up.
+    let body = vec![0x5a; 64 * 1024];
+    for _ in 0..480 {
+        send_text(&mut alice, space, 1, &body).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    const REVOKED: usize = 300;
+    let mut revoked = BTreeSet::new();
+    for _ in 0..REVOKED {
+        let spare = rtk_types::DeviceId::from_bytes(random16());
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: erin_id.principal,
+                device: spare,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        open_or_refusal::<AuthorityAck>(&erin.call(&revoke).await).unwrap();
+        revoked.insert(spare);
+    }
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while a.running.peered(fake.id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the revocation that found the lane full reset the link"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(fake);
+
+    // The peer links up again: it gets every one of them.
+    let mut fake = FakePeer::connect(&a_site, &ca, &cert, key, None).await;
+    let mut replayed = BTreeSet::new();
+    while replayed.len() < REVOKED {
+        match fake.recv(WAIT).await {
+            Some(PeerMessage::Authority { event, .. }) => {
+                if let AuthorityEvent::Revocation {
+                    target: RevocationTarget::Device { device, .. },
+                    ..
+                } = *event
+                {
+                    replayed.insert(device);
+                }
+            }
+            Some(_) => {}
+            None => panic!("{} of {REVOKED} revocations replayed", replayed.len()),
+        }
+    }
+    assert_eq!(replayed, revoked);
+    alice.close().await;
+    erin.close().await;
+    a.stop().await;
+}
+
+/// A peer's revocation is checked against the principal's credential as of the credential's
+/// issuance (§18.6): a revocation only takes authority away, so one whose credential has since
+/// expired still commits at the receiving broker.
+async fn expired_credential(env: Env) {
+    let f_org = Org::new(false);
+    let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
+    let principal = rtk_types::PrincipalId::from_bytes(random16());
+    let issued = now()
+        .checked_sub(rtk_types::DurationMs::from_hours(48))
+        .unwrap();
+    let expired = now()
+        .checked_sub(rtk_types::DurationMs::from_hours(24))
+        .unwrap();
+    let credential = f_org.credential_between(principal, issued, expired);
+    let event = AuthorityEvent::Revocation {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Principal(principal),
+        compromised_since: None,
+        at: now(),
+    };
+    fake.send(&PeerMessage::Authority {
+        route: route(fake.id, 9),
+        credential: Box::new(credential),
+        event: Box::new(event),
+    })
+    .await;
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&Scope::Principal(principal)).unwrap());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while env
+        .query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            std::slice::from_ref(&scope),
+        )
+        .await
+        < 1
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the revocation committed despite its expired credential"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(fake);
     a.stop().await;
 }
 

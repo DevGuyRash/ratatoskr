@@ -201,7 +201,10 @@ where
         }
     };
     let target = target.clone();
-    let verified = crate::session::verify_credential(shared, credential, shared.now())?;
+    // The credential shows whose principal it is, as of its issuance: a revocation only takes
+    // authority away, so one of a principal whose credential has since expired still applies.
+    let verified =
+        crate::session::verify_credential(shared, credential, credential.statement.issued_at)?;
     if verified.principal_id != principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
