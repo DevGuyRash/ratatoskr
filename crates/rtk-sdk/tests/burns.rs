@@ -6,6 +6,118 @@
 
 mod common;
 
+async fn pending_quotes<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    for (index, prepared) in [false, true].into_iter().enumerate() {
+        let alice = Member::enroll(pki, 4401 + index as u64 * 10, PrincipalKind::Human).await;
+        let bob = Member::enroll(pki, 4402 + index as u64 * 10, PrincipalKind::Human).await;
+        introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = direct_space(pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let canary = "a structured excerpt that must disappear from the pending outbox";
+        let id = alice
+            .endpoint
+            .send_text(space, thread, canary.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let source = alice.endpoint.sent_ref(id).await.unwrap();
+        held(&bob, source).await;
+        b.close().await;
+        let reply = bob
+            .endpoint
+            .reply(
+                source,
+                thread,
+                "the remaining reply".into(),
+                Some(canary.into()),
+            )
+            .await
+            .unwrap();
+        if prepared {
+            bob.endpoint
+                .export_bundle(
+                    space,
+                    Seq(0),
+                    rtk_proto::MAX_BUNDLE_LEN,
+                    rtk_proto::MAX_BUNDLE_ITEMS,
+                )
+                .await
+                .unwrap();
+        }
+        let header = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.message_ref() == source)
+            .unwrap()
+            .header;
+        let tombstone = rtk_proto::Signed::sign(
+            rtk_proto::Tombstone {
+                seq: source.seq,
+                signed_header: header,
+                burn_authorization: rtk_proto::BurnAuthorization::Explicit(
+                    alice.endpoint.request_burn(source).await.unwrap(),
+                ),
+                time: pki.now(),
+            },
+            &pki.broker,
+        )
+        .unwrap();
+        let mut feeds = pki.feeds(2).statement;
+        feeds.tombstones.push(tombstone);
+        let feeds = rtk_proto::Signed::sign(feeds, &pki.broker).unwrap();
+        bob.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+        assert!(
+            !bob.snapshot()
+                .windows(canary.len())
+                .any(|bytes| bytes == canary.as_bytes()),
+            "a private database snapshot must not recover the pending excerpt"
+        );
+        alice.endpoint.apply_feeds(feeds).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.erasure(source).await.unwrap() == Erasure::Erased
+        })
+        .await;
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        let result = b.wait_accepted(reply, WAIT).await;
+        if prepared {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::BurnedBeforeDelivery);
+        } else {
+            result.unwrap();
+            let reply = bob.endpoint.sent_ref(reply).await.unwrap();
+            let body = bob.endpoint.body(reply).await.unwrap();
+            assert!(matches!(body.payload, Payload::Text(t) if t.text == "the remaining reply"));
+            assert_eq!(body.reply, Some(ReplyState::TargetBurned));
+        }
+        a.close().await;
+        b.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_quote_burns_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    pending_quotes(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_quote_burns_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    pending_quotes(&pki, &broker).await;
+}
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

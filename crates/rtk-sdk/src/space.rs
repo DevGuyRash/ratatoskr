@@ -2169,6 +2169,10 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
     record.pending_commit = None;
+    if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
+    {
+        record.erasure_pending = true;
+    }
     store(ctx.tx, &record)
 }
 

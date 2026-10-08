@@ -728,7 +728,16 @@ async fn refuse(
                         outbox::store(ctx.tx, &entry)?;
                         return Ok(true);
                     }
-                    outbox::reseal(ctx, id)?;
+                    if let Err(error) = outbox::reseal(ctx, id) {
+                        if error.outcome() != Outcome::TargetBurned {
+                            return Err(error);
+                        }
+                        outbox::unlink_refused(ctx, &entry)?;
+                        let mut entry = entry;
+                        entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
+                        outbox::store(ctx.tx, &entry)?;
+                        return Ok(true);
+                    }
                     Ok(false)
                 })
                 .await?;

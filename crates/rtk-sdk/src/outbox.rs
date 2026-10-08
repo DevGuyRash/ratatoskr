@@ -233,7 +233,41 @@ pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<
 /// plaintext copy is the history's, so a burn there is the burn of every copy.
 pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<()> {
     if let Some(entry) = load(tx, OutboxId(key.0))? {
+        if let Some(bytes) = body(tx, &entry)? {
+            crate::burn::forget_pending(tx, entry.id, &SealedBody::from_plaintext(&bytes)?)?;
+        }
         tx.clear_secret(kind::OUTBOX, &entry_key(entry.space, entry.order))?;
+    }
+    Ok(())
+}
+
+/// Erase an excerpt from a pending body, retaining its non-quoted content. Prepared headers
+/// stay immutable; their encrypted epoch is retired by the same burn's forced update.
+pub(crate) fn redact_quote(tx: &Tx<'_>, id: OutboxId, target: MessageRef) -> Result<()> {
+    let Some(entry) = load(tx, id)? else {
+        return Ok(());
+    };
+    let Some(bytes) = body(tx, &entry)? else {
+        return Ok(());
+    };
+    let mut body = SealedBody::from_plaintext(&bytes)?;
+    if body.reply_to == Some(target) && body.quote.take().is_some() {
+        if matches!(entry.state, EntryState::Prepared { .. }) {
+            // Its immutable signed commitment opened the original body. If the broker later
+            // refuses this ciphertext's epoch, it cannot be resealed after the excerpt is gone.
+            tx.put(kind::OUTBOX_REDACTED, &id.0, &target)?;
+        }
+        let (_, mut redacted) = body.to_plaintext(&[])?;
+        if redacted.len() > bytes.len() {
+            return Err(SdkError::Invalid("redaction grew the body"));
+        }
+        redacted.resize(bytes.len(), 0);
+        tx.put_with_secret(
+            kind::OUTBOX,
+            &entry_key(entry.space, entry.order),
+            &entry,
+            Some(&redacted),
+        )?;
     }
     Ok(())
 }
@@ -327,6 +361,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
     body.effect_key = effect_key;
+    crate::burn::track_pending(ctx.tx, id, &mut body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
         request_id,
@@ -718,6 +753,9 @@ fn encrypt(
 /// Re-encrypt a prepared entry under the current epoch, keeping its header (after
 /// `epoch-stale`).
 pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
+    if ctx.tx.exists(kind::OUTBOX_REDACTED, &id.0)? {
+        return Err(Outcome::TargetBurned.into());
+    }
     let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let EntryState::Prepared {
         header, generation, ..
@@ -738,7 +776,13 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     let record = space::load(ctx.tx, entry.space)?;
     let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
     let body = SealedBody::from_plaintext(&plaintext)?;
-    let (_, padded) = body.to_plaintext(&record.policy.buckets)?;
+    let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
+    let signed_len = usize::try_from(header.statement.size_bucket.0)
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    if padded.len() > signed_len {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    padded.resize(signed_len, 0);
     let mls = encrypt(ctx, entry.space, &header, &padded)?;
     entry.state = EntryState::Prepared {
         header,

@@ -102,6 +102,9 @@ pub(crate) mod kind {
     pub const INBOX_PENDING: &str = "inbox-pending";
     /// The outbox entries not yet accepted or failed, by `space ‖ order`.
     pub const OUTBOX_OPEN: &str = "outbox-open";
+    /// Pending structured quotes, by target followed by outbox ID.
+    pub const OUTBOX_QUOTE: &str = "outbox-quote";
+    pub const OUTBOX_REDACTED: &str = "outbox-redacted";
 }
 
 /// The least key above every key that starts with `prefix`; none when no such key exists (an

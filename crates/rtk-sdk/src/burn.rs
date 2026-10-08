@@ -31,6 +31,34 @@ fn quote_key(target: MessageRef, reply: MessageRef) -> Vec<u8> {
     key
 }
 
+fn pending_key(target: MessageRef, id: crate::OutboxId) -> Vec<u8> {
+    let mut key = seq_key(target.space, target.seq);
+    key.extend_from_slice(&id.0);
+    key
+}
+/// Drafts are controlled copies too: track their structured excerpt before it is sequenced.
+pub(crate) fn track_pending(tx: &Tx<'_>, id: crate::OutboxId, body: &mut SealedBody) -> Result<()> {
+    let (Some(target), Some(_)) = (body.reply_to, &body.quote) else {
+        return Ok(());
+    };
+    let burned = crate::facts::burn_notice(tx, target.space, target.seq)?
+        .is_some_and(|n| n.header_digest == target.header_digest)
+        || crate::receive::message(tx, target.space, target.seq)?
+            .is_some_and(|m| m.reference() == target && m.status == MessageStatus::Burned);
+    if burned {
+        body.quote = None;
+    } else {
+        tx.put(kind::OUTBOX_QUOTE, &pending_key(target, id), &(target, id))?;
+    }
+    Ok(())
+}
+pub(crate) fn forget_pending(tx: &Tx<'_>, id: crate::OutboxId, body: &SealedBody) -> Result<()> {
+    if let Some(target) = body.reply_to {
+        tx.delete(kind::OUTBOX_QUOTE, &pending_key(target, id))?;
+    }
+    Ok(())
+}
+
 /// Remove what was derived from a burning message's content. `body` is its plaintext body, when
 /// this endpoint held one.
 pub(crate) fn derived(
@@ -101,11 +129,37 @@ pub(crate) fn track_quote(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> 
 
 /// The target burned: every quoting reply held here loses its excerpt.
 pub(crate) fn redact_quotes_of(tx: &Tx<'_>, target: MessageRef) -> Result<()> {
-    let quotes: Vec<(Vec<u8>, QuoteEntry)> =
-        tx.scan(kind::QUOTE, &seq_key(target.space, target.seq))?;
-    for (_, (reply, quoted, digest)) in quotes {
-        if quoted == target {
-            redact(tx, reply, quoted, digest)?;
+    let prefix = seq_key(target.space, target.seq);
+    let mut after = None;
+    loop {
+        let quotes = tx.scan_after::<QuoteEntry>(kind::QUOTE, &prefix, after.as_deref(), 64)?;
+        if quotes.is_empty() {
+            break;
+        }
+        for (key, (reply, quoted, digest)) in quotes {
+            if quoted == target {
+                redact(tx, reply, quoted, digest)?;
+            }
+            after = Some(key);
+        }
+    }
+    let mut after = None;
+    loop {
+        let quotes = tx.scan_after::<(MessageRef, crate::OutboxId)>(
+            kind::OUTBOX_QUOTE,
+            &prefix,
+            after.as_deref(),
+            64,
+        )?;
+        if quotes.is_empty() {
+            break;
+        }
+        for (key, (quoted, id)) in quotes {
+            if quoted == target {
+                crate::outbox::redact_quote(tx, id, target)?;
+                tx.delete(kind::OUTBOX_QUOTE, &key)?;
+            }
+            after = Some(key);
         }
     }
     Ok(())
@@ -165,6 +219,9 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || !record.mls.is_empty()
         || request_left
         || outbox_left
+        || !tx
+            .scan_after::<(MessageRef, crate::OutboxId)>(kind::OUTBOX_QUOTE, &key, None, 1)?
+            .is_empty()
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
         || tx.exists(kind::REPLIED_TO, &key)?
