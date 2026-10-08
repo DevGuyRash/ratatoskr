@@ -233,6 +233,7 @@ pub struct Authority<P, J, K> {
     pub(crate) rates: tokio::sync::Mutex<std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>>,
     pub(crate) kt_seeds: (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>),
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
+    pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -370,6 +371,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             compute,
             kt_seeds,
             kt_cache: Arc::new(std::sync::Mutex::new(None)),
+            kt_guard: Arc::new(tokio::sync::Mutex::new(())),
             verifier_guard: tokio::sync::Mutex::new(()),
             rates: tokio::sync::Mutex::new(Default::default()),
             pending_devices: tokio::sync::Mutex::new(Default::default()),

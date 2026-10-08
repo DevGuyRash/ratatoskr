@@ -26,12 +26,15 @@ pub(crate) struct Change {
     pub key: DedupKey,
     pub after: Option<Vec<u8>>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Transaction {
     pub predecessor: rtk_store::JournalHead,
     pub changes: Vec<Change>,
     pub events: Vec<rtk_proto::AuthorityEvent>,
     pub notifications: Vec<crate::AuthorityNotification>,
+    // Keep KT readers out from staging through durable apply. This is process-local only.
+    #[serde(skip)]
+    pub kt_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &JournalEntry) -> ApplyFuture<'a> {
     // Decode before constructing the future to avoid tying its lifetime to `entry`.
@@ -99,6 +102,7 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
             changes: vec![],
             events: vec![],
             notifications: vec![],
+            kt_guard: None,
         })
     }
     pub async fn sync(&self) -> Result<()> {
@@ -154,6 +158,7 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
             &apply::<P::ApplyTxn>,
         )
         .await?;
+        drop(transaction);
         Ok(())
     }
     pub async fn notifications(&self, from: u64, max: usize) -> Result<crate::AuthorityFeed> {

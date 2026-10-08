@@ -152,8 +152,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             })?
             .await?
     }
-    // Cache contents are speculative until their head matches the durable checkpoint. Failed
-    // appends, cancellation and another writer therefore invalidate the cache automatically.
+    // Callers hold kt_guard through the lookup or staged transaction's commit. Only failed
+    // appends, cancellation or another authority instance can leave a different cached head.
     async fn kt_snapshot(&self) -> Result<(LogHead, Option<Vec<Vec<u8>>>)> {
         let head = self
             .db
@@ -198,6 +198,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         tx: &mut Transaction,
         updates: Vec<(LookupIdentifier, KtEntry)>,
     ) -> Result<()> {
+        if tx.kt_guard.is_none() {
+            tx.kt_guard = Some(self.kt_guard.clone().lock_owned().await);
+        }
         for (id, entry) in &updates {
             if let LookupIdentifier::Principal(principal) = id {
                 tx.changes.push(
@@ -307,6 +310,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     }
     /// Exact VRF lookup; no list/prefix API is provided. Broker bindings apply caller quotas.
     pub async fn kt_lookup(&self, identifier: LookupIdentifier) -> Result<LookupResult> {
+        let _guard = self.kt_guard.lock().await;
         self.db.sync().await?;
         let (head, leaves) = self.kt_snapshot().await?;
         let cache = self.kt_cache.clone();
@@ -321,10 +325,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
     }
     pub async fn kt_checkpoint(&self) -> Result<Option<CheckpointNote>> {
+        let _guard = self.kt_guard.lock().await;
         self.db.sync().await?;
         self.db.read(key("kt-head", &())?).await
     }
     pub async fn kt_consistency(&self, old: LogHead) -> Result<Vec<u8>> {
+        let _guard = self.kt_guard.lock().await;
         self.db.sync().await?;
         let (head, leaves) = self.kt_snapshot().await?;
         let cache = self.kt_cache.clone();

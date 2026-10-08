@@ -2,10 +2,163 @@ mod support;
 use rtk_crypto::*;
 use rtk_env::Clock;
 use rtk_proto::*;
+use rtk_store::*;
 use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use support::Fixture;
+
+// Keep real SQLite transactions; pause one commit before it takes the store lock so readers
+// can reach the precise gap between KT staging and durable publication.
+struct ObservedPrimary {
+    inner: SqlitePrimaryStore,
+    pause_commit: AtomicBool,
+    staged: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    historical_reads: AtomicUsize,
+}
+impl PrimaryStore for ObservedPrimary {
+    type Txn = <SqlitePrimaryStore as PrimaryStore>::Txn;
+    async fn claims_since(&self, since: Timestamp) -> StoreResult<Vec<(SpaceId, SeqClaim)>> {
+        self.inner.claims_since(since).await
+    }
+    async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
+        self.inner.ensure_space(space).await
+    }
+    async fn advance_generation(
+        &self,
+        space: SpaceId,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<()> {
+        PrimaryStore::advance_generation(&self.inner, space, generation, holder).await
+    }
+    async fn read_space_from(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+    ) -> StoreResult<Vec<SequencedItem>> {
+        self.inner.read_space_from(space, from, max).await
+    }
+    async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        self.inner.sequenced(space, lease).await
+    }
+}
+impl JournalApplier for ObservedPrimary {
+    type ApplyTxn = <SqlitePrimaryStore as JournalApplier>::ApplyTxn;
+    async fn begin_apply(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        lease: Option<SequencerLease>,
+    ) -> StoreResult<Self::ApplyTxn> {
+        if lease.is_some() && self.pause_commit.swap(false, Ordering::SeqCst) {
+            self.staged.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.begin_apply(kind, scope, lease).await
+    }
+    async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
+        self.inner.applied_head(kind, scope).await
+    }
+    async fn state(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        key: DedupKey,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let first_page = tagged_digest("ratatoskr.authority.kt-leaves-page", &0u64).unwrap();
+        let first_leaf = tagged_digest("ratatoskr.authority.kt-leaf", &1u64).unwrap();
+        if key.0 == first_page || key.0 == first_leaf {
+            self.historical_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.state(kind, scope, key).await
+    }
+}
+
+#[tokio::test]
+async fn overlapping_lookups_wait_for_commit_without_rebuilding_the_log() {
+    let mut f = Fixture::new();
+    let p = Arc::new(ObservedPrimary {
+        inner: SqlitePrimaryStore::in_memory().unwrap(),
+        pause_commit: AtomicBool::new(false),
+        staged: Default::default(),
+        resume: Default::default(),
+        historical_reads: AtomicUsize::new(0),
+    });
+    let a = f
+        .open(
+            p.clone(),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let principal = human.credential.statement.principal_id;
+    let certificate = Signed::sign(
+        CustodianKeyCertificate {
+            device: human.certificate.statement.device,
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            custodian_class: CustodianClass::Sc2,
+            issued_at: f.clock.now(),
+        },
+        &device,
+    )
+    .unwrap();
+    for _ in 1..130 {
+        a.publish_custodian(certificate.clone()).await.unwrap();
+    }
+    p.historical_reads.store(0, Ordering::SeqCst);
+    p.pause_commit.store(true, Ordering::SeqCst);
+    let reader = || async {
+        for _ in 0..20 {
+            let rtk_kt::LookupResult::Found(found) = a
+                .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
+                .await
+                .unwrap()
+            else {
+                panic!("missing principal");
+            };
+            rtk_kt::verify_lookup(&found, a.kt_verification_keys().0).unwrap();
+        }
+    };
+    let writer = async {
+        for _ in 0..10 {
+            a.publish_custodian(certificate.clone()).await.unwrap();
+        }
+    };
+    let readers = async {
+        p.staged.notified().await;
+        let both = async {
+            tokio::join!(reader(), reader());
+        };
+        tokio::pin!(both);
+        // A bounded liveness probe while the commit is explicitly held, not a sleep used
+        // to guess when staging has happened. Keep the same futures alive after release.
+        let premature = tokio::time::timeout(std::time::Duration::from_secs(1), &mut both)
+            .await
+            .is_ok();
+        p.resume.notify_one();
+        if !premature {
+            both.await;
+        }
+        assert!(
+            !premature,
+            "lookups consumed a speculative cache before commit"
+        );
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(writer, readers);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        p.historical_reads.load(Ordering::SeqCst),
+        0,
+        "warm operations replayed historical KT leaves"
+    );
+}
 
 #[tokio::test]
 async fn lookup_after_thirty_and_one_hundred_twenty_updates() {
