@@ -298,13 +298,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         &signer(),
     )
     .unwrap();
-    let forward_commitment = rtk_kt::KtAttribute::HandleForward {
-        handle: forward.statement.handle.clone(),
-        target: forward.statement.successor,
-        consent_digest: rtk_proto::tagged_digest("ratatoskr.handle.forward/1", &forward).unwrap(),
-    };
     let actual = [
-        ("forward-commitment", wire_digest(&forward_commitment)),
         ("create", wire_digest(&create)),
         ("consume", wire_digest(&consume)),
         ("invalidate", wire_digest(&invalidate)),
@@ -322,7 +316,6 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
     assert_eq!(
         actual.map(|(_, digest)| digest),
         [
-            "ecd8fd772f28a0601b3438f62e426de920b6bacbed26c26c7bb78e23ba8ad78c",
             "18827bf12e29bb65c050c3c92af521035cd545009e188ac5c009e3d4d9e6237f",
             "ede9d7c0373e4134c8cd07dd4211d6d541b152f8f61bffdb995d99ce1e705666",
             "e68401f2ac6c86f1de193aba51c2c9161373cfb9e5dc9075f06c550a31e4ebf1",

@@ -67,8 +67,8 @@ impl<'a> HomeKt<'a> {
         Ok(b)
     }
 }
-/// An opted-in forward signed by an existing device of the old principal and committed
-/// in KT by a HandleForward consent digest and the retired handle's forward_until.
+/// An opted-in forward signed by a current KT device of the old principal. KT's retired
+/// handle binding must also publish the same forwarding window; neither alone suffices.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HandleForward {
     pub handle: String,
@@ -137,11 +137,9 @@ pub fn verify_handle_lookup(
                 .find(|c| c.principal == entry.principal && c.device == signed.statement.device)
                 .ok_or_else(retired)?;
             let f = signed.verify(&cert.device_key)?;
-            let digest = rtk_proto::tagged_digest("ratatoskr.handle.forward/1", signed)?;
             if f.handle != handle.as_str() || f.issued_at > now || now >= f.until
                 || f.until.checked_since(f.issued_at).is_none_or(|d| d > rtk_types::DurationMs::from_days(90))
                 || normalize_handle(&format!("forward@{}", f.org)).is_err()
-                || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::HandleForward { handle, target, consent_digest } if *handle == f.handle && *target == f.successor && *consent_digest == digest))
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(h) if h.handle == f.handle && h.forward_until == Some(f.until))) {
                 return Err(retired());
             }
