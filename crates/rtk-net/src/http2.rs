@@ -62,6 +62,9 @@ impl Network {
             return Err(Error::new(ErrorKind::Tls));
         }
         let exception = connection.internal_exception().cloned();
+        // The connection preface and initial SETTINGS frame are protocol setup, not application
+        // request bytes. Mark the progress boundary when h2 accepts the request below.
+        connection.suppress_application_writes();
         let run = async {
             let (mut sender, driver) = h2::client::Builder::new()
                 .enable_push(false)
@@ -75,6 +78,7 @@ impl Network {
                 let (response, mut stream) = sender
                     .send_request(outgoing, request.body.is_empty())
                     .map_err(|_| Error::new(ErrorKind::Transport))?;
+                progress.mark_application_write();
                 if !request.body.is_empty() {
                     stream
                         .send_data(Bytes::from_owner(request.body), true)

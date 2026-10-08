@@ -51,6 +51,9 @@ impl SendProgress {
             self.0.written.store(true, Ordering::Release);
         }
     }
+    pub(crate) fn mark_application_write(&self) {
+        self.written(1);
+    }
 }
 
 /// Finite per-operation time and body limits. Headers have a separate 16 KiB cap.
@@ -357,6 +360,9 @@ impl Connection {
     }
     pub fn progress(&self) -> SendProgress {
         self.progress.clone()
+    }
+    pub(crate) fn suppress_application_writes(&mut self) {
+        self.track_writes = false;
     }
     /// Native session proof-of-possession channel binding (§4.9).
     pub fn export_keying_material(
