@@ -65,20 +65,3 @@ domain_error!(
     rtk_retention::Error,
     rtk_wake::WakeError
 );
-
-pub(crate) fn require(
-    yes: bool,
-    seed: u64,
-    case: usize,
-    invariant: &'static str,
-) -> Result<(), Error> {
-    if yes {
-        Ok(())
-    } else {
-        Err(Error::Invariant {
-            seed,
-            case,
-            invariant,
-        })
-    }
-}
