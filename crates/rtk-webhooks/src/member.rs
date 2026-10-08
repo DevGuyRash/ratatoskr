@@ -5,10 +5,11 @@ use crate::{
     registration::{Kind, Registration},
     workers::Workers,
 };
-use rtk_crypto::{ComputePool, SigningKey, VerifyingKey};
+use rtk_crypto::{ComputePool, KeyClass, SigningKey, StatementClass, VerifyingKey};
 use rtk_net::{HttpRequest, Limits, Network, SendProgress};
-use rtk_proto::{FrameBatch, HttpRequestProof, SessionId, Signed};
+use rtk_proto::{FrameBatch, HttpRequestProof, SessionId, Signed, Statement};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, Timestamp, defaults};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -17,9 +18,23 @@ pub struct SessionBinding {
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub session: SessionId,
-    pub key: VerifyingKey,
+    /// Broker key pinned by the member at session admission.
+    pub broker_key: VerifyingKey,
     pub expires: Timestamp,
 }
+/// Broker-to-member authentication, distinct from the device's session proof of possession.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryProof {
+    pub request: HttpRequestProof,
+    pub principal: PrincipalId,
+    pub device: DeviceId,
+}
+impl Statement for DeliveryProof {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.webhook.member-delivery", KeyClass::Broker)
+    }
+}
+
 pub struct MemberDelivery {
     bytes: Zeroizing<Vec<u8>>,
     cursor: Seq,
@@ -35,10 +50,11 @@ pub enum MemberStatus {
     Retry,
 }
 impl MemberDelivery {
-    /// Call on the bounded compute pool in async hosts; verifies the signed WSS batch.
+    /// Encode the broker's WSS deliver frames unchanged. The receiving member runs its
+    /// ordinary annotation/header/MLS validation and message-ID deduplication on these frames.
     pub fn new(
         registration: &Registration,
-        batch: Signed<FrameBatch>,
+        batch: FrameBatch,
         binding: SessionBinding,
         cursor: Seq,
         ceiling: Timestamp,
@@ -46,13 +62,17 @@ impl MemberDelivery {
         if registration.config().kind != Kind::MemberDelivery
             || registration.config().registrant != binding.principal
             || registration.config().device != binding.device
-            || batch.statement.session != binding.session
+            || batch.session != binding.session
         {
             return Err(Error::policy("member delivery session binding"));
         }
-        batch
-            .verify(&binding.key)
-            .map_err(|_| Error::signature("member frame batch"))?;
+        if !batch
+            .frames
+            .iter()
+            .all(|frame| frame.is::<rtk_proto::Deliver>())
+        {
+            return Err(Error::policy("member delivery requires deliver frames"));
+        }
         let bytes = Zeroizing::new(
             rtk_codec::to_vec(&batch).map_err(|_| Error::malformed("member frame batch"))?,
         );
@@ -75,7 +95,7 @@ impl MemberDelivery {
         registration: &Registration,
         network: &Network,
         workers: &Workers,
-        session_key: &Arc<SigningKey>,
+        broker_key: &Arc<SigningKey>,
         observed_cursor: Seq,
         burned: bool,
         authority: core::result::Result<(), Outcome>,
@@ -98,7 +118,7 @@ impl MemberDelivery {
         if registration.config().kind != Kind::MemberDelivery
             || registration.config().device != self.binding.device
             || registration.config().registrant != self.binding.principal
-            || session_key.verifying_key() != self.binding.key
+            || broker_key.verifying_key() != self.binding.broker_key
             || now >= self.binding.expires
         {
             return Err(Error::policy("member session lapsed or changed"));
@@ -108,15 +128,19 @@ impl MemberDelivery {
             .url()
             .parse()
             .map_err(|_| Error::malformed("member URI"))?;
-        let proof = HttpRequestProof {
-            session: self.binding.session,
-            method: "POST".into(),
-            path: uri.path_and_query().map_or("/", |p| p.as_str()).into(),
-            body_hash: rtk_crypto::sha256(&self.bytes),
-            timestamp: now,
-            nonce,
+        let proof = DeliveryProof {
+            principal: self.binding.principal,
+            device: self.binding.device,
+            request: HttpRequestProof {
+                session: self.binding.session,
+                method: "POST".into(),
+                path: uri.path_and_query().map_or("/", |p| p.as_str()).into(),
+                body_hash: rtk_crypto::sha256(&self.bytes),
+                timestamp: now,
+                nonce,
+            },
         };
-        let key = Arc::clone(session_key);
+        let key = Arc::clone(broker_key);
         let proof = compute
             .submit(move || Signed::sign(proof, &key))?
             .await?
@@ -159,11 +183,11 @@ impl MemberDelivery {
         })
     }
 }
-/// Sink-side §4.9 proof and replay verification. The `SessionBinding` comes from admission and
-/// fixes the device, public key and session; each replay nonce is kept for the freshness window.
+/// Member-side broker proof and replay verification. Admission pins the broker key and the
+/// recipient identity/session; each replay nonce is kept for the freshness window.
 /// Batch-number/message-id deduplication remains the same member cursor logic used by WSS.
 pub fn verify_request(
-    proof: &Signed<HttpRequestProof>,
+    proof: &Signed<DeliveryProof>,
     binding: &SessionBinding,
     method: &str,
     path: &str,
@@ -171,10 +195,13 @@ pub fn verify_request(
     now: Timestamp,
     replay: &mut crate::http_signatures::ReplayCache,
 ) -> Result<()> {
-    let p = proof
-        .verify(&binding.key)
+    let verified_proof = proof
+        .verify(&binding.broker_key)
         .map_err(|_| Error::signature("member request proof"))?;
-    if body.len() > rtk_proto::MAX_FRAME_LEN
+    let p = &verified_proof.request;
+    if verified_proof.principal != binding.principal
+        || verified_proof.device != binding.device
+        || body.len() > rtk_proto::MAX_FRAME_LEN
         || p.session != binding.session
         || p.method != method
         || p.path != path

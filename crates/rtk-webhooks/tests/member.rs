@@ -2,7 +2,7 @@ mod common;
 use common::driver::*;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::Clock;
-use rtk_proto::{Frame, FrameBatch, HttpRequestProof, SessionId, Signed};
+use rtk_proto::{Frame, FrameBatch, FrameBody, SessionId, Signed};
 use rtk_types::{DurationMs, Seq};
 use rtk_webhooks::{http_signatures::ReplayCache, member::*, registration};
 
@@ -10,31 +10,27 @@ use rtk_webhooks::{http_signatures::ReplayCache, member::*, registration};
 async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::MemberDelivery, 1).await;
-    let session_key = std::sync::Arc::new(SigningKey::generate(
+    let broker_key = std::sync::Arc::new(SigningKey::generate(
         &mut SeededRng::from_u64(8),
-        KeyClass::Session,
+        KeyClass::Broker,
     ));
     let binding = || SessionBinding {
         principal: principal(),
         device: device(),
         session: SessionId([1; 16]),
-        key: session_key.verifying_key(),
+        broker_key: broker_key.verifying_key(),
         expires: f.clock.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let batch = Signed::sign(
-        FrameBatch {
-            session: SessionId([1; 16]),
-            batch: 1,
-            frames: vec![Frame {
-                cap: "core.signature-binding".parse().unwrap(),
-                op: "deliver".into(),
-                corr: 1,
-                body: vec![0, 255, 12, 34],
-            }],
-        },
-        &session_key,
-    )
-    .unwrap();
+    let batch = FrameBatch {
+        session: SessionId([1; 16]),
+        batch: 1,
+        frames: vec![Frame {
+            cap: rtk_proto::Deliver::CAP.parse().unwrap(),
+            op: "deliver".into(),
+            corr: 1,
+            body: vec![0, 255, 12, 34],
+        }],
+    };
     let wss = rtk_codec::to_vec(&batch).unwrap();
     let delivery = MemberDelivery::new(
         &reg,
@@ -51,7 +47,7 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
                 &reg,
                 &f.dispatcher.network,
                 &f.dispatcher.workers,
-                &session_key,
+                &broker_key,
                 Seq(9),
                 false,
                 Ok(()),
@@ -69,7 +65,24 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
     let proof_bytes = data_encoding::BASE64
         .decode(received[0].headers["ratatoskr-request-proof"].as_bytes())
         .unwrap();
-    let proof: Signed<HttpRequestProof> = rtk_codec::from_slice(&proof_bytes).unwrap();
+    let proof: Signed<DeliveryProof> = rtk_codec::from_slice(&proof_bytes).unwrap();
+    let member_session_key = SigningKey::generate(&mut SeededRng::from_u64(91), KeyClass::Session);
+    assert!(Signed::sign(proof.statement.clone(), &member_session_key).is_err());
+    let mut wrong_broker = binding();
+    wrong_broker.broker_key =
+        SigningKey::generate(&mut SeededRng::from_u64(92), KeyClass::Broker).verifying_key();
+    assert!(
+        verify_request(
+            &proof,
+            &wrong_broker,
+            "POST",
+            "/hook",
+            &wss,
+            f.clock.now(),
+            &mut ReplayCache::new(10).unwrap()
+        )
+        .is_err()
+    );
     let mut cache = ReplayCache::new(10).unwrap();
     verify_request(
         &proof,
@@ -99,7 +112,7 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
                 &reg,
                 &f.dispatcher.network,
                 &f.dispatcher.workers,
-                &session_key,
+                &broker_key,
                 Seq(10),
                 false,
                 Ok(()),
@@ -117,7 +130,7 @@ async fn own_member_frames_are_identical_to_wss_and_cursor_controls_retry() {
                 &reg,
                 &f.dispatcher.network,
                 &f.dispatcher.workers,
-                &session_key,
+                &broker_key,
                 Seq(9),
                 true,
                 Ok(()),
@@ -183,17 +196,13 @@ async fn session_expiry_while_signing_is_queued_prevents_member_delivery() {
     let reg = f.registration(registration::Kind::MemberDelivery, 1).await;
     let key = Arc::new(SigningKey::generate(
         &mut SeededRng::from_u64(8),
-        KeyClass::Session,
+        KeyClass::Broker,
     ));
-    let batch = Signed::sign(
-        FrameBatch {
-            session: SessionId([1; 16]),
-            batch: 1,
-            frames: vec![],
-        },
-        &key,
-    )
-    .unwrap();
+    let batch = FrameBatch {
+        session: SessionId([1; 16]),
+        batch: 1,
+        frames: vec![],
+    };
     let delivery = MemberDelivery::new(
         &reg,
         batch,
@@ -201,7 +210,7 @@ async fn session_expiry_while_signing_is_queued_prevents_member_delivery() {
             principal: principal(),
             device: device(),
             session: SessionId([1; 16]),
-            key: key.verifying_key(),
+            broker_key: key.verifying_key(),
             expires: f.clock.now().saturating_add(DurationMs::from_secs(1)),
         },
         Seq(10),
