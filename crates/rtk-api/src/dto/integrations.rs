@@ -419,6 +419,10 @@ pub struct CallView {
     pub participants: Vec<DeviceId>,
     pub active: bool,
     pub hidden_speaking: bool,
+    /// Media evidence status. Without the §22.4 review record, surfaces must display
+    /// "unproven in this build"; completing a call never upgrades this assurance.
+    #[schemars(with = "Via<EvidenceStatus>")]
+    pub assurance: EvidenceStatus,
 }
 
 /// Authorized participant moderation; no caller-provided authority proof booleans.

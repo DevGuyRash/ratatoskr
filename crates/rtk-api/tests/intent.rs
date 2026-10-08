@@ -431,3 +431,16 @@ fn messaging_defaults_and_attachment_ranges_are_usable() {
         );
     }
 }
+
+#[test]
+fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
+    let view = json!({"announcement":{"space":SpaceId::from_bytes([1;16]),"seq":1,"header_digest":HeaderDigest::from_bytes([2;32])},"participants":[],"active":true,"hidden_speaking":false,"assurance":"unreviewed"});
+    let decoded: rtk_api::dto::CallView = serde_json::from_value(view.clone()).unwrap();
+    assert_eq!(json!(decoded), view);
+    let descriptions: std::collections::BTreeSet<_> = rtk_api::mcp_tools()
+        .into_iter()
+        .filter(|t| t.name.starts_with("call_"))
+        .map(|t| t.description)
+        .collect();
+    assert_eq!(descriptions.len(), 7);
+}

@@ -16618,7 +16618,7 @@
   },
   {
     "name": "call_start",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallStartRequest": {
@@ -16651,7 +16651,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -16679,7 +16679,7 @@
   },
   {
     "name": "call_join",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -16728,7 +16728,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -16748,7 +16748,7 @@
   },
   {
     "name": "call_leave",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -16797,7 +16797,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -16817,7 +16817,7 @@
   },
   {
     "name": "call_end",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -16866,7 +16866,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -16886,7 +16886,7 @@
   },
   {
     "name": "call_mute",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallControlRequest": {
@@ -16947,7 +16947,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -16975,7 +16975,7 @@
   },
   {
     "name": "call_record",
-    "description": "Execute the call operation; media assurance is unproven until reviewed.",
+    "description": "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRecordRequest": {
