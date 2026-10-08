@@ -107,7 +107,13 @@ fn isolated_child() {
         signal
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
+        let inherited_key = std::fs::File::open("/ipc/device-key").unwrap();
+        assert_eq!(IsolatedProcess::from_authenticated_supervisor(&stream).err().unwrap().outcome(), Outcome::CapabilityAbsent);
+        drop(inherited_key);
         let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
+        tokio::spawn(async {
+            assert!(std::fs::read("/ipc/device-key").is_err(), "existing runtime threads must also be confined");
+        }).await.unwrap();
         // These marker paths are deliberately bind-mounted into the child. The host's
         // own filter, not just bwrap hiding them, must refuse opening all of them.
         for path in ["/ipc/device-key", "/ipc/custodian-key", "/ipc/mls-state"] {
