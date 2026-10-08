@@ -3056,6 +3056,99 @@ fn exported_object_identity_correlates_receipts_counts_and_visibility() {
 }
 
 #[test]
+fn revoked_exported_objects_stay_historical_and_reject_later_intents() {
+    use ledger::ExportedObjectId;
+    let mut rng = SeededRng::from_u64(408);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let space = SpaceId::from_bytes([8; 16]);
+    let object = ExportedObjectId::Registration(rtk_types::RegistrationId::from_bytes([8; 16]));
+    let now = Timestamp::from_millis(1_000);
+    let mut input = base_input();
+    input.host_readable_exports_enabled = true;
+    let mut history = LabelHistory::new();
+    history
+        .advance(
+            Position {
+                epoch: Epoch(1),
+                seq: Seq(1),
+            },
+            Generation(1),
+            &input,
+            now,
+        )
+        .unwrap();
+    let mut ledger = DisclosureLedger::new(space);
+    let first = disclosure_event(&key, 8, space, DisclosurePath::Webhook, true);
+    let first_id = first.disclosure().unwrap().statement.ledger_id;
+    let first = ledger
+        .authorize_intent(
+            first,
+            &key.verifying_key(),
+            &history,
+            Generation(1),
+            now,
+            None,
+        )
+        .unwrap()
+        .for_exported_object(object)
+        .unwrap();
+    ledger
+        .apply(
+            first,
+            JournalAppend::Durable {
+                position: Seq(2),
+                independent: true,
+            },
+        )
+        .unwrap();
+    ledger
+        .start(first_id, &mut history, Generation(1), now)
+        .unwrap();
+    let revoked_at = Timestamp::from_millis(2_000);
+    ledger
+        .revoke_exported_object(object, revoked_at)
+        .unwrap();
+    let after_revoke = ledger.exported_objects(revoked_at);
+    assert!(after_revoke.live.is_empty());
+    assert_eq!(after_revoke.historical["egress webhook"], 1);
+    assert!(after_revoke.render().contains("1 revoked egress webhook"));
+
+    assert_eq!(
+        ledger
+            .start(first_id, &mut history, Generation(1), revoked_at)
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    let later = ledger
+        .authorize_intent(
+            disclosure_event(&key, 9, space, DisclosurePath::Webhook, true),
+            &key.verifying_key(),
+            &history,
+            Generation(1),
+            revoked_at,
+            None,
+        )
+        .unwrap()
+        .for_exported_object(object)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .apply(
+                later,
+                JournalAppend::Durable {
+                    position: Seq(3),
+                    independent: true,
+                },
+            )
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+    assert_eq!(ledger.entries().count(), 1);
+}
+
+#[test]
 fn cross_post_and_host_ingest_require_a_sequenced_downgrade() {
     use labels::HostDisclosurePath;
     let mut history = LabelHistory::new();

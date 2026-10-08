@@ -319,6 +319,7 @@ impl LedgerEntry {
 pub struct DisclosureLedger {
     space: SpaceId,
     entries: BTreeMap<LedgerId, LedgerEntry>,
+    revoked_objects: BTreeMap<ExportedObjectId, Timestamp>,
     observations: Vec<Signed<Receipt>>,
     last_position: Option<Seq>,
 }
@@ -352,6 +353,7 @@ impl DisclosureLedger {
         Self {
             space,
             entries: BTreeMap::new(),
+            revoked_objects: BTreeMap::new(),
             observations: Vec::new(),
             last_position: None,
         }
@@ -490,6 +492,15 @@ impl DisclosureLedger {
         authorized: AuthorizedIntent,
         ack: JournalAppend,
     ) -> Result<LedgerId, Error> {
+        if authorized
+            .exported_object
+            .is_some_and(|object| self.revoked_objects.contains_key(&object))
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "exported object has been revoked",
+            ));
+        }
         let position = ack.check()?;
         self.position(position)?;
         let id = authorized.intent.ledger_id;
@@ -628,6 +639,13 @@ impl DisclosureLedger {
         generation: Generation,
         now: Timestamp,
     ) -> Result<(), Error> {
+        let exported_object = self.entries.get(&id).and_then(|entry| entry.exported_object);
+        if exported_object.is_some_and(|object| self.revoked_objects.contains_key(&object)) {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "exported object has been revoked",
+            ));
+        }
         let entry = self
             .entries
             .get_mut(&id)
@@ -824,6 +842,14 @@ impl DisclosureLedger {
         if entries.iter().any(|e| now < e.last_at) {
             return Err(Error::new(Outcome::Fenced, "revocation time regressed"));
         }
+        if self
+            .revoked_objects
+            .get(&object)
+            .is_some_and(|at| now < *at)
+        {
+            return Err(Error::new(Outcome::Fenced, "revocation time regressed"));
+        }
+        self.revoked_objects.entry(object).or_insert(now);
         for entry in self
             .entries
             .values_mut()
@@ -878,10 +904,14 @@ impl DisclosureLedger {
                     None => name,
                 };
             }
-            state.1 |= e.live(now);
-            state.2 |= e
-                .revoked_at
-                .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
+            let object_revoked = e
+                .exported_object
+                .and_then(|object| self.revoked_objects.get(&object))
+                .copied();
+            state.1 |= !object_revoked.is_some_and(|at| at <= now) && e.live(now);
+            state.2 |= object_revoked.or(e.revoked_at).is_some_and(|at| {
+                e.intent.expiry.is_none_or(|expiry| at < expiry)
+            });
             if e.intent.host_operated {
                 host_readable += 1;
             }
