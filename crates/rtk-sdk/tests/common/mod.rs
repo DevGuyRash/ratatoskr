@@ -144,6 +144,7 @@ impl Pki {
             profiles: self.approved(),
             trust: self.trust(),
             operations: operations(),
+            wake: rtk_sdk::WakeLimits::default(),
         }
     }
 
@@ -413,50 +414,73 @@ impl Member {
             kt: vec![pki.kt(endpoint.device(), endpoint.device_key())],
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
-        let rule = |action| {
-            ConsentRule::new(
-                ConsentSubject::Anyone,
-                action,
-                ConsentDecision::Allow,
-                None,
-                ConsentScope::Global,
-                Some(now.saturating_add(DurationMs::from_days(30))),
-                false,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        endpoint
-            .configure_consent(
-                Some(ConsentManifest {
-                    principal,
-                    version: 1,
-                    base_version: None,
-                    rules: vec![
-                        rule(ConsentAction::Contact),
-                        rule(ConsentAction::Admission),
-                        rule(ConsentAction::Dispatch),
-                        rule(ConsentAction::Wake),
-                        rule(ConsentAction::Secrets),
-                        rule(ConsentAction::Mention),
-                        rule(ConsentAction::ReplyNotification),
-                        rule(ConsentAction::SpacePosture),
-                    ],
-                    issued_at: now,
-                }),
-                Some(rtk_policy::AgentConsentPolicy {
-                    own_org: Some(pki.org),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
+        configure_default_consent(pki, &endpoint, principal).await;
         endpoint.apply_feeds(feeds).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
             principal,
+            device,
+            facts,
+            keystore,
+            dir,
+            db,
+            seed,
+        }
+    }
+
+    /// Link another device to this member's principal (§4.3 device linking): this device
+    /// certifies the new device's key, the principal's chain grows by that certificate with its
+    /// KT evidence, and the new device installs the principal's credential. The caller records
+    /// the grown facts (`self.facts` afterwards) at every other member.
+    pub async fn link_device(&mut self, pki: &Pki, seed: u64) -> Member {
+        use rtk_proto::{Admitter, DeviceCertificate};
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = Arc::new(MemoryKeyStore::new());
+        let db = dir.path().join("endpoint.db");
+        let store = EndpointStore::open(&db).unwrap();
+        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
+            .await
+            .unwrap();
+        let certificate = self
+            .endpoint
+            .certify_device(DeviceCertificate {
+                device: endpoint.device(),
+                principal: self.principal,
+                device_key: endpoint.device_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(self.device),
+                issued_at: pki.now(),
+            })
+            .await
+            .unwrap();
+        let mut facts = self.facts.clone();
+        facts.chain.push(ChainEntry {
+            certificate: certificate.clone(),
+            signer: self.endpoint.device_key(),
+        });
+        facts
+            .kt
+            .push(pki.kt(endpoint.device(), endpoint.device_key()));
+        endpoint.record_principal(facts.clone()).await.unwrap();
+        endpoint
+            .install_identity(Identity {
+                certificate,
+                certificate_signer: self.endpoint.device_key(),
+                credential: self.facts.credential.clone(),
+                authority: pki.authority_cert.clone(),
+            })
+            .await
+            .unwrap();
+        self.endpoint.record_principal(facts.clone()).await.unwrap();
+        self.facts = facts.clone();
+        configure_default_consent(pki, &endpoint, self.principal).await;
+        endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+        let device = endpoint.device();
+        Member {
+            endpoint,
+            principal: self.principal,
             device,
             facts,
             keystore,
@@ -566,6 +590,51 @@ impl Member {
         self.db = restored;
         self.reopen(pki).await;
     }
+}
+
+/// The enrollment consent manifest: everyone is allowed every inbound action for 30 days, and an
+/// agent's operator policy names its own org.
+async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+    let now = pki.now();
+    let rule = |action| {
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(now.saturating_add(DurationMs::from_days(30))),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    endpoint
+        .configure_consent(
+            Some(ConsentManifest {
+                principal,
+                version: 1,
+                base_version: None,
+                rules: vec![
+                    rule(ConsentAction::Contact),
+                    rule(ConsentAction::Admission),
+                    rule(ConsentAction::Dispatch),
+                    rule(ConsentAction::Wake),
+                    rule(ConsentAction::Secrets),
+                    rule(ConsentAction::Mention),
+                    rule(ConsentAction::ReplyNotification),
+                    rule(ConsentAction::SpacePosture),
+                ],
+                issued_at: now,
+            }),
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(pki.org),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 }
 
 fn rand16(rng: &mut SeededRng) -> [u8; 16] {

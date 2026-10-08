@@ -91,6 +91,10 @@ pub(crate) mod kind {
     pub const CHAIN_EVIDENCE: &str = "chain-evidence";
     pub const DENIAL_SENT: &str = "denial-sent";
     pub const THREAD_SUBSCRIPTION: &str = "thread-subscription";
+    pub const REPLIED_TO: &str = "replied-to";
+    pub const CO_DEVICES: &str = "co-devices";
+    pub const MENTION_RESULT: &str = "mention-result";
+    pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";
 }
 
 /// `space ‖ seq` as an order-preserving key.

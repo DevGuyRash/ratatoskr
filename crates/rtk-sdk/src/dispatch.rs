@@ -19,8 +19,8 @@ use rtk_types::{
     HasOutcome, Kind, MessageRef, Outcome, PrincipalId, Seq, SpaceId, ThreadId, WakeLevel,
 };
 use rtk_wake::{
-    DispatchDecision, DispatchGate, DispatchInput, EndpointWakeState, MessageValidation,
-    NotificationFlags, WakeBudget, WakeCycleDetector, WakeRequest, WakeRights, WakeTargetScope,
+    DispatchDecision, DispatchGate, DispatchInput, MessageValidation, NotificationFlags,
+    WakeRequest, WakeRights, WakeTargetScope,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,59 @@ pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
     )
 }
 
+/// This endpoint's wake limits (§11.5): each sender and this recipient have a wake budget
+/// within a window. The PRD fixes no values; the deployment configures them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeLimits {
+    /// Wakes one sender may cause at this endpoint per window.
+    pub per_sender: u32,
+    /// Wakes this endpoint takes per window in all.
+    pub per_recipient: u32,
+    /// The window.
+    pub window: rtk_types::DurationMs,
+}
+
+impl Default for WakeLimits {
+    fn default() -> Self {
+        WakeLimits {
+            per_sender: 16,
+            per_recipient: 64,
+            window: rtk_types::DurationMs::from_secs(60),
+        }
+    }
+}
+
+/// The wake state that lasts across dispatches (§11.5): replay deduplication by message ID, one
+/// wake-cycle detector per space, the wake budgets and the mention flood limit. Inbox states
+/// carry deduplication across restarts; budgets and cycle observations start afresh with the
+/// process.
+pub(crate) struct WakeRuntime {
+    pub endpoint: rtk_wake::EndpointWakeState,
+    pub cycles: std::collections::BTreeMap<SpaceId, rtk_wake::WakeCycleDetector>,
+    pub budgets: rtk_wake::WakeBudgetLedger,
+    pub mentions: rtk_wake::MentionRateLimiter,
+}
+
+impl WakeRuntime {
+    pub(crate) fn new(limits: WakeLimits) -> Self {
+        WakeRuntime {
+            endpoint: rtk_wake::EndpointWakeState::new(
+                rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
+                1 << 20,
+            ),
+            cycles: std::collections::BTreeMap::new(),
+            budgets: rtk_wake::WakeBudgetLedger::new(
+                rtk_wake::WakeBudget::new(limits.per_sender, limits.window),
+                rtk_wake::WakeBudget::new(limits.per_recipient, limits.window),
+            ),
+            mentions: rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
+                limits.per_sender,
+                limits.window,
+            )),
+        }
+    }
+}
+
 /// Kinds that are applied to local state and never offered to a model.
 fn applied_only(kind: &Kind) -> bool {
     matches!(
@@ -117,27 +170,57 @@ fn never_wakes(kind: &Kind) -> bool {
     matches!(kind, Kind::Reaction | Kind::Progress)
 }
 
-/// Add a validated message to the inbox with its flags.
+/// Add a validated message to the inbox with its flags (§11.9): flags are computed here from
+/// the sealed body, spend no wake budget, and never involve the broker.
+///
+/// - `mentioned`: a mention of this principal, decided by `rtk-wake`'s mention resolution with
+///   this principal's mention consent and thread subscription: consent-blocked or flood-limited
+///   mentions stay plain text, a mention into a thread this principal does not follow is valid
+///   but not delivered. Either way the mentioner is told, with one uniform result.
+/// - `replied_to`: a reply whose verified target is this principal's own message, under its
+///   reply-notification consent; the author's message itself carries the flag (§6.7).
+/// - A per-principal (view-once, after-n-reads) message held by more than one device of this
+///   principal is marked: only a principal-wide claim may dispatch it (§8.4).
+///
+/// History imported from a stale bundle notifies no one: it carries no flags and sends no
+/// mention results.
 pub(crate) fn enqueue(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     validated: &ValidatedMessage,
     sender: PrincipalId,
+    history_only: bool,
 ) -> Result<()> {
-    let header = &validated.header().statement;
+    let header = validated.header().statement.clone();
     if applied_only(&header.kind) {
         return Ok(());
     }
     let me = ctx.principal()?;
+    let message = validated.annotation().statement.message_ref();
     let body = validated.body();
-    let mentioned = body
-        .mentions
-        .iter()
-        .any(|m| matches!(m.target, rtk_proto::MentionTarget::Principal(p) if p == me));
+    let mentioned =
+        !history_only && mention_flag(ctx, record, &header, sender, message, &body.mentions)?;
     let replied_to = match body.reply_to {
-        Some(target) if target.space == record.space => {
-            receive::message(ctx.tx, target.space, target.seq)?
-                .is_some_and(|held| held.reference() == target && held.sender == me)
+        Some(target) if target.space == record.space && !history_only => {
+            let mine = receive::message(ctx.tx, target.space, target.seq)?
+                .is_some_and(|held| held.reference() == target && held.sender == me);
+            let consented = mine
+                && crate::consent::decide(
+                    ctx,
+                    rtk_proto::ConsentAction::ReplyNotification,
+                    record,
+                    sender,
+                    Some(header.thread),
+                )?
+                .is_allow();
+            if consented {
+                ctx.tx.put(
+                    kind::REPLIED_TO,
+                    &seq_key(target.space, target.seq),
+                    &message,
+                )?;
+            }
+            consented
         }
         _ => false,
     };
@@ -146,7 +229,13 @@ pub(crate) fn enqueue(
     } else {
         InboxState::Pending
     };
-    let message = validated.annotation().statement.message_ref();
+    if header.burn_class.is_per_principal() && other_own_devices(ctx, record.space, me)? {
+        ctx.tx.put(
+            kind::CO_DEVICES,
+            &seq_key(message.space, message.seq),
+            &true,
+        )?;
+    }
     // The burn state of this principal's copy starts at sequencing (§8.5).
     let copy = RecipientCopy::new(message, me, validated.annotation().statement.delivered_at);
     ctx.tx
@@ -165,9 +254,103 @@ pub(crate) fn enqueue(
     )
 }
 
+/// Whether another device of this principal is in the space's MLS roster now (this endpoint
+/// takes items in order, so now is the epoch the message was sealed in).
+fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Result<bool> {
+    let device = ctx.inner.device;
+    crate::endpoint::with_mls(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space)
+            .info(p, v)
+            .map(|snapshot| {
+                snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.principal == me && member.device != device)
+            })
+            .unwrap_or(false))
+    })
+}
+
+/// The `mentioned` flag for this principal and, for a mention of it that is not delivered, the
+/// uniform result sent back to the mentioner (§6.8, Appendix C).
+fn mention_flag(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+    sender: PrincipalId,
+    message: MessageRef,
+    mentions: &[rtk_proto::Mention],
+) -> Result<bool> {
+    let me = ctx.principal()?;
+    let mine = mentions
+        .iter()
+        .any(|m| matches!(m.target, rtk_proto::MentionTarget::Principal(p) if p == me));
+    if !mine {
+        // A role mention resolves against the role's membership at its recorded epoch; this
+        // build keeps no role memberships, so it notifies no one (plain text).
+        return Ok(false);
+    }
+    let consent = crate::consent::decide(
+        ctx,
+        rtk_proto::ConsentAction::Mention,
+        record,
+        sender,
+        Some(header.thread),
+    )?;
+    let max_level = match consent {
+        rtk_policy::ConsentResult::Allow {
+            ceiling: Some(WakeLevel::None),
+        } => rtk_wake::NotificationLevel::Flag,
+        rtk_policy::ConsentResult::Allow { ceiling } => {
+            rtk_wake::NotificationLevel::Wake(ceiling.unwrap_or(WakeLevel::Normal))
+        }
+        _ => rtk_wake::NotificationLevel::Delivered,
+    };
+    let recipient = rtk_wake::MentionRecipient {
+        principal: me,
+        in_roster: true,
+        subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
+        // Default mention consent: allowed within the space, no pull (§6.8).
+        pull_allowed: false,
+        max_level,
+        policy_allows: consent.is_allow(),
+    };
+    let wake = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
+    let resolution = {
+        let mut limiter = ctx
+            .inner
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rtk_wake::resolve_mention(
+            ctx.now,
+            &rtk_wake::MentionRequest {
+                target: rtk_wake::MentionTarget::Principal(me),
+                recipients: &[recipient],
+                mention_all_right: false,
+                multicast_right: false,
+                wake: &wake,
+                claimant: None,
+            },
+            &mut limiter.mentions,
+            1,
+        )?
+    };
+    let status = resolution
+        .statuses
+        .get(&me)
+        .copied()
+        .unwrap_or(rtk_wake::MentionStatus::NotNotified);
+    if status != rtk_wake::MentionStatus::Notified {
+        crate::ops::report_mention(ctx, record, sender, message, status)?;
+    }
+    Ok(status == rtk_wake::MentionStatus::Notified)
+}
+
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
+    ctx.tx.delete(kind::REPLIED_TO, &key)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
         if !matches!(entry.state, InboxState::Dispatched(_)) {
             entry.state = InboxState::BurnedBeforeDelivery;
@@ -390,23 +573,26 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
     }
     // The wake minimum (§11.2): requested, granted, consent, local policy and the sender's
-    // verified role rights.
+    // verified role rights, with this endpoint's lasting wake state: message-ID deduplication,
+    // the wake-cycle detector and the per-sender and per-recipient wake budgets.
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
-    let mut wake_state = EndpointWakeState::new(
-        WakeBudget::new(16, rtk_types::DurationMs::from_secs(60)),
-        64,
-    );
     let rights = wake_rights(&record, entry.sender);
-    let cycles = WakeCycleDetector::default();
     let consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    let mut wake = ctx
+        .inner
+        .wake
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = &mut *wake;
+    let cycles = runtime.cycles.entry(message.space).or_default();
     let dispatch = rtk_wake::dispatch_wake(
-        &mut wake_state,
+        &mut runtime.endpoint,
         DispatchInput {
             message_id: validated.digest(),
             request: &request,
             target: me,
             sender: entry.sender,
-            cycles: &cycles,
+            cycles,
             broker_grant: Some(annotation.wake_granted),
             consent_ceiling,
             local_policy_ceiling: LOCAL_WAKE_CEILING,
@@ -424,24 +610,42 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
             },
             now: ctx.now,
             interrupt_deadline: ctx.now.saturating_add(rtk_types::DurationMs::from_secs(30)),
-            expires_at: rtk_types::Timestamp::from_millis(u64::MAX),
+            // Replays within a day are refused here; older ones find their inbox entry settled.
+            expires_at: ctx.now.saturating_add(rtk_types::DurationMs::from_days(1)),
         },
     )?;
-    let level = match dispatch {
+    let mut level = match dispatch {
         DispatchDecision::Discarded { outcome } => {
+            drop(wake);
             ctx.tx.put(kind::COPY, &key, &copy)?;
             return Ok(Gate::Settled(match outcome {
                 Outcome::BurnedBeforeDelivery => InboxState::BurnedBeforeDelivery,
                 other => InboxState::Held(other),
             }));
         }
-        DispatchDecision::Held { .. } => {
-            return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
-        }
+        // A wake-loop participant is quarantined (§11.5): its wakes stop, and the message stays
+        // readable without one.
+        DispatchDecision::Held { .. } => WakeLevel::None,
         DispatchDecision::Duplicate | DispatchDecision::InboxOnly { .. } => WakeLevel::None,
         DispatchDecision::Wake { level, .. } => level,
         DispatchDecision::Interrupt { .. } => WakeLevel::Interrupt,
     };
+    if level != WakeLevel::None {
+        // Each sender and this recipient have a wake budget (§11.5): past it the message is
+        // delivered without a wake (`wake-downgraded: rate-limit`).
+        if !runtime
+            .budgets
+            .try_consume(ctx.now, entry.sender, me, Some(message.space), None)
+        {
+            level = WakeLevel::None;
+        } else if let Ok(rtk_wake::CycleDecision::Quarantine(_)) =
+            cycles.record_edge(ctx.now, entry.sender, me)
+        {
+            tracing::warn!(target: "rtk_sdk", "wake cycle detected; its participants are quarantined");
+            level = WakeLevel::None;
+        }
+    }
+    drop(wake);
     if level == WakeLevel::None && !explicit {
         ctx.tx.put(kind::COPY, &key, &copy)?;
         return Ok(Gate::Settled(InboxState::InboxOnly));
@@ -449,6 +653,12 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
     let recorded = if validated.requires_dispatch_record() {
+        // More than one device of this principal holds it: only the device that obtains the
+        // broker's principal-wide claim may dispatch it (§8.4 rule 26). That claim service is
+        // not in this build, so it fails closed instead of letting each device view it once.
+        if ctx.tx.exists(kind::CO_DEVICES, &key)? {
+            return Ok(Gate::Settled(InboxState::Held(Outcome::CapabilityAbsent)));
+        }
         let mut claims: ReadClaims = match ctx.tx.get(kind::CLAIM, &key)? {
             Some(claims) => claims,
             None => ReadClaims::new(message, me, &header.burn_class)?,

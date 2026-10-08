@@ -41,6 +41,8 @@ pub struct EndpointConfig {
     /// operations it declares, each with its classes (§6.4, §10.2). Members of a space check
     /// each other's headers against it, so they share one.
     pub operations: OperationRegistry,
+    /// Wake budgets at this endpoint (§11.5).
+    pub wake: crate::dispatch::WakeLimits,
 }
 
 /// Keys the endpoint trusts without asking anyone.
@@ -109,6 +111,8 @@ pub(crate) struct Inner {
     pub regressed: std::sync::atomic::AtomicBool,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
+    /// Wake state that lasts across dispatches.
+    pub wake: Mutex<crate::dispatch::WakeRuntime>,
 }
 
 /// One endpoint. Cheap to clone; every clone shares the same database and keys.
@@ -290,6 +294,7 @@ impl Endpoint {
                 startup: Mutex::new(startup),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
+                wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
             }),
         }
     }

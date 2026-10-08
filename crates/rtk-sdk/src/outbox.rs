@@ -246,6 +246,19 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    if compose.wake != WakeLevel::None {
+        // This device's own wakes are edges of any wake cycle it is part of (§11.5).
+        let me = ctx.principal()?;
+        let mut wake = ctx
+            .inner
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cycles = wake.cycles.entry(compose.space).or_default();
+        for target in &compose.wake_targets {
+            let _ = cycles.record_edge(ctx.now, me, *target);
+        }
+    }
     let id = OutboxId(ctx.random());
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;

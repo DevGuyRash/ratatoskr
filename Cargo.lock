@@ -4799,6 +4799,8 @@ dependencies = [
  "rtk-delivery",
  "rtk-env",
  "rtk-identity",
+ "rtk-kt",
+ "rtk-labels",
  "rtk-mls",
  "rtk-net",
  "rtk-policy",

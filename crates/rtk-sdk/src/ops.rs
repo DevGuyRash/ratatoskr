@@ -122,14 +122,97 @@ pub struct RegisterValue {
     pub value: Vec<u8>,
 }
 
-/// What a mention resolves to at the sender (§6.8). Unresolved, out-of-scope and
-/// consent-blocked mentions are one uniform result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
+/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
+/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
+/// delivered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MentionResult {
-    /// Valid: the target is in the roster at this epoch.
+    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
     Valid,
-    /// `mention-unresolved`: plain text, never notifies, never admits.
+    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
+    /// offer it a subscription request.
+    ValidNotDelivered,
+    /// `mention-unresolved`: plain text that never notifies and never admits.
     Unresolved,
+}
+
+impl MentionResult {
+    /// The typed outcome the mentioner is shown, if any.
+    pub fn outcome(self) -> Option<Outcome> {
+        match self {
+            MentionResult::Valid => None,
+            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
+            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+        }
+    }
+}
+
+pub(crate) const MENTION_RESULT_CONTROL: &str = "rtk-sdk.mention-result";
+/// A member's thread subscription changed: `(thread, subscribed)`. Every member holds every
+/// member's subscriptions, so a mentioner can tell `valid` from `valid, not delivered` (§6.8);
+/// the host sees that a subscription changed, not which (§6.8 metadata).
+pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
+/// An offer to subscribe to a thread, addressed to one unsubscribed member: not a mention,
+/// and it grants nothing (§6.8).
+pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
+
+/// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
+/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+pub(crate) fn report_mention(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    mentioner: PrincipalId,
+    message: MessageRef,
+    status: rtk_wake::MentionStatus,
+) -> Result<()> {
+    let result = match status {
+        rtk_wake::MentionStatus::Notified => return Ok(()),
+        rtk_wake::MentionStatus::ValidNotDelivered => MentionResult::ValidNotDelivered,
+        rtk_wake::MentionStatus::NotNotified => MentionResult::Unresolved,
+    };
+    let mut compose = Compose::new(
+        record.space,
+        record.main_thread,
+        Payload::Control(ControlPayload::Domain {
+            name: MENTION_RESULT_CONTROL.into(),
+            body: rtk_codec::to_vec(&(message, result))?,
+        }),
+    );
+    compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
+    outbox::queue(ctx, compose)?;
+    Ok(())
+}
+
+/// Record a target's report on one of this principal's mentions: only a principal the message
+/// mentioned reports on it, and only to the message's author.
+fn record_mention_result(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    reporter: PrincipalId,
+    me: PrincipalId,
+    body: &[u8],
+) -> Result<()> {
+    let (message, result): (MessageRef, MentionResult) = rtk_codec::from_slice(body)?;
+    let Some(held) = receive::message(tx, message.space, message.seq)? else {
+        return Ok(());
+    };
+    if message.space != space || held.reference() != message || held.sender != me {
+        return Ok(());
+    }
+    let Some(plaintext) = receive::message_body(tx, message.space, message.seq)? else {
+        return Ok(());
+    };
+    let mentioned = SealedBody::from_plaintext(&plaintext)?
+        .mentions
+        .iter()
+        .any(|mention| mention.target == MentionTarget::Principal(reporter));
+    if !mentioned {
+        return Ok(());
+    }
+    let mut key = seq_key(message.space, message.seq);
+    key.extend_from_slice(reporter.as_bytes());
+    tx.put(kind::MENTION_RESULT, &key, &result)
 }
 
 /// The persisted register writes of one space and name, replayed in sequence order.
@@ -178,6 +261,9 @@ pub(crate) fn apply_sequenced(
     history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
+    if own && !history_only {
+        undelivered_mentions(ctx.tx, &header.statement, body, message)?;
+    }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes)?,
@@ -191,6 +277,33 @@ pub(crate) fn apply_sequenced(
             }
             crate::approval::CEREMONY_CONTROL if !history_only => {
                 crate::approval::record_ceremony(ctx.tx, bytes)?;
+            }
+            MENTION_RESULT_CONTROL => {
+                let me = ctx.principal()?;
+                record_mention_result(ctx.tx, record.space, sender, me, bytes)?;
+            }
+            // This principal's own changes are written when made, so a late copy never
+            // overwrites a newer choice.
+            SUBSCRIPTION_CONTROL if !own && !history_only => {
+                let (thread, subscribed): (ThreadId, bool) = rtk_codec::from_slice(bytes)?;
+                ctx.tx.put(
+                    kind::THREAD_SUBSCRIPTION,
+                    &subscription_key(record.space, thread, sender),
+                    &subscribed,
+                )?;
+            }
+            SUBSCRIPTION_OFFER_CONTROL if !own && !history_only => {
+                let thread: ThreadId = rtk_codec::from_slice(bytes)?;
+                let me = ctx.principal()?;
+                let to_me = matches!(&header.statement.audience,
+                    Audience::Principals(principals) if principals.contains(&me));
+                if to_me && !subscribed(ctx.tx, record.space, thread, me)? {
+                    ctx.tx.put(
+                        kind::SUBSCRIPTION_OFFER,
+                        &space::thread_key(record.space, thread),
+                        &(sender, message),
+                    )?;
+                }
             }
             crate::effect::RECONCILIATION_CONTROL if !history_only => {
                 // A resolution that does not verify is not one; the message stays history.
@@ -347,6 +460,36 @@ pub(crate) fn apply_sequenced(
     Ok(None)
 }
 
+/// The mentioner's own view of its mentions once the message is sequenced: a roster member the
+/// message does not reach (not in its explicit audience, or not following its thread) is
+/// `valid, not delivered` (§6.8).
+fn undelivered_mentions(
+    tx: &Tx<'_>,
+    header: &rtk_proto::PublicHeader,
+    body: &SealedBody,
+    message: MessageRef,
+) -> Result<()> {
+    for mention in &body.mentions {
+        let MentionTarget::Principal(target) = mention.target else {
+            continue;
+        };
+        let delivered = match &header.audience {
+            Audience::Principals(principals) => principals.contains(&target),
+            Audience::ThreadSubscribers => subscribed(tx, header.space, header.thread, target)?,
+        };
+        if !delivered {
+            let mut key = seq_key(message.space, message.seq);
+            key.extend_from_slice(target.as_bytes());
+            tx.put(
+                kind::MENTION_RESULT,
+                &key,
+                &MentionResult::ValidNotDelivered,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this endpoint's principal is in a message's audience (§6.3): named in an explicit
 /// audience, or subscribed to the message's thread.
 pub(crate) fn addressed(
@@ -357,15 +500,29 @@ pub(crate) fn addressed(
 ) -> Result<bool> {
     Ok(match &header.audience {
         Audience::Principals(principals) => principals.contains(&me),
-        Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread)?,
+        Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread, me)?,
     })
 }
 
-/// Whether this endpoint subscribes to a thread. Every member subscribes to every thread until
-/// it unsubscribes (§6.1: a thread is a subscription scope, not a read boundary).
-pub(crate) fn subscribed(tx: &Tx<'_>, space: SpaceId, thread: ThreadId) -> Result<bool> {
+fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
+    let mut key = space::thread_key(space, thread);
+    key.extend_from_slice(principal.as_bytes());
+    key
+}
+
+/// Whether a member subscribes to a thread. Every member subscribes to every thread until it
+/// unsubscribes (§6.1: a thread is a subscription scope, not a read boundary).
+pub(crate) fn subscribed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    principal: PrincipalId,
+) -> Result<bool> {
     Ok(tx
-        .get::<bool>(kind::THREAD_SUBSCRIPTION, &space::thread_key(space, thread))?
+        .get::<bool>(
+            kind::THREAD_SUBSCRIPTION,
+            &subscription_key(space, thread, principal),
+        )?
         .unwrap_or(true))
 }
 
@@ -644,10 +801,141 @@ impl Endpoint {
         })
     }
 
+    /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
+    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
+    /// delivered`. Subscribing settles any offer to subscribe.
+    pub async fn set_subscription(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        subscribed: bool,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            ctx.tx.put(
+                kind::THREAD_SUBSCRIPTION,
+                &subscription_key(space, thread, me),
+                &subscribed,
+            )?;
+            if subscribed {
+                ctx.tx
+                    .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: SUBSCRIPTION_CONTROL.into(),
+                        body: rtk_codec::to_vec(&(thread, subscribed))?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Offer a member who does not follow `thread` a subscription to it (§6.8): a separate
+    /// act from the mention, sent to that member alone (the delivery audience grows by it).
+    /// It is not a mention, and it grants nothing.
+    pub async fn offer_subscription(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        principal: PrincipalId,
+    ) -> Result<OutboxId> {
+        let info = self.space_info(space).await?;
+        if !info.members.contains(&principal) {
+            return Err(SdkError::Outcome(Outcome::MentionUnresolved));
+        }
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let mut compose = Compose::new(
+                space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_OFFER_CONTROL.into(),
+                    body: rtk_codec::to_vec(&thread)?,
+                }),
+            );
+            compose.audience = Audience::Principals(BTreeSet::from([principal]));
+            outbox::queue(ctx, compose)
+        })
+        .await
+    }
+
+    /// The open offers to subscribe to a thread of `space`, with who offered each.
+    pub async fn subscription_offers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<(ThreadId, PrincipalId)>> {
+        self.run(move |ctx| {
+            let offers: Vec<(Vec<u8>, (PrincipalId, MessageRef))> =
+                ctx.tx.scan(kind::SUBSCRIPTION_OFFER, space.as_bytes())?;
+            let mut open = Vec::new();
+            for (key, (offerer, _)) in offers {
+                let thread: [u8; 16] = key
+                    .get(16..32)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(SdkError::Invalid("subscription offer key"))?;
+                open.push((ThreadId::from_bytes(thread), offerer));
+            }
+            Ok(open)
+        })
+        .await
+    }
+
+    /// The results of this principal's mentions in one of its own messages, per mentioned
+    /// principal: valid unless the target's endpoint reported otherwise (§6.8).
+    pub async fn mention_results(
+        &self,
+        message: MessageRef,
+    ) -> Result<Vec<(PrincipalId, MentionResult)>> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.sender == me)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let body = receive::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let body = SealedBody::from_plaintext(&body)?;
+            let mut results = Vec::new();
+            for mention in &body.mentions {
+                if let MentionTarget::Principal(target) = mention.target {
+                    let mut key = seq_key(message.space, message.seq);
+                    key.extend_from_slice(target.as_bytes());
+                    let result = ctx
+                        .tx
+                        .get::<MentionResult>(kind::MENTION_RESULT, &key)?
+                        .unwrap_or(MentionResult::Valid);
+                    results.push((target, result));
+                }
+            }
+            Ok(results)
+        })
+        .await
+    }
+
+    /// Whether a reply's verified target is this one of this principal's own messages: the
+    /// author's `replied-to` flag (§6.7), gone when the message burns.
+    pub async fn replied_to(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            ctx.tx
+                .exists(kind::REPLIED_TO, &seq_key(message.space, message.seq))
+        })
+        .await
+    }
+
     /// Send text that mentions principals at the given byte ranges (§6.8). Mentions are sealed
     /// in the body and resolved against the roster at this epoch; one that does not resolve
-    /// stays plain text and its result is `mention-unresolved`, the same result whatever the
-    /// cause. A mention never grants wake.
+    /// stays plain text and its result is `mention-unresolved`. A roster member who does not
+    /// follow the thread is `valid, not delivered` (offer it a subscription with
+    /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
+    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// [`mention_results`](Self::mention_results). A mention never grants wake.
     pub async fn send_mentions(
         &self,
         space: SpaceId,
@@ -656,34 +944,42 @@ impl Endpoint {
         mentions: Vec<(PrincipalId, u32, u32)>,
     ) -> Result<(OutboxId, Vec<MentionResult>)> {
         let info = self.space_info(space).await?;
-        let mut sealed = Vec::new();
-        let mut results = Vec::new();
-        for (principal, start, end) in mentions {
-            let in_text = start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
-            if !in_text {
-                return Err(SdkError::Outcome(Outcome::Malformed));
-            }
-            if info.members.contains(&principal) {
+        self.run_changed(move |ctx| {
+            let mut sealed = Vec::new();
+            let mut results = Vec::new();
+            for (principal, start, end) in mentions {
+                let in_text =
+                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
+                if !in_text {
+                    return Err(SdkError::Outcome(Outcome::Malformed));
+                }
+                if !info.members.contains(&principal) {
+                    results.push(MentionResult::Unresolved);
+                    continue;
+                }
                 sealed.push(Mention {
                     target: MentionTarget::Principal(principal),
                     start,
                     end,
                 });
-                results.push(MentionResult::Valid);
-            } else {
-                results.push(MentionResult::Unresolved);
+                results.push(if subscribed(ctx.tx, space, thread, principal)? {
+                    MentionResult::Valid
+                } else {
+                    MentionResult::ValidNotDelivered
+                });
             }
-        }
-        let mut compose = Compose::new(
-            space,
-            thread,
-            Payload::Text(TextPayload {
-                text,
-                supersedes: None,
-            }),
-        );
-        compose.mentions = sealed;
-        Ok((self.send(compose).await?, results))
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: None,
+                }),
+            );
+            compose.mentions = sealed;
+            Ok((outbox::queue(ctx, compose)?, results))
+        })
+        .await
     }
 
     /// Send a typed request (§6.4): the registry's classes go in the header, a fresh 256-bit

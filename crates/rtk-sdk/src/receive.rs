@@ -1195,7 +1195,7 @@ fn foreign_delivery(
         false,
         history_only,
     )?;
-    crate::dispatch::enqueue(ctx, record, &validated, sender.principal)?;
+    crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
     Ok(Processed::Done(DeliveryReport {
         message,
         receipts,
