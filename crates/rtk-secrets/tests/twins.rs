@@ -54,9 +54,11 @@ fn projection(status: &[u8]) -> Projection<'_> {
 }
 #[test]
 fn appendix_g_reads_review_miss_and_reflection_escalation() {
-    let (mut g, mut ledgers, charge) = setup();
+    let (mut g, mut ledgers, mut charge) = setup();
     let mut review = ReflectionBook::default();
-    for _ in 0..100 {
+    for i in 1..=100 {
+        charge.release = ReleaseId([i; 16]);
+        g.prepare(&charge, &mut ledgers).unwrap();
         let r = g
             .compare(
                 &projection(b"ok"),
@@ -76,6 +78,8 @@ fn appendix_g_reads_review_miss_and_reflection_escalation() {
         );
     }
     assert!(ledgers.values().all(|l| l.spent_bits() == 0.0));
+    charge.release = ReleaseId([101; 16]);
+    g.prepare(&charge, &mut ledgers).unwrap();
     assert_eq!(
         g.compare(
             &projection(b"match"),
@@ -216,6 +220,7 @@ fn twin_arming_and_identifier_scheme_refusals() {
             ),
         ]),
     };
+    g.prepare(&c, &mut ls).unwrap();
     let result = g
         .compare(&a, &b, &BTreeMap::new(), &c, &mut ls, &mut review)
         .unwrap();
@@ -227,4 +232,69 @@ fn twin_arming_and_identifier_scheme_refusals() {
 proptest! {
  #[test]
  fn appendix_h_false_pass_matches_collision_bound(outputs in prop::collection::vec(0u8..5,1..40)){let mut counts=[0u32;5];for v in &outputs{counts[*v as usize]+=1;}let bound=CollisionBound::histogram(&counts).unwrap();let matches=outputs.iter().flat_map(|a|outputs.iter().map(move |b|(a==b) as u64)).sum::<u64>();let expected=matches as f64/(outputs.len()*outputs.len()) as f64;prop_assert!((bound.probability()-expected).abs()<1e-12);prop_assert!(bound.successive(2)<=bound.probability());}
+}
+
+#[test]
+fn appendix_g_ten_thousand_independent_pairs_quarantine_geometrically() {
+    use rtk_crypto::rand_core::RngCore;
+    let mut rng = rtk_crypto::SeededRng::from_u64(7654);
+    let trials = 10_000u32;
+    let mut survival = [0u32; 10];
+    let mut total = 0u64;
+    for _ in 0..trials {
+        let x = rng.next_u64();
+        let y = rng.next_u64();
+        let (mut gate, mut ledgers, mut charge) = setup();
+        let mut review = ReflectionBook::default();
+        let mut learned = 0u32;
+        for bit in 0..63 {
+            charge.release = ReleaseId([bit + 1; 16]);
+            gate.prepare(&charge, &mut ledgers).unwrap();
+            let a = if x & (1u64 << bit) == 0 { b"0" } else { b"1" };
+            let b = if y & (1u64 << bit) == 0 { b"0" } else { b"1" };
+            let result = gate
+                .compare(
+                    &projection(a),
+                    &projection(b),
+                    &BTreeMap::new(),
+                    &charge,
+                    &mut ledgers,
+                    &mut review,
+                )
+                .unwrap();
+            if result == TwinDecision::Reissue {
+                assert!(matches!(
+                    gate.compare(
+                        &projection(a),
+                        &projection(b),
+                        &BTreeMap::new(),
+                        &charge,
+                        &mut ledgers,
+                        &mut review
+                    )
+                    .unwrap(),
+                    TwinDecision::Quarantined { .. }
+                ));
+                break;
+            }
+            learned += 1;
+        }
+        total += learned as u64;
+        for (i, n) in survival.iter_mut().enumerate() {
+            if learned as usize > i {
+                *n += 1;
+            }
+        }
+    }
+    assert!((total as f64 / trials as f64 - 1.0).abs() < 0.06);
+    for (i, count) in survival.iter().enumerate() {
+        let p = 2f64.powi(-((i + 1) as i32));
+        let observed = *count as f64 / trials as f64;
+        let tolerance = 6.0 * (p * (1.0 - p) / trials as f64).sqrt() + 1.0 / trials as f64;
+        assert!(
+            (observed - p).abs() < tolerance,
+            "m={} observed={observed}, expected={p}",
+            i + 1
+        );
+    }
 }

@@ -266,6 +266,8 @@ pub struct TwinGate {
     reissued: bool,
     quarantined: bool,
     dropped: BTreeSet<String>,
+    pending: Option<(ReleaseId, Charge)>,
+    completed: BTreeSet<ReleaseId>,
 }
 pub struct TwinCharge {
     pub release: ReleaseId,
@@ -299,10 +301,65 @@ impl TwinGate {
             reissued: false,
             quarantined: false,
             dropped: BTreeSet::new(),
+            pending: None,
+            completed: BTreeSet::new(),
         })
     }
     pub fn fallback(&self) -> bool {
         self.quarantined
+    }
+    /// Reserve the worst declared identifier capacity and the one-bit mismatch alarm
+    /// before either request. A match refunds the unobserved alarm; a mismatch refunds
+    /// identifiers that never leave the custodian. Persist this before issuing the pair.
+    pub fn prepare(
+        &mut self,
+        charge: &TwinCharge,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<()> {
+        if self.quarantined || self.pending.is_some() || self.completed.contains(&charge.release) {
+            return Err(Error::denied(
+                "twin operation unavailable or release reused",
+            ));
+        }
+        let mut capacity = Charge::bits(0)?;
+        for rule in self.schema.fields.values() {
+            if let FieldRule::Identifier { capacity: c, .. } = rule {
+                capacity = capacity.combine(*c)?;
+            }
+        }
+        let mut next = ledgers.clone();
+        for (id, slice) in [
+            (self.pair.primary, charge.primary_slice),
+            (self.pair.twin, charge.twin_slice),
+        ] {
+            let l = next
+                .get_mut(&id)
+                .ok_or_else(|| Error::denied("missing twin lineage"))?;
+            if !l.reserve(
+                alarm_id(charge.release),
+                slice,
+                charge.custodian,
+                Charge::bits(1)?,
+            )? {
+                return Err(Error::denied("twin alarm identity reused"));
+            }
+        }
+        if capacity.factor() > 1
+            && !next
+                .get_mut(&self.pair.primary)
+                .ok_or_else(|| Error::denied("missing primary"))?
+                .reserve(
+                    charge.release,
+                    charge.primary_slice,
+                    charge.custodian,
+                    capacity,
+                )?
+        {
+            return Err(Error::denied("identifier release reused"));
+        }
+        *ledgers = next;
+        self.pending = Some((charge.release, capacity));
+        Ok(())
     }
     /// The driver runs both requests concurrently, in injected random order on independent
     /// connections. Call only after reserving any declared identifier capacity; a successful
@@ -326,11 +383,22 @@ impl TwinGate {
                 adapter_review: true,
             });
         }
+        let (pending, capacity) = self
+            .pending
+            .ok_or_else(|| Error::denied("prepare twin reservation before execution"))?;
+        if pending != charge.release {
+            return Err(Error::denied("twin request binding"));
+        }
         let mut fields = BTreeSet::new();
         let mut mismatched = BTreeSet::new();
-        let mut capacity = Charge::bits(0)?;
         for (name, rule) in &self.schema.fields {
-            if self.dropped.contains(name) || reflection.field_dropped(&self.adapter, name) {
+            if self.dropped.contains(name)
+                || reflection.field_dropped(&self.adapter, name)
+                || matches!(
+                    rule,
+                    FieldRule::Volatile | FieldRule::TwinVariant | FieldRule::SecretDerived
+                )
+            {
                 continue;
             }
             let Some(a) = primary.fields.get(name).copied() else {
@@ -352,10 +420,9 @@ impl TwinGate {
                 }
                 FieldRule::Identifier {
                     scheme,
-                    capacity: c,
+                    capacity: _,
                 } => {
                     if scheme.conforms(a, recomputed.get(name).map(Vec::as_slice)) {
-                        capacity = capacity.combine(*c)?;
                         fields.insert(name.clone());
                     }
                 }
@@ -363,20 +430,20 @@ impl TwinGate {
             }
         }
         if mismatched.is_empty() {
+            let mut next = ledgers.clone();
             if capacity.factor() > 1 {
-                let mut next = ledgers.clone();
-                let l = next
-                    .get_mut(&self.pair.primary)
-                    .ok_or_else(|| Error::denied("missing primary lineage"))?;
-                l.reserve(
-                    charge.release,
-                    charge.primary_slice,
-                    charge.custodian,
-                    capacity,
-                )?;
-                l.consume(charge.release)?;
-                *ledgers = next;
+                next.get_mut(&self.pair.primary)
+                    .ok_or_else(|| Error::denied("missing primary"))?
+                    .consume(charge.release)?;
             }
+            for id in [self.pair.primary, self.pair.twin] {
+                next.get_mut(&id)
+                    .ok_or_else(|| Error::denied("missing twin"))?
+                    .cancel_unobserved(alarm_id(charge.release))?;
+            }
+            *ledgers = next;
+            self.pending = None;
+            self.completed.insert(charge.release);
             self.reissued = false;
             return Ok(TwinDecision::Release {
                 fields,
@@ -395,17 +462,20 @@ impl TwinGate {
             reflection.record_suspected(&self.adapter, &field, self.principal);
         }
         let mut next = ledgers.clone();
-        for (id, slice) in [
-            (self.pair.primary, charge.primary_slice),
-            (self.pair.twin, charge.twin_slice),
-        ] {
+        if capacity.factor() > 1 {
+            next.get_mut(&self.pair.primary)
+                .ok_or_else(|| Error::denied("missing primary"))?
+                .cancel_unobserved(charge.release)?;
+        }
+        for id in [self.pair.primary, self.pair.twin] {
             let l = next
                 .get_mut(&id)
                 .ok_or_else(|| Error::denied("missing twin lineage"))?;
-            l.reserve(charge.release, slice, charge.custodian, Charge::bits(1)?)?;
-            l.consume(charge.release)?;
+            l.consume(alarm_id(charge.release))?;
         }
         *ledgers = next;
+        self.pending = None;
+        self.completed.insert(charge.release);
         Ok(TwinDecision::Quarantined {
             event: ReflectionEvent::Suspected,
             rotate_at_source: true,
@@ -426,4 +496,13 @@ impl ReflectionEvent {
             Self::Detected => "orp-reflection-detected",
         }
     }
+}
+
+fn alarm_id(release: ReleaseId) -> ReleaseId {
+    let mut input = b"ratatoskr.twin.alarm".to_vec();
+    input.extend_from_slice(&release.0);
+    let hash = rtk_crypto::sha256(&input);
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    ReleaseId(id)
 }

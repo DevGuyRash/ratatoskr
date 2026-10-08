@@ -101,6 +101,7 @@ pub struct ChargeSource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     cell: CellId,
+    extra: BTreeSet<LineageId>,
     channel: Channel,
     lineages: BTreeSet<LineageId>,
     sources: BTreeMap<LineageId, ChargeSource>,
@@ -225,7 +226,12 @@ impl ReleaseBook {
         let c = self.cell(cell, fence)?;
         let charge = channel.charge()?;
         if let Some(r) = self.records.get(&release) {
-            if r.cell != cell || r.channel != channel || r.aborted || r.sources != *sources {
+            if r.cell != cell
+                || r.channel != channel
+                || r.aborted
+                || r.sources != *sources
+                || r.extra != *extra
+            {
                 return Err(Error::denied("release identity collision"));
             }
             if !c.lineages.is_subset(&r.lineages) {
@@ -261,6 +267,7 @@ impl ReleaseBook {
         }
         let r = Record {
             cell,
+            extra: extra.clone(),
             channel,
             lineages,
             sources: sources.clone(),
@@ -315,8 +322,8 @@ impl ReleaseBook {
             .ok_or_else(|| Error::denied("unknown release"))?;
         let c = self.cell(r.cell, fence)?;
         let bytes = r.channel.encode(symbol, bucket)?;
-        if r.aborted {
-            return Err(Error::denied("release aborted"));
+        if r.aborted && (symbol != 0 || bucket != 0) {
+            return Err(Error::denied("aborted slot emits only sealed"));
         }
         if let Some(stored) = r.bytes {
             return if stored == bytes {
@@ -325,7 +332,7 @@ impl ReleaseBook {
                 Err(Error::denied("committed observation immutable"))
             };
         }
-        if !c.lineages.is_subset(&r.lineages) {
+        if !r.aborted && !c.lineages.is_subset(&r.lineages) {
             return Err(Error::denied("provenance grew; abort reservation"));
         }
         if r.sealed && (symbol != 0 || bucket != 0) {
@@ -352,7 +359,9 @@ impl ReleaseBook {
             r.bucket = bucket;
         }
         if let Some(c) = self.cells.get_mut(&cell) {
-            c.barrier = None;
+            if c.barrier == Some(release) {
+                c.barrier = None;
+            }
         }
         Ok(())
     }
@@ -388,6 +397,8 @@ impl ReleaseBook {
     }
     /// Used only when trusted recovery proves no observation escaped. Destruction alone
     /// does not refund a reservation. Tombstones prohibit reusing a logical release ID.
+    /// The driver must still commit and emit symbol 0 in this scheduled slot before later
+    /// slots: aborting never introduces an omitted-slot or ordering side channel.
     pub fn abort_unobserved(
         &mut self,
         release: ReleaseId,
@@ -415,9 +426,12 @@ impl ReleaseBook {
         let cell = r.cell;
         if let Some(r) = self.records.get_mut(&release) {
             r.aborted = true;
+            r.sealed = true;
         }
         if let Some(c) = self.cells.get_mut(&cell) {
-            c.barrier = None;
+            if c.barrier == Some(release) {
+                c.barrier = None;
+            }
         }
         Ok(())
     }

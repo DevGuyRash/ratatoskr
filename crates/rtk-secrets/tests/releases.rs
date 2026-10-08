@@ -227,3 +227,58 @@ proptest! {
  #[test]
  fn chain_rule_exact_products(alphabets in prop::collection::vec(2u64..9,1..30)) {let mut l=ledger();let mut total=1u64;for (i,a) in alphabets.into_iter().enumerate(){let id=ReleaseId((i as u128).to_be_bytes());let result=l.reserve(id,SliceId([1;16]),CustodianId([1;32]),Charge::alphabet(a,1).unwrap());if let Some(next)=total.checked_mul(a).filter(|n|*n<=1u64<<48){prop_assert!(result.is_ok());l.consume(id).unwrap();total=next;prop_assert_eq!(l.spent_factor(),total);}else{prop_assert!(result.is_err());}prop_assert!(l.spent_factor()<=1u64<<48);}}
 }
+
+#[test]
+fn aborted_slot_emits_sealed_then_later_slots_continue() {
+    let l = ledger();
+    let mut ledgers = BTreeMap::from([(l.id(), l)]);
+    let mut b = ReleaseBook::default();
+    let cell = CellId([9; 16]);
+    b.create_cell(cell, Charge::bits(1).unwrap(), 1).unwrap();
+    let extra = BTreeSet::from([LineageId::from_bytes([1; 16])]);
+    let c = channel();
+    b.reserve(
+        cell,
+        1,
+        ReleaseId([1; 16]),
+        c.clone(),
+        &extra,
+        &sources(),
+        &mut ledgers,
+    )
+    .unwrap();
+    b.abort_unobserved(ReleaseId([1; 16]), 1, &mut ledgers)
+        .unwrap();
+    let mut later = c;
+    later.first_at = Timestamp::from_millis(120);
+    b.reserve(
+        cell,
+        1,
+        ReleaseId([2; 16]),
+        later,
+        &extra,
+        &sources(),
+        &mut ledgers,
+    )
+    .unwrap();
+    let mut v = VerifierState::new(set()).unwrap();
+    commit(&mut b, &mut ledgers, &mut v, 1, 0, 0);
+    assert_eq!(
+        b.deliver(
+            cell,
+            1,
+            LineageId::from_bytes([1; 16]),
+            Provenance::Veiled,
+            &ledgers,
+            &sources()
+        )
+        .unwrap(),
+        Delivery::Queued
+    );
+    b.emit(ReleaseId([1; 16]), 1, Timestamp::from_millis(100))
+        .unwrap();
+    commit(&mut b, &mut ledgers, &mut v, 2, 2, 0);
+    b.emit(ReleaseId([2; 16]), 1, Timestamp::from_millis(120))
+        .unwrap();
+    assert_eq!(ledgers[&LineageId::from_bytes([1; 16])].spent_bits(), 3.0);
+}
