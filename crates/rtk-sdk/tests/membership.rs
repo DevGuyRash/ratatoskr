@@ -535,3 +535,162 @@ async fn a_stale_kt_view_pauses_agent_automation_until_it_syncs() {
     a.close().await;
     c.close().await;
 }
+
+/// A team space of Alice and `member`, connected; `member` has acknowledged its membership.
+async fn team_of_two(
+    pki: &Pki,
+    broker: &common::SqliteBroker,
+    alice: &Member,
+    member: &Member,
+) -> (BrokerClient, BrokerClient, rtk_types::SpaceId) {
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let m = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    m.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, alice, &a, member, space).await;
+    (a, m, space)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn content_queued_before_a_growth_is_held_until_a_human_confirms_the_growth() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 181, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 182, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 183, PrincipalKind::Agent).await;
+    for (x, y) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(x, y).await;
+    }
+    let (a, b, space) = team_of_two(&pki, &broker, &alice, &bob).await;
+    bob.endpoint
+        .record_committer_admission(pki.committer_admission(space, carol.principal, &alice))
+        .await
+        .unwrap();
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    // Bob writes while offline, before anyone else joins.
+    b.close().await;
+    let queued = bob
+        .endpoint
+        .send_text(space, thread, "written before the growth".into())
+        .await
+        .unwrap();
+    // Carol joins meanwhile.
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+    // Bob reconnects and learns of the growth before anything is sealed for it.
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().epoch == epoch
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        bob.endpoint.outbox_status(queued).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued,
+        "held under expansion: hold"
+    );
+    // Confirmed in a ceremony over exactly the rendered growth: then it goes.
+    let changes = bob.endpoint.membership_changes(space).await.unwrap();
+    let proposal = changes.proposal.clone().unwrap();
+    let key = bob.keystore.signing_key(DEVICE_KEY).unwrap().unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: CeremonyClass::DestinationGrowth,
+            decision: CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+            channel: CeremonyChannel::SeparateDevice,
+            device: bob.device,
+            confirmed_at: bob.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    bob.endpoint
+        .acknowledge_membership(space, Some(confirmation))
+        .await
+        .unwrap();
+    b.wait_accepted(queued, WAIT).await.unwrap();
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_policy_that_refuses_a_growth_keeps_its_queued_content_out_of_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 192, PrincipalKind::Agent).await;
+    let mallory = Member::enroll(&pki, 193, PrincipalKind::Agent).await;
+    for (x, y) in [(&alice, &bob), (&alice, &mallory), (&bob, &mallory)] {
+        introduce(x, y).await;
+    }
+    let (a, b, space) = team_of_two(&pki, &broker, &alice, &bob).await;
+    bob.endpoint
+        .record_committer_admission(pki.committer_admission(space, mallory.principal, &alice))
+        .await
+        .unwrap();
+    // Bob's posture: he does not send into a space with Mallory.
+    bob.narrow_consent(
+        &pki,
+        vec![
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Principal(mallory.principal),
+                rtk_proto::ConsentAction::SpacePosture,
+                rtk_proto::ConsentDecision::Deny,
+                None,
+                rtk_proto::ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        &[
+            rtk_proto::ConsentAction::Contact,
+            rtk_proto::ConsentAction::Admission,
+            rtk_proto::ConsentAction::Dispatch,
+            rtk_proto::ConsentAction::Wake,
+        ],
+    )
+    .await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    b.close().await;
+    let queued = bob
+        .endpoint
+        .send_text(space, thread, "for Alice only".into())
+        .await
+        .unwrap();
+    let m = BrokerClient::start(mallory.endpoint.clone(), broker.connector());
+    m.connected(WAIT).await.unwrap();
+    join(&pki, &alice, &a, &mallory, space).await;
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    // The policy refuses the growth: the queued content is refused, never sealed for Mallory.
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.outbox_status(queued).await.unwrap()
+            == rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    for client in [a, b, m] {
+        client.close().await;
+    }
+}

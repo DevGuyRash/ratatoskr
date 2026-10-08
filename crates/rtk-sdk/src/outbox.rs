@@ -240,7 +240,9 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
-    pre_send(ctx, &record)?;
+    if compose.payload.kind() != Kind::Control {
+        pre_send(ctx, compose.space)?;
+    }
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -348,34 +350,57 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
     Ok(id)
 }
 
-/// The pre-send rule (§4.3 rules 49–50): when membership grew since this device last
-/// acknowledged it, a space under `expansion: hold` pauses outbound sends until the growth is
-/// confirmed; elsewhere the growth is shown and the send proceeds.
-fn pre_send(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
-    let policy = if record.policy.policy.expansion_hold {
-        rtk_identity::ExpansionPolicy::Hold
-    } else {
-        rtk_identity::ExpansionPolicy::Review
-    };
-    let decision = rtk_identity::pre_send_check(
-        rtk_identity::SendSnapshot {
-            membership_generation: record.acknowledged_generation,
-            destination_generation: 0,
-        },
-        rtk_identity::SendSnapshot {
-            membership_generation: record.membership_generation,
-            destination_generation: 0,
-        },
-        policy,
-    );
-    if decision == rtk_identity::PreSendDecision::Paused {
-        // Paused until the growth is confirmed: `ceremony-required` names the proposal that
-        // [`Endpoint::membership_changes`] renders.
-        let proposal = space::growth_proposal(record, ctx.principal()?)?
-            .ok_or(SdkError::Invalid("paused without a growth proposal"))?;
-        rtk_identity::confirm_expansion(decision, &proposal, "", None, None)?;
+/// Where the pre-send rule (§4.3 rules 49–50) leaves a space's sends now.
+pub(crate) enum SendGate {
+    /// Nothing grew unacknowledged, or the growth was shown or validated.
+    Open,
+    /// Paused under `expansion: hold` until a human confirms the growth in a ceremony.
+    Paused(rtk_types::ProposalId),
+    /// The agent's policy refuses the growth: its sends are refused.
+    Refused,
+}
+
+/// The pre-send rule (§4.3 rules 49–50), decided at every send and again just before any
+/// queued content is sealed for the current membership: when membership grew since this device
+/// last acknowledged it, a human's endpoint shows exactly what changed and, under
+/// `expansion: hold`, pauses outbound sends until the human confirms it in a ceremony; an
+/// agent's endpoint applies its policy, which validates (acknowledging it) or refuses.
+pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
+    let mut record = space::load(ctx.tx, space)?;
+    if record.membership_generation <= record.acknowledged_generation {
+        return Ok(SendGate::Open);
     }
-    Ok(())
+    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    if !human {
+        if !space::agent_policy_validates(ctx, &record)? {
+            return Ok(SendGate::Refused);
+        }
+        space::acknowledge(ctx, &mut record)?;
+        return Ok(SendGate::Open);
+    }
+    let changes = space::changes(ctx, &record)?;
+    Ok(match changes.proposal {
+        Some(proposal) => {
+            crate::ceremony::keep(ctx.tx, &proposal)?;
+            SendGate::Paused(proposal.id)
+        }
+        // Shown before the send (`membership_changes`); not held.
+        None => SendGate::Open,
+    })
+}
+
+fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    match send_gate(ctx, space)? {
+        SendGate::Open => Ok(()),
+        SendGate::Paused(proposal) => Err(SdkError::CeremonyRequired(proposal)),
+        SendGate::Refused => Err(SdkError::Outcome(Outcome::PolicyDenied)),
+    }
+}
+
+/// Whether an entry is content the pre-send rule holds: everything but the protocol's own
+/// commits and control messages.
+fn held_by_pre_send(entry: &OutboxEntry) -> bool {
+    matches!(entry.kind, EntryKind::Message) && entry.meta.kind != Kind::Control
 }
 
 /// The op class a non-request message carries in its header.
@@ -493,6 +518,23 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         }
         if record.pending_commit.is_some() {
             break;
+        }
+        // Content queued before a growth is sealed only for a membership this device accepted
+        // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
+        // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
+        if held_by_pre_send(&entry) {
+            space::store(ctx.tx, &record)?;
+            match send_gate(ctx, space)? {
+                SendGate::Open => {}
+                SendGate::Paused(_) => break,
+                SendGate::Refused => {
+                    entry.state = EntryState::Failed(Outcome::PolicyDenied);
+                    store(ctx.tx, &entry)?;
+                    record = space::load(ctx.tx, space)?;
+                    continue;
+                }
+            }
+            record = space::load(ctx.tx, space)?;
         }
         let plaintext = body(ctx.tx, &entry)?.ok_or(SdkError::Invalid("outbox body missing"))?;
         let body = SealedBody::from_plaintext(&plaintext)?;

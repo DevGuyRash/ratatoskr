@@ -582,43 +582,57 @@ impl Endpoint {
     pub async fn membership_changes(&self, space: SpaceId) -> Result<MembershipChanges> {
         self.run(move |ctx| {
             let record = load(ctx.tx, space)?;
-            changes(ctx, &record)
+            let changes = changes(ctx, &record)?;
+            if let Some(proposal) = &changes.proposal {
+                crate::ceremony::keep(ctx.tx, proposal)?;
+            }
+            Ok(changes)
         })
         .await
     }
 
     /// Acknowledge the current membership before the next send (the pre-send rule, §4.3). An
-    /// agent's endpoint acknowledges under its own policy. Under `expansion: hold` a human's
-    /// acknowledgment is a ceremony: without a confirmation of the growth proposal the answer is
-    /// `ceremony-required` with the proposal's ID (§20.1).
+    /// agent's endpoint acknowledges under its own policy (its `space-posture` consent for each
+    /// new principal): a growth it does not accept is refused with `policy-denied` and its sends
+    /// stay held. Under `expansion: hold` a human's acknowledgment is a ceremony: without a
+    /// completed confirmation of the growth proposal the answer is `ceremony-required` with the
+    /// proposal's ID (§20.1); a confirmation from a shell on a CC-3 host is refused where the
+    /// space requires a separated channel and labeled otherwise.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
         confirmation: Option<Signed<rtk_proto::CeremonyConfirmation>>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::ceremony::CeremonyLabel>> {
         self.run_changed(move |ctx| {
             let mut record = load(ctx.tx, space)?;
             let identity = ctx.identity()?;
-            let changes = changes(ctx, &record)?;
             let human = identity.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-            if let Some(proposal) = &changes.proposal
-                && human
-            {
-                let facts = facts::load(ctx.tx, identity.certificate.statement.principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                rtk_identity::confirm_expansion(
-                    rtk_identity::PreSendDecision::Paused,
-                    proposal,
-                    &changes.rendered,
-                    confirmation.as_ref(),
-                    Some(&facts.device_set(ctx.now)?),
-                )?;
+            let mut label = None;
+            if human {
+                let changes = changes(ctx, &record)?;
+                if let Some(proposal) = changes.proposal {
+                    crate::ceremony::keep(ctx.tx, &proposal)?;
+                    let Some(confirmation) = confirmation else {
+                        return Ok(Err(SdkError::CeremonyRequired(proposal.id)));
+                    };
+                    let devices = facts::load(ctx.tx, identity.certificate.statement.principal)?
+                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                        .device_set(ctx.now)?;
+                    label = Some(crate::ceremony::complete(
+                        &proposal,
+                        &confirmation,
+                        &devices,
+                        growth_separation(&record),
+                        ctx.now,
+                    )?);
+                }
+            } else if !agent_policy_validates(ctx, &record)? {
+                return Ok(Err(SdkError::Outcome(Outcome::PolicyDenied)));
             }
-            record.acknowledged_generation = record.membership_generation;
-            record.acknowledged_devices = roster_devices(ctx, space)?;
-            store(ctx.tx, &record)
+            acknowledge(ctx, &mut record)?;
+            Ok(Ok(label))
         })
-        .await
+        .await?
     }
 
     /// Mint a capability token for a member device's requests in a space this endpoint
@@ -700,30 +714,11 @@ fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
     })
 }
 
-/// The growth proposal of a space's current, unacknowledged membership generation: fixed by the
-/// space, the generation and the time the growth was recorded, so every rendering of it agrees.
-pub(crate) fn growth_proposal(
+/// What grew in a space's membership since this device last acknowledged it.
+fn growth(
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    principal: PrincipalId,
-) -> Result<Option<rtk_proto::Proposal>> {
-    if !record.policy.policy.expansion_hold
-        || record.membership_generation <= record.acknowledged_generation
-    {
-        return Ok(None);
-    }
-    let created_at = record.grown_at.unwrap_or(Timestamp::from_millis(0));
-    let decision = rtk_codec::to_vec(&(record.space, record.membership_generation))?;
-    Ok(Some(rtk_proto::Proposal {
-        id: rtk_policy::proposal_id(&decision),
-        class: rtk_proto::CeremonyClass::DestinationGrowth,
-        principal,
-        decision,
-        created_at,
-        expiry: created_at.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
-    }))
-}
-
-pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<MembershipChanges> {
+) -> Result<(Vec<DeviceCertificate>, Vec<DeviceId>)> {
     let current = if record.state == SpaceState::Active {
         roster(ctx, record.space)?
     } else {
@@ -740,25 +735,106 @@ pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<Members
         .filter(|device| !current.iter().any(|cert| cert.device == **device))
         .copied()
         .collect();
-    let mut rendered = format!(
-        "Membership of {} changed since you last sent:",
-        record.space
-    );
-    for cert in &added {
-        rendered.push_str(&format!(
-            "\n+ device {} of {} ({:?}, {:?})",
-            cert.device, cert.principal, cert.client_class, cert.key_custody
-        ));
-    }
-    for device in &removed {
-        rendered.push_str(&format!("\n- device {device}"));
-    }
+    Ok((added, removed))
+}
+
+/// The growth decision and its proposal: fixed by the space, the membership generation and
+/// exactly what changed, so every rendering of it agrees (§20.1 CER-6b).
+fn growth_proposal(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    added: &[DeviceCertificate],
+    removed: &[DeviceId],
+) -> Result<rtk_proto::Proposal> {
+    let known: BTreeSet<PrincipalId> = record
+        .acknowledged_devices
+        .iter()
+        .filter_map(|device| facts::principal_of(ctx.tx, *device))
+        .collect();
+    let decision =
+        crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
+            space: record.space,
+            membership_generation: record.membership_generation,
+            added: added
+                .iter()
+                .map(|cert| crate::ceremony::AddedDevice {
+                    device: cert.device,
+                    principal: cert.principal,
+                    new_principal: !known.contains(&cert.principal),
+                    client_class: cert.client_class,
+                    key_custody: cert.key_custody.clone(),
+                })
+                .collect(),
+            removed: removed.to_vec(),
+        });
+    let created_at = record.grown_at.unwrap_or(Timestamp::from_millis(0));
+    crate::ceremony::proposal(
+        ctx.principal()?,
+        &decision,
+        created_at,
+        created_at.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
+    )
+}
+
+pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<MembershipChanges> {
+    let (added, removed) = growth(ctx, record)?;
+    let proposal = growth_proposal(ctx, record, &added, &removed)?;
+    let rendered = crate::ceremony::render(&proposal)?.text;
+    let held = record.policy.policy.expansion_hold
+        && record.membership_generation > record.acknowledged_generation;
     Ok(MembershipChanges {
         added,
         removed,
-        proposal: growth_proposal(record, ctx.principal()?)?,
+        proposal: held.then_some(proposal),
         rendered,
     })
+}
+
+/// Whether a separated channel is required for confirming growth in this space: its template's
+/// controller floor, or its label's (a host-confidential space never accepts a shell, §20.1).
+fn growth_separation(record: &SpaceRecord) -> crate::ceremony::Separation {
+    if record.policy.label == ConfidentialityLabel::HostConfidential
+        || record.policy.policy.floor.max_separation < rtk_types::ControllerSeparation::Cc3
+    {
+        crate::ceremony::Separation::Required
+    } else {
+        crate::ceremony::Separation::Labeled
+    }
+}
+
+/// An agent's endpoint applies its policy to a membership growth (§4.3 rule 49): every newly
+/// added principal must be one it accepts sending into a space with (its `space-posture`
+/// consent, with its operator's F3 allowances). Anything else is refused.
+pub(crate) fn agent_policy_validates(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let (added, _) = growth(ctx, record)?;
+    let me = ctx.principal()?;
+    for principal in added
+        .iter()
+        .map(|cert| cert.principal)
+        .collect::<BTreeSet<_>>()
+    {
+        if principal == me {
+            continue;
+        }
+        let result = crate::consent::decide(
+            ctx,
+            rtk_proto::ConsentAction::SpacePosture,
+            record,
+            principal,
+            None,
+        )?;
+        if !result.is_allow() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Record that this device acknowledged the space's current membership.
+pub(crate) fn acknowledge(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result<()> {
+    record.acknowledged_generation = record.membership_generation;
+    record.acknowledged_devices = roster_devices(ctx, record.space)?;
+    store(ctx.tx, record)
 }
 
 pub(crate) fn thread_key(space: SpaceId, thread: ThreadId) -> Vec<u8> {

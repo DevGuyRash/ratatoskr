@@ -441,6 +441,7 @@ impl Member {
                         rule(ConsentAction::Secrets),
                         rule(ConsentAction::Mention),
                         rule(ConsentAction::ReplyNotification),
+                        rule(ConsentAction::SpacePosture),
                     ],
                     issued_at: now,
                 }),
@@ -502,6 +503,7 @@ impl Member {
             ConsentAction::Secrets,
             ConsentAction::Mention,
             ConsentAction::ReplyNotification,
+            ConsentAction::SpacePosture,
         ];
         for action in keep.iter().chain(untouched.iter()) {
             all.push(allow(*action));

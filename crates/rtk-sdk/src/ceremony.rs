@@ -154,6 +154,8 @@ pub enum CeremonyLabel {
 pub(crate) enum Separation {
     /// CC-1 or CC-2 required: a shell confirmation is refused (`separation-required`).
     Required,
+    /// A shell confirmation completes, labeled "without a separated confirmation".
+    Labeled,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -365,6 +367,9 @@ pub(crate) fn complete(
     match (confirmed.channel, separation) {
         (CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator, _) => {
             Ok(CeremonyLabel::Separated)
+        }
+        (CeremonyChannel::SharedShell, Separation::Labeled) => {
+            Ok(CeremonyLabel::WithoutSeparatedConfirmation)
         }
         (CeremonyChannel::SharedShell, Separation::Required) => {
             Err(SdkError::Outcome(Outcome::SeparationRequired))

@@ -456,6 +456,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
                     allow(rtk_proto::ConsentAction::Secrets),
                     allow(rtk_proto::ConsentAction::Mention),
                     allow(rtk_proto::ConsentAction::ReplyNotification),
+                    allow(rtk_proto::ConsentAction::SpacePosture),
                 ],
                 issued_at: now,
             }),

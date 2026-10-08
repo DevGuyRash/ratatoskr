@@ -592,6 +592,16 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut entry =
                 inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            // An agent reading a message is automation: a warning in the space pauses it
+            // (§20), and nothing is consumed meanwhile.
+            let agent =
+                ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
+            if agent
+                && let Some(record) = space::find(ctx.tx, message.space)?
+                && automation_paused(ctx.tx, ctx.now, &record)?
+            {
+                return Ok(Err(Outcome::PolicyDenied));
+            }
             let refused = match entry.state {
                 InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_) => None,
                 InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
