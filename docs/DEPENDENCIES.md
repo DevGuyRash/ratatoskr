@@ -13,9 +13,9 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 - **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
-- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `biscuit-auth`, `mdns-sd`, `wasmi`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `rustls`'s TLS 1.2 code compiled in through other dependents).
+- **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing`, `tracing-subscriber`, `biscuit-auth`, `mdns-sd`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `rustls`'s TLS 1.2 code compiled in through other dependents).
 - **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) wherever other dependents enable `rustls-webpki`'s `ring` features (the `rcgen` entry no longer does); SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
-- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause. `rtk-net` landed with 31 more `skip` entries (30 crates): 26 crates are the `hpke` 0.14 generation that `ohttp`'s `rust-hpke` feature brings beside the MLS provider's (`aead`, `aes`, `aes-gcm`, `curve25519-dalek`, `elliptic-curve`, `p256`, `sha3`, `x25519-dalek` and their companions), and four come from other adopted crates (`nom` 7 under `x509-parser` beside `pgp`'s 8, `sha1` 0.11 under `tungstenite`, `synstructure` in a build-time macro, and `untrusted` 0.7 under `aws-lc-rs` beside `rustls-webpki`'s 0.9). `rtk-mls` landed with three more (`pkcs8`, `spki` and `signature`: ML-DSA 0.1 in the OpenMLS provider beside the generation of the adopted classical curve crates), and `rtk-store` with two (`fallible-iterator` 0.2 under `postgres-protocol` beside `rusqlite`'s 0.3, and macOS-only `core-foundation` 0.9 under `system-configuration` beside the 0.10 under `reqwest`'s platform verifier).
+- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause. `rtk-net` landed with 31 more `skip` entries (30 crates): 26 crates are the `hpke` 0.14 generation that `ohttp`'s `rust-hpke` feature brings beside the MLS provider's (`aead`, `aes`, `aes-gcm`, `curve25519-dalek`, `elliptic-curve`, `p256`, `sha3`, `x25519-dalek` and their companions), and four come from other adopted crates (`nom` 7 under `x509-parser` beside `pgp`'s 8, `sha1` 0.11 under `tungstenite`, `synstructure` in a build-time macro, and `untrusted` 0.7 under `aws-lc-rs` beside `rustls-webpki`'s 0.9). `rtk-mls` landed with three more (`pkcs8`, `spki` and `signature`: ML-DSA 0.1 in the OpenMLS provider beside the generation of the adopted classical curve crates), and `rtk-store` with two (`fallible-iterator` 0.2 under `postgres-protocol` beside `rusqlite`'s 0.3, and macOS-only `core-foundation` 0.9 under `system-configuration` beside the 0.10 under `reqwest`'s platform verifier), and `rtk-wasm` with two (`hashbrown` 0.16.1, which `gimli` 0.33 under Wasmtime 49 and Cranelift brings beside the 0.17 their other dependencies use, and `wasmparser` 0.228.0, which `wasmi` 2 and `rtk-wasm`'s admission validator use beside the 0.258 that Wasmtime 49 uses; only the older version of each is skipped, so a third version still fails).
 
 ## Serialization, errors, logging
 
@@ -280,7 +280,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
 - **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
 - **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `rt` (its defaults are empty).
+- **Features:** `default-features = false`; `rt` (its defaults are empty).
 
 ### `futures`
 
@@ -517,7 +517,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the default WASM runtime for extensions (§22.6 A-22, `rtk-wasm`), with fuel metering for the eight-axis meter.
 - **Alternatives considered:** Wasmtime (the feature-gated option: faster, JIT, much larger native-code surface); `wasm3` bindings (C interpreter).
 - **Attack surface:** privileged position — executes untrusted extension code inside the endpoint (high-risk extensions run in `rtkd ext-host`); unsafe/native — 290 `unsafe` sites and a build script; reachable code — module validation and the interpreter; publishers — 28 crates beneath it; maintenance — active, funded, audited releases; ownership — wasmi-labs (Robin Freyler).
-- **Features:** defaults (`stable`, `std`, `wat`, `validate`, `memory64`, `auto-dispatch`). `wat` adds a text-format parser (`wast`) that only matters if extensions may be supplied as text; narrowing should drop it.
+- **Features:** `default-features = false`; `std`, `validate`, `auto-dispatch`, `deterministic`. WAT parsing, SIMD and memory64 are absent from production.
 
 ## Platform, CLI, formats, tests
 
@@ -532,7 +532,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `seccompiler`
 
 - **Version · license:** 0.5.0 · `Apache-2.0 OR BSD-3-Clause`
-- **Why:** seccomp-BPF filters for the sandbox construction.
+- **Why:** seccomp-BPF filters for the sandbox construction; `rtk-wasm` installs an all-thread filter in a distinct ext-host before minting its isolation proof.
 - **Alternatives considered:** `libseccomp` bindings (native C library); hand-assembled BPF (error-prone).
 - **Attack surface:** privileged position — installs the syscall filter; unsafe/native — 4 `unsafe` sites; reachable code — filter compilation from first-party rules; publishers — 1 crate beneath it; maintenance — maintained by rust-vmm (Firecracker's filter compiler); ownership — rust-vmm.
 - **Features:** none (its defaults are empty).
@@ -617,3 +617,35 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** verifies attacker-supplied VRF proofs; the upstream crate is unaudited and 0.0.x, so `rtk-kt` enforces decode/re-encode canonicality and marks the construction `unreviewed`.
 - **Features:** `default-features = false`, `edwards25519`.
 - **License:** MIT OR Apache-2.0.
+
+### `wasmtime`
+
+- **Version · license:** 49 · `Apache-2.0 WITH LLVM-exception`.
+- **Why:** optional heavy-workload extension runtime (§16.7), selected only with `rtk-wasm/wasmtime`.
+- **Alternatives considered:** wasmi remains the default; a homemade interpreter is refused until the §16.8 evidence gate is met.
+- **Attack surface:** privileged position — untrusted modules and host calls; unsafe/native — JIT code generation, executable memory and native stack transitions; reachable code — Cranelift, validator and runtime (no WASI, component model, cache, profiling or WAT); publishers — Bytecode Alliance and the Cranelift dependency tree, substantially larger than wasmi; maintenance — active upstream security response; ownership — Bytecode Alliance. Enabling it requires rerunning the extension conformance and differential suite; tests do not constitute independent sandbox review.
+- **Features:** `default-features = false`; `runtime`, `cranelift`, `std`, optional in `rtk-wasm`.
+
+### `wasmparser`
+
+- **Version · license:** 0.228 · `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+- **Why:** validate and inspect untrusted modules before instantiation, with the same bounded proposal set in both runtimes.
+- **Alternatives considered:** first-party binary parsing rejected; runtime-only limits do not enforce the shared import and start-function policy before compilation.
+- **Attack surface:** privileged position — module admission; unsafe/native — upstream parser/validator implementation; reachable code — core module parser and validator; publishers — Bytecode Alliance, already transitive via wasmi; maintenance — active wasm-tools project; ownership — Bytecode Alliance. The production version matches wasmi's dependency. With `rtk-wasm/wasmtime`, Wasmtime 49 brings wasmparser 0.258 beside this 0.228, and `gimli` 0.33 brings `hashbrown` 0.16 beside Cranelift's 0.17; `deny.toml` skips the older version of each (`wasmparser@0.228.0`, `hashbrown@0.16.1`).
+- **Features:** `default-features = false`; `std`, `validate`, `features`.
+
+### `wat`
+
+- **Version · license:** 1 · `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+- **Why:** small readable WASM fixtures in extension integration and differential tests; dev dependency only.
+- **Alternatives considered:** opaque binary fixtures obscure the behavior under test; a homemade assembler is unnecessary.
+- **Attack surface:** privileged position — test input conversion only; unsafe/native — upstream implementation, no production reachability; reachable code — text parser and encoder; publishers — wasm-tools; maintenance — active; ownership — Bytecode Alliance.
+- **Features:** `default-features = false`.
+
+### `wasmi_core`
+
+- **Version · license:** 2 · `MIT OR Apache-2.0`.
+- **Why:** names the `LimiterError` return type required by wasmi's public `ResourceLimiter` trait, which wasmi 2 does not re-export; the limiter meters instance-wide memory before growth.
+- **Alternatives considered:** StoreLimits alone covers a store but cannot account for aggregate live memory across concurrent invocations.
+- **Attack surface:** privileged position, unsafe/native, maintenance and ownership are the same interpreter core already brought by wasmi; no additional engine or publisher; reachable code — existing value and limiter primitives.
+- **Features:** `default-features = false`; `std`.

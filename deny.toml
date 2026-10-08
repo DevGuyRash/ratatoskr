@@ -132,6 +132,10 @@ skip = [
     # rtk-store's `object-journal` feature uses). The older version of each is skipped.
     { crate = "core-foundation@0.9.4", reason = "macOS only: system-configuration 0.7 (hickory-resolver's `system-config` in rtk-net) uses core-foundation 0.9; security-framework 3 under reqwest 0.13's platform verifier (rtk-store's `object-journal`) uses 0.10" },
     { crate = "fallible-iterator@0.2.0", reason = "tokio-postgres's postgres-protocol 0.6 and postgres-types use fallible-iterator 0.2; rusqlite 0.40 uses 0.3" },
+    # rtk-wasm's pinned runtime majors cannot align these transitive requirements.
+    # Skip only the older version of each pair, so a third version still fails.
+    { crate = "hashbrown@0.16.1", reason = "gimli 0.33 (under Wasmtime 49 and Cranelift 0.136) requires hashbrown 0.16; Cranelift 0.136 and Wasmtime 49's other dependencies require 0.17" },
+    { crate = "wasmparser@0.228.0", reason = "wasmi 2 and rtk-wasm's matching admission validator require wasmparser 0.228; Wasmtime 49 requires 0.258" },
 ]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).

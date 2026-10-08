@@ -1,0 +1,86 @@
+use crate::{Capability, Error, Result};
+use rtk_types::{DurationMs, Generation, MeterAxis, RegistrationId};
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+/// Never reused within an instance, including across rollback. The instance and
+/// generation prevent cross-instance substitution and stale callback dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Handle {
+    pub instance: RegistrationId,
+    pub generation: Generation,
+    pub serial: u64,
+}
+
+/// Resources never include credential values. Buffer contents are erased on release.
+pub(crate) enum Resource {
+    Buffer(Zeroizing<Vec<u8>>),
+    Timer(DurationMs),
+}
+struct Entry {
+    capability: Capability,
+    resource: Resource,
+}
+
+/// A generation-scoped table. Dropping it aborts all resources of the invocation.
+/// The host shares monotonic serials across invocation tables within a generation.
+pub(crate) struct HandleTable {
+    instance: RegistrationId,
+    generation: Generation,
+    limit: u32,
+    entries: BTreeMap<u64, Entry>,
+}
+impl HandleTable {
+    pub fn new(instance: RegistrationId, generation: Generation, limit: u32) -> Self {
+        Self {
+            instance,
+            generation,
+            limit,
+            entries: BTreeMap::new(),
+        }
+    }
+    pub(crate) fn insert_serial(
+        &mut self,
+        serial: u64,
+        capability: Capability,
+        resource: Resource,
+    ) -> Result<Handle> {
+        if self.entries.len() >= self.limit as usize {
+            return Err(Error::budget(MeterAxis::Handles));
+        }
+        if serial == 0 || self.entries.contains_key(&serial) {
+            return Err(Error::StaleHandle);
+        }
+        self.entries.insert(
+            serial,
+            Entry {
+                capability,
+                resource,
+            },
+        );
+        Ok(Handle {
+            instance: self.instance,
+            generation: self.generation,
+            serial,
+        })
+    }
+    fn entry(&self, handle: Handle) -> Result<&Entry> {
+        if handle.instance != self.instance || handle.generation != self.generation {
+            return Err(Error::StaleHandle);
+        }
+        self.entries.get(&handle.serial).ok_or(Error::StaleHandle)
+    }
+    pub fn get(&self, handle: Handle) -> Result<&Resource> {
+        Ok(&self.entry(handle)?.resource)
+    }
+    pub fn capability(&self, handle: Handle) -> Result<&Capability> {
+        Ok(&self.entry(handle)?.capability)
+    }
+    pub fn remove(&mut self, handle: Handle) -> Result<Resource> {
+        self.entry(handle)?;
+        self.entries
+            .remove(&handle.serial)
+            .map(|e| e.resource)
+            .ok_or(Error::StaleHandle)
+    }
+}

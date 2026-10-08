@@ -1,0 +1,100 @@
+mod common;
+use common::*;
+use proptest::prelude::*;
+use rtk_crypto::sha256;
+use rtk_types::{EffectClass, HasOutcome, Outcome};
+use rtk_wasm::*;
+
+#[test]
+fn signed_manifest_and_module_are_both_pinned() {
+    let key = signer();
+    let mut p =
+        ExtensionPackage::sign(manifest([]), wat::parse_str("(module)").unwrap(), &key).unwrap();
+    let pin = sha256(&p.wasm);
+    p.verify(&key.verifying_key(), pin).unwrap();
+    p.manifest.reentrant = true;
+    assert_eq!(
+        p.verify(&key.verifying_key(), pin).unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    p.manifest.reentrant = false;
+    p.wasm.push(0);
+    assert_eq!(
+        p.verify(&key.verifying_key(), pin).unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+}
+#[test]
+fn manifest_descriptors_are_namespaced_and_default_to_e3() {
+    let mut m = manifest([]);
+    m.validate().unwrap();
+    assert_eq!(
+        m.operation(&"test.example.run".parse().unwrap())
+            .unwrap()
+            .effective_class(),
+        EffectClass::E3
+    );
+    assert_eq!(
+        m.operation(&"test.example.unknown".parse().unwrap())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    m.operations[0].name = "another.run".parse().unwrap();
+    assert!(m.validate().is_err());
+}
+#[test]
+fn broker_cannot_declare_plaintext_and_egress_is_explicit() {
+    let mut m = manifest([Capability::Plaintext]);
+    m.side = Side::Broker;
+    assert_eq!(m.validate().unwrap_err().outcome(), Outcome::PolicyDenied);
+    let mut m = manifest([]);
+    m.log_destinations.insert("logs.example".into());
+    assert!(m.validate().is_err());
+    m.capabilities.insert(Capability::Log);
+    m.validate().unwrap();
+    assert!(m.has_egress());
+}
+proptest! {
+    #[test]
+    fn namespace_parser_and_manifest_validation_are_bounded(namespace in ".{0,256}") {
+        let mut m=manifest([]); m.namespace=namespace; let _=m.validate();
+    }
+}
+
+#[test]
+fn all_in_process_egress_is_rejected_before_runtime_parsing() {
+    for host in runtimes() {
+        for (side, placement, caps) in [
+            (
+                Side::Broker,
+                Placement::Broker,
+                vec![Capability::Network {
+                    origin: "https://example.com".into(),
+                }],
+            ),
+            (
+                Side::Endpoint,
+                Placement::Endpoint,
+                vec![Capability::Plaintext, Capability::Output],
+            ),
+        ] {
+            let mut m = manifest(caps);
+            m.side = side;
+            assert!(m.has_egress());
+            let package = ExtensionPackage::sign(m, vec![1, 2, 3], &signer()).unwrap();
+            assert_eq!(
+                host.compile(
+                    &package,
+                    &signer().verifying_key(),
+                    sha256(&package.wasm),
+                    placement
+                )
+                .err()
+                .unwrap()
+                .outcome(),
+                Outcome::CapabilityAbsent
+            );
+        }
+    }
+}
