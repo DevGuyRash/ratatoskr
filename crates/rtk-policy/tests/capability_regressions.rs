@@ -195,7 +195,7 @@ fn delegation_fact_fanout_is_bounded_by_signed_blocks() {
             &mut SeededRng::from_u64(1),
         )
         .unwrap();
-    let biscuit = Biscuit::from(&token.to_bytes(), root_key.public()).unwrap();
+    let biscuit = Biscuit::from(token.to_bytes(), root_key.public()).unwrap();
     let delegator = PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap();
     let mut source = String::new();
     for seed in 10..50 {
