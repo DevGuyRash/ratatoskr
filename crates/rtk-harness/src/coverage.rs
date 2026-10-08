@@ -1,8 +1,10 @@
 //! §23.3 finite pairwise coverage, using rtk-labels' capability and parameter registries.
 //! Planned rows never count as execution. Only successful scenario observations mark pairs.
 use crate::{Error, FaultSchedule, run_case};
-use rtk_labels::evidence::EvidenceManifest;
-use rtk_types::{CapabilityId, EvidenceStatus, Outcome};
+use rtk_labels::evidence::{
+    EvidenceKind, EvidenceManifest, EvidenceRun, ResultRecord, ResultTarget, RunOutcome,
+};
+use rtk_types::{CapabilityId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,10 +114,8 @@ pub struct CombinationRun {
 /// and all not-yet-executed named high-risk groups explicitly uncovered. The returned manifest
 /// is unsigned input to the build evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let mut manifest = EvidenceManifest::new(
-        build_hash,
-        "rtk-harness: real SQLite commit/replay with simulated journals and faults; PostgreSQL unproven",
-    );
+    let configuration = "rtk-harness: real SQLite commit/replay with simulated journals and faults; PostgreSQL unproven";
+    let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
         boundary: crate::PersistenceBoundary::Pb3,
@@ -141,13 +141,27 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             .ok_or(Error::Malformed)
     })
     .collect::<Result<_, _>>()?;
+    let mut results = Vec::new();
     for id in &observed_capabilities {
-        manifest.set_status(id, EvidenceStatus::Rehearsed)?;
+        let run = EvidenceRun {
+            build_hash,
+            configuration: configuration.into(),
+            case: format!("combination/{id}"),
+            completed_at: Timestamp::UNIX_EPOCH,
+            target: ResultTarget::Capability(id.clone()),
+            kind: EvidenceKind::Rehearsal,
+            outcome: RunOutcome::Passed,
+        };
+        let bytes = rtk_codec::to_vec(&run)?;
+        results.push(ResultRecord::from_artifact(
+            format!("harness/combination/{id}"),
+            &bytes,
+        )?);
     }
-    for pair in &mut manifest.pairs {
+    for pair in &manifest.pairs {
         // These two capabilities currently have exactly one declared class, exercised together
         // above. A registry expansion must not inherit this evidence automatically.
-        pair.covered = observed_capabilities.contains(&pair.first)
+        if observed_capabilities.contains(&pair.first)
             && observed_capabilities.contains(&pair.second)
             && manifest
                 .parameter_partitions
@@ -156,8 +170,31 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             && manifest
                 .parameter_partitions
                 .get(&pair.second)
-                .is_some_and(|c| c.len() == 1 && c[0] == pair.second_class);
+                .is_some_and(|c| c.len() == 1 && c[0] == pair.second_class)
+        {
+            let target = ResultTarget::Pair {
+                first: pair.first.clone(),
+                first_class: pair.first_class.clone(),
+                second: pair.second.clone(),
+                second_class: pair.second_class.clone(),
+            };
+            let run = EvidenceRun {
+                build_hash,
+                configuration: configuration.into(),
+                case: format!("combination/pair/{}/{}", pair.first, pair.second),
+                completed_at: Timestamp::UNIX_EPOCH,
+                target,
+                kind: EvidenceKind::Rehearsal,
+                outcome: RunOutcome::Passed,
+            };
+            let bytes = rtk_codec::to_vec(&run)?;
+            results.push(ResultRecord::from_artifact(
+                format!("harness/pair/{}/{}", pair.first, pair.second),
+                &bytes,
+            )?);
+        }
     }
+    let manifest = EvidenceManifest::from_results(build_hash, configuration, results)?;
     Ok(CombinationRun {
         manifest,
         planned_rows,

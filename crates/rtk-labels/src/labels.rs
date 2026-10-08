@@ -20,6 +20,23 @@ pub enum DisclosurePath {
     HostServedClient,
     HostOperatedPlaintextService,
 }
+
+/// Host-readable paths from §3.5 not yet representable by the core journal wire.
+/// This gate is usable before that integration; it is not a journal acknowledgment or a
+/// substitute for the write-before-effect ledger. No exposure may start on this gate alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostDisclosurePath {
+    TransparentCrossPost,
+    HostTerminatedIngest,
+}
+impl HostDisclosurePath {
+    pub fn exposure_kind(self) -> crate::catalog::ExposureKind {
+        match self {
+            Self::TransparentCrossPost => crate::catalog::ExposureKind::TransparentCrossPost,
+            Self::HostTerminatedIngest => crate::catalog::ExposureKind::HostIngest,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionPolicy {
     HostIndependent,
@@ -70,7 +87,8 @@ pub struct LabelInputs {
     pub release_trust_independent: bool,
     pub member_embedded_sequencer: bool,
     pub operator: OperatorStatementEffects,
-    /// Results from other §3.9 bound evaluators. Only security-bound parameters belong here.
+    /// Results from other §3.9 bound evaluators. Only parameters that affect the selected
+    /// host-confidentiality claim are consumed here.
     pub violated_bounds: BTreeSet<Param>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,12 +127,22 @@ impl LabelDecision {
         if self.member_embedded_without_witnesses && self.label == ConfidentialityLabel::Sealed {
             return "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses.".into();
         }
-        match self.label {
+        let mut rendered = match self.label {
             ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
             ConfidentialityLabel::Sealed => format!("Encrypted end to end. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
             ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
             ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
+        };
+        if self.label != ConfidentialityLabel::Sealed {
+            for note in self
+                .open_paths
+                .iter()
+                .filter(|p| p.description.starts_with("LR-"))
+            {
+                rendered.push_str(&format!(" {}.", note.description));
+            }
         }
+        rendered
     }
 
     fn bound_unavailable_for_label(&self) -> bool {
@@ -273,6 +301,7 @@ fn weakening_devices(input: &LabelInputs) -> BTreeSet<DeviceId> {
         .iter()
         .filter(|member| {
             member.admission.host_satisfiable()
+                || member.admission.enrollment_host_operated
                 || member.certificate.client_class == ClientClass::HostTrusting
         })
         .map(|member| member.certificate.device)
@@ -378,7 +407,12 @@ impl LabelHistory {
                     .iter()
                     .any(|member| member.certificate.device == *device)
             });
-            if removed_weakening_device && from.epoch == position.epoch {
+            let removed_plaintext_path = previous.decision.open_paths.iter().any(|path| {
+                path.path == Some(DisclosurePath::HostOperatedPlaintextService)
+                    && !decision.open_paths.contains(path)
+            });
+            if (removed_weakening_device || removed_plaintext_path) && from.epoch == position.epoch
+            {
                 regain_after_epoch = Some(from.epoch);
             }
         }
@@ -439,6 +473,35 @@ impl LabelHistory {
         }
         Ok(())
     }
+
+    pub fn check_host_disclosure(
+        &self,
+        path: HostDisclosurePath,
+        generation: Generation,
+    ) -> Result<(), Error> {
+        if !crate::catalog::EXPOSURE_PATHS
+            .iter()
+            .any(|entry| entry.kind == path.exposure_kind())
+        {
+            return Err(Error::invalid("unregistered disclosure path"));
+        }
+        if matches!(path, HostDisclosurePath::HostTerminatedIngest) {
+            let current = self
+                .current()
+                .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "no sequenced label"))?;
+            if Some(generation) != self.current_generation() {
+                return Err(Error::new(
+                    Outcome::Fenced,
+                    "disclosure uses another policy generation",
+                ));
+            }
+            if current.decision.label == ConfidentialityLabel::HostConfidential {
+                return Err(Error::prohibited("PC-05"));
+            }
+            return Ok(());
+        }
+        self.check_disclosure(true, generation)
+    }
     pub(crate) fn mark(&mut self, mark: ExposureMark) {
         let same = self.exposures.iter().rev().find_map(|entry| match entry {
             ExposureRecord::Mark(existing) if existing.ledger == mark.ledger => {
@@ -483,20 +546,33 @@ impl LabelHistory {
         }
         for pair in self.ranges.windows(2) {
             if let [a, b] = pair {
-                out.push_str(&format!(
-                    " Epochs {} to {} (seq {} to {}): {}. {}",
-                    a.from.epoch.0,
-                    b.from.epoch.0.saturating_sub(1).max(a.from.epoch.0),
-                    a.from.seq.0,
-                    b.from.seq.0.saturating_sub(1),
-                    a.decision.label,
-                    a.decision
-                        .open_paths
-                        .iter()
-                        .map(|p| p.description.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ));
+                if a.from.epoch == b.from.epoch {
+                    out.push_str(&format!(
+                        " Epoch {} (seq {} to {}): {}.",
+                        a.from.epoch.0,
+                        a.from.seq.0,
+                        b.from.seq.0.saturating_sub(1),
+                        a.decision.label
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        " Epochs {} to {}: {}.",
+                        a.from.epoch.0,
+                        b.from.epoch.0.saturating_sub(1),
+                        a.decision.label
+                    ));
+                }
+                if !a.decision.open_paths.is_empty() {
+                    out.push_str(&format!(
+                        " Cause: {}.",
+                        a.decision
+                            .open_paths
+                            .iter()
+                            .map(|p| p.description.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ));
+                }
             }
         }
         let mut latest_marks = BTreeMap::new();
@@ -504,17 +580,20 @@ impl LabelHistory {
         for exposure in &self.exposures {
             match exposure {
                 ExposureRecord::Mark(mark) => {
-                    latest_marks.insert(mark.ledger, mark);
+                    latest_marks
+                        .entry(mark.ledger)
+                        .and_modify(|(latest, _)| *latest = mark)
+                        .or_insert((mark, mark.time));
                 }
                 ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
             }
         }
-        for mark in latest_marks.values() {
+        for (mark, first_at) in latest_marks.values() {
             out.push_str(&format!(
-                " {} {}delivered to a host-operated destination on {}.",
+                " {} {}delivered to a host-operated sink on {}.",
                 object_text(&mark.object),
                 if mark.possible { "possibly " } else { "was " },
-                date_text(mark.time)
+                date_text(*first_at)
             ));
         }
         for ledger in not_occurred {
@@ -530,12 +609,12 @@ impl LabelHistory {
 fn object_text(object: &DisclosedObject) -> String {
     match object {
         DisclosedObject::Message(message) => {
-            format!("message {} sequence {}", message.space, message.seq.0)
+            format!("Message {} (seq {})", message.space, message.seq.0)
         }
         DisclosedObject::ThreadRange { thread, from, to } => {
-            format!("thread {thread} (sequences {}–{})", from.0, to.0)
+            format!("Thread {thread} (seq {} to {})", from.0, to.0)
         }
-        DisclosedObject::Space => "space".into(),
+        DisclosedObject::Space => "Space".into(),
     }
 }
 
@@ -557,11 +636,23 @@ fn date_text(timestamp: Timestamp) -> String {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if month <= 2 { 1 } else { 0 };
-    format!("{year:04}-{month:02}-{day:02}")
+    let month = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    format!("{day} {month}")
 }
