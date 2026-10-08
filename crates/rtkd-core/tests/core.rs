@@ -1,0 +1,371 @@
+//! Public configuration, deployment and labeling behavior derived from PRD §17.5 and §20.1.
+#![forbid(unsafe_code)]
+use rand_core::SeedableRng;
+use rtk_types::{
+    ControllerSeparation, CustodianClass, DelegateClass, EnforcementClass, HasOutcome, Outcome,
+    Param, ProposalId, SecretHandleId,
+};
+use rtkd_core::{config::*, forms::*, frontend::*, platform::*, process::*, service::*};
+
+#[test]
+fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.toml");
+    let handle = SecretHandleId::from_bytes([7; 16]);
+    let toml = format!(
+        "install = \"user\"\n[credentials]\nprovider = \"{handle}\"\n[bounds]\nkt-max-staleness = \"1h\"\n"
+    );
+    std::fs::write(&path, &toml).unwrap();
+    let config = DaemonConfig::load(&path).unwrap();
+    assert_eq!(config.credentials()["provider"], handle);
+    assert_eq!(config.install(), InstallType::User);
+    let rendered = config.to_toml().unwrap();
+    let again = DaemonConfig::from_toml(&rendered).unwrap();
+    assert_eq!(again.credentials(), config.credentials());
+    assert_eq!(again.bounds(), config.bounds());
+    assert!(!again.loopback().enabled);
+    std::fs::write(&path, "[bounds]\nkt-max-staleness=\"25h\"\n").unwrap();
+    assert_eq!(
+        DaemonConfig::load(&path).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::KtMaxStaleness
+        }
+    );
+    for value in ["1h2", "-1h", "1.5h", "9999999999999999999999999h"] {
+        assert_eq!(
+            DaemonConfig::from_toml(&format!("[bounds]\nkt-max-staleness=\"{value}\"\n"))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+    }
+    // A literal credential cannot bypass a typed handle slot, even if it has no recognizable prefix.
+    assert!(
+        DaemonConfig::from_toml("[credentials]\nprovider=\"unstructured-private-value\"").is_err()
+    );
+    let value = ["gh", "p_", &"x".repeat(40)].concat();
+    std::fs::write(&path, format!("[credentials]\nprovider=\"{value}\"\n")).unwrap();
+    let error = DaemonConfig::load(&path).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
+    assert!(!format!("{error:?} {error}").contains(&value));
+    let error = DaemonConfig::from_toml(&format!("unknown = \"{value}")).unwrap_err();
+    assert!(
+        !format!("{error:?} {error}").contains(&value),
+        "syntax diagnostics must not echo input"
+    );
+    assert!(DaemonConfig::from_toml("unknown_option=true").is_err());
+    let error =
+        DaemonConfig::from_toml("[agent]\nwake_tier=\"C\"\nwake=\"interrupt\"").unwrap_err();
+    assert_eq!(error.outcome().to_string(), "prohibited-combination:PC-21");
+    assert!(
+        DaemonConfig::from_toml("broker_endpoint=\"https://user:password@example.com/\"").is_err()
+    );
+}
+
+#[test]
+fn loopback_is_opt_in_and_requires_token_numeric_host_and_allowlisted_origin() {
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([19; 32]);
+    let one = tokens.mint(&mut rng).unwrap();
+    let two = tokens.mint(&mut rng).unwrap();
+    let off = LoopbackConfig::default().decision(tokens.clone()).unwrap();
+    assert_eq!(
+        off.check(None, None, None).unwrap_err().outcome(),
+        Outcome::CapabilityAbsent
+    );
+    let config = LoopbackConfig {
+        enabled: true,
+        address: "127.0.0.1:9898".parse().unwrap(),
+        allowed_origins: vec!["https://local-ui.example".into()],
+    };
+    let enabled = config.decision(tokens.clone()).unwrap();
+    let auth = one.authorization_header();
+    enabled
+        .check(Some(auth.as_str()), Some("127.0.0.1:9898"), None)
+        .unwrap();
+    enabled
+        .check(
+            Some(auth.as_str()),
+            Some("127.0.0.1:9898"),
+            Some("https://local-ui.example"),
+        )
+        .unwrap();
+    for (header, host, origin) in [
+        (None, Some("127.0.0.1:9898"), None),
+        (Some(auth.as_str()), Some("rebind.example:9898"), None),
+        (
+            Some(auth.as_str()),
+            Some("127.0.0.1:9898"),
+            Some("https://foreign.example"),
+        ),
+    ] {
+        assert_eq!(
+            enabled.check(header, host, origin).unwrap_err().outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+    tokens.revoke(one.id());
+    assert!(
+        enabled
+            .check(Some(auth.as_str()), Some("127.0.0.1:9898"), None)
+            .is_err()
+    );
+    enabled
+        .check(
+            Some(two.authorization_header().as_str()),
+            Some("127.0.0.1:9898"),
+            None,
+        )
+        .unwrap();
+    let bad = LoopbackConfig {
+        address: "0.0.0.0:9898".parse().unwrap(),
+        ..config
+    };
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
+    assert_eq!(PLATFORM_TABLE.len(), 15);
+    for row in PLATFORM_TABLE {
+        let mut host = HostProbe::unsupported(row.platform);
+        // Advertised/probed facilities never establish that this agent was actually confined.
+        host.sandbox.complete_construction = true;
+        host.separate_service_accounts = true;
+        let report = classify(
+            &host,
+            ClassContext {
+                install: row.install,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.sc.class, CustodianClass::Sc3);
+        assert_eq!(report.x.class, EnforcementClass::X1);
+        assert_eq!(report.cc.class, ControllerSeparation::Cc3);
+        assert_eq!(report.delegate.class, DelegateClass::D2);
+        assert_eq!(
+            report.require_x2().unwrap_err().outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            report.sc2_unavailable.unwrap().outcome,
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            report.tier_one,
+            matches!(
+                row.platform,
+                Platform::Linux | Platform::MacOs | Platform::Windows
+            )
+        );
+        let remote = classify(
+            &host,
+            ClassContext {
+                install: row.install,
+                custody: Custody::RemoteUseApi,
+                controller: ControllerLocation::SeparateDeviceOrService,
+                delegate: DelegatePlacement::RemoteGateway,
+                ..Default::default()
+            },
+        );
+        assert_eq!(remote.sc.class, CustodianClass::Sc1);
+        assert_eq!(remote.sc.basis, Basis::Declared);
+        assert_eq!(remote.x.class, EnforcementClass::X1);
+        assert_eq!(remote.cc.class, ControllerSeparation::Cc1);
+        assert_eq!(remote.delegate.class, DelegateClass::Gd);
+        let leaky = classify(
+            &host,
+            ClassContext {
+                delegate: DelegatePlacement::GatewayWithParentStateAccess,
+                ..Default::default()
+            },
+        );
+        assert_eq!(leaky.delegate.class, DelegateClass::D2);
+        let member = classify(
+            &host,
+            ClassContext {
+                delegate: DelegatePlacement::Member,
+                ..Default::default()
+            },
+        );
+        assert_eq!(member.delegate.class, DelegateClass::D3);
+        let unmediated = classify(
+            &host,
+            ClassContext {
+                agent: AgentPlacement::Unmediated,
+                ..Default::default()
+            },
+        );
+        assert_eq!(unmediated.x.class, EnforcementClass::X0);
+        assert_eq!(
+            unmediated.require_s2().unwrap_err().outcome(),
+            Outcome::UnsupportedForRecipient
+        );
+    }
+}
+
+#[test]
+fn systemd_generation_provisions_separate_accounts_and_private_state_without_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("etc");
+    let roles = vec![
+        ProcessRole::Run,
+        ProcessRole::Custodian,
+        ProcessRole::Broker,
+        ProcessRole::Bridge(BridgePlatform::Email),
+        ProcessRole::ExtHost,
+        ProcessRole::Authority,
+        ProcessRole::Witness,
+        ProcessRole::Verifier,
+    ];
+    let install = SystemInstall::generate(&SystemInstallRequest {
+        executable: "/usr/bin/true".into(),
+        roles,
+    })
+    .unwrap();
+    let files = install.write(&target).unwrap();
+    assert_eq!(files.len(), 10);
+    let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
+    assert!(users.contains("u rtk-endpoint "));
+    assert!(users.contains("u rtk-custodian "));
+    assert!(users.contains("u rtk-broker "));
+    for name in [
+        "run",
+        "custodian",
+        "broker",
+        "bridge-email",
+        "ext-host",
+        "authority",
+        "witness",
+        "verifier",
+    ] {
+        let text =
+            std::fs::read_to_string(target.join(format!("systemd/system/rtkd-{name}.service")))
+                .unwrap();
+        for directive in [
+            "NoNewPrivileges=true",
+            "StateDirectoryMode=0700",
+            "UMask=0077",
+            "KillMode=control-group",
+            "Restart=on-failure",
+            "StartLimitBurst=5",
+            "ProtectSystem=strict",
+            "ProtectHome=true",
+        ] {
+            assert!(text.lines().any(|l| l == directive), "missing {directive}");
+        }
+    }
+    let endpoint = std::fs::read_to_string(target.join("systemd/system/rtkd-run.service")).unwrap();
+    assert!(endpoint.contains("User=rtk-endpoint\n"));
+    assert!(endpoint.contains("Requires=rtkd-custodian.service\n"));
+    let custodian =
+        std::fs::read_to_string(target.join("systemd/system/rtkd-custodian.service")).unwrap();
+    assert!(custodian.contains("User=rtk-custodian\n"));
+    assert!(
+        install.write(&target).is_err(),
+        "never overwrite a generated install"
+    );
+    assert!(
+        SystemInstall::generate(&SystemInstallRequest {
+            executable: "/usr/bin/%injected".into(),
+            roles: vec![ProcessRole::Run, ProcessRole::Custodian]
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn process_form_contracts_use_fresh_placeholders_and_refuse_namespace_veiling() {
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([1; 32]);
+    let handle = SecretHandleId::from_bytes([3; 16]);
+    let a = PassThroughPlan::new(
+        handle,
+        "https://service.example",
+        "API_KEY",
+        rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+        &mut rng,
+    )
+    .unwrap();
+    let b = PassThroughPlan::new(
+        handle,
+        "https://service.example",
+        "API_KEY",
+        rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+        &mut rng,
+    )
+    .unwrap();
+    assert_ne!(
+        a.sandbox.environment["API_KEY"],
+        b.sandbox.environment["API_KEY"]
+    );
+    assert_eq!(a.label, "reveal-equivalent if your agent tries.");
+    assert!(a.requires_creator_ceremony);
+    assert_eq!(
+        a.class,
+        rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+    );
+    assert!(
+        PassThroughPlan::new(
+            handle,
+            "https://service.example/a",
+            "API_KEY",
+            rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+            &mut rng
+        )
+        .is_err()
+    );
+    let veiled = VeiledPlan {
+        handle,
+        executable_digest: [0; 32],
+        delivery: ValueDelivery::Stdin,
+    };
+    assert_eq!(
+        veiled.require_launch_support().unwrap_err().outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+
+#[test]
+fn web_code_provenance_and_ceremony_unavailability_do_not_claim_human_confirmation() {
+    let local = classify_frontend(FrontendSource::SignedLocalBundle(
+        "127.0.0.1:9898".parse().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(local, FrontendClass::LocallyInstalledBundle);
+    let host = classify_frontend(FrontendSource::HostOrigin).unwrap();
+    assert_eq!(host.client_class(), rtk_types::ClientClass::HostTrusting);
+    assert_eq!(
+        host.require_space(rtk_types::ConfidentialityLabel::HostConfidential)
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "prohibited-combination:PC-02"
+    );
+    assert!(
+        classify_frontend(FrontendSource::SignedLocalBundle(
+            "192.0.2.1:9898".parse().unwrap()
+        ))
+        .is_err()
+    );
+    let report = classify(
+        &HostProbe::unsupported(Platform::Linux),
+        ClassContext::default(),
+    );
+    let proposal = ProposalId::from_bytes([9; 16]);
+    let ordinary = rtkd_core::ceremony::unavailable(proposal, &report, false);
+    assert_eq!(ordinary.outcome, Outcome::CeremonyRequired);
+    assert_eq!(ordinary.proposal, proposal);
+    assert_eq!(ordinary.label, "without a separated confirmation");
+    assert_eq!(
+        rtkd_core::ceremony::unavailable(proposal, &report, true).outcome,
+        Outcome::SeparationRequired
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    #[test]
+    fn bounded_untrusted_config_and_role_parsers_do_not_panic(input in ".{0,4096}") {
+        let _=DaemonConfig::from_toml(&input);let _=ProcessRole::parse(&[input]);
+    }
+}

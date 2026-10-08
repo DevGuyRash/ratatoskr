@@ -500,7 +500,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** mDNS LAN discovery (`rtkd-core` feature).
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
-- **Features:** defaults (`async`, `logging`).
+- **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.
 
 ## Storage
 
@@ -546,7 +546,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** Landlock filesystem and network restrictions for the `rtkd sandbox` construction (X2 on Linux, §17.5).
 - **Alternatives considered:** raw syscalls through `nix`/`libc` (would need `unsafe` in first-party code).
 - **Attack surface:** privileged position — sets up confinement; a bug weakens the sandbox rather than exposing data directly; unsafe/native — 36 `unsafe` sites (syscalls); reachable code — ruleset construction from first-party policy; publishers — 9 crates beneath it; maintenance — maintained by the Landlock kernel author; ownership — landlock-lsm (Mickaël Salaün).
-- **Features:** none (its defaults are empty).
+- **Features:** `default-features = false` (its defaults are empty); `rtkd-core` requests ABI V5 and checks `FullyEnforced`, with namespace construction and private mounts supplied separately.
 
 ### `seccompiler`
 
@@ -562,7 +562,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`).
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
 - **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
-- **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `hostname` in its own manifest when it lands.
+- **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `resource` on supported targets; `ptrace` and `uio` are test-only probes. Its namespace keeper creates PID 1 with a second safe `Command` re-exec, never a first-party unsafe fork. `/usr/bin/ip` (iproute2) is the documented external helper for bringing loopback up before confinement; no veth or default route is created.
 
 ### `clap`
 
@@ -578,7 +578,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the TOML configuration of `rtkd` (`rtkd-core`) and reading manifests in `xtask`.
 - **Alternatives considered:** `toml_edit` (preserves formatting, not needed); JSON or YAML configuration (TOML is the Rust ecosystem's norm and has no implicit typing traps).
 - **Attack surface:** privileged position — parses operator-written configuration (never secrets, architecture §3.1 rule 10); unsafe/native — none (`#![forbid(unsafe_code)]`); reachable code — the parser; publishers — 10 crates beneath it; maintenance — active; ownership — toml-rs (Ed Page).
-- **Features:** `default-features = false`; `std`, `parse`, `serde` (parsing manifests into `toml::Table`). The default `display` (serializing) is unused.
+- **Features:** `default-features = false`; `std`, `parse`, `serde` (parsing manifests into `toml::Table`). `rtkd-core` also enables `display` for validated handle-only TOML round trips.
 
 ### `data-encoding`
 

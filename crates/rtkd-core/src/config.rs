@@ -1,0 +1,330 @@
+//! Bounded handle-only TOML. No parser diagnostic echoes input; serialization goes through the
+//! same validator as file/API input. Bounds come only from rtk-types' registry (§3.9).
+use crate::{Error, Result, platform::InstallType};
+use rtk_types::{
+    DurationMs, Param, SecretHandleId, WakeLevel, WakeTier,
+    defaults::{Unit, Value},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+const MAX_CONFIG: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopbackConfig {
+    pub enabled: bool,
+    pub address: SocketAddr,
+    pub allowed_origins: Vec<String>,
+}
+impl Default for LoopbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: SocketAddr::from(([127, 0, 0, 1], 9898)),
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+impl LoopbackConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.address.ip().is_loopback()
+            || self.address.port() == 0
+            || self.allowed_origins.len() > 64
+        {
+            return Err(Error::denied("loopback address or Origin count"));
+        }
+        for origin in &self.allowed_origins {
+            let url = url::Url::parse(origin).map_err(|_| Error::malformed("Origin allowlist"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.origin().ascii_serialization() != *origin
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(Error::denied("Origin must be an exact HTTP origin"));
+            }
+        }
+        Ok(())
+    }
+    /// Only the decision/guard is built here. The Part B HTTP server must apply it on every
+    /// request. No listener is opened by enabling this setting or creating this value.
+    pub fn decision(&self, tokens: rtk_ipc::TokenRegistry) -> Result<LoopbackDecision> {
+        self.validate()?;
+        if !self.enabled {
+            return Ok(LoopbackDecision::Disabled);
+        }
+        Ok(LoopbackDecision::Enabled(rtk_ipc::LoopbackHttpGuard::new(
+            self.address.to_string(),
+            self.allowed_origins.clone(),
+            tokens,
+        )?))
+    }
+}
+pub enum LoopbackDecision {
+    Disabled,
+    Enabled(rtk_ipc::LoopbackHttpGuard),
+}
+impl LoopbackDecision {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "loopback HTTP: disabled",
+            Self::Enabled(_) => "loopback HTTP: per-client Authorization, Host and Origin checks",
+        }
+    }
+    pub fn check(
+        &self,
+        authorization: Option<&str>,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Disabled => Err(Error::absent("loopback HTTP is disabled")),
+            Self::Enabled(guard) => guard
+                .check(authorization, host, origin)
+                .map_err(Error::from),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(try_from = "RawConfig", into = "RawConfig")]
+pub struct DaemonConfig(RawConfig);
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    install: InstallType,
+    socket_directory: Option<PathBuf>,
+    broker_endpoint: Option<String>,
+    credentials: BTreeMap<String, SecretHandleId>,
+    bounds: BTreeMap<Param, String>,
+    loopback: LoopbackConfig,
+    agent: Option<AgentConfig>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentConfig {
+    wake_tier: WakeTier,
+    wake: WakeLevel,
+}
+impl TryFrom<RawConfig> for DaemonConfig {
+    type Error = Error;
+    fn try_from(raw: RawConfig) -> Result<Self> {
+        let config = Self(raw);
+        config.validate()?;
+        Ok(config)
+    }
+}
+impl From<DaemonConfig> for RawConfig {
+    fn from(c: DaemonConfig) -> Self {
+        c.0
+    }
+}
+impl DaemonConfig {
+    pub fn from_toml(input: &str) -> Result<Self> {
+        if input.len() > MAX_CONFIG {
+            return Err(Error::malformed("configuration size"));
+        }
+        // Drop dependency errors before formatting: TOML errors may contain the original line.
+        let value: toml::Value =
+            toml::from_str(input).map_err(|_| Error::malformed("TOML syntax"))?;
+        scan(&value, 0)?;
+        let raw: RawConfig = value
+            .try_into()
+            .map_err(|_| Error::malformed("configuration fields or handle syntax"))?;
+        raw.try_into()
+    }
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
+        let input =
+            std::str::from_utf8(&bytes).map_err(|_| Error::malformed("configuration UTF-8"))?;
+        Self::from_toml(input)
+    }
+    pub fn to_toml(&self) -> Result<String> {
+        self.validate()?;
+        toml::to_string_pretty(&self.0).map_err(|_| Error::malformed("configuration serialization"))
+    }
+    pub fn install(&self) -> InstallType {
+        self.0.install
+    }
+    pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
+        &self.0.credentials
+    }
+    pub fn loopback(&self) -> &LoopbackConfig {
+        &self.0.loopback
+    }
+    pub fn bounds(&self) -> &BTreeMap<Param, String> {
+        &self.0.bounds
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.0.loopback.validate()?;
+        if self.0.credentials.len() > 128 || self.0.bounds.len() > Param::ALL.len() {
+            return Err(Error::malformed("configuration collection bound"));
+        }
+        if self.0.credentials.keys().any(|name| !safe_name(name)) {
+            return Err(Error::malformed("credential handle name"));
+        }
+        if let Some(path) = &self.0.socket_directory
+            && (!path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || path.to_string_lossy().chars().any(char::is_control))
+        {
+            return Err(Error::malformed("socket directory"));
+        }
+        if let Some(endpoint) = &self.0.broker_endpoint {
+            if endpoint.len() > 2048 || secret_shaped(endpoint) {
+                return Err(Error::denied("secret-shaped broker endpoint"));
+            }
+            let url = url::Url::parse(endpoint).map_err(|_| Error::malformed("broker endpoint"))?;
+            if !matches!(url.scheme(), "https" | "wss")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(Error::denied(
+                    "broker endpoint must contain no credentials or query",
+                ));
+            }
+        }
+        for (parameter, text) in &self.0.bounds {
+            let value = bound_value(*parameter, text)?;
+            parameter
+                .check(value)
+                .map_err(|outcome| Error::refused(outcome, "configured bound"))?;
+        }
+        let facts = rtk_labels::ConfigFacts {
+            tier_c_interrupt: self
+                .0
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.wake_tier == WakeTier::C && a.wake == WakeLevel::Interrupt),
+            ..Default::default()
+        };
+        if let Some(v) = rtk_labels::combinations::validate(&facts)
+            .prohibited
+            .first()
+        {
+            return Err(Error::refused(
+                v.outcome.clone(),
+                "prohibited agent configuration",
+            ));
+        }
+        Ok(())
+    }
+}
+fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+fn scan(value: &toml::Value, depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Err(Error::malformed("configuration nesting"));
+    }
+    match value {
+        toml::Value::String(s) if secret_shaped(s) => {
+            return Err(Error::denied("secret value in configuration"));
+        }
+        toml::Value::Table(t) => {
+            for (key, v) in t {
+                if secret_shaped(key) {
+                    return Err(Error::denied("secret value in configuration key"));
+                }
+                scan(v, depth + 1)?;
+            }
+        }
+        toml::Value::Array(a) => {
+            for v in a {
+                scan(v, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn secret_shaped(s: &str) -> bool {
+    [
+        "ghp_",
+        "github_pat_",
+        "AKIA",
+        "whsec_",
+        "sk-",
+        "xoxb-",
+        "-----BEGIN",
+        "Bearer ",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+}
+fn bound_value(param: Param, text: &str) -> Result<Value> {
+    let invalid = || Error::malformed("bound value or unit");
+    if text.len() > 80 || text.trim() != text {
+        return Err(invalid());
+    }
+    match param.spec().unit {
+        Unit::Count => Ok(Value::Count(text.parse().map_err(|_| invalid())?)),
+        Unit::Bits => Ok(Value::Bits(
+            text.strip_suffix("bits")
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?,
+        )),
+        Unit::Bytes => Ok(Value::Bytes(quantity(
+            text,
+            &[
+                ("GiB", 1 << 30),
+                ("MiB", 1 << 20),
+                ("KiB", 1 << 10),
+                ("B", 1),
+            ],
+        )?)),
+        Unit::Duration => Ok(Value::Duration(duration(text)?)),
+        Unit::Coverage => Ok(Value::Coverage(text.parse().map_err(|_| invalid())?)),
+        Unit::Rate => {
+            let (n, per) = text.split_once('/').ok_or_else(invalid)?;
+            Ok(Value::Rate {
+                count: n.parse().map_err(|_| invalid())?,
+                per: duration(per)?,
+            })
+        }
+    }
+}
+fn duration(text: &str) -> Result<DurationMs> {
+    quantity(
+        text,
+        &[
+            ("ms", 1),
+            ("s", 1000),
+            ("m", 60000),
+            ("h", 3600000),
+            ("d", 86400000),
+        ],
+    )
+    .map(DurationMs::from_millis)
+}
+fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
+    for (unit, multiplier) in units {
+        if let Some(n) = text.strip_suffix(unit) {
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            return n
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(*multiplier))
+                .ok_or_else(|| Error::malformed("bound overflow"));
+        }
+    }
+    Err(Error::malformed("bound unit"))
+}

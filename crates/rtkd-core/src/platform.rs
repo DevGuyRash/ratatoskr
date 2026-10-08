@@ -1,0 +1,463 @@
+//! The sole §17.5 class table. Kernel support is diagnostic; a live launch receipt is required
+//! to report X2/D1. Configuration cannot assert an attestation or an unbuilt OS construction.
+use crate::{
+    Error, Result,
+    sandbox::{SandboxEvidence, SandboxLauncher, SandboxSupport},
+};
+use rtk_types::{ControllerSeparation, CustodianClass, DelegateClass, EnforcementClass, Outcome};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Platform {
+    Linux,
+    MacOs,
+    Windows,
+    FreeBsd,
+    Other,
+}
+impl Platform {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "freebsd") {
+            Self::FreeBsd
+        } else {
+            Self::Other
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallType {
+    #[default]
+    User,
+    System,
+    Container,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Basis {
+    Declared,
+}
+
+/// A kernel-observed class is still `declared`, not vendor-root-attested (F2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClassReport<T> {
+    pub class: T,
+    pub basis: Basis,
+    pub label: &'static str,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unavailable {
+    pub outcome: Outcome,
+    pub reason: &'static str,
+}
+impl Unavailable {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            outcome: Outcome::CapabilityAbsent,
+            reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum CustodianConstruction {
+    LinuxIdentity,
+    LinuxConfinement,
+    Absent,
+}
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PlatformRow {
+    pub platform: Platform,
+    pub install: InstallType,
+    pub tier_one: bool,
+    pub custodian: CustodianConstruction,
+    pub sandbox_built: bool,
+}
+/// This table describes constructions actually shipped by this build, not hypothetical VMs,
+/// jails or sibling containers. Remote use-API custody is orthogonal to these local rows.
+pub const PLATFORM_TABLE: &[PlatformRow] = &[
+    PlatformRow {
+        platform: Platform::Linux,
+        install: InstallType::User,
+        tier_one: true,
+        custodian: CustodianConstruction::LinuxConfinement,
+        sandbox_built: true,
+    },
+    PlatformRow {
+        platform: Platform::Linux,
+        install: InstallType::System,
+        tier_one: true,
+        custodian: CustodianConstruction::LinuxIdentity,
+        sandbox_built: true,
+    },
+    PlatformRow {
+        platform: Platform::Linux,
+        install: InstallType::Container,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: true,
+    },
+    PlatformRow {
+        platform: Platform::MacOs,
+        install: InstallType::User,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::MacOs,
+        install: InstallType::System,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::MacOs,
+        install: InstallType::Container,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Windows,
+        install: InstallType::User,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Windows,
+        install: InstallType::System,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Windows,
+        install: InstallType::Container,
+        tier_one: true,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::FreeBsd,
+        install: InstallType::User,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::FreeBsd,
+        install: InstallType::System,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::FreeBsd,
+        install: InstallType::Container,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Other,
+        install: InstallType::User,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Other,
+        install: InstallType::System,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+    PlatformRow {
+        platform: Platform::Other,
+        install: InstallType::Container,
+        tier_one: false,
+        custodian: CustodianConstruction::Absent,
+        sandbox_built: false,
+    },
+];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HostProbe {
+    pub platform: Platform,
+    pub sandbox: SandboxSupport,
+    pub container_detected: bool,
+    pub cgroup_delegated: bool,
+    /// Discovery only. Actual SC-2 also requires authenticated peer/key-store proof below.
+    pub separate_service_accounts: bool,
+}
+impl HostProbe {
+    /// Describes an unsupported OS for UI/cross-platform matrix tests; it cannot mint a receipt.
+    pub fn unsupported(platform: Platform) -> Self {
+        Self {
+            platform,
+            sandbox: SandboxSupport {
+                refusal: Some(Outcome::CapabilityAbsent),
+                ..Default::default()
+            },
+            container_detected: false,
+            cgroup_delegated: false,
+            separate_service_accounts: false,
+        }
+    }
+}
+pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
+    let mut host = HostProbe::unsupported(Platform::current());
+    #[cfg(target_os = "linux")]
+    {
+        host.sandbox = launcher.probe()?;
+        host.container_detected = Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists()
+            || std::fs::read_to_string("/run/systemd/container")
+                .is_ok_and(|s| !s.trim().is_empty())
+            || std::fs::read_to_string("/proc/1/cgroup").is_ok_and(|s| {
+                ["docker", "kubepods", "containerd", "lxc"]
+                    .iter()
+                    .any(|needle| s.contains(needle))
+            });
+        host.cgroup_delegated = probe_cgroup();
+        let endpoint = nix::unistd::User::from_name("rtk-endpoint").ok().flatten();
+        let custodian = nix::unistd::User::from_name("rtk-custodian").ok().flatten();
+        host.separate_service_accounts = matches!((endpoint,custodian),(Some(e),Some(c)) if e.uid != c.uid && !e.uid.is_root() && !c.uid.is_root());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = launcher;
+    Ok(host)
+}
+#[cfg(target_os = "linux")]
+fn probe_cgroup() -> bool {
+    let Some(group) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+        })
+    else {
+        return false;
+    };
+    let group = Path::new(group.trim_start_matches('/'));
+    if group
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let path = Path::new("/sys/fs/cgroup").join(group);
+    // Opening the delegation files for write checks actual access (not just mode bits), without
+    // writing a controller or moving any process. No cgroup state is changed by observation.
+    ["cgroup.procs", "cgroup.subtree_control"]
+        .iter()
+        .all(|file| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path.join(file))
+                .is_ok()
+        })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AgentPlacement<'a> {
+    Unmediated,
+    Mediated,
+    Confined(&'a SandboxEvidence),
+}
+#[derive(Clone, Copy, Debug)]
+pub enum ControllerLocation {
+    Reachable,
+    SeparateDeviceOrService,
+    SameHostHardwareRequested,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum DelegatePlacement {
+    Local,
+    Member,
+    RemoteGateway,
+    GatewayWithParentStateAccess,
+}
+/// Remote declarations are supplied by the verified deployment assembler. They are explicitly
+/// declared evidence; Part A cannot authenticate a remote custodian or a ceremony client.
+#[derive(Debug)]
+pub enum Custody<'a> {
+    Local,
+    VerifiedService(&'a ServiceSeparation),
+    RemoteUseApi,
+}
+pub struct ClassContext<'a> {
+    pub install: InstallType,
+    pub agent: AgentPlacement<'a>,
+    pub custody: Custody<'a>,
+    pub controller: ControllerLocation,
+    pub delegate: DelegatePlacement,
+}
+impl Default for ClassContext<'_> {
+    fn default() -> Self {
+        Self {
+            install: InstallType::User,
+            agent: AgentPlacement::Mediated,
+            custody: Custody::Local,
+            controller: ControllerLocation::Reachable,
+            delegate: DelegatePlacement::Local,
+        }
+    }
+}
+#[derive(Debug)]
+pub struct ServiceSeparation {
+    _private: (),
+}
+impl ServiceSeparation {
+    /// The service's authenticated peer UID and private key-store directory must belong to a
+    /// distinct non-root account. No key values are opened, read, or serialized.
+    #[cfg(unix)]
+    pub fn observe(peer: &rtk_ipc::AuthenticatedUnixStream, key_store: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = peer.peer_credentials().uid;
+        let own = nix::unistd::geteuid().as_raw();
+        let md = std::fs::symlink_metadata(key_store)?;
+        if !key_store.is_absolute()
+            || !md.is_dir()
+            || md.file_type().is_symlink()
+            || md.uid() != uid
+            || md.mode() & 0o077 != 0
+            || own == 0
+            || uid == 0
+            || uid == own
+        {
+            return Err(Error::absent(
+                "separate service identity and private key store",
+            ));
+        }
+        Ok(Self { _private: () })
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct PlatformReport {
+    pub platform: Platform,
+    pub install: InstallType,
+    pub tier_one: bool,
+    pub sc: ClassReport<CustodianClass>,
+    pub x: ClassReport<EnforcementClass>,
+    pub cc: ClassReport<ControllerSeparation>,
+    pub delegate: ClassReport<DelegateClass>,
+    pub sc2_unavailable: Option<Unavailable>,
+    pub x2_unavailable: Option<Unavailable>,
+    pub cc2_unavailable: Option<Unavailable>,
+    pub d1_unavailable: Option<Unavailable>,
+}
+impl PlatformReport {
+    pub fn require_x2(&self) -> Result<()> {
+        if self.x.class == EnforcementClass::X2 {
+            Ok(())
+        } else {
+            Err(Error::absent("X2 launch construction"))
+        }
+    }
+    pub fn require_s2(&self) -> Result<()> {
+        if self.sc.class == CustodianClass::Sc3 || self.x.class == EnforcementClass::X0 {
+            Err(Error::refused(
+                Outcome::UnsupportedForRecipient,
+                "S2 requires SC-1/SC-2 and mediated or confined execution",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+fn reported<T>(class: T, label: &'static str) -> ClassReport<T> {
+    ClassReport {
+        class,
+        basis: Basis::Declared,
+        label,
+    }
+}
+pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
+    let install = if host.container_detected {
+        InstallType::Container
+    } else {
+        context.install
+    };
+    let row = PLATFORM_TABLE
+        .iter()
+        .find(|r| r.platform == host.platform && r.install == install);
+    let confined = row.is_some_and(|r| r.sandbox_built)
+        && matches!(context.agent, AgentPlacement::Confined(_));
+    let isolated = match row.map(|r| r.custodian) {
+        Some(CustodianConstruction::LinuxConfinement) => confined,
+        Some(CustodianConstruction::LinuxIdentity) => {
+            matches!(context.custody, Custody::VerifiedService(_))
+        }
+        _ => false,
+    };
+    let sc = if matches!(context.custody, Custody::RemoteUseApi) {
+        reported(CustodianClass::Sc1, "remote custodian; use API only")
+    } else if isolated {
+        reported(
+            CustodianClass::Sc2,
+            "same-host custody; conditional on isolation",
+        )
+    } else {
+        reported(CustodianClass::Sc3, "secret custody: none")
+    };
+    let x = if confined {
+        reported(EnforcementClass::X2, "enforced-conditional on confinement")
+    } else if matches!(context.agent, AgentPlacement::Unmediated) {
+        reported(EnforcementClass::X0, "advisory, no bound")
+    } else {
+        reported(
+            EnforcementClass::X1,
+            "mediated paths only; other paths are unmediated",
+        )
+    };
+    let cc = match context.controller {
+        ControllerLocation::SeparateDeviceOrService => reported(
+            ControllerSeparation::Cc1,
+            "separate device or service; declared",
+        ),
+        _ => reported(ControllerSeparation::Cc3, "controller separation: none"),
+    };
+    let delegate = match context.delegate {
+        DelegatePlacement::Member => reported(DelegateClass::D3, "own device and MLS leaf"),
+        DelegatePlacement::RemoteGateway => reported(
+            DelegateClass::Gd,
+            "remote scoped gateway delegate; gateway compromise exposes all delegate content",
+        ),
+        DelegatePlacement::Local if confined => reported(
+            DelegateClass::D1,
+            "scoped-plaintext delegate; parent compromise exposes parent and delegate content",
+        ),
+        _ => reported(
+            DelegateClass::D2,
+            "parent-state delegate; attribution only, no confidentiality separation",
+        ),
+    };
+    PlatformReport {
+        platform: host.platform,
+        install,
+        tier_one: row.is_some_and(|r| r.tier_one),
+        sc,
+        x,
+        cc,
+        delegate,
+        sc2_unavailable: (!isolated)
+            .then(|| Unavailable::new("local SC-2 construction not established")),
+        x2_unavailable: (!confined)
+            .then(|| Unavailable::new("no completed sandbox launch for this agent")),
+        cc2_unavailable: Some(Unavailable::new(
+            "same-host protected ceremony client not built",
+        )),
+        d1_unavailable: (!confined).then(|| Unavailable::new("no isolated local delegate launch")),
+    }
+}

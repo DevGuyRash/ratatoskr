@@ -1,0 +1,786 @@
+//! Linux X2: fresh re-exec, user/mount/PID/network namespaces, private root, Landlock and seccomp.
+//! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
+//! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
+use crate::{Error, Result};
+use rtk_types::{HasOutcome, Outcome};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
+
+const MAX_PLAN: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxRequest {
+    /// Executable copied into the private mount view at /program (read-only bind mount).
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    /// Explicit non-secret environment only. No variables from the launcher are inherited.
+    pub environment: BTreeMap<String, String>,
+    /// Optional operator-approved workspace. No daemon state, keys or sockets may be stored here.
+    /// It is the only persistent writable mount, exposed as /workspace.
+    pub workspace: Option<PathBuf>,
+}
+impl SandboxRequest {
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            args: Vec::new(),
+            environment: BTreeMap::new(),
+            workspace: None,
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !self.executable.is_absolute() || self.args.len() > 256 || self.environment.len() > 128 {
+            return Err(Error::malformed("sandbox command bounds"));
+        }
+        if self
+            .environment
+            .iter()
+            .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+            || self.args.iter().any(|s| s.contains('\0'))
+        {
+            return Err(Error::malformed("sandbox command encoding"));
+        }
+        if serde_json::to_vec(self)
+            .map_err(|_| Error::malformed("sandbox plan"))?
+            .len()
+            > MAX_PLAN
+        {
+            return Err(Error::malformed("sandbox plan size"));
+        }
+        Ok(())
+    }
+}
+
+/// Facts observed in a dedicated process. They report support, never a running agent's class.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSupport {
+    pub user_namespaces: bool,
+    pub seccomp: bool,
+    pub landlock_abi: Option<u32>,
+    pub complete_construction: bool,
+    pub refusal: Option<Outcome>,
+    pub failed_layer: Option<String>,
+}
+
+/// Only the launcher creates this after a trusted helper has installed all layers. No public
+/// constructor or Deserialize exists. It describes a launch, not remote attestation (F2).
+#[derive(Debug)]
+pub struct SandboxEvidence {
+    _private: (),
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxLauncher {
+    executable: PathBuf,
+}
+impl SandboxLauncher {
+    /// The binary must dispatch `sandbox` through `reexec_entry` before starting any runtime.
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    root: PathBuf,
+    request: Option<SandboxRequest>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    layer: String,
+    outcome: Option<Outcome>,
+    landlock_abi: Option<u32>,
+    host_pid: Option<u32>,
+}
+
+/// The binary calls this first in main. Ordinary roles return None. Sandbox invocations always
+/// terminate through the returned exit code and must never fall through into role dispatch.
+/// Internal stages are bounded, argv-only plans containing no tokens or secret values.
+pub fn reexec_entry() -> Result<Option<i32>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_none_or(|a| a != "sandbox") {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let result = linux::entry(&args[1..]);
+        match result {
+            Ok(code) => Ok(Some(code)),
+            Err(error) => {
+                // The parent reads a bounded typed failure; no OS/parser error can echo a value.
+                let layer = match &error {
+                    Error::Refused { context, .. } => *context,
+                    _ => "sandbox I/O",
+                };
+                let _ = linux::reply(&Reply {
+                    layer: layer.into(),
+                    outcome: Some(if error.outcome() == Outcome::Malformed {
+                        Outcome::Malformed
+                    } else {
+                        Outcome::CapabilityAbsent
+                    }),
+                    landlock_abi: None,
+                    host_pid: None,
+                });
+                Ok(Some(125))
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(Error::absent(
+            "sandbox construction not built for this platform",
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub use linux_or_unix::SandboxChild;
+
+#[cfg(unix)]
+mod linux_or_unix {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::unix::{net::UnixStream, process::CommandExt},
+        process::{Child, Command, ExitStatus, Stdio},
+        time::Duration,
+    };
+    use tempfile::TempDir;
+
+    /// Owns the namespace keeper and its mountpoint. Drop kills and reaps the keeper; the PID-1
+    /// helper has a parent-death signal, so killing it also destroys every process in its namespace.
+    pub struct SandboxChild {
+        child: Child,
+        root: TempDir,
+        evidence: SandboxEvidence,
+        namespace_init: u32,
+    }
+    impl SandboxChild {
+        pub fn id(&self) -> u32 {
+            self.child.id()
+        }
+        pub fn evidence(&mut self) -> Result<&SandboxEvidence> {
+            if self.child.try_wait()?.is_some() {
+                return Err(Error::absent("sandbox process has exited"));
+            }
+            Ok(&self.evidence)
+        }
+        pub fn wait(&mut self) -> Result<ExitStatus> {
+            Ok(self.child.wait()?)
+        }
+        pub fn terminate(&mut self) -> Result<()> {
+            if self.child.try_wait()?.is_none() {
+                let pid = i32::try_from(self.namespace_init)
+                    .map_err(|_| Error::malformed("namespace PID"))?;
+                match nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                ) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(_) => return Err(Error::absent("terminate namespace init")),
+                }
+            }
+            self.child.wait()?;
+            Ok(())
+        }
+    }
+    impl Drop for SandboxChild {
+        fn drop(&mut self) {
+            let _ = self.terminate();
+            let _ = &self.root;
+        }
+    }
+
+    impl SandboxLauncher {
+        /// The sole inherited application descriptor is `gate`, connected before confinement.
+        /// Target fd 0/1/2 refer to it and RTK_GATE_FD=0. The gate owns request/output framing.
+        /// No pathname to the custodian or daemon is exposed inside the private root.
+        pub fn launch(
+            &self,
+            mut request: SandboxRequest,
+            gate: UnixStream,
+        ) -> Result<SandboxChild> {
+            request.validate()?;
+            request.executable = request.executable.canonicalize()?;
+            if let Some(path) = &mut request.workspace {
+                *path = path.canonicalize()?;
+            }
+            let (child, root, status) = self.start(Some(request), gate, "launch")?;
+            if status.outcome.is_some() {
+                return Err(Error::absent("sandbox layer could not be applied"));
+            }
+            let namespace_init = status
+                .host_pid
+                .ok_or_else(|| Error::absent("namespace init identity"))?;
+            Ok(SandboxChild {
+                child,
+                root,
+                evidence: SandboxEvidence { _private: () },
+                namespace_init,
+            })
+        }
+        /// Independent syscall probes and the complete construction run in disposable children.
+        pub fn probe(&self) -> Result<SandboxSupport> {
+            let mut support = SandboxSupport::default();
+            for stage in ["probe-user", "probe-seccomp", "probe-landlock", "launch"] {
+                let (unused, gate) = UnixStream::pair()?;
+                let (mut child, root, response) = self.start(None, gate, stage)?;
+                let status = child.wait()?;
+                drop(unused);
+                drop(root);
+                let ok = response.outcome.is_none() && status.success();
+                match stage {
+                    "probe-user" => support.user_namespaces = ok,
+                    "probe-seccomp" => support.seccomp = ok,
+                    "probe-landlock" => support.landlock_abi = response.landlock_abi,
+                    _ => {
+                        support.complete_construction = ok;
+                        if !ok {
+                            support.refusal = Some(Outcome::CapabilityAbsent);
+                            support.failed_layer = Some(response.layer);
+                        }
+                    }
+                }
+            }
+            Ok(support)
+        }
+        fn start(
+            &self,
+            request: Option<SandboxRequest>,
+            gate: UnixStream,
+            stage: &str,
+        ) -> Result<(Child, TempDir, Reply)> {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (request, gate, stage);
+                return Err(Error::absent("Linux sandbox"));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let root = tempfile::Builder::new().prefix("rtkd-cell-").tempdir()?;
+                let has_request = request.is_some();
+                let plan = serde_json::to_string(&Plan {
+                    root: root.path().to_owned(),
+                    request,
+                })
+                .map_err(|_| Error::malformed("sandbox plan"))?;
+                let (mut report, output) = UnixStream::pair()?;
+                report.set_read_timeout(Some(Duration::from_secs(10)))?;
+                let mut child = Command::new(&self.executable)
+                    .args(["sandbox", stage, &plan])
+                    .env_clear()
+                    .stdin(Stdio::from(std::os::fd::OwnedFd::from(gate)))
+                    .stdout(Stdio::from(std::os::fd::OwnedFd::from(output)))
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()?;
+                let received = read_reply(&mut report);
+                match received {
+                    Ok(response)
+                        if response.outcome.is_none() || stage != "launch" || !has_request =>
+                    {
+                        Ok((child, root, response))
+                    }
+                    Ok(response) => {
+                        let _ = child.kill();
+                        child.wait()?;
+                        Err(Error::refused(
+                            response.outcome.unwrap_or(Outcome::CapabilityAbsent),
+                            "sandbox setup",
+                        ))
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+    fn read_reply(reader: &mut impl Read) -> Result<Reply> {
+        let mut length = [0; 4];
+        reader
+            .read_exact(&mut length)
+            .map_err(|_| Error::absent("sandbox setup reply"))?;
+        let n = u32::from_be_bytes(length) as usize;
+        if n > 4096 {
+            return Err(Error::malformed("sandbox reply size"));
+        }
+        let mut bytes = vec![0; n];
+        reader.read_exact(&mut bytes)?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::malformed("sandbox reply"))
+    }
+    pub(super) fn write_reply(value: &Reply) -> Result<()> {
+        let bytes = serde_json::to_vec(value).map_err(|_| Error::malformed("sandbox reply"))?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        stdout.write_all(&bytes)?;
+        stdout.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    pub(super) use super::linux_or_unix::write_reply as reply;
+    use super::*;
+    use landlock::{
+        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetStatus,
+    };
+    use nix::{
+        mount::{MntFlags, MsFlags, mount, umount2},
+        sched::{CloneFlags, unshare},
+        sys::{prctl, signal::Signal},
+        unistd,
+    };
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::process::CommandExt,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    fn layer<T, E>(result: std::result::Result<T, E>, name: &'static str) -> Result<T> {
+        result.map_err(|_| Error::absent(name))
+    }
+    pub(super) fn entry(args: &[OsString]) -> Result<i32> {
+        if args.len() != 2 {
+            return Err(Error::malformed("sandbox arguments"));
+        }
+        let stage = args[0]
+            .to_str()
+            .ok_or_else(|| Error::malformed("sandbox stage"))?;
+        let raw = args[1]
+            .to_str()
+            .filter(|v| v.len() <= MAX_PLAN + 4096)
+            .ok_or_else(|| Error::malformed("sandbox plan size"))?;
+        let plan: Plan = serde_json::from_str(raw).map_err(|_| Error::malformed("sandbox plan"))?;
+        if let Some(request) = &plan.request {
+            request.validate()?;
+        }
+        if fs::read_dir("/proc/self/task")?.count() != 1 {
+            return Err(Error::absent(
+                "sandbox requires a single thread before Tokio",
+            ));
+        }
+        close_inherited()?;
+        match stage {
+            "probe-user" => {
+                layer(unshare(CloneFlags::CLONE_NEWUSER), "user namespace")?;
+                success(None)?;
+                Ok(0)
+            }
+            "probe-seccomp" => {
+                seccomp()?;
+                success(None)?;
+                Ok(0)
+            }
+            "probe-landlock" => {
+                let abi = restrict(&[], false)?;
+                success(abi)?;
+                Ok(0)
+            }
+            "launch" => keeper(&plan, raw),
+            "init" => init(&plan),
+            _ => Err(Error::malformed("sandbox stage")),
+        }
+    }
+    fn success(abi: Option<u32>) -> Result<()> {
+        reply(&Reply {
+            layer: "all requested layers applied".into(),
+            outcome: None,
+            landlock_abi: abi,
+            host_pid: None,
+        })
+    }
+    fn close_inherited() -> Result<()> {
+        let entries = fs::read_dir("/proc/self/fd")?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for name in entries {
+            if let Some(fd) = name
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|fd| *fd > 2)
+            {
+                // The read_dir descriptor was closed by collection; an EBADF for it is harmless.
+                match unistd::close(fd) {
+                    Ok(()) | Err(nix::errno::Errno::EBADF) => {}
+                    Err(_) => return Err(Error::absent("inherited descriptors")),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn keeper(plan: &Plan, raw: &str) -> Result<i32> {
+        let executable = std::env::current_exe()?;
+        let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
+        layer(
+            unshare(
+                CloneFlags::CLONE_NEWUSER
+                    | CloneFlags::CLONE_NEWNS
+                    | CloneFlags::CLONE_NEWPID
+                    | CloneFlags::CLONE_NEWNET,
+            ),
+            "user/mount/PID/network namespaces",
+        )?;
+        layer(fs::write("/proc/self/setgroups", "deny"), "setgroups")?;
+        layer(
+            fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")),
+            "uid map",
+        )?;
+        layer(
+            fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")),
+            "gid map",
+        )?;
+        let mut child = Command::new(executable)
+            .args(["sandbox", "init", raw])
+            .env_clear()
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let status = child.wait()?;
+        let _ = plan;
+        Ok(status.code().unwrap_or(125))
+    }
+    fn init(plan: &Plan) -> Result<i32> {
+        // CLONE_NEWPID affects the Command child, not its keeper. Check before mounting /proc.
+        if unistd::getpid().as_raw() != 1 {
+            return Err(Error::absent("PID namespace init"));
+        }
+        layer(
+            prctl::set_pdeathsig(Signal::SIGKILL),
+            "namespace keeper lifetime",
+        )?;
+        layer(
+            mount(
+                None::<&str>,
+                "/",
+                None::<&str>,
+                MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+                None::<&str>,
+            ),
+            "private mounts",
+        )?;
+        // iproute2 is the documented safe helper for bringing lo up; no interface or route is added.
+        let status = layer(
+            Command::new("/usr/bin/ip")
+                .args(["link", "set", "lo", "up"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+            "loopback link",
+        )?;
+        if !status.success() {
+            return Err(Error::absent("loopback link"));
+        }
+        let host_pid = fs::read_link("/proc/self")?
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| Error::absent("namespace init host PID"))?;
+        let root = &plan.root;
+        let md = layer(fs::symlink_metadata(root), "private root")?;
+        if !md.is_dir() || md.file_type().is_symlink() {
+            return Err(Error::absent("private root"));
+        }
+        layer(
+            mount(
+                Some("tmpfs"),
+                root,
+                Some("tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some("size=64m,mode=0700"),
+            ),
+            "private root tmpfs",
+        )?;
+        // Bind only system runtime files and the one executable, never /home, /run, /etc or host /proc.
+        for name in ["usr", "dev", "proc", "tmp", "workspace", ".old"] {
+            fs::create_dir(root.join(name))?;
+        }
+        bind(Path::new("/usr"), &root.join("usr"), true)?;
+        for name in ["bin", "sbin", "lib", "lib64"] {
+            let source = PathBuf::from(format!("/{name}"));
+            match fs::symlink_metadata(&source) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    std::os::unix::fs::symlink(fs::read_link(&source)?, root.join(name))?;
+                }
+                Ok(_) => {
+                    fs::create_dir(root.join(name))?;
+                    bind(&source, &root.join(name), true)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for name in ["null", "zero", "urandom"] {
+            let dest = root.join("dev").join(name);
+            fs::File::create(&dest)?;
+            bind(&PathBuf::from(format!("/dev/{name}")), &dest, false)?;
+        }
+        if let Some(request) = &plan.request {
+            fs::File::create(root.join("program"))?;
+            bind(&request.executable, &root.join("program"), true)?;
+            if let Some(workspace) = &request.workspace {
+                bind(workspace, &root.join("workspace"), false)?;
+            }
+        }
+        layer(
+            mount(
+                Some("proc"),
+                &root.join("proc"),
+                Some("proc"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                None::<&str>,
+            ),
+            "PID-scoped proc",
+        )?;
+        layer(
+            unistd::pivot_root(root, &root.join(".old")),
+            "pivot private root",
+        )?;
+        std::env::set_current_dir("/")?;
+        layer(umount2("/.old", MntFlags::MNT_DETACH), "detach host root")?;
+        fs::remove_dir("/.old")?;
+        let writable = plan.request.as_ref().is_some_and(|r| r.workspace.is_some());
+        let mut paths = vec![PathBuf::from("/usr"), PathBuf::from("/proc")];
+        for name in ["/bin", "/sbin", "/lib", "/lib64", "/program"] {
+            if Path::new(name).exists() {
+                paths.push(name.into());
+            }
+        }
+        let abi = restrict(&paths, writable)?;
+        seccomp()?;
+        reply(&Reply {
+            layer: "all requested layers applied".into(),
+            outcome: None,
+            landlock_abi: abi,
+            host_pid: Some(host_pid),
+        })?;
+        let Some(request) = &plan.request else {
+            return Ok(0);
+        };
+        // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
+        // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
+        unistd::dup2_stdout(std::io::stdin()).map_err(|_| Error::absent("gate stdout"))?;
+        unistd::dup2_stderr(std::io::stdin()).map_err(|_| Error::absent("gate stderr"))?;
+        if writable {
+            std::env::set_current_dir("/workspace")?;
+        } else {
+            std::env::set_current_dir("/tmp")?;
+        }
+        let error = Command::new("/program")
+            .args(&request.args)
+            .env_clear()
+            .envs(&request.environment)
+            .env("RTK_GATE_FD", "0")
+            .exec();
+        Err(Error::Io(error))
+    }
+    fn bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
+        layer(
+            mount(
+                Some(source),
+                target,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            ),
+            "bind mount",
+        )?;
+        if readonly {
+            layer(
+                mount(
+                    None::<&str>,
+                    target,
+                    None::<&str>,
+                    MsFlags::MS_BIND
+                        | MsFlags::MS_REMOUNT
+                        | MsFlags::MS_RDONLY
+                        | MsFlags::MS_NOSUID,
+                    None::<&str>,
+                ),
+                "read-only bind",
+            )?;
+        }
+        Ok(())
+    }
+    fn restrict(reads: &[PathBuf], workspace: bool) -> Result<Option<u32>> {
+        let abi = ABI::V5;
+        let mut rules = layer(
+            layer(
+                Ruleset::default().handle_access(AccessFs::from_all(abi)),
+                "Landlock access",
+            )?
+            .create(),
+            "Landlock ruleset",
+        )?;
+        for path in reads {
+            let access = if path.is_file() {
+                AccessFs::ReadFile | AccessFs::Execute
+            } else {
+                AccessFs::from_read(abi)
+            };
+            rules = layer(
+                rules.add_rule(PathBeneath::new(
+                    layer(PathFd::new(path), "Landlock path")?,
+                    access,
+                )),
+                "Landlock read rule",
+            )?;
+        }
+        if !reads.is_empty() {
+            for path in ["/tmp"]
+                .into_iter()
+                .chain(workspace.then_some("/workspace"))
+            {
+                rules = layer(
+                    rules.add_rule(PathBeneath::new(
+                        layer(PathFd::new(path), "Landlock writable path")?,
+                        AccessFs::from_all(abi),
+                    )),
+                    "Landlock write rule",
+                )?;
+            }
+            for path in ["/dev/null", "/dev/zero", "/dev/urandom"] {
+                rules = layer(
+                    rules.add_rule(PathBeneath::new(
+                        layer(PathFd::new(path), "Landlock device")?,
+                        AccessFs::ReadFile | AccessFs::WriteFile,
+                    )),
+                    "Landlock device rule",
+                )?;
+            }
+        }
+        let status = layer(rules.restrict_self(), "Landlock restrict")?;
+        if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+            return Err(Error::absent("Landlock FullyEnforced"));
+        }
+        let kernel = match status.landlock {
+            landlock::LandlockStatus::Available {
+                effective_abi,
+                kernel_abi,
+            } => Some(kernel_abi.unwrap_or(effective_abi as i32) as u32),
+            _ => None,
+        };
+        Ok(kernel)
+    }
+    fn seccomp() -> Result<()> {
+        use nix::libc;
+        use seccompiler::{
+            SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+            SeccompRule,
+        };
+        let mut denied = vec![
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_mount_setattr,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_bpf,
+            libc::SYS_userfaultfd,
+            libc::SYS_perf_event_open,
+            libc::SYS_mknodat,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        {
+            denied.push(libc::SYS_mknod);
+            denied.extend((512..=547).map(|n| n | 0x4000_0000));
+        }
+        #[cfg(target_arch = "x86_64")]
+        let denied: Vec<_> = denied
+            .into_iter()
+            .flat_map(|n| [n, n | 0x4000_0000])
+            .collect();
+        let arch = layer(std::env::consts::ARCH.try_into(), "seccomp architecture")?;
+        let mut rules: BTreeMap<_, Vec<SeccompRule>> =
+            denied.into_iter().map(|n| (n, vec![])).collect();
+        let mut clone_rules = Vec::new();
+        for flag in [
+            libc::CLONE_NEWUSER,
+            libc::CLONE_NEWNS,
+            libc::CLONE_NEWPID,
+            libc::CLONE_NEWNET,
+            libc::CLONE_NEWCGROUP,
+            libc::CLONE_NEWUTS,
+            libc::CLONE_NEWIPC,
+        ] {
+            clone_rules.push(layer(
+                SeccompRule::new(vec![layer(
+                    SeccompCondition::new(
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::MaskedEq(flag as u64),
+                        flag as u64,
+                    ),
+                    "clone condition",
+                )?]),
+                "clone rule",
+            )?);
+        }
+        #[cfg(target_arch = "x86_64")]
+        rules.insert(libc::SYS_clone | 0x4000_0000, clone_rules.clone());
+        rules.insert(libc::SYS_clone, clone_rules);
+        // clone3 uses a pointer: refuse it with ENOSYS so libc falls back to filtered clone.
+        let mut clone3_calls = BTreeMap::from([(libc::SYS_clone3, vec![])]);
+        #[cfg(target_arch = "x86_64")]
+        clone3_calls.insert(libc::SYS_clone3 | 0x4000_0000, vec![]);
+        let clone3 = layer(
+            SeccompFilter::new(
+                clone3_calls,
+                SeccompAction::Allow,
+                SeccompAction::Errno(libc::ENOSYS as u32),
+                arch,
+            ),
+            "clone3 filter",
+        )?;
+        let clone3: seccompiler::BpfProgram = layer(clone3.try_into(), "clone3 compile")?;
+        layer(seccompiler::apply_filter(&clone3), "clone3 apply")?;
+        let filter = layer(
+            SeccompFilter::new(
+                rules,
+                SeccompAction::Allow,
+                SeccompAction::Errno(libc::EPERM as u32),
+                arch,
+            ),
+            "seccomp filter",
+        )?;
+        let program: seccompiler::BpfProgram = layer(filter.try_into(), "seccomp compile")?;
+        layer(seccompiler::apply_filter(&program), "seccomp apply")?;
+        Ok(())
+    }
+}

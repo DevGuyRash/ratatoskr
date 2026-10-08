@@ -1,0 +1,589 @@
+//! Separate role processes with per-incarnation IPC tokens, peer PID/UID checks, readiness,
+//! bounded restart backoff, and fail-closed required peers. No endpoint/custodian body lives here.
+use crate::{Error, Result, process::ProcessRole};
+use rtk_env::Clock;
+use rtk_types::{Outcome, Timestamp};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug)]
+pub struct RestartPolicy {
+    pub max_restarts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            max_restarts: 5,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(5),
+        }
+    }
+}
+impl RestartPolicy {
+    pub fn delay(&self, failures: u32) -> Duration {
+        self.initial_backoff
+            .saturating_mul(1u32.checked_shl(failures.min(31)).unwrap_or(u32::MAX))
+            .min(self.max_backoff)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ChildSpec {
+    pub role: ProcessRole,
+    pub required: bool,
+}
+#[derive(Clone, Debug)]
+pub struct SupervisorPlan {
+    pub executable: PathBuf,
+    pub children: Vec<ChildSpec>,
+}
+impl SupervisorPlan {
+    pub fn user(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            children: vec![ChildSpec {
+                role: ProcessRole::Custodian,
+                required: true,
+            }],
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleState {
+    Starting,
+    Running {
+        pid: u32,
+        incarnation: u32,
+        at: Timestamp,
+    },
+    Backoff {
+        attempt: u32,
+        at: Timestamp,
+    },
+    Failed(Outcome),
+    Stopped,
+}
+
+#[cfg(unix)]
+pub use unix::{
+    ChildBootstrap, RoleContext, RoleHandle, Supervisor, read_child_bootstrap, run_child,
+};
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use rand_core::{CryptoRng, RngCore};
+    use rtk_ipc::{
+        AuthenticatedUnixStream, ClientToken, PeerAuthorization, PeerRequired, TokenRegistry,
+        UnixIpcListener,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::{collections::BTreeMap, io::Read, process::Stdio};
+    use tokio::{
+        io::AsyncWriteExt,
+        process::{Child, Command},
+        sync::{mpsc, oneshot, watch},
+        task::JoinSet,
+    };
+    use zeroize::{Zeroize, Zeroizing};
+    const BOOT_LIMIT: usize = 4096;
+    const START_TIMEOUT: Duration = Duration::from_secs(3);
+    const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+    const READY: &[u8] = b"role-ready-v1";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BootstrapMetadata {
+        socket: PathBuf,
+        role: ProcessRole,
+        supervisor_uid: u32,
+        supervisor_pid: u32,
+    }
+    pub struct ChildBootstrap {
+        metadata: BootstrapMetadata,
+        entropy: Zeroizing<[u8; 32]>,
+    }
+    /// Read once from the child's private pipe before Tokio. Tokens never appear in argv, env,
+    /// configuration, temporary files or Debug. A new seed/token is minted after every restart.
+    pub fn read_child_bootstrap(role: ProcessRole) -> Result<ChildBootstrap> {
+        let mut input = std::io::stdin().lock();
+        let mut entropy = Zeroizing::new([0; 32]);
+        input.read_exact(&mut *entropy)?;
+        let mut len = [0; 4];
+        input.read_exact(&mut len)?;
+        let n = u32::from_be_bytes(len) as usize;
+        if n > BOOT_LIMIT {
+            return Err(Error::malformed("role bootstrap size"));
+        }
+        let mut bytes = vec![0; n];
+        input.read_exact(&mut bytes)?;
+        let metadata: BootstrapMetadata =
+            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("role bootstrap"))?;
+        if metadata.role != role {
+            return Err(Error::denied("bootstrap role binding"));
+        }
+        Ok(ChildBootstrap { metadata, entropy })
+    }
+    // rtk-ipc has no import-token API. Replay exactly one fresh CSPRNG draw into a new private
+    // registry on each side (id=1). This adapter is private, used only by TokenRegistry::mint,
+    // and erases its one-use input. It cannot be used as a stream cipher or general RNG.
+    struct TokenEntropy {
+        bytes: Zeroizing<[u8; 32]>,
+        used: bool,
+    }
+    impl RngCore for TokenEntropy {
+        fn next_u32(&mut self) -> u32 {
+            unreachable!("token mint uses try_fill_bytes only")
+        }
+        fn next_u64(&mut self) -> u64 {
+            unreachable!("token mint uses try_fill_bytes only")
+        }
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            unreachable!("token mint uses try_fill_bytes only")
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
+            if self.used || dest.len() != 32 {
+                return Err(rand_core::Error::from(std::num::NonZeroU32::MIN));
+            }
+            dest.copy_from_slice(&*self.bytes);
+            self.bytes.zeroize();
+            self.used = true;
+            Ok(())
+        }
+    }
+    impl CryptoRng for TokenEntropy {}
+    fn token_from_entropy(bytes: Zeroizing<[u8; 32]>) -> Result<(TokenRegistry, ClientToken)> {
+        let registry = TokenRegistry::new();
+        let token = registry.mint(&mut TokenEntropy { bytes, used: false })?;
+        Ok((registry, token))
+    }
+
+    pub struct RoleContext {
+        pub role: ProcessRole,
+        /// Application traffic has its own authenticated stream so the lifetime monitor can keep
+        /// recv pending while a role body waits for work or performs an operation.
+        pub channel: AuthenticatedUnixStream,
+        pub cancellation: CancellationToken,
+        ready: Option<oneshot::Sender<()>>,
+    }
+    impl RoleContext {
+        /// Call after initialization and required-peer authentication, before accepting work.
+        pub fn ready(&mut self) -> Result<()> {
+            self.ready
+                .take()
+                .ok_or_else(|| Error::denied("role already ready"))?
+                .send(())
+                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor gone"))
+        }
+    }
+    /// The role body is a single owned future. The monitor closes admission on supervisor loss,
+    /// cancels the body and waits for it; a noncooperative child is killed/reaped by its parent.
+    /// No task is spawned by this seam. Existing wasm hosts can receive `context.channel` here.
+    pub async fn run_child<F, Fut>(bootstrap: ChildBootstrap, body: F) -> Result<()>
+    where
+        F: FnOnce(RoleContext) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let (_, token) = token_from_entropy(bootstrap.entropy)?;
+        let connect = || {
+            rtk_ipc::connect_unix_with_server_uid(
+                &bootstrap.metadata.socket,
+                &token,
+                bootstrap.metadata.supervisor_uid,
+            )
+        };
+        let mut monitor = connect().await?;
+        if monitor.peer_credentials().pid != Some(bootstrap.metadata.supervisor_pid) {
+            return Err(Error::denied("supervisor PID"));
+        }
+        monitor.send(b"monitor").await?;
+        let mut channel = connect().await?;
+        if channel.peer_credentials().pid != Some(bootstrap.metadata.supervisor_pid) {
+            return Err(Error::denied("supervisor application PID"));
+        }
+        channel.send(b"application").await?;
+        let cancellation = CancellationToken::new();
+        let (ready, wait_ready) = oneshot::channel();
+        let work = body(RoleContext {
+            role: bootstrap.metadata.role,
+            channel,
+            cancellation: cancellation.clone(),
+            ready: Some(ready),
+        });
+        tokio::pin!(work);
+        // recv cancellation below always discards its stream; partial framing is never reused.
+        tokio::select! {
+            result=&mut work=>return result,
+            result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?;},
+            _=monitor.recv()=>{cancellation.cancel();return work.await;}
+        }
+        monitor.send(READY).await?;
+        tokio::select! {result=&mut work=>result,_=monitor.recv()=>{cancellation.cancel();work.await}}
+    }
+
+    struct Call {
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<Vec<u8>>>,
+    }
+    #[derive(Clone)]
+    pub struct RoleHandle {
+        state: watch::Receiver<RoleState>,
+        guard: PeerRequired,
+        calls: mpsc::Sender<Call>,
+    }
+    impl RoleHandle {
+        pub fn state(&self) -> RoleState {
+            self.state.borrow().clone()
+        }
+        pub fn check(&self) -> Result<()> {
+            if !matches!(self.state(), RoleState::Running { .. }) {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "required role not running",
+                ));
+            }
+            self.guard.check()?;
+            Ok(())
+        }
+        pub async fn wait_running(&mut self) -> Result<RoleState> {
+            loop {
+                match self.state() {
+                    s @ RoleState::Running { .. } => {
+                        self.check()?;
+                        return Ok(s);
+                    }
+                    RoleState::Failed(outcome) => {
+                        return Err(Error::refused(outcome, "child restart budget exhausted"));
+                    }
+                    RoleState::Stopped => {
+                        return Err(Error::refused(Outcome::TargetUnavailable, "child stopped"));
+                    }
+                    _ => {}
+                }
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+        }
+        /// Bounded request/reply IPC for the role body. Part B owns the payload's typed schema.
+        pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+            self.check()?;
+            if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
+                return Err(Error::malformed("role frame size"));
+            }
+            let (reply, received) = oneshot::channel();
+            self.calls
+                .try_send(Call { payload, reply })
+                .map_err(|_| Error::refused(Outcome::Overloaded, "role request queue"))?;
+            received
+                .await
+                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "role disconnected"))?
+        }
+    }
+    pub struct Supervisor {
+        handles: BTreeMap<ProcessRole, (bool, RoleHandle)>,
+        tasks: JoinSet<()>,
+        cancel: CancellationToken,
+    }
+    impl Supervisor {
+        pub fn start(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+        ) -> Result<Self> {
+            if !plan.executable.is_absolute()
+                || plan.children.is_empty()
+                || plan.children.len() > 32
+                || restart.max_restarts > 100
+                || restart.initial_backoff.is_zero()
+                || restart.max_backoff < restart.initial_backoff
+                || restart.max_backoff > Duration::from_secs(60)
+            {
+                return Err(Error::malformed("supervisor limits"));
+            }
+            let mut unique = std::collections::BTreeSet::new();
+            if plan
+                .children
+                .iter()
+                .any(|s| s.role == ProcessRole::Run || !unique.insert(s.role))
+            {
+                return Err(Error::malformed("duplicate or recursive child role"));
+            }
+            let cancel = CancellationToken::new();
+            let mut handles = BTreeMap::new();
+            let mut tasks = JoinSet::new();
+            for spec in plan.children {
+                let (publish, state) = watch::channel(RoleState::Starting);
+                let (calls, receiver) = mpsc::channel(8);
+                let guard = PeerRequired::new();
+                handles.insert(
+                    spec.role,
+                    (
+                        spec.required,
+                        RoleHandle {
+                            state,
+                            guard: guard.clone(),
+                            calls,
+                        },
+                    ),
+                );
+                tasks.spawn(role_loop(
+                    plan.executable.clone(),
+                    spec.role,
+                    restart.clone(),
+                    clock.clone(),
+                    cancel.child_token(),
+                    publish,
+                    guard,
+                    receiver,
+                ));
+            }
+            Ok(Self {
+                handles,
+                tasks,
+                cancel,
+            })
+        }
+        pub fn role(&self, role: ProcessRole) -> Result<RoleHandle> {
+            self.handles
+                .get(&role)
+                .map(|(_, h)| h.clone())
+                .ok_or_else(|| Error::malformed("unconfigured role"))
+        }
+        pub fn require_peers(&self) -> Result<()> {
+            for (required, handle) in self.handles.values() {
+                if *required {
+                    handle.check()?;
+                }
+            }
+            Ok(())
+        }
+        pub async fn shutdown(mut self) -> Result<()> {
+            self.cancel.cancel();
+            let mut failed = false;
+            while let Some(result) = self.tasks.join_next().await {
+                failed |= result.is_err();
+            }
+            if failed {
+                Err(Error::refused(Outcome::Failed, "supervisor task failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Drop for Supervisor {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            self.tasks.abort_all();
+        }
+    }
+
+    struct OwnedChild(Child, i32);
+    impl OwnedChild {
+        async fn stop(&mut self) {
+            self.kill_group();
+            let _ = self.0.start_kill();
+            let _ = self.0.wait().await;
+        }
+        fn kill_group(&self) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.1),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            self.kill_group();
+            let _ = self.0.start_kill();
+        }
+    }
+    struct Incarnation {
+        child: OwnedChild,
+        monitor: AuthenticatedUnixStream,
+        application: AuthenticatedUnixStream,
+        tokens: TokenRegistry,
+        token: ClientToken,
+        _directory: tempfile::TempDir,
+    }
+    impl Drop for Incarnation {
+        fn drop(&mut self) {
+            self.tokens.revoke(self.token.id());
+        }
+    }
+    async fn start_child(
+        executable: &std::path::Path,
+        role: ProcessRole,
+        guard: &PeerRequired,
+    ) -> Result<Incarnation> {
+        let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
+        let socket = directory.path().join("peer.sock");
+        let mut entropy = Zeroizing::new([0; 32]);
+        rand_core::OsRng
+            .try_fill_bytes(&mut *entropy)
+            .map_err(|_| Error::refused(Outcome::Failed, "role token entropy"))?;
+        let (tokens, token) = token_from_entropy(entropy.clone())?;
+        let listener =
+            UnixIpcListener::bind(&socket, PeerAuthorization::for_current_user(tokens.clone()))
+                .await?;
+        let mut command = Command::new(executable);
+        command
+            .args(role.argv())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let spawned = command.spawn()?;
+        let pid = spawned
+            .id()
+            .ok_or_else(|| Error::refused(Outcome::Failed, "child PID"))?;
+        let mut child = OwnedChild(
+            spawned,
+            i32::try_from(pid).map_err(|_| Error::malformed("child PID"))?,
+        );
+        let metadata = BootstrapMetadata {
+            socket,
+            role,
+            supervisor_uid: nix::unistd::geteuid().as_raw(),
+            supervisor_pid: std::process::id(),
+        };
+        let bytes =
+            serde_json::to_vec(&metadata).map_err(|_| Error::malformed("role bootstrap"))?;
+        let mut stdin = child
+            .0
+            .stdin
+            .take()
+            .ok_or_else(|| Error::refused(Outcome::Failed, "child pipe"))?;
+        stdin.write_all(&*entropy).await?;
+        entropy.zeroize();
+        stdin.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+        stdin.write_all(&bytes).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        let handshake = async {
+            let mut monitor = accept_child(&listener, pid, b"monitor").await?;
+            let application = accept_child(&listener, pid, b"application").await?;
+            if monitor.recv().await? != READY {
+                return Err(Error::denied("child readiness"));
+            }
+            Ok::<_, Error>((monitor.hold(guard), application))
+        };
+        match tokio::time::timeout(START_TIMEOUT, handshake).await {
+            Ok(Ok((monitor, application))) => Ok(Incarnation {
+                child,
+                monitor,
+                application,
+                tokens,
+                token,
+                _directory: directory,
+            }),
+            result => {
+                tokens.revoke(token.id());
+                child.stop().await;
+                match result {
+                    Ok(Err(e)) => Err(e),
+                    _ => Err(Error::refused(
+                        Outcome::TargetUnavailable,
+                        "child readiness timeout",
+                    )),
+                }
+            }
+        }
+    }
+    async fn accept_child(
+        listener: &UnixIpcListener,
+        pid: u32,
+        kind: &[u8],
+    ) -> Result<AuthenticatedUnixStream> {
+        // The total start deadline bounds rogue handshakes; only this child's kernel PID can hold
+        // the required-peer lease. An agent with another token/UID/PID never establishes readiness.
+        loop {
+            let pending = listener.accept().await?;
+            if let Ok(mut stream) = pending.authenticate().await
+                && stream.peer_credentials().pid == Some(pid)
+                && stream.recv().await? == kind
+            {
+                return Ok(stream);
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn role_loop(
+        executable: PathBuf,
+        role: ProcessRole,
+        restart: RestartPolicy,
+        clock: Arc<dyn Clock>,
+        cancel: CancellationToken,
+        publish: watch::Sender<RoleState>,
+        guard: PeerRequired,
+        mut calls: mpsc::Receiver<Call>,
+    ) {
+        let mut attempt = 0;
+        loop {
+            publish.send_replace(RoleState::Starting);
+            if cancel.is_cancelled() {
+                break;
+            }
+            // Startup has its own finite handshake deadline and owns cleanup; shutdown waits
+            // for that boundary instead of dropping a startup future before its child is reaped.
+            let mut incarnation = start_child(&executable, role, &guard).await.ok();
+            if let Some(session) = incarnation.as_mut() {
+                let pid = session.child.0.id().unwrap_or(0);
+                publish.send_replace(RoleState::Running {
+                    pid,
+                    incarnation: attempt,
+                    at: clock.now(),
+                });
+                // Monitor stays pinned across application requests. Framing futures canceled by
+                // a child exit, timeout or shutdown are discarded together with their stream.
+                let monitor = session.monitor.recv();
+                tokio::pin!(monitor);
+                loop {
+                    tokio::select! {biased;
+                        _=cancel.cancelled()=>break,
+                        _=session.child.0.wait()=>break,
+                        _=&mut monitor=>break,
+                        call=calls.recv()=>{
+                            let Some(call)=call else {break};
+                            let request=async {session.application.send(&call.payload).await?;session.application.recv().await.map_err(Error::from)};
+                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::TargetUnavailable,"role stopping")),_= &mut monitor=>Err(Error::refused(Outcome::TargetUnavailable,"role monitor lost")),r=tokio::time::timeout(CALL_TIMEOUT,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                            let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
+                            let _=call.reply.send(result);if failed {break}
+                        }
+                    }
+                }
+            }
+            // Invalidate availability before awaiting process cleanup or considering a restart.
+            publish.send_replace(RoleState::Backoff {
+                attempt,
+                at: clock.now(),
+            });
+            if let Some(mut session) = incarnation.take() {
+                session.tokens.revoke(session.token.id());
+                session.child.stop().await;
+                drop(session);
+            }
+            while let Ok(call) = calls.try_recv() {
+                let _ = call.reply.send(Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "role incarnation ended",
+                )));
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+            if attempt >= restart.max_restarts {
+                publish.send_replace(RoleState::Failed(Outcome::TargetUnavailable));
+                return;
+            }
+            let delay = restart.delay(attempt);
+            attempt += 1;
+            tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
+        }
+        publish.send_replace(RoleState::Stopped);
+    }
+}
