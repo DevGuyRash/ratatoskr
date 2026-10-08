@@ -659,8 +659,10 @@ impl EffectMachine {
         self.state = AttemptState::OutcomeUnknown;
         Ok(RecoveryAction::Reconcile)
     }
-    /// Replay epoch increments from committed reconciliations before recovering the latest
-    /// attempt. This is the only restoration path to a nonzero epoch; arbitrary setters are absent.
+    /// Replay epoch increments from committed reconciliations, then call `recover` for every
+    /// attempt in the restored epoch in journal order, starting with its first attempt. Recovering
+    /// only the latest attempt would incorrectly restart the E2 key-retention window. This is the
+    /// only restoration path to a nonzero epoch; arbitrary setters are absent.
     pub fn restore_epochs(&mut self, records: &[EpochResolution]) -> Result<()> {
         if self.state != AttemptState::NoAttempt || self.record.is_some() || self.epoch != 0 {
             return Err(Outcome::PolicyDenied.into());

@@ -220,6 +220,90 @@ fn pb1_to_pb5_recovery_uses_only_durable_evidence_for_each_effect_contract() {
 }
 
 #[test]
+fn restored_epoch_replay_keeps_the_first_e2_attempt_retention_origin() {
+    let key = signer(1);
+    let ek = EffectKey::from_bytes([1; 32]);
+    let mut declaration = declaration(EffectClass::E2, E3Stance::AtMostOnce);
+    declaration.external_retention = DurationMs::from_days(9);
+    let mut restored = EffectMachine::new(
+        effect(1),
+        r(1),
+        classify_operation(Some(declaration)).unwrap(),
+    )
+    .unwrap();
+    // The journal first contains a committed negative reconciliation for the preceding epoch.
+    restored
+        .restore_epochs(&[EpochResolution {
+            record: Signed::sign(
+                ReconciliationRecord {
+                    attempt_id: a(1),
+                    effect_id: effect(1),
+                    request_id: r(1),
+                    resolution: Resolution::ConfirmedNotDone,
+                    reconciler: d(1),
+                    time: t(0),
+                    next_attempt_epoch: Some(1),
+                },
+                &key,
+            )
+            .unwrap(),
+            binding: binding(&key, d(1)),
+            decision: ReconcilerDecision::Authorized,
+        }])
+        .unwrap();
+    let expected_key = rtk_proto::ExtKey(ext_key(&ek, &effect(1), 1));
+    // Replay both attempts in the restored epoch, at day 0 and day 5, before doing any lookup.
+    for (id, at) in [
+        (a(2), t(1)),
+        (a(3), t(1).saturating_add(DurationMs::from_days(5))),
+    ] {
+        let mut record = attempt(&key, id, EffectClass::E2, false, BTreeSet::new())
+            .record()
+            .statement
+            .clone();
+        record.time = at;
+        assert_eq!(
+            restored
+                .recover(
+                    Signed::sign(record, &key).unwrap(),
+                    None,
+                    &binding(&key, d(1)),
+                    "op",
+                    &[1u8],
+                    &r(1),
+                    true,
+                    &ek,
+                )
+                .unwrap(),
+            RecoveryAction::Lookup(expected_key)
+        );
+    }
+    let end = t(1).saturating_add(declaration.external_retention);
+    assert_eq!(
+        restored
+            .clone()
+            .lookup_result(LookupResult::NotFound, true, t(end.as_millis() - 1))
+            .unwrap(),
+        AttemptState::RetryReady
+    );
+    for now in [end, t(1).saturating_add(DurationMs::from_days(10))] {
+        assert_eq!(
+            restored
+                .lookup_result(LookupResult::NotFound, true, now)
+                .unwrap(),
+            AttemptState::LookingUp
+        );
+        assert_eq!(
+            restored
+                .start_call(&ek, &checks(), now)
+                .unwrap_err()
+                .outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+    }
+}
+
+#[test]
 fn outcomes_remain_recordable_after_policy_burn_budget_and_deadline_change() {
     for lookup in [false, true] {
         let class = if lookup {
