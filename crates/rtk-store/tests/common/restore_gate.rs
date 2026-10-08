@@ -47,7 +47,7 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
     );
     let mut row_count = 1;
     for (decision, expected) in [
-        (closed.clone(), "outcome-unknown: evidence-gap"),
+        (closed.clone(), "journal-unavailable"),
         (
             RestoreDecision::FailClosed {
                 failures: vec![(JournalKind::Evidence, RestoreFailure::HashChainGap)],
@@ -185,6 +185,41 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
         .await
         .unwrap();
     }
+    primary.set_restore_decision(&closed).await.unwrap();
+    let mut marked = primary
+        .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+        .await
+        .unwrap();
+    marked
+        .put(
+            evidence_gap_id(fixtures::attempt_record().request_id),
+            b"outcome-unknown: evidence-gap".to_vec(),
+        )
+        .await
+        .unwrap();
+    marked.commit().await.unwrap();
+    let record = fixtures::attempt_record();
+    let event = EvidenceEvent::Attempt(Box::new(
+        AttemptEvent::new(
+            Signed::sign(record, &keys.device).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    let error = commit_evidence_event(
+        primary,
+        journal,
+        space,
+        lease,
+        &event,
+        compute,
+        |_| Box::pin(async { panic!("marked evidence gap must not validate") }),
+        &apply,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.outcome().to_string(), "outcome-unknown: evidence-gap");
     primary
         .set_restore_decision(&RestoreDecision::Serve)
         .await
@@ -200,9 +235,7 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
 pub async fn verify_restart<P: RestoreStore + JournalApplier>(primary: &P) {
     assert_eq!(
         primary.restore_refusal().await.unwrap(),
-        Some(Outcome::OutcomeUnknown {
-            reason: Some(rtk_types::UnknownReason::EvidenceGap)
-        })
+        Some(Outcome::JournalUnavailable)
     );
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
     primary

@@ -66,12 +66,20 @@ impl RestoreDecision {
         matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|(_, f)| *f == RestoreFailure::LocalOnly))
     }
 
-    /// Refusal for authority and E2/E3 work; ordinary operations use `journal-unavailable`
-    /// under a full restore gate, and remain available under a LocalOnly gate.
-    /// An unreachable journal is `journal-unavailable`; an unprovable history is an evidence gap.
+    /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available under a
+    /// LocalOnly gate. An unreachable journal, including a LocalOnly journal after restore, is
+    /// `journal-unavailable`; an unprovable history is an evidence gap for already marked work.
     pub fn refusal(&self) -> Option<rtk_types::Outcome> {
         match self {
             Self::Serve => None,
+            Self::FailClosed { failures, .. }
+                if !failures.is_empty()
+                    && failures
+                        .iter()
+                        .all(|(_, f)| *f == RestoreFailure::LocalOnly) =>
+            {
+                Some(rtk_types::Outcome::JournalUnavailable)
+            }
             Self::FailClosed { failures, .. } => Some(
                 if failures
                     .iter()
