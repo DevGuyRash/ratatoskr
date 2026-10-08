@@ -150,46 +150,47 @@ pub async fn isolate_test(name: &str) -> bool {
         return true;
     }
     for runtime in test_runtime_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("supervisor.sock");
-    let listener = rtk_ipc::UnixIpcListener::bind(
-        &path,
-        rtk_ipc::PeerAuthorization::new(nix::unistd::geteuid().as_raw(), tokens),
-    )
-    .await
-    .unwrap();
-    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env("RTK_ISOLATED_TEST_SOCKET", &path)
-        .env("RTK_TEST_RUNTIME", runtime)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let supervisor = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        listener
-            .accept()
-            .await
-            .unwrap()
-            .authenticate()
-            .await
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supervisor.sock");
+        let listener = rtk_ipc::UnixIpcListener::bind(
+            &path,
+            rtk_ipc::PeerAuthorization::new(nix::unistd::geteuid().as_raw(), tokens.clone()),
+        )
         .await
-        .unwrap()
         .unwrap();
-    drop(supervisor);
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("RTK_ISOLATED_TEST_SOCKET", &path)
+            .env("RTK_TEST_RUNTIME", runtime)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let supervisor = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            listener
+                .accept()
+                .await
+                .unwrap()
+                .authenticate()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        drop(supervisor);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     false
 }
@@ -198,7 +199,11 @@ pub fn isolated_placement() -> Placement {
 }
 
 pub fn test_runtime_names() -> &'static [&'static str] {
-    if cfg!(feature = "wasmtime") { &["wasmi", "wasmtime"] } else { &["wasmi"] }
+    if cfg!(feature = "wasmtime") {
+        &["wasmi", "wasmtime"]
+    } else {
+        &["wasmi"]
+    }
 }
 pub fn network_host() -> Box<dyn ExtensionHost> {
     select_runtime(&std::env::var("RTK_TEST_RUNTIME").unwrap()).unwrap()

@@ -108,12 +108,23 @@ fn isolated_child() {
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
         let inherited_key = std::fs::File::open("/ipc/device-key").unwrap();
-        assert_eq!(IsolatedProcess::from_authenticated_supervisor(&stream).err().unwrap().outcome(), Outcome::CapabilityAbsent);
+        assert_eq!(
+            IsolatedProcess::from_authenticated_supervisor(&stream)
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
         drop(inherited_key);
         let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
         tokio::spawn(async {
-            assert!(std::fs::read("/ipc/device-key").is_err(), "existing runtime threads must also be confined");
-        }).await.unwrap();
+            assert!(
+                std::fs::read("/ipc/device-key").is_err(),
+                "existing runtime threads must also be confined"
+            );
+        })
+        .await
+        .unwrap();
         // These marker paths are deliberately bind-mounted into the child. The host's
         // own filter, not just bwrap hiding them, must refuse opening all of them.
         for path in ["/ipc/device-key", "/ipc/custodian-key", "/ipc/mls-state"] {
@@ -164,321 +175,323 @@ async fn collect(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
     for runtime in test_runtime_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let socket_dir = tmp.path().join("ipc");
-    std::fs::create_dir(&socket_dir).unwrap();
-    let signals = tokio::net::UnixListener::bind(socket_dir.join("signal")).unwrap();
-    let keys: [_; 3] =
-        ["device-key", "custodian-key", "mls-state"].map(|name| socket_dir.join(name));
-    for key in &keys {
-        std::fs::write(key, b"test-only marker").unwrap();
-    }
-    let key_paths = keys
-        .iter()
-        .map(|p| p.to_str().unwrap())
-        .collect::<Vec<_>>()
-        .join(":");
-    let exe = std::env::current_exe().unwrap();
-    let mut child = tokio::process::Command::new("bwrap")
-        .env("RTK_TEST_RUNTIME", runtime)
-        .args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-net",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--ro-bind",
-        ])
-        .arg(exe)
-        .arg("/test-host")
-        .arg("--bind")
-        .arg(&socket_dir)
-        .arg("/ipc")
-        .args([
-            "--setenv",
-            "RTK_WASM_TEST_CHILD",
-            "1",
-            "--setenv",
-            "RTK_WASM_TEST_KEYS",
-        ])
-        .arg(key_paths)
-        .args([
-            "/test-host",
-            "--exact",
-            "isolated_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let line = output
-                .next_line()
-                .await
-                .unwrap()
-                .expect("child must reach READY");
-            if line.trim() == "READY" {
-                break;
-            }
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join("ipc");
+        std::fs::create_dir(&socket_dir).unwrap();
+        let signals = tokio::net::UnixListener::bind(socket_dir.join("signal")).unwrap();
+        let keys: [_; 3] =
+            ["device-key", "custodian-key", "mls-state"].map(|name| socket_dir.join(name));
+        for key in &keys {
+            std::fs::write(key, b"test-only marker").unwrap();
         }
-    })
-    .await
-    .unwrap();
-    let tokens = rtk_ipc::TokenRegistry::new();
-    let wrong = tokens
-        .mint(&mut rtk_crypto::SeededRng::from_seed([8; 32]))
-        .unwrap();
-    assert!(
-        rtk_ipc::connect_unix(socket_dir.join("host.sock"), &wrong)
-            .await
-            .is_err()
-    );
-    let tokens = rtk_ipc::TokenRegistry::new();
-    let token = tokens
-        .mint(&mut rtk_crypto::SeededRng::from_seed([9; 32]))
-        .unwrap();
-    let mut stream = rtk_ipc::connect_unix(socket_dir.join("host.sock"), &token)
+        let key_paths = keys
+            .iter()
+            .map(|p| p.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = tokio::process::Command::new("bwrap")
+            .env("RTK_TEST_RUNTIME", runtime)
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-net",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind",
+            ])
+            .arg(exe)
+            .arg("/test-host")
+            .arg("--bind")
+            .arg(&socket_dir)
+            .arg("/ipc")
+            .args([
+                "--setenv",
+                "RTK_WASM_TEST_CHILD",
+                "1",
+                "--setenv",
+                "RTK_WASM_TEST_KEYS",
+            ])
+            .arg(key_paths)
+            .args([
+                "/test-host",
+                "--exact",
+                "isolated_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let line = output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("child must reach READY");
+                if line.trim() == "READY" {
+                    break;
+                }
+            }
+        })
         .await
         .unwrap();
-    let (mut signal, _) = signals.accept().await.unwrap();
-    let caps = [
-        Capability::Log,
-        Capability::Plaintext,
-        Capability::Network {
-            origin: "https://example.com".into(),
-        },
-    ];
-    let mut m = manifest(caps.clone());
-    m.log_destinations.insert("logs.example".into());
-    let wasm = wat::parse_str(module(
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let wrong = tokens
+            .mint(&mut rtk_crypto::SeededRng::from_seed([8; 32]))
+            .unwrap();
+        assert!(
+            rtk_ipc::connect_unix(socket_dir.join("host.sock"), &wrong)
+                .await
+                .is_err()
+        );
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let token = tokens
+            .mint(&mut rtk_crypto::SeededRng::from_seed([9; 32]))
+            .unwrap();
+        let mut stream = rtk_ipc::connect_unix(socket_dir.join("host.sock"), &token)
+            .await
+            .unwrap();
+        let (mut signal, _) = signals.accept().await.unwrap();
+        let caps = [
+            Capability::Log,
+            Capability::Plaintext,
+            Capability::Network {
+                origin: "https://example.com".into(),
+            },
+        ];
+        let mut m = manifest(caps.clone());
+        m.log_destinations.insert("logs.example".into());
+        let wasm = wat::parse_str(module(
         &["plaintext_len", "log"],
         "i64.const 0 i64.const 5 i64.const 0 call $log drop i64.const 0 i64.const 0 i64.const 0 call $plaintext_len i32.wrap_i64",
     ))
     .unwrap();
-    let pin = rtk_crypto::sha256(&wasm);
-    let package = ExtensionPackage::sign(m, wasm, &signer()).unwrap();
-    let declaration = match exchange(
-        &mut stream,
-        Command::Install {
-            instance: RegistrationId::from_bytes([4; 16]),
-            package,
-            pin,
-            budgets: Budgets::default(),
-        },
-    )
-    .await
-    {
-        Response::Installed(d) => d,
-        _ => panic!("install failed"),
-    };
-    assert!(declaration.plaintext_recipient);
-    assert!(declaration.destinations.contains("https://example.com"));
-    assert!(declaration.destinations.contains("logs.example"));
-    let mut wrong_declaration = declaration.clone();
-    wrong_declaration.destinations.clear();
-    assert!(matches!(
-        exchange(&mut stream, Command::Declare(wrong_declaration)).await,
-        Response::Refused(_)
-    ));
-    let body = || InvocationInput::Endpoint {
-        header: None,
-        plaintext: zeroize::Zeroizing::new(b"private message".to_vec()),
-    };
-    assert!(matches!(
-        exchange(
+        let pin = rtk_crypto::sha256(&wasm);
+        let package = ExtensionPackage::sign(m, wasm, &signer()).unwrap();
+        let declaration = match exchange(
             &mut stream,
-            Command::Invoke {
-                scope: scope(),
-                input: body()
-            }
+            Command::Install {
+                instance: RegistrationId::from_bytes([4; 16]),
+                package,
+                pin,
+                budgets: Budgets::default(),
+            },
         )
-        .await,
-        Response::Refused(_)
-    ));
-    assert!(matches!(
-        exchange(&mut stream, Command::Declare(declaration)).await,
-        Response::Ok
-    ));
-    let (a, g) = grant_set(Generation(1), caps);
-    for grant in g {
+        .await
+        {
+            Response::Installed(d) => d,
+            _ => panic!("install failed"),
+        };
+        assert!(declaration.plaintext_recipient);
+        assert!(declaration.destinations.contains("https://example.com"));
+        assert!(declaration.destinations.contains("logs.example"));
+        let mut wrong_declaration = declaration.clone();
+        wrong_declaration.destinations.clear();
+        assert!(matches!(
+            exchange(&mut stream, Command::Declare(wrong_declaration)).await,
+            Response::Refused(_)
+        ));
+        let body = || InvocationInput::Endpoint {
+            header: None,
+            plaintext: zeroize::Zeroizing::new(b"private message".to_vec()),
+        };
         assert!(matches!(
             exchange(
                 &mut stream,
-                Command::Grant {
-                    authority: a.clone(),
-                    grant
+                Command::Invoke {
+                    scope: scope(),
+                    input: body()
                 }
             )
             .await,
+            Response::Refused(_)
+        ));
+        assert!(matches!(
+            exchange(&mut stream, Command::Declare(declaration)).await,
             Response::Ok
         ));
-    }
-    assert!(matches!(
-        exchange(
-            &mut stream,
-            Command::Invoke {
-                scope: scope(),
-                input: body()
-            }
-        )
-        .await,
-        Response::Started(_)
-    ));
-    match collect(&mut stream, scope().request).await {
-        Response::Completed(reply) => {
-            assert_eq!(reply.value, 15);
-            assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
-            assert_eq!(
-                reply
-                    .logs_for_export("other.example")
-                    .unwrap_err()
-                    .outcome(),
-                Outcome::PolicyDenied
-            );
+        let (a, g) = grant_set(Generation(1), caps);
+        for grant in g {
+            assert!(matches!(
+                exchange(
+                    &mut stream,
+                    Command::Grant {
+                        authority: a.clone(),
+                        grant
+                    }
+                )
+                .await,
+                Response::Ok
+            ));
         }
-        _ => panic!("invocation failed"),
-    }
+        assert!(matches!(
+            exchange(
+                &mut stream,
+                Command::Invoke {
+                    scope: scope(),
+                    input: body()
+                }
+            )
+            .await,
+            Response::Started(_)
+        ));
+        match collect(&mut stream, scope().request).await {
+            Response::Completed(reply) => {
+                assert_eq!(reply.value, 15);
+                assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
+                assert_eq!(
+                    reply
+                        .logs_for_export("other.example")
+                        .unwrap_err()
+                        .outcome(),
+                    Outcome::PolicyDenied
+                );
+            }
+            _ => panic!("invocation failed"),
+        }
 
-    let secret = SecretRequest {
-        handle: rtk_types::SecretHandleId::from_bytes([7; 16]),
-        use_name: "bound:example".into(),
-        parameters: vec![],
-        response_limit: 32,
-    };
-    let bytes = rtk_codec::to_vec(&secret).unwrap();
-    let escaped = bytes
-        .iter()
-        .map(|b| format!("\\{b:02x}"))
-        .collect::<String>();
-    let text = format!(
-        r#"(module
+        let secret = SecretRequest {
+            handle: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            use_name: "bound:example".into(),
+            parameters: vec![],
+            response_limit: 32,
+        };
+        let bytes = rtk_codec::to_vec(&secret).unwrap();
+        let escaped = bytes
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>();
+        let text = format!(
+            r#"(module
       (import "rtk" "secret_use" (func $use (param i64 i64 i64) (result i64)))
       (import "rtk" "buffer_read" (func $read (param i64 i64 i64) (result i64)))
       (import "rtk" "emit" (func $emit (param i64 i64 i64) (result i64)))
       (memory (export "memory") 1) (data (i32.const 0) "{escaped}") (func (export "health_check") (result i32) i32.const 0)
       (func (export "run") (result i32) i64.const 0 i64.const {} i64.const 0 call $use i64.const 4096 i64.const 32 call $read drop i64.const 4096 i64.const 9 i64.const 0 call $emit drop i32.const 0))"#,
-        bytes.len()
-    );
-    let caps = [
-        Capability::SecretUse {
-            handle: secret.handle,
-            use_name: secret.use_name.clone(),
-        },
-        Capability::Output,
-    ];
-    let wasm = wat::parse_str(text).unwrap();
-    let pin = rtk_crypto::sha256(&wasm);
-    let package = ExtensionPackage::sign(manifest(caps.clone()), wasm, &signer()).unwrap();
-    let (a, g) = grant_set(Generation(2), caps);
-    let declaration = Declaration {
-        instance: RegistrationId::from_bytes([4; 16]),
-        generation: Generation(2),
-        module_hash: pin,
-        plaintext_recipient: false,
-        destinations: ["gate:bound:example".into()].into(),
-    };
-    assert!(matches!(
-        exchange(
-            &mut stream,
-            Command::Swap {
-                package,
-                pin,
-                grants: g.into_iter().map(|g| (a.clone(), g)).collect(),
-                declaration: Some(declaration),
-                quiesce: rtk_types::DurationMs::ZERO
-            }
-        )
-        .await,
-        Response::Swapped(_)
-    ));
-    assert!(matches!(
-        exchange(
-            &mut stream,
-            Command::Invoke {
-                scope: scope(),
-                input: InvocationInput::Empty
-            }
-        )
-        .await,
-        Response::Started(_)
-    ));
-    match collect(&mut stream, scope().request).await {
-        Response::Completed(reply) => assert_eq!(&*reply.output[0].bytes, b"handle:ok"),
-        _ => panic!("gate invocation failed"),
-    }
-    let mut second = scope();
-    second.request = rtk_types::RequestId::from_bytes([11; 16]);
-    assert!(matches!(
-        exchange(
-            &mut stream,
-            Command::Invoke {
-                scope: second,
-                input: InvocationInput::Empty
-            }
-        )
-        .await,
-        Response::Started(_)
-    ));
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(std::time::Duration::from_secs(2), signal.read_u8())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(100),
+            bytes.len()
+        );
+        let caps = [
+            Capability::SecretUse {
+                handle: secret.handle,
+                use_name: secret.use_name.clone(),
+            },
+            Capability::Output,
+        ];
+        let wasm = wat::parse_str(text).unwrap();
+        let pin = rtk_crypto::sha256(&wasm);
+        let package = ExtensionPackage::sign(manifest(caps.clone()), wasm, &signer()).unwrap();
+        let (a, g) = grant_set(Generation(2), caps);
+        let declaration = Declaration {
+            instance: RegistrationId::from_bytes([4; 16]),
+            generation: Generation(2),
+            module_hash: pin,
+            plaintext_recipient: false,
+            destinations: ["gate:bound:example".into()].into(),
+        };
+        assert!(matches!(
             exchange(
                 &mut stream,
-                Command::Collect {
-                    request: rtk_types::RequestId::from_bytes([11; 16])
+                Command::Swap {
+                    package,
+                    pin,
+                    grants: g.into_iter().map(|g| (a.clone(), g)).collect(),
+                    declaration: Some(declaration),
+                    quiesce: rtk_types::DurationMs::ZERO
                 }
             )
-        )
-        .await
-        .unwrap(),
-        Response::Pending(_)
-    ));
-    assert!(matches!(
-        exchange(&mut stream, Command::Revoke(Capability::Output)).await,
-        Response::Ok
-    ));
-    let mut shutdown = tokio::spawn(async move { exchange(&mut stream, Command::Shutdown).await });
-    let premature = tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutdown).await;
-    signal.write_u8(1).await.unwrap();
-    assert!(
-        premature.is_err(),
-        "Stopped must wait for the blocked invocation to terminate"
-    );
-    assert!(matches!(shutdown.await.unwrap(), Response::Stopped));
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success());
+            .await,
+            Response::Swapped(_)
+        ));
+        assert!(matches!(
+            exchange(
+                &mut stream,
+                Command::Invoke {
+                    scope: scope(),
+                    input: InvocationInput::Empty
+                }
+            )
+            .await,
+            Response::Started(_)
+        ));
+        match collect(&mut stream, scope().request).await {
+            Response::Completed(reply) => assert_eq!(&*reply.output[0].bytes, b"handle:ok"),
+            _ => panic!("gate invocation failed"),
+        }
+        let mut second = scope();
+        second.request = rtk_types::RequestId::from_bytes([11; 16]);
+        assert!(matches!(
+            exchange(
+                &mut stream,
+                Command::Invoke {
+                    scope: second,
+                    input: InvocationInput::Empty
+                }
+            )
+            .await,
+            Response::Started(_)
+        ));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(2), signal.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                exchange(
+                    &mut stream,
+                    Command::Collect {
+                        request: rtk_types::RequestId::from_bytes([11; 16])
+                    }
+                )
+            )
+            .await
+            .unwrap(),
+            Response::Pending(_)
+        ));
+        assert!(matches!(
+            exchange(&mut stream, Command::Revoke(Capability::Output)).await,
+            Response::Ok
+        ));
+        let mut shutdown =
+            tokio::spawn(async move { exchange(&mut stream, Command::Shutdown).await });
+        let premature =
+            tokio::time::timeout(std::time::Duration::from_millis(40), &mut shutdown).await;
+        signal.write_u8(1).await.unwrap();
+        assert!(
+            premature.is_err(),
+            "Stopped must wait for the blocked invocation to terminate"
+        );
+        assert!(matches!(shutdown.await.unwrap(), Response::Stopped));
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

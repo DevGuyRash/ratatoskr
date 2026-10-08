@@ -86,13 +86,19 @@ fn host_call(
             loop {
                 match call {
                     TypedResumableCall::Finished(value) => return Ok(i64::from(value)),
-                    TypedResumableCall::HostTrap(trap) => return Err(wasmi::Error::host(classify(trap.host_error()))),
+                    TypedResumableCall::HostTrap(trap) => {
+                        return Err(wasmi::Error::host(classify(trap.host_error())));
+                    }
                     TypedResumableCall::OutOfFuel(pause) => {
                         caller.data_mut().check().map_err(wasmi::Error::host)?;
                         let remaining = caller.get_fuel()?;
                         caller.data_mut().meter.refund(MeterAxis::Fuel, remaining);
                         caller.set_fuel(0)?;
-                        let grant = caller.data_mut().meter.fuel_grant(SLICE, pause.required_fuel()).map_err(wasmi::Error::host)?;
+                        let grant = caller
+                            .data_mut()
+                            .meter
+                            .fuel_grant(SLICE, pause.required_fuel())
+                            .map_err(wasmi::Error::host)?;
                         caller.set_fuel(grant)?;
                         call = pause.resume(&mut caller)?;
                     }
