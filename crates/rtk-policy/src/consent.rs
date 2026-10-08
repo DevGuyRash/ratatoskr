@@ -334,11 +334,17 @@ impl BrokerConsentFilter {
         let has_allow_list = action_rules
             .iter()
             .any(|rule| rule.decision() == ConsentDecision::Allow);
+        // A named allow-list may reject unlisted senders, but a matching ask (including a
+        // lapsed restriction) still needs endpoint delivery for the controller's decision.
         if has_allow_list
             && !action_rules
                 .iter()
                 .filter(|rule| matches(rule))
-                .any(|rule| rule.decision() == ConsentDecision::Allow && rule_live(rule, now))
+                .any(|rule| {
+                    rule_live(rule, now)
+                        || rule.decision() != ConsentDecision::Allow
+                        || rule.ceiling().is_some()
+                })
         {
             return Ok(false);
         }

@@ -107,32 +107,49 @@ fn a_class_deny_does_not_close_all_introductions() {
 
 #[test]
 fn opted_in_ask_contact_passes_through_to_the_airlock() {
-    let filter = issue(
-        vec![rule(
+    let named = PrincipalId::from_bytes([3; 16]);
+    for named_allow in [false, true] {
+        let mut rules = vec![rule(
             ConsentSubject::Anyone,
             ConsentDecision::Ask,
             ConsentAction::Contact,
             None,
-        )],
-        [reference("anyone", ConsentAction::Contact)]
+        )];
+        let mut opt_in: BTreeSet<_> = [reference("anyone", ConsentAction::Contact)]
             .into_iter()
-            .collect(),
-        None,
-    )
-    .unwrap();
-    assert!(!filter.closed_to_introductions);
-    assert!(
-        filter
-            .permits(
-                Timestamp::UNIX_EPOCH,
+            .collect();
+        if named_allow {
+            rules.push(rule(
+                ConsentSubject::Principal(named),
+                ConsentDecision::Allow,
                 ConsentAction::Contact,
-                WakeLevel::None,
-                &ConsentWorld::default(),
-                &[],
-                Timestamp::UNIX_EPOCH,
-            )
-            .unwrap()
-    );
+                None,
+            ));
+            opt_in.insert(reference(&named.to_string(), ConsentAction::Contact));
+        }
+        let filter = issue(rules, opt_in, None).unwrap();
+        assert!(!filter.closed_to_introductions);
+        for sender in [Some(named), Some(PrincipalId::from_bytes([4; 16])), None] {
+            for now in [Timestamp::UNIX_EPOCH, Timestamp::from_millis(11_000)] {
+                assert!(
+                    filter
+                        .permits(
+                            now,
+                            ConsentAction::Contact,
+                            WakeLevel::None,
+                            &ConsentWorld {
+                                sender,
+                                ..Default::default()
+                            },
+                            &[],
+                            now,
+                        )
+                        .unwrap(),
+                    "named_allow={named_allow} sender={sender:?} now={now:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
