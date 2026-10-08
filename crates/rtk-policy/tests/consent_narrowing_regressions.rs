@@ -3,7 +3,7 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     PrincipalKind,
 };
-use rtk_types::{PrincipalId, Timestamp, WakeLevel};
+use rtk_types::{HasOutcome, PrincipalId, Timestamp, WakeLevel};
 
 use ConsentAction::*;
 use ConsentDecision::*;
@@ -244,4 +244,73 @@ fn decision_plus_ceiling_merge_still_merges_later_narrowings() {
         merge_narrowings(&v3, &c, &d).is_ok(),
         "later disjoint narrowings must merge"
     );
+}
+
+#[test]
+fn reveal_cannot_be_enabled_by_narrowing() {
+    let base = manifest(
+        1,
+        None,
+        vec![rule(
+            Principal(principal(1)),
+            Contact,
+            Deny,
+            None,
+            Global,
+            None,
+            false,
+        )],
+    );
+    let flipped = manifest(
+        2,
+        Some(1),
+        vec![rule(
+            Principal(principal(1)),
+            Contact,
+            Deny,
+            None,
+            Global,
+            None,
+            true,
+        )],
+    );
+    let world = ConsentWorld {
+        sender: Some(principal(1)),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate(&base, 1, Contact, &world),
+        ConsentResult::Deny {
+            revealed_rule: None
+        }
+    );
+    let error = validate_narrowing(&base, &flipped).unwrap_err();
+    assert_eq!(error, PolicyError::NonMonotoneConsent);
+    assert_eq!(error.outcome().to_string(), "policy-denied");
+    assert_eq!(merge_narrowings(&base, &flipped, &flipped), Err(error));
+}
+
+#[test]
+fn merge_does_not_restore_reveal_on_a_tightened_rule() {
+    let base = manifest(
+        1,
+        None,
+        vec![rule(Anyone, Contact, Allow, None, Global, Some(200), true)],
+    );
+    let left = manifest(
+        2,
+        Some(1),
+        vec![rule(Anyone, Contact, Deny, None, Global, Some(200), false)],
+    );
+    let right = manifest(2, Some(1), base.rules.clone());
+    assert!(validate_narrowing(&base, &left).is_ok());
+    for (left, right) in [(&left, &right), (&right, &left)] {
+        let merged = merge_narrowings(&base, left, right).unwrap();
+        assert_eq!(
+            evaluate(&merged, 1, Contact, &ConsentWorld::default()),
+            ConsentResult::Deny {
+                revealed_rule: None
+            }
+        );
+    }
 }

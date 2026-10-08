@@ -909,7 +909,10 @@ fn same_key(left: &ConsentRule, right: &ConsentRule) -> bool {
 }
 
 fn narrowing_candidate(old: &ConsentRule, new: &ConsentRule) -> bool {
-    if old.action() != new.action() || old.bridge() != new.bridge() {
+    if old.action() != new.action()
+        || old.bridge() != new.bridge()
+        || (new.reveal() && !old.reveal())
+    {
         return false;
     }
     let subject_narrow = subject_narrows(old.subject(), new.subject());
@@ -1021,7 +1024,7 @@ fn merge_rule(left: &ConsentRule, right: &ConsentRule) -> Result<ConsentRule, Po
         ceiling,
         left.scope(),
         expiry,
-        left.reveal() || right.reveal(),
+        left.reveal() && right.reveal(),
         left.bridge().cloned(),
         derivative,
     )
