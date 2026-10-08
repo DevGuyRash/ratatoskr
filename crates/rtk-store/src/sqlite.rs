@@ -133,9 +133,15 @@ impl Database {
             connection
                 .busy_timeout(Duration::from_secs(5))
                 .map_err(error)?;
-            connection
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-                .map_err(error)
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(error)?;
+            if busy != 0 {
+                return Err(StoreError::Backend(
+                    "SQLite WAL checkpoint is busy; retry cleanup".into(),
+                ));
+            }
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))??;

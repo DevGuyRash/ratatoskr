@@ -3,8 +3,11 @@ mod fixtures;
 use rtk_proto::BrokerId;
 use rtk_store::*;
 use rtk_types::{DeviceId, Generation, Seq, SpaceId};
+// Move fault injection is process-global; every move in this binary shares the guard.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test]
 async fn hot_space_move_resumes_after_interruptions_and_restart() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let paths = [dir.path().join("shared.db"), dir.path().join("hot.db")];
     let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
@@ -106,7 +109,11 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
     let target = SqlitePrimaryStore::open(&paths[1]).unwrap();
     let router = SqliteShardRouter::new(vec![source.clone()]).unwrap();
-    source.move_space_to(&target, space, lease).await.unwrap();
+    let successor = SequencerLease::new(Generation(2), BrokerId::from_bytes([2; 32]));
+    source
+        .move_space_to(&target, space, successor)
+        .await
+        .unwrap();
     assert!(
         source
             .label_records(space, LabelRecordKind::Exposure, 0, 10)
@@ -242,6 +249,7 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
 
 #[tokio::test]
 async fn moving_behind_a_group_copies_every_acknowledged_write() {
+    let _serial = SERIAL.lock().await;
     use std::{future::Future, task::Poll};
     let dir = tempfile::tempdir().unwrap();
     let source = SqlitePrimaryStore::open(dir.path().join("source.db")).unwrap();
@@ -277,6 +285,7 @@ async fn moving_behind_a_group_copies_every_acknowledged_write() {
 
 #[tokio::test]
 async fn missing_relocation_destination_is_never_recreated_as_empty_state() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let from = dir.path().join("source.db");
     let to = dir.path().join("target.db");
@@ -298,6 +307,7 @@ async fn missing_relocation_destination_is_never_recreated_as_empty_state() {
 
 #[tokio::test]
 async fn changed_initial_shard_layout_is_refused_after_restart() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let a = SqlitePrimaryStore::open(dir.path().join("a.db")).unwrap();
     let b = SqlitePrimaryStore::open(dir.path().join("b.db")).unwrap();
@@ -328,6 +338,7 @@ async fn changed_initial_shard_layout_is_refused_after_restart() {
 
 #[tokio::test]
 async fn retired_source_has_no_ciphertext_after_destination_burn() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.db");
     let source = SqlitePrimaryStore::open(&path).unwrap();
@@ -387,6 +398,7 @@ async fn retired_source_has_no_ciphertext_after_destination_burn() {
 
 #[tokio::test]
 async fn completed_space_move_can_be_retried_after_activation() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let source = SqlitePrimaryStore::open(dir.path().join("source.db")).unwrap();
     let target = SqlitePrimaryStore::open(dir.path().join("target.db")).unwrap();
@@ -411,4 +423,52 @@ async fn completed_space_move_can_be_retried_after_activation() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn move_waits_for_source_wal_cleanup_before_activation() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.db");
+    let source = SqlitePrimaryStore::open(&path).unwrap();
+    let target = SqlitePrimaryStore::open(dir.path().join("target.db")).unwrap();
+    let space = SpaceId::from_bytes([8; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([8; 32]));
+    source
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = source.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([8; 32]), b"source-wal-cleanup-canary".to_vec())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT ciphertext FROM space_log")
+        .unwrap();
+    let result = source.move_space_to(&target, space, lease).await;
+    assert!(matches!(result, Err(StoreError::Backend(message)) if message.contains("checkpoint")));
+    assert!(matches!(
+        target.sequenced(space, lease).await,
+        Err(StoreError::Fenced)
+    ));
+    reader.execute_batch("ROLLBACK").unwrap();
+    source.move_space_to(&target, space, lease).await.unwrap();
+    assert_eq!(
+        target
+            .read_space_from(space, Seq(0), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    for name in ["source.db", "source.db-wal"] {
+        let bytes = std::fs::read(dir.path().join(name)).unwrap_or_default();
+        assert!(
+            !bytes
+                .windows(b"source-wal-cleanup-canary".len())
+                .any(|w| w == b"source-wal-cleanup-canary")
+        );
+    }
 }

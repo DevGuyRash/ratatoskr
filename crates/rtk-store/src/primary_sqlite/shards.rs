@@ -280,7 +280,9 @@ impl SqlitePrimaryStore {
     /// Copy all owned space state under the source fence, retire the source, then activate the
     /// destination. A crash leaves at most one active writer. Retry this same operation after
     /// interruption; an incoming destination is never usable as a partial primary.
-    /// The destination must not already own this space. Archived source records stay intact.
+    /// The destination must not already own this space. Retirement deletes mutable source
+    /// state; only its routing tombstone and immutable label records remain. Activation waits
+    /// for source WAL cleanup. A retired move can be resumed without its original lease.
     pub async fn move_space_to(
         &self,
         destination: &Self,
