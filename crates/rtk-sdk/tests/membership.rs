@@ -14,8 +14,8 @@ use rtk_proto::{
     CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Payload, PrincipalKind,
     Signed, TextPayload,
 };
-use rtk_sdk::{BrokerClient, Compose, DEVICE_KEY, JoinDecision, SpaceKind};
-use rtk_types::{HasOutcome, Outcome, PrincipalId, WakeLevel};
+use rtk_sdk::{BrokerClient, Compose, DEVICE_KEY, DirectSpace, JoinDecision, SpaceKind};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId, WakeLevel};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_space_admits_only_its_two_principals_and_a_solo_space_only_its_owner() {
@@ -362,8 +362,33 @@ async fn thread_titles_stay_sealed_and_pairing_is_unavailable() {
     b.close().await;
 }
 
+/// Alice proposes a direct space to `peer`; the peer answers through `answer`; once a join
+/// offer comes back, Alice admits it (the space goes live only now) and the peer joins.
+async fn complete_direct(
+    pki: &Pki,
+    alice: &Member,
+    a: &BrokerClient,
+    peer: &Member,
+    space: SpaceId,
+    offer: rtk_sdk::JoinOffer,
+) {
+    let admission = pki.committer_admission(space, peer.principal, alice);
+    for member in [alice, peer] {
+        member
+            .endpoint
+            .record_committer_admission(admission.clone())
+            .await
+            .unwrap();
+    }
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    peer.endpoint.accept_welcome(welcome).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent() {
+async fn rtk_dm_introduces_strangers_through_the_airlock_and_asks_contact_consent_otherwise() {
+    use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 175, PrincipalKind::Human).await;
@@ -375,58 +400,103 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
-    b.connected(WAIT).await.unwrap();
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
     let direct = || pki.template(SpaceTemplate::Direct);
 
-    // No direct space yet: `rtk dm bob` creates one; Bob's contact consent allows it.
-    let rtk_sdk::DirectSpace::Created { space, invitation } = alice
+    // Alice and Bob share no space: `rtk dm bob` is an introduction. Bob's manifest allows
+    // contact, yet it lands in his airlock, with Alice's note as untrusted text, and the space
+    // is not live anywhere until Bob's controller accepts it in a ceremony.
+    let DirectSpace::Proposed { space, invitation } = alice
         .endpoint
-        .open_direct(direct(), bob.principal, false)
+        .open_direct(
+            direct(),
+            bob.principal,
+            false,
+            Some("hello from Alice".into()),
+        )
         .await
         .unwrap()
     else {
-        panic!("a new direct space");
+        panic!("a proposed direct space");
     };
-    let admission = pki.committer_admission(space, bob.principal, &alice);
-    alice
-        .endpoint
-        .record_committer_admission(admission.clone())
-        .await
-        .unwrap();
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
-    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(*invitation).await.unwrap()
-    else {
-        panic!("contact allowed");
-    };
-    let pending = alice.endpoint.admit(*offer).await.unwrap();
-    a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = alice.endpoint.welcome(pending).await.unwrap();
-    bob.endpoint.accept_welcome(welcome).await.unwrap();
-    // Again: the pair's direct space is reused; `--new` makes another.
+    assert!(alice.endpoint.space_info(space).await.is_err());
+    assert!(matches!(
+        bob.endpoint.consider_invitation(*invitation).await.unwrap(),
+        JoinDecision::Held { .. }
+    ));
+    let held = bob.endpoint.airlock().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(held[0].introduction && held[0].direct);
+    assert_eq!(held[0].inviter, alice.principal);
+    assert_eq!(held[0].note.as_deref(), Some("hello from Alice"));
+    let rendered = bob.endpoint.proposal(held[0].proposal).await.unwrap();
+    assert!(
+        !rendered.text.contains("hello from Alice"),
+        "peer text never rendered"
+    );
+    // Nothing in the airlock reaches a model.
+    assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
+    let offer = common::accept_from_airlock(&bob, space).await;
+    assert!(bob.endpoint.airlock().await.unwrap().is_empty());
+    complete_direct(&pki, &alice, &a, &bob, space, offer).await;
+    // Either party finds the pair's space.
+    assert_eq!(
+        alice.endpoint.direct_space(bob.principal).await.unwrap(),
+        Some(space)
+    );
+    assert_eq!(
+        bob.endpoint.direct_space(alice.principal).await.unwrap(),
+        Some(space)
+    );
     assert_eq!(
         alice
             .endpoint
-            .open_direct(direct(), bob.principal, false)
+            .open_direct(direct(), bob.principal, false, None)
             .await
             .unwrap(),
-        rtk_sdk::DirectSpace::Existing(space)
+        DirectSpace::Existing(space)
     );
-    let rtk_sdk::DirectSpace::Created { space: second, .. } = alice
+
+    // Now they share a space: `--new` is answered by Bob's contact consent (allow) directly,
+    // and the newest direct space is the one both reuse.
+    let DirectSpace::Proposed {
+        space: second,
+        invitation,
+    } = alice
         .endpoint
-        .open_direct(direct(), bob.principal, true)
+        .open_direct(direct(), bob.principal, true, None)
         .await
         .unwrap()
     else {
         panic!("another direct space");
     };
     assert_ne!(second, space);
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(*invitation).await.unwrap()
+    else {
+        panic!("contact allowed for a principal sharing a space");
+    };
+    complete_direct(&pki, &alice, &a, &bob, second, *offer).await;
+    assert_eq!(
+        alice.endpoint.direct_space(bob.principal).await.unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        bob.endpoint.direct_space(alice.principal).await.unwrap(),
+        Some(second)
+    );
 
-    // Carol's contact consent says ask: the invitation waits in her airlock.
-    use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
+    // Carol shares a team space with Alice and her contact consent says ask: the DM request
+    // waits in her airlock as an `ask`, not an introduction, even though her admission
+    // consent allows joins.
+    let team = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &carol, team).await;
     carol
         .narrow_consent(
             &pki,
@@ -451,13 +521,16 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
             &[Admission, Dispatch, Wake],
         )
         .await;
-    let rtk_sdk::DirectSpace::Created { invitation, .. } = alice
+    let DirectSpace::Proposed {
+        space: asked,
+        invitation,
+    } = alice
         .endpoint
-        .open_direct(direct(), carol.principal, false)
+        .open_direct(direct(), carol.principal, false, None)
         .await
         .unwrap()
     else {
-        panic!("a new direct space");
+        panic!("a proposed direct space");
     };
     assert!(matches!(
         carol
@@ -467,6 +540,15 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
             .unwrap(),
         JoinDecision::Held { .. }
     ));
+    let held = carol.endpoint.airlock().await.unwrap();
+    assert!(
+        held.iter()
+            .any(|item| item.space == asked && !item.introduction)
+    );
+    // Declined from the airlock: burned, and nothing goes back.
+    carol.endpoint.decline_from_airlock(asked).await.unwrap();
+    assert!(carol.endpoint.airlock().await.unwrap().is_empty());
+
     // Dave's says deny: no join-consent, no Welcome; the invitation ends.
     dave.narrow_consent(
         &pki,
@@ -487,13 +569,13 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
         &[Contact, Admission, Dispatch, Wake],
     )
     .await;
-    let rtk_sdk::DirectSpace::Created { invitation, .. } = alice
+    let DirectSpace::Proposed { invitation, .. } = alice
         .endpoint
-        .open_direct(direct(), dave.principal, false)
+        .open_direct(direct(), dave.principal, false, None)
         .await
         .unwrap()
     else {
-        panic!("a new direct space");
+        panic!("a proposed direct space");
     };
     assert_eq!(
         dave.endpoint
@@ -502,8 +584,50 @@ async fn rtk_dm_reuses_the_pairs_direct_space_and_asks_the_peers_contact_consent
             .unwrap(),
         JoinDecision::Declined
     );
-    a.close().await;
-    b.close().await;
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unaccepted_introduction_burns_after_the_airlock_window() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
+    let erin = Member::enroll(&pki, 192, PrincipalKind::Human).await;
+    introduce(&alice, &erin).await;
+    let DirectSpace::Proposed { space, invitation } = alice
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            erin.principal,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a proposed direct space");
+    };
+    assert!(matches!(
+        erin.endpoint
+            .consider_invitation(*invitation)
+            .await
+            .unwrap(),
+        JoinDecision::Held { .. }
+    ));
+    let confirmation = common::confirm_airlock(&erin, space).await;
+    clock.advance(rtk_types::defaults::AIRLOCK_WINDOW);
+    assert!(erin.endpoint.airlock().await.unwrap().is_empty());
+    assert_eq!(
+        erin.endpoint
+            .accept_from_airlock(space, confirmation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

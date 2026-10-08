@@ -294,6 +294,7 @@ impl Endpoint {
                     invitation: None,
                     consent: consent.clone(),
                     key_package: key_package.clone(),
+                    accepted_in_ceremony: false,
                 },
             )?;
             Ok(RejoinRequest {

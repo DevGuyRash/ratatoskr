@@ -50,6 +50,7 @@ pub(crate) mod kind {
     pub const THREAD: &str = "thread";
     pub const JOIN: &str = "join";
     pub const AIRLOCK: &str = "airlock";
+    pub const DIRECT_PROPOSAL: &str = "direct-proposal";
     pub const WELCOME: &str = "welcome";
     pub const MESSAGE: &str = "message";
     pub const AHEAD: &str = "ahead";

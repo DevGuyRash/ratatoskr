@@ -711,14 +711,67 @@ pub async fn join(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, sp
         .await
         .unwrap();
     let invitation = a.endpoint.invite(space, b.principal).await.unwrap();
-    let JoinDecision::Offer(offer) = b.endpoint.consider_invitation(invitation).await.unwrap()
-    else {
-        panic!("the invitee's manifest allows the join");
+    let offer = match b.endpoint.consider_invitation(invitation).await.unwrap() {
+        JoinDecision::Offer(offer) => *offer,
+        // An introduction (no shared space yet) waits for the controller's ceremony.
+        JoinDecision::Held { .. } => accept_from_airlock(b, space).await,
+        JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
     };
-    let pending = a.endpoint.admit(*offer).await.unwrap();
+    let pending = a.endpoint.admit(offer).await.unwrap();
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();
     b.endpoint.accept_welcome(welcome).await.unwrap();
+}
+
+/// The member's controller accepts what waits in its airlock for `space`, in a ceremony
+/// confirmed on a separate device over exactly the rendered proposal.
+pub async fn accept_from_airlock(member: &Member, space: SpaceId) -> rtk_sdk::JoinOffer {
+    let confirmation = confirm_airlock(member, space).await;
+    match member
+        .endpoint
+        .accept_from_airlock(space, confirmation)
+        .await
+        .unwrap()
+    {
+        JoinDecision::Offer(offer) => *offer,
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
+/// A confirmation of the airlock proposal for `space`, signed on a separate device of the
+/// member's principal.
+pub async fn confirm_airlock(
+    member: &Member,
+    space: SpaceId,
+) -> Signed<rtk_proto::CeremonyConfirmation> {
+    use rtk_crypto::KeyStore;
+    let item = member
+        .endpoint
+        .airlock()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.space == space)
+        .expect("held in the airlock");
+    let rendered = member.endpoint.proposal(item.proposal).await.unwrap();
+    let key = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: rendered.proposal.id,
+            class: rendered.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
 }
 
 /// A system-clock deployment.

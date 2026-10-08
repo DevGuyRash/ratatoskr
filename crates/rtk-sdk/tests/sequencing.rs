@@ -177,12 +177,13 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
             .unwrap();
     }
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
-    let rtk_sdk::JoinDecision::Offer(offer) =
-        bob.endpoint.consider_invitation(invitation).await.unwrap()
-    else {
-        panic!("bob's manifest allows the join");
-    };
-    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    // The two share no space: an introduction, accepted from Bob's airlock in a ceremony.
+    assert!(matches!(
+        bob.endpoint.consider_invitation(invitation).await.unwrap(),
+        rtk_sdk::JoinDecision::Held { .. }
+    ));
+    let offer = common::accept_from_airlock(&bob, space).await;
+    let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
 

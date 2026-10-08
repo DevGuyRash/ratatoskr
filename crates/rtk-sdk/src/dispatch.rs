@@ -165,11 +165,17 @@ impl WakeRuntime {
     }
 }
 
-/// Kinds that are applied to local state and never offered to a model.
+/// Kinds that are applied to local state and never offered to a model. Introductions and join
+/// requests are airlock content: never injected, never a prompt (§12.9, §13.9).
 fn applied_only(kind: &Kind) -> bool {
     matches!(
         kind,
-        Kind::Control | Kind::Receipt | Kind::Checkpoint | Kind::State
+        Kind::Control
+            | Kind::Receipt
+            | Kind::Checkpoint
+            | Kind::State
+            | Kind::Introduction
+            | Kind::JoinRequest
     )
 }
 

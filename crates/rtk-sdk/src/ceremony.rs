@@ -99,14 +99,15 @@ pub struct AirlockDecision {
     pub direct: bool,
 }
 
-/// Accepting an introduction from the airlock.
+/// Accepting an introduction from the airlock: a principal sharing no space with this one
+/// proposes a direct space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionDecision {
     /// The introducing principal.
-    pub introducer: PrincipalId,
-    /// The principal introduced.
-    pub subject: PrincipalId,
-    /// The space the introduction arrived in.
+    pub sender: PrincipalId,
+    /// Its org, from its authenticated credential.
+    pub org: Option<rtk_types::OrgId>,
+    /// The proposed direct space.
     pub space: SpaceId,
 }
 
@@ -228,9 +229,13 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
             text.push_str("Accept?\n");
         }
         TypedDecision::IntroductionAccept(intro) => {
+            let org = intro
+                .org
+                .map_or_else(|| "an unknown org".to_owned(), |org| format!("org {org}"));
             text.push_str(&format!(
-                "{} introduces {} to you (in space {}).\nAccept the introduction?\n",
-                intro.introducer, intro.subject, intro.space
+                "{} of {}, who shares no space with you, proposes a direct space {} with you, \
+                 locked to you and them.\nAccept the introduction?\n",
+                intro.sender, org, intro.space
             ));
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
