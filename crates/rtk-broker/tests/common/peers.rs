@@ -48,6 +48,11 @@ impl PeerCa {
         self.issuer.der().clone()
     }
 
+    /// The CA certificate (PEM), for brokers configured through files.
+    pub fn root_pem(&self) -> String {
+        self.issuer.pem()
+    }
+
     /// A certificate for `name`, good for TLS server and client authentication.
     pub fn issue(&self, name: &str) -> PeerCert {
         let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
@@ -61,7 +66,9 @@ impl PeerCa {
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         PeerCert {
             cert: cert.der().clone(),
+            cert_pem: cert.pem(),
             key: key.serialize_der(),
+            key_pem: key.serialize_pem(),
         }
     }
 }
@@ -69,10 +76,17 @@ impl PeerCa {
 /// A peer certificate with its PKCS#8 key.
 pub struct PeerCert {
     pub cert: CertificateDer<'static>,
+    pub cert_pem: String,
     key: Vec<u8>,
+    key_pem: String,
 }
 
 impl PeerCert {
+    /// The private key (PKCS#8 PEM), for brokers configured through files.
+    pub fn key_pem(&self) -> &str {
+        &self.key_pem
+    }
+
     /// The broker-side identity.
     pub fn identity(&self) -> rtk_net::tls::TlsIdentity {
         rtk_net::tls::TlsIdentity::from_pkcs8(

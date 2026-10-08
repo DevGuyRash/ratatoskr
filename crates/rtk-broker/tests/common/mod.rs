@@ -1996,22 +1996,40 @@ async fn send(
 /// Write a broker configuration (and the files it names) into `state`, over this world's
 /// stores; `extra` is appended verbatim. Returns the configuration's path.
 pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
+    write_config_for(env, state, &Stores::main(env), &[&env.org.anchor], extra)
+}
+
+/// [`write_config`] for a broker over `stores` trusting `anchors`.
+pub fn write_config_for(
+    env: &Env,
+    state: &Path,
+    stores: &Stores,
+    anchors: &[&TrustAnchor],
+    extra: &str,
+) -> PathBuf {
     std::fs::create_dir_all(state).unwrap();
     std::fs::write(state.join("cert.pem"), env.cert.cert_pem()).unwrap();
     private_file(&state.join("key.pem"), env.cert.key_pem().as_bytes());
     std::fs::write(state.join("ca.pem"), env.ca.cert_pem()).unwrap();
-    std::fs::write(
-        state.join("org.rce"),
-        rtk_codec::to_vec(&env.org.anchor).unwrap(),
-    )
-    .unwrap();
+    let mut files = Vec::new();
+    for (i, anchor) in anchors.iter().enumerate() {
+        let name = if i == 0 {
+            "org.rce".to_owned()
+        } else {
+            format!("org-{i}.rce")
+        };
+        std::fs::write(state.join(&name), rtk_codec::to_vec(anchor).unwrap()).unwrap();
+        files.push(format!("\"{name}\""));
+    }
+    let anchors = files.join(", ");
     let stores = match env.backend {
         Backend::Sqlite => {
             let dir = env.dir.path().display();
             format!(
-                "[store]\nbackend = \"sqlite\"\npath = \"{dir}/primary.db\"\n\
-                 [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/authority.db\"\n\
-                 [journal.evidence]\nbackend = \"sqlite\"\npath = \"{dir}/evidence.db\"\n"
+                "[store]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
+                 [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
+                 [journal.evidence]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n",
+                stores.primary, stores.authority, stores.evidence
             )
         }
         Backend::Postgres => {
@@ -2020,9 +2038,9 @@ pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
                 "[store]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n\
                  [journal.authority]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n\
                  [journal.evidence]\nbackend = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\n",
-                pg.conninfo(&pg.primary),
-                pg.conninfo(&pg.authority),
-                pg.conninfo(&pg.evidence)
+                pg.conninfo(&stores.primary),
+                pg.conninfo(&stores.authority),
+                pg.conninfo(&stores.evidence)
             )
         }
     };
@@ -2030,7 +2048,7 @@ pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
         "[server]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\
          [state]\ndir = \"{state}\"\n\
          {stores}\
-         [trust]\nanchors = [\"org.rce\"]\n\
+         [trust]\nanchors = [{anchors}]\n\
          [operator]\noperator = \"Example Operator\"\njurisdiction = \"EU\"\n\
          client_ip_retention = \"7 days\"\nsession_log_retention = \"7 days\"\n\
          audit_log_retention = \"1 year\"\ndelivery_record_retention = \"30 days\"\n\

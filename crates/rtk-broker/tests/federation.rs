@@ -30,6 +30,7 @@ on_both! {
     revocations_cross_a_saturated_link_ahead_of_queued_traffic => revocation_priority;
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
+    broker_processes_federate_from_their_configuration => configured_processes;
 }
 
 /// Two brokers: A (the world's, homing `env.org`, hosting `a.example`) and B (homing its own
@@ -801,4 +802,106 @@ async fn cross_broker_ancestry(env: Env) {
     alice.close().await;
     bob.close().await;
     pair.stop().await;
+}
+
+/// The same federation between two `rtk-broker` processes configured through their files
+/// (TRN-5-FED): each `[federation]` section names the peer listener, the peer certificate and
+/// key, and the pinned peer's broker key, name, address, CA, orgs and handle domains. Once the
+/// link is up, Bob's broker forwards his subscription to Alice's, which sequences their space,
+/// and their messages cross both ways.
+async fn configured_processes(env: Env) {
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let a_state = env.path("a");
+    let b_state = env.path("b");
+    let mut sites = Vec::new();
+    for (state, name) in [(&a_state, "a.peers.test"), (&b_state, "b.peers.test")] {
+        std::fs::create_dir_all(state).unwrap();
+        let key = rtk_broker::BrokerKeys::load_or_create(state, "rtk.broker.kt")
+            .unwrap()
+            .verifying_key();
+        let cert = ca.issue(name);
+        std::fs::write(state.join("peer-cert.pem"), &cert.cert_pem).unwrap();
+        private_file(&state.join("peer-key.pem"), cert.key_pem().as_bytes());
+        std::fs::write(state.join("peer-ca.pem"), ca.root_pem()).unwrap();
+        sites.push((name, key, rtk_testkit::free_port()));
+    }
+    let section = |own: usize, peer: usize, org: rtk_types::OrgId, domain: &str| {
+        let port = sites[own].2;
+        let (name, key, peer_port) = sites[peer];
+        format!(
+            "[federation]\nlisten = \"127.0.0.1:{port}\"\n\
+             tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n\
+             [[federation.peers]]\nkey = \"{}\"\nname = \"{name}\"\n\
+             address = \"127.0.0.1:{peer_port}\"\nca = \"peer-ca.pem\"\n\
+             orgs = [\"{org}\"]\nhandle_domains = [\"{domain}\"]\n",
+            data_encoding::HEXLOWER.encode(&key.to_bytes())
+        )
+    };
+    let anchors = [&env.org.anchor, &b_org.anchor];
+    let a_config = write_config_for(
+        &env,
+        &a_state,
+        &Stores::main(&env),
+        &anchors,
+        &section(0, 1, b_org.id, "b.example"),
+    );
+    let b_config = write_config_for(
+        &env,
+        &b_state,
+        &Stores::named(&env, "b").await,
+        &anchors,
+        &section(1, 0, env.org.id, "a.example"),
+    );
+    let a = Process::spawn(&a_config, None, false).await;
+    let b = Process::spawn(&b_config, None, false).await;
+    let a_key = sites[0].1;
+
+    let alice_id = env.org.identity();
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&bob_id]).await;
+    resume(&mut alice, space, 0).await;
+    items_through(&mut alice, added, WAIT).await;
+    let subscribe = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(0),
+        }],
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let reply = bob.call(&subscribe).await;
+        if reply.open::<Accepted>().is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the brokers peered ({})",
+            refused(&reply)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let welcome = items_through(&mut bob, added, WAIT).await;
+    assert!(
+        matches!(welcome.as_slice(), [Item::Welcome(_)]),
+        "{welcome:?}"
+    );
+
+    let from_alice = send_text(&mut alice, space, 1, b"over the link").await;
+    let seq = from_alice.annotation.statement.seq.0;
+    let got = items_through(&mut bob, seq, WAIT).await;
+    assert_seqs(&got, &a_key, &[seq]);
+    assert_eq!(got[0].body().unwrap(), b"over the link");
+    let from_bob = send_text(&mut bob, space, 1, b"and back").await;
+    from_bob.annotation.verify(&a_key).expect("sequenced by A");
+    let got = items_through(&mut alice, from_bob.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(got.last().unwrap().body().unwrap(), b"and back");
+
+    alice.close().await;
+    bob.close().await;
+    a.stop().await;
+    b.stop().await;
 }
