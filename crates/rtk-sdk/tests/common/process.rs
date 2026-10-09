@@ -57,6 +57,7 @@ pub async fn open(dir: &Path) -> (rtk_sdk::Endpoint, Pki) {
     .unwrap();
     let mut config = pki.config(Arc::new(rtk_crypto::MemoryKeyStore::new()), 7891);
     config.keystore = Arc::new(keys);
+    config.rng = Box::new(rtk_crypto::OsRng);
     let endpoint = rtk_sdk::Endpoint::open(
         rtk_store::EndpointStore::open(dir.join("endpoint.db")).unwrap(),
         config,

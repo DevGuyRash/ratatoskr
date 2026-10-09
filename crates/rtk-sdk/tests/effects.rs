@@ -404,20 +404,39 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
     let clock = ManualClock::new(Timestamp::from_millis(start));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
+    takeover_at(&pki, &clock, &broker, op, target, mode, false).await;
+}
+
+async fn takeover_at<P, J>(
+    pki: &Pki,
+    clock: &ManualClock,
+    broker: &common::TestBroker<P, J>,
+    op: &str,
+    target: impl Fn(&ExternalFake) -> EffectTarget,
+    mode: ExternalMode,
+    transient_lookup: bool,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, mode).await;
-    let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let port = broker.listen_wss(&ca).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port, port_of(&fake.effect_url())]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector =
+        || rtk_sdk::WssConnector::new(network.clone(), destination.clone(), Limits::default());
     let target = target(&fake);
     let system = HttpSystem::new(network.clone(), Limits::default(), target.clone());
-    let alice = Member::enroll(&pki, 55, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 56, PrincipalKind::Agent).await;
-    let carol = Member::enroll(&pki, 57, PrincipalKind::Agent).await;
+    let alice = Member::enroll(pki, 55, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 56, PrincipalKind::Agent).await;
+    let mut carol = Member::enroll(pki, 57, PrincipalKind::Agent).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
     introduce(&bob, &carol).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    let mut c = BrokerClient::start(carol.endpoint.clone(), connector());
     for client in [&a, &b, &c] {
         client.connected(WAIT).await.unwrap();
     }
@@ -426,8 +445,8 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    common::join(&pki, &alice, &a, &bob, space).await;
-    common::join(&pki, &alice, &a, &carol, space).await;
+    common::join(pki, &alice, &a, &bob, space).await;
+    common::join(pki, &alice, &a, &carol, space).await;
     // Bob saw Carol join; his agent policy acknowledges the growth before he sends again.
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
     eventually(&bob.endpoint, || async {
@@ -446,11 +465,43 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
-    failpoints::set("executor.pb3", Action::Error);
-    assert!(runner.run(&b, space, request, &system).await.is_err());
-    failpoints::remove("executor.pb3");
+    if transient_lookup {
+        b.close().await;
+        let dir = common::process::snapshot(&bob, pki.now());
+        std::fs::write(dir.path().join("ca.der"), ca.cert_der()).unwrap();
+        std::fs::write(
+            dir.path().join("effect"),
+            rtk_codec::to_vec(&(space, request, port, fake.effect_url())).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("lookup"),
+            target.lookup_url.as_ref().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("evidence"),
+            rtk_codec::to_vec(&broker.evidence_entries(space).await).unwrap(),
+        )
+        .unwrap();
+        let child =
+            common::process::child("effect_attempt_process_child", dir.path(), "executor.pb3")
+                .await;
+        assert!(!child.status.success());
+        assert!(
+            String::from_utf8_lossy(&child.stderr).contains("executor.pb3"),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        broker.replay_evidence(&carol.endpoint, space).await;
+    } else {
+        failpoints::set("executor.pb3", Action::Error);
+        assert!(runner.run(&b, space, request, &system).await.is_err());
+        failpoints::remove("executor.pb3");
+        b.close().await;
+    }
     assert_eq!(fake.counts().performed, 1);
-    let replacement = EffectRunner::new(carol.endpoint.clone());
+    let mut replacement = EffectRunner::new(carol.endpoint.clone());
     // Carol has Bob's sealed attempt copy.
     eventually(&carol.endpoint, || async {
         replacement
@@ -461,7 +512,6 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
             == 1
     })
     .await;
-    b.close().await;
 
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
     clock.advance(DurationMs::from_mins(11));
@@ -470,13 +520,37 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
         .claim(&c, space, request, Generation(2))
         .await
         .unwrap();
+    if transient_lookup {
+        broker.replay_evidence(&carol.endpoint, space).await;
+        let unknown = replacement
+            .run(&c, space, request, &LoseLookup(&system))
+            .await
+            .unwrap();
+        assert!(matches!(unknown, EffectOutcome::OutcomeUnknown { .. }));
+        assert_eq!(fake.counts().lookups, 1);
+        c.close().await;
+        carol.reopen(pki).await;
+        broker.replay_evidence(&carol.endpoint, space).await;
+        carol.endpoint.complete_resync().await.unwrap();
+        c = BrokerClient::start(carol.endpoint.clone(), connector());
+        c.connected(WAIT).await.unwrap();
+        replacement = EffectRunner::new(carol.endpoint.clone());
+    }
     let outcome = replacement.run(&c, space, request, &system).await.unwrap();
     assert_eq!(fake.counts().performed, 1, "the effect is not duplicated");
     match op {
         CHARGE_E2 => {
             // E2: the same `ext_key` finds the outcome by lookup, and Carol completes it.
             assert!(matches!(outcome, EffectOutcome::Done { .. }));
-            assert_eq!(fake.counts().lookups, 1);
+            assert_eq!(fake.counts().lookups, if transient_lookup { 2 } else { 1 });
+            if transient_lookup {
+                assert!(matches!(
+                    replacement.run(&c, space, request, &system).await.unwrap(),
+                    EffectOutcome::Done { .. }
+                ));
+                assert_eq!(fake.counts().performed, 1);
+                assert_eq!(fake.counts().lookups, 2);
+            }
             eventually(&alice.endpoint, || async {
                 alice.endpoint.request_result(space, request).await.unwrap()
                     == Some(ResultStatus::Completed)
@@ -517,6 +591,75 @@ async fn a_replacement_executor_finds_an_e2_outcome_by_lookup_without_duplicatin
 async fn a_replacement_executor_hands_an_unknown_e3_outcome_to_the_reconciler() {
     let _serial = FAILPOINTS.lock().await;
     takeover(NOTIFY_E3, e3_target, ExternalMode::NonConforming).await;
+}
+
+// The HTTPS lookup reaches the provider, but its answer is lost at the adapter boundary.
+struct LoseLookup<'a>(&'a HttpSystem);
+impl rtk_sdk::ExternalSystem for LoseLookup<'_> {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.0.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        let _lost = self.0.lookup(permit).await;
+        rtk_sdk::LookupAnswer::Unknown
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_replacement_resumes_after_a_lost_lookup_on_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(Timestamp::from_millis(
+        SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis(),
+    ));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    Box::pin(takeover_at(
+        &pki,
+        &clock,
+        &broker,
+        CHARGE_E2,
+        e2_target,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_replacement_resumes_after_a_lost_lookup_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(Timestamp::from_millis(
+        SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis(),
+    ));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    Box::pin(takeover_at(
+        &pki,
+        &clock,
+        &broker,
+        CHARGE_E2,
+        e2_target,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+        true,
+    ))
+    .await;
 }
 
 fn e3_tolerant_target(fake: &ExternalFake) -> EffectTarget {
@@ -810,7 +953,7 @@ async fn an_ambiguous_at_least_once_e3_effect_is_retried_and_the_duplicate_count
     p.b.close().await;
 }
 
-struct CrashBeforeRetry(HttpSystem);
+struct CrashBeforeRetry(HttpSystem, bool);
 impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
     fn declaration(&self) -> ExternalDeclaration {
         self.0.declaration()
@@ -825,7 +968,9 @@ impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
         args: &[u8],
     ) -> rtk_sdk::CallResult {
         let answer = self.0.call(permit, op, args).await;
-        failpoints::set("executor.pb1", Action::Crash);
+        if self.1 {
+            failpoints::set("executor.pb1", Action::Crash);
+        }
         answer
     }
     async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
@@ -834,7 +979,7 @@ impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
 }
 
 #[tokio::test]
-async fn duplicate_retry_process_child() {
+async fn effect_attempt_process_child() {
     let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
         return;
     };
@@ -875,20 +1020,36 @@ async fn duplicate_retry_process_child() {
     );
     let client = BrokerClient::start(endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
-    let system = CrashBeforeRetry(HttpSystem::new(
-        network,
-        Limits::default(),
-        EffectTarget {
-            effect_url,
-            lookup_url: None,
-            declaration: ExternalDeclaration {
-                durable_external_keys: false,
-                external_lookup: false,
-                external_retention: DurationMs::ZERO,
-                duplicate_tolerant: true,
+    let lookup_url = dir
+        .join("lookup")
+        .exists()
+        .then(|| std::fs::read_to_string(dir.join("lookup")).unwrap());
+    let e2 = lookup_url.is_some();
+    let point = std::env::var("RTK_SDK_PROCESS_FAILPOINT").unwrap();
+    if point != "executor.pb1" {
+        failpoints::set(&point, Action::Crash);
+    }
+    let system = CrashBeforeRetry(
+        HttpSystem::new(
+            network,
+            Limits::default(),
+            EffectTarget {
+                effect_url,
+                lookup_url,
+                declaration: ExternalDeclaration {
+                    durable_external_keys: e2,
+                    external_lookup: e2,
+                    external_retention: if e2 {
+                        DurationMs::from_days(30)
+                    } else {
+                        DurationMs::ZERO
+                    },
+                    duplicate_tolerant: !e2,
+                },
             },
-        },
-    ));
+        ),
+        point == "executor.pb1",
+    );
     EffectRunner::new(endpoint)
         .run(&client, space, request, &system)
         .await
@@ -920,7 +1081,7 @@ where
     )
     .unwrap();
     let child =
-        common::process::child("duplicate_retry_process_child", dir.path(), "executor.pb1").await;
+        common::process::child("effect_attempt_process_child", dir.path(), "executor.pb1").await;
     assert!(!child.status.success());
     assert!(
         String::from_utf8_lossy(&child.stderr).contains("executor.pb1"),

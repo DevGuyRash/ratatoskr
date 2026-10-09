@@ -857,7 +857,7 @@ impl EffectRunner {
                     })
                     .await?;
                 if let Some(outcome) = outcome {
-                    outcome.verify(&self.binding(record.statement.executor).await?.key)?;
+                    outcome.verify(&self.binding(outcome.statement.executor).await?.key)?;
                     if outcome.statement.effect_id != log.effect
                         || outcome.statement.request_id != request
                         || outcome.statement.attempt_id != attempt
@@ -1001,10 +1001,11 @@ impl EffectRunner {
                 let evidence_complete =
                     !log.evidence_gap && !self.endpoint.resync_pending().await?;
                 let args = self.args(space, request).await?;
+                let signer = self.binding(record.statement.executor).await?;
                 let action = machine.recover(
                     record,
                     None,
-                    &self.binding_of_self(),
+                    &signer,
                     &run.held.op,
                     args.as_slice(),
                     system.target(),
@@ -1760,10 +1761,11 @@ impl<S: ExternalSystem> Run<'_, S> {
             .ok_or(SdkError::Invalid("unknown outcome without an attempt"))?;
         let args = self.runner.args(log.space, log.request).await?;
         let evidence_complete = !log.evidence_gap && !self.endpoint().resync_pending().await?;
+        let signer = self.runner.binding(record.statement.executor).await?;
         let action = machine.recover(
             record,
             None,
-            &self.runner.binding_of_self(),
+            &signer,
             &self.held.op,
             args.as_slice(),
             self.system.target(),
