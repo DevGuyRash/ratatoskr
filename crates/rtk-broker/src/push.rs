@@ -420,11 +420,13 @@ fn apns_registration(token: &[u8]) -> bool {
         && token.iter().all(u8::is_ascii_hexdigit)
 }
 
+type ProviderRegistrations = BTreeMap<(DeviceId, PushPlatform), Zeroizing<Vec<u8>>>;
+
 /// APNs and FCM as configured. Missing credentials yield `capability-absent`.
 pub struct ProviderPush {
     apns: Option<Apns>,
     fcm: Option<Fcm>,
-    registrations: Mutex<BTreeMap<(DeviceId, PushPlatform), Zeroizing<Vec<u8>>>>,
+    registrations: Mutex<ProviderRegistrations>,
 }
 
 impl ProviderPush {
