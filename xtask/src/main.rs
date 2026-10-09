@@ -37,6 +37,7 @@ const ALL_FEATURES_PACKAGES: &[&str] = &[
     "rtk-net",
     "rtk-store",
     "rtk-wasm",
+    "rtkd-core",
 ];
 
 fn main() -> ExitCode {
