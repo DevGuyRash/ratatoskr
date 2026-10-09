@@ -796,6 +796,7 @@ async fn resume<T: FrameTransport>(
 fn fail_evidence(inflight: &mut Inflight) {
     for (_, reply) in std::mem::take(&mut inflight.control) {
         let _ = reply.send(Err(Outcome::OutcomeUnknown { reason: None }.into()));
+    }
     for (_, reply) in std::mem::take(&mut inflight.domains) {
         let _ = reply.send(Err(SdkError::Outcome(Outcome::OutcomeUnknown {
             reason: None,
@@ -881,8 +882,7 @@ async fn handle_frame(
     frame: Frame,
     #[allow(unused_variables)] native: bool,
 ) -> Result<Option<SessionEnd>> {
-    if let Some(reply) = inflight.control.remove(&frame.corr) {
-    }
+    if let Some(reply) = inflight.control.remove(&frame.corr) {}
     if let Some(reply) = inflight.domains.remove(&frame.corr) {
         let result = if frame.is::<Refused>() {
             Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
@@ -894,7 +894,11 @@ async fn handle_frame(
         let _ = reply.send(result);
         return Ok(None);
     }
-    if let Some(reply) = inflight.control.remove(&frame.corr).or_else(|| inflight.domains.remove(&frame.corr)) {
+    if let Some(reply) = inflight
+        .control
+        .remove(&frame.corr)
+        .or_else(|| inflight.domains.remove(&frame.corr))
+    {
         let deliver: Deliver = frame.open()?;
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {

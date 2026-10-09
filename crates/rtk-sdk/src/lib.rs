@@ -94,8 +94,8 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
-mod governance;
 mod gateway_inventory;
+mod governance;
 pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
@@ -162,13 +162,13 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryBinding, RecoveryChange,
 };
-pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
+pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
