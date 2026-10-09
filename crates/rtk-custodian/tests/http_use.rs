@@ -2457,8 +2457,31 @@ async fn a_failed_charged_commit_settles_without_leaving_a_cell_barrier() {
     );
 }
 
+/// CI-2 and CI-4′: a destroyed receiver leaves its debit intact and cannot prevent startup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn destroying_a_cell_after_commit_does_not_block_reopen() {
+    // Failpoints are process-global; isolate the commit-to-emission pause from other tests.
+    const CHILD: &str = "RTK_DESTROYED_RELEASE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "destroying_a_cell_after_commit_does_not_block_reopen",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(Mutex::new(Acme::default()));
     let ca = rtk_testkit::TestCa::new();
@@ -2517,7 +2540,9 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
     let service = custodian.clone();
     let call = make();
     let running = tokio::spawn(async move { service.use_secret(call).await });
-    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("charged use reaches the destination");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if custodian.explain(policy.handle).await.unwrap().spent_bits >= 1.0 {
@@ -2528,9 +2553,13 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
     })
     .await
     .unwrap();
-    clock.advance(rtk_types::DurationMs::from_days(1));
+    assert!(!running.is_finished(), "destroy before emission finishes");
     custodian.destroy_cell(cell.id).await.unwrap();
-    let answer = running.await.unwrap();
+    clock.advance(rtk_types::DurationMs::from_secs(1));
+    let answer = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
     rtk_env::failpoints::remove("custodian.release.after_commit");
     assert_eq!(
         refusal(&answer),
@@ -2541,4 +2570,29 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
     drop(custodian);
     let reopened = open().await;
     assert_eq!(reopened.halted().await, None);
+    assert_eq!(
+        reopened.explain(policy.handle).await.unwrap().spent_bits,
+        1.0
+    );
+    assert_eq!(
+        probes(&fake),
+        1,
+        "recovery never recomputes the observation"
+    );
+    let replacement = Cell::register(&reopened, START).await;
+    let call = replacement.call(
+        &creator,
+        &policy,
+        "bound:acme-http:verify_key_prefix",
+        &params(&[("prefix", text("a"))]),
+        UseEffect::Internal,
+        None,
+        START,
+    );
+    assert_eq!(symbol(&done(&reopened.use_secret(call).await)), 1);
+    assert_eq!(
+        reopened.explain(policy.handle).await.unwrap().spent_bits,
+        2.0
+    );
+    assert_eq!(probes(&fake), 2);
 }
