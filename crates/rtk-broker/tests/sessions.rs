@@ -1356,17 +1356,15 @@ fn tls12_client_hello() -> Vec<u8> {
 async fn credential_namespaces(env: Env) {
     let broker = env.start(Start::default()).await;
     let mut id = env.org.identity();
-    id.credential.statement.handle =
-        Some(rtk_identity::normalize_handle("alice@example.test").unwrap());
-    id.credential =
-        rtk_proto::Signed::sign(id.credential.statement.clone(), &env.org.authority).unwrap();
+    id.credential.statement.handle = Some("alice@example.test".into());
+    id.credential = env.org.sign_credential(id.credential.statement.clone());
     let mut valid = Https::new(broker.addr, &env.ca);
     assert!(valid.establish(&id).await.is_ok());
     let mut foreign = env.org.identity();
-    foreign.credential.statement.handle =
-        Some(rtk_identity::normalize_handle("alice@foreign.test").unwrap());
-    foreign.credential =
-        rtk_proto::Signed::sign(foreign.credential.statement.clone(), &env.org.authority).unwrap();
+    foreign.credential.statement.handle = Some("alice@foreign.test".into());
+    foreign.credential = env
+        .org
+        .sign_credential(foreign.credential.statement.clone());
     let mut rejected = Https::new(broker.addr, &env.ca);
     assert_eq!(
         rejected.establish(&foreign).await,
