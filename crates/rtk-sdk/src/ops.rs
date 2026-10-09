@@ -109,9 +109,10 @@ pub struct ReplyMeta {
     /// The held target is in another thread than the reply.
     pub cross_thread: bool,
     /// The effective reply depth: the greater of the claimed and the derived depth when every
-    /// ancestor is held, the claimed depth otherwise.
+    /// ancestor is held, the claimed depth otherwise. A bounded walk contributes only its
+    /// lower bound and leaves `depth_verified` false.
     pub depth: u32,
-    /// False when an ancestor is missing here: `depth-unverified`.
+    /// False when an ancestor is missing or the walk is truncated: `depth-unverified`.
     pub depth_verified: bool,
 }
 
@@ -665,16 +666,20 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
                 .max(u32::try_from(derived).unwrap_or(u32::MAX)),
             None => body.reply_depth,
         },
-        depth_verified: derived.is_some(),
+        depth_verified: derived.is_some_and(|depth| depth <= MAX_REPLY_ANCESTORS),
     })
 }
 
+const MAX_REPLY_ANCESTORS: u64 = 64;
+
+/// At the traversal limit, return a lower bound for automatic-reply refusal, not a verified
+/// exact depth. Missing ancestors yield no bound (§6.7).
 fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
     let mut depth = 0u64;
     let mut current = Some(start);
     while let Some(target) = current {
         depth = depth.saturating_add(1);
-        if depth > 64 {
+        if depth > MAX_REPLY_ANCESTORS {
             return Ok(Some(depth));
         }
         let Some(held) = receive::message(tx, target.space, target.seq)? else {

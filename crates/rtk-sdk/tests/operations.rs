@@ -4,6 +4,97 @@
 
 mod common;
 
+async fn truncated_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 8301, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 8302, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut target = None;
+    for depth in 0..=67 {
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: format!("link {depth}"),
+                supersedes: None,
+            }),
+        );
+        compose.reply_to = target;
+        compose.reply_depth = 0; // Untrusted sender claims zero for every link.
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= message.seq
+        })
+        .await;
+        let meta = bob.endpoint.body(message).await.unwrap().reply_meta;
+        if depth == 0 {
+            assert_eq!(meta, None);
+        } else if depth <= 64 {
+            let meta = meta.unwrap();
+            assert_eq!(meta.depth, depth);
+            assert!(meta.depth_verified);
+        } else {
+            let meta = meta.unwrap();
+            assert!(
+                !meta.depth_verified,
+                "a truncated walk cannot certify depth {depth}"
+            );
+            assert!(
+                meta.depth >= 8,
+                "retain the lower bound used by the automatic-reply cap"
+            );
+        }
+        target = Some(message);
+    }
+    assert!(
+        bob.endpoint
+            .auto_reply(target.unwrap(), thread, "do not loop".into())
+            .await
+            .is_err(),
+        "an unverified exact depth must not bypass the known lower bound"
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncated_reply_depth_is_unverified_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    truncated_reply_depth_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncated_reply_depth_is_unverified_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    truncated_reply_depth_case(&pki, &broker).await;
+}
+
 async fn metadata_only_locators_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
