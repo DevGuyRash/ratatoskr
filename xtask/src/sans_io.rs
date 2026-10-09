@@ -115,6 +115,7 @@ fn check_dependencies(path: &Path, problems: &mut Vec<String>) -> Result<(), Str
                     | "fastrand"
             ) || (name == "rand"
                 && (dep.get("default-features").and_then(toml::Value::as_bool) != Some(false)
+                    || local.get("default-features").and_then(toml::Value::as_bool) == Some(true)
                     || ["os_rng", "thread_rng", "getrandom"]
                         .iter()
                         .any(|f| feature(f))))
@@ -242,7 +243,8 @@ impl Checker {
                 self.path(path.clone());
                 self.aliases.insert(r.rename.to_string(), path);
             }
-            syn::UseTree::Glob(_) => {
+            syn::UseTree::Glob(glob) => {
+                self.line = glob.star_token.span.start().line;
                 if matches!(
                     prefix.first().map(String::as_str),
                     Some("std" | "rand" | "rtk_crypto" | "rtk_env" | "tokio" | "time" | "chrono")

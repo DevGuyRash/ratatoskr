@@ -162,6 +162,19 @@ fn decision_dependencies_reject_ambient_providers_but_allow_injected_rngs() {
         std::fs::write(&package.manifest_path, format!("[workspace.dependencies]\nrand = {{ version = '0.9', default-features = false, features = ['os_rng'] }}\n[{table}]\nrand.workspace = true\n")).unwrap();
         assert!(!sans_io::check(&[package.clone()]).unwrap().is_empty());
     }
+    std::fs::write(&package.manifest_path, "[workspace.dependencies]\nrand = { version='0.9', default-features=false }\n[dependencies]\nrand = { workspace=true, default-features=true }\n").unwrap();
+    assert!(!sans_io::check(&[package.clone()]).unwrap().is_empty());
     std::fs::write(&package.manifest_path, "[dependencies]\nrand = { version='0.9', default-features=false }\n[dev-dependencies]\ntokio='1'\n").unwrap();
     assert!(sans_io::check(&[package]).unwrap().is_empty());
+}
+
+#[test]
+fn wildcard_findings_include_the_import_line() {
+    let problems = sans_io::check_source("\nuse std::time::*;\n").unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("2: ") && p.contains("wildcard")),
+        "{problems:?}"
+    );
 }
