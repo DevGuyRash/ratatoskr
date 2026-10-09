@@ -57,6 +57,7 @@ pub struct BrokerBuilder<P, J> {
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
     inclusion: Option<OperatorInclusion>,
+    secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -113,6 +114,7 @@ where
             allowed_origins: Vec::new(),
             push,
             router: Router::default(),
+            secret_revocations: None,
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
@@ -143,6 +145,15 @@ where
     /// fetch gets the uniform not-found.
     pub fn links(mut self, service: Arc<dyn crate::router::LinkService>) -> Self {
         self.links = Some(service);
+        self
+    }
+
+    /// Install the secret owner/custodian's entitlement check for local and peered revocations.
+    pub fn secret_revocations(
+        mut self,
+        service: Arc<dyn crate::router::SecretRevocations>,
+    ) -> Self {
+        self.secret_revocations = Some(service);
         self
     }
 
@@ -295,6 +306,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            secret_revocations: self.secret_revocations,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,

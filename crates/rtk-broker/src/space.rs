@@ -62,6 +62,12 @@ use crate::wire::{
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
+    SecretRevocation {
+        credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+        event: rtk_proto::AuthorityEvent,
+        local: bool,
+        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+    },
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
@@ -356,6 +362,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
         | Command::Burn { reply, .. }
+        | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
@@ -655,6 +662,28 @@ where
             return;
         }
         match command {
+            Command::SecretRevocation {
+                credential,
+                event,
+                local,
+                reply,
+            } => {
+                let result = match self.writable().await {
+                    Ok(lease) => {
+                        crate::authority::commit_secret(
+                            &self.shared,
+                            lease,
+                            &credential,
+                            event,
+                            local,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
             Command::BudgetSettle {
                 caller,
                 settle,

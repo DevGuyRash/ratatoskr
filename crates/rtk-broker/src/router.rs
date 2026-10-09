@@ -31,6 +31,18 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
+/// entitlement from a public principal credential: secret ownership and policy are sealed.
+/// The assembler supplies the service that holds that policy. Absence or failure denies.
+pub trait SecretRevocations: Send + Sync {
+    fn authorize(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: SpaceId,
+        handle: rtk_types::SecretHandleId,
+    ) -> Pending<'_, BrokerResult<()>>;
+}
+
 /// The authority journal, for the services the broker hosts (§19 categories 10 and 11): they
 /// commit the authority events they own (a link's revocation or expiry, a webhook, bridge or
 /// notify registration's removal) journal-first through the sequencer of the space it belongs

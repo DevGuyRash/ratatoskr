@@ -93,7 +93,7 @@ pub use pool::PoolClass;
 pub use push::{FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush};
 pub use router::{
     Authority, AuthorityChange, CommittedAuthority, FrameService, FrameSink, LinkRequest,
-    LinkResponse, LinkService, Pending, Router, ServiceRequest,
+    LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use sink::SinkSession;

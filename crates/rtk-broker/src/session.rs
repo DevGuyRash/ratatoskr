@@ -1805,6 +1805,31 @@ where
         }
         (AUTHORITY_CAP, wire::ops::REVOKE) => {
             let revoke: wire::RevokeSubmit = frame.open()?;
+            if let rtk_proto::RevocationTarget::Secret { space, .. } = &revoke.target {
+                if shared
+                    .now()
+                    .as_millis()
+                    .abs_diff(revoke.requested_at.as_millis())
+                    > shared.limits.replay_window_ms
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                }
+                let target = handle(shared, *space);
+                let event = rtk_proto::AuthorityEvent::Revocation {
+                    id: revoke.id,
+                    target: revoke.target,
+                    compromised_since: revoke.compromised_since,
+                    at: revoke.requested_at,
+                };
+                let ack = ask_session(session, retry, target, |reply| Command::SecretRevocation {
+                    credential: Box::new(caller.credential),
+                    event,
+                    local: true,
+                    reply,
+                })
+                .await?;
+                return Ok(vec![Frame::wrap(0, &ack)?]);
+            }
             let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
@@ -1954,6 +1979,11 @@ where
                 .target
                 .space
         }
+        (AUTHORITY_CAP, wire::ops::REVOKE) => match frame.open::<wire::RevokeSubmit>().ok()?.target
+        {
+            rtk_proto::RevocationTarget::Secret { space, .. } => space,
+            _ => return None,
+        },
         _ => return None,
     };
     Some((remote_space(shared, session, space).await?, space))

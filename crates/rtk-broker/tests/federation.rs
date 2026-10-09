@@ -41,6 +41,228 @@ on_both! {
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
+    secret_revocations_require_explicit_entitlement => secret_entitlement;
+    secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
+}
+
+struct SecretAuthority {
+    principal: rtk_types::PrincipalId,
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    ready: std::sync::atomic::AtomicBool,
+    checked: tokio::sync::Notify,
+}
+
+impl rtk_broker::SecretRevocations for SecretAuthority {
+    fn authorize(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: SpaceId,
+        handle: rtk_types::SecretHandleId,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
+        Box::pin(async move {
+            self.checked.notify_one();
+            if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(rtk_broker::BrokerError::refused(Outcome::PolicyInputStale));
+            }
+            if (principal, space, handle) != (self.principal, self.space, self.handle) {
+                return Err(rtk_broker::BrokerError::refused(Outcome::PolicyDenied));
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn secret_entitlement(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let target = RevocationTarget::Secret {
+        space: create_space(&mut client).await,
+        handle: rtk_types::SecretHandleId::from_bytes(random16()),
+    };
+    let reply = client
+        .call(&RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: target.clone(),
+            compromised_since: None,
+            requested_at: now(),
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    assert!(!broker.running.authority().revoked(target).await.unwrap());
+    client.close().await;
+    broker.stop().await;
+}
+
+async fn secret_propagation(env: Env) {
+    let ca = PeerCa::new();
+    let other_org = Org::new(false);
+    let owner = other_org.identity();
+    let stranger = other_org.identity();
+    let space = SpaceId::from_bytes(random16());
+    let handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let authority = |ready| {
+        std::sync::Arc::new(SecretAuthority {
+            principal: owner.principal,
+            space,
+            handle,
+            ready: std::sync::atomic::AtomicBool::new(ready),
+            checked: tokio::sync::Notify::new(),
+        })
+    };
+    let receiver_authority = authority(false);
+    let owner_authority = authority(true);
+    let receiver_options = Start {
+        secret_revocations: Some(receiver_authority.clone()),
+        ..Pair::options(&env, &other_org)
+    };
+    let owner_options = Start {
+        secret_revocations: Some(owner_authority),
+        ..Pair::options(&env, &other_org)
+    };
+    let mut receiver_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let mut owner_site = Site::other(&env, &ca, "b.peers.test", other_org.id, "b.example").await;
+    let receiver = receiver_site
+        .start(
+            &env,
+            vec![owner_site.as_peer(&ca)],
+            receiver_options.clone(),
+        )
+        .await;
+    let source = owner_site
+        .start(
+            &env,
+            vec![receiver_site.as_peer(&ca)],
+            owner_options.clone(),
+        )
+        .await;
+    wait_peered(&receiver, owner_site.id()).await;
+    wait_peered(&source, receiver_site.id()).await;
+    let mut client = Client::connect(source.addr, &env.ca, &owner).await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+        &client
+            .call(&rtk_broker::wire::SpaceCreate {
+                space,
+                epoch: 0,
+                policy: rtk_broker::SpacePolicy::new_private(owner.principal),
+            })
+            .await,
+    )
+    .unwrap();
+    let submit = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Secret { space, handle },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let mut outsider = Client::connect(source.addr, &env.ca, &stranger).await;
+    assert_eq!(
+        refused(&outsider.call(&submit).await),
+        Outcome::PolicyDenied
+    );
+    outsider.close().await;
+    let wrong = RevokeSubmit {
+        target: RevocationTarget::Secret {
+            space,
+            handle: rtk_types::SecretHandleId::from_bytes(random16()),
+        },
+        ..submit.clone()
+    };
+    assert_eq!(refused(&client.call(&wrong).await), Outcome::PolicyDenied);
+    let wrong_space = RevokeSubmit {
+        target: RevocationTarget::Secret {
+            space: create_space(&mut client).await,
+            handle,
+        },
+        ..submit.clone()
+    };
+    assert_eq!(
+        refused(&client.call(&wrong_space).await),
+        Outcome::PolicyDenied
+    );
+    let ack: AuthorityAck = open_or_refusal(&client.call(&submit).await).unwrap();
+    let retry: AuthorityAck = open_or_refusal(&client.call(&submit).await).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.position, ack.position);
+    tokio::time::timeout(WAIT, receiver_authority.checked.notified())
+        .await
+        .expect("the receiver checks secret entitlement before applying the event");
+    assert!(
+        source
+            .running
+            .authority()
+            .revoked(submit.target.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !receiver
+            .running
+            .authority()
+            .revoked(submit.target.clone())
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(WAIT, async {
+        while receiver.running.peered(owner_site.id()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an unapplicable revocation resets the link for replay");
+    receiver_authority
+        .ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    wait_peered(&receiver, owner_site.id()).await;
+    wait_peered(&source, receiver_site.id()).await;
+    assert!(
+        receiver
+            .running
+            .authority()
+            .revoked(submit.target.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !receiver
+            .running
+            .authority()
+            .revoked(wrong.target.clone())
+            .await
+            .unwrap()
+    );
+    client.close().await;
+    source.stop().await;
+    receiver.stop().await;
+    owner_site.stores.primary = Stores::named(&env, "secret-restored-primary").await.primary;
+    receiver_site.stores = Stores::named(&env, "secret-new-peer").await;
+    let receiver = receiver_site
+        .start(&env, vec![owner_site.as_peer(&ca)], receiver_options)
+        .await;
+    let source = owner_site
+        .start(&env, vec![receiver_site.as_peer(&ca)], owner_options)
+        .await;
+    wait_peered(&receiver, owner_site.id()).await;
+    wait_peered(&source, receiver_site.id()).await;
+    assert!(
+        receiver
+            .running
+            .authority()
+            .revoked(submit.target)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !receiver
+            .running
+            .authority()
+            .revoked(wrong.target)
+            .await
+            .unwrap()
+    );
+    receiver.stop().await;
+    source.stop().await;
 }
 
 async fn external_binding(env: Env) {

@@ -70,6 +70,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) pools: crate::pool::Pools,
     /// What the broker offers in capability negotiation (§23.4).
     pub(crate) offer: rtk_proto::CapabilityOffer,
+    pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
 }
 
 impl<P, J> Shared<P, J>

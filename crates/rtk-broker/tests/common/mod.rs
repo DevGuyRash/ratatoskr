@@ -389,6 +389,7 @@ pub fn private_file(path: &Path, bytes: &[u8]) {
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
+    pub secret_revocations: Option<Arc<dyn rtk_broker::SecretRevocations>>,
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
@@ -415,6 +416,7 @@ pub struct Start {
 impl Default for Start {
     fn default() -> Self {
         Self {
+            secret_revocations: None,
             limits: Limits {
                 compute_threads: 2,
                 ..Limits::default()
@@ -753,6 +755,10 @@ impl Env {
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
         .postgres(postgres);
+        let broker = match options.secret_revocations {
+            Some(service) => broker.secret_revocations(service),
+            None => broker,
+        };
         let mut broker = match options.links {
             Some(links) => broker.links(links),
             None => broker,
