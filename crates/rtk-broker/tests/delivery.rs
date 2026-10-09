@@ -672,17 +672,14 @@ async fn backpressure(env: Env) {
     broker.stop().await;
 }
 
-/// A recipient that stops reading falls behind a 300-message burst: the broker stops queueing
-/// pointers for it at its queue limit (its per-recipient state stops growing), and when it
-/// reads again it catches up from the space log by cursor, with a burn sequenced during the lag
-/// delivered before the messages after its position and the burned message never delivered
-/// (§15.2, AT-SCL-3).
+/// A recipient that stops polling falls behind a 300-message burst: the broker stops queueing
+/// pointers at its queue limit, then catch-up delivers a burn sequenced during the pause before
+/// any content after the cursor, without the burned message (§15.2, AT-SCL-3).
 async fn lagging_recipient(env: Env) {
     let limits = Limits {
         subscription_buffer: 2,
         recipient_queue_limit: 8,
         catch_up_page: 16,
-        write_timeout_ms: 120_000,
         compute_threads: 2,
         ..Limits::default()
     };
@@ -695,11 +692,32 @@ async fn lagging_recipient(env: Env) {
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let mut bob = Client::connect_slow(broker.addr, &env.ca, &bob_id).await;
-    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&bob_id]).await;
+    resume(&mut alice, space, 0).await;
+    items_through(&mut alice, added, WAIT).await;
+    // Only a poll advances this HTTPS session's outbox. Stopping a WSS client's reads does
+    // not stop the broker: it can finish the notice scan before the burn exists, then block
+    // writing a content page. Use the same catch-up path with an explicit handoff boundary.
+    let mut bob = Https::new(broker.addr, &env.ca);
+    bob.establish(&bob_id).await.unwrap();
+    let replies = bob
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![Cursor {
+                        space,
+                        after: Seq(added),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    open_or_refusal::<Accepted>(&replies[0]).unwrap();
 
-    // Bob stops reading. Alice sends 300 messages of 32 KiB, far more than the connection,
-    // the read-ahead and the live channel hold together.
+    // Bob does not poll. The backlog exceeds both the queue limit and the catch-up page size.
     const COUNT: u64 = 300;
     let payload = vec![7u8; 32 * 1024];
     let mut accepted = BTreeMap::new();
@@ -746,38 +764,42 @@ async fn lagging_recipient(env: Env) {
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
     let burn_notice_seq = added + COUNT + 1;
 
-    // Bob reads again and gets everything except the burned message (COUNT - 1 messages and
-    // the notice), the burn notice before any message he had not yet been sent.
-    let got = items(&mut bob, COUNT as usize, WAIT).await;
+    // The burn is acknowledged before Bob's first poll, so no content may precede its notice.
+    // He gets COUNT - 1 messages and the notice, with no live prefix to infer from timing.
+    let mut got = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        while got.len() < COUNT as usize {
+            got.extend(bob.poll(1_000).await.iter().filter_map(Item::from_frame));
+        }
+    })
+    .await
+    .expect("catch-up finishes");
     assert_eq!(got.len(), COUNT as usize, "everything arrives");
     let notice_at = got
         .iter()
         .position(|item| matches!(item, Item::Notice(_)))
         .expect("the burn notice is delivered");
     assert_eq!(got[notice_at].seq(), burn_notice_seq);
-    let before: Vec<u64> = got[..notice_at].iter().map(Item::seq).collect();
-    let after: Vec<u64> = got[notice_at + 1..].iter().map(Item::seq).collect();
-    let live_prefix = before.last().copied().unwrap_or(added);
-    assert!(
-        live_prefix < burned_seq,
-        "the catch-up started before the burned message"
-    );
-    let expected_after: Vec<u64> = (live_prefix + 1..=added + COUNT)
-        .filter(|seq| *seq != burned_seq)
-        .collect();
     assert_eq!(
-        after, expected_after,
-        "catch-up resumes after the live prefix, without the burned message"
+        notice_at, 0,
+        "the burn notice precedes every catch-up message"
     );
-    let expected_before: Vec<u64> = (added + 1..=live_prefix).collect();
-    assert_eq!(before, expected_before, "the live prefix is contiguous");
-    for item in &got {
-        item.annotation().verify(&broker.key).unwrap();
-    }
-    assert!(items(&mut bob, 1, QUIET).await.is_empty(), "nothing twice");
+    let expected: Vec<u64> = std::iter::once(burn_notice_seq)
+        .chain((added + 1..=added + COUNT).filter(|seq| *seq != burned_seq))
+        .collect();
+    assert_seqs(&got, &broker.key, &expected);
+    let target = target.annotation.statement.message_ref();
+    assert_eq!(
+        broker.running.delivery_outcome(target, bob_id.device).await,
+        Some(rtk_retention::copy::CopyState::BurnedBeforeDelivery),
+        "the burned message was never handed off to Bob"
+    );
+    assert!(
+        bob.poll(QUIET.as_millis() as u64).await.is_empty(),
+        "nothing twice"
+    );
 
     alice.close().await;
-    bob.close().await;
     broker.stop().await;
 }
 
