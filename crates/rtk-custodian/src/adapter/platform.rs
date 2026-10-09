@@ -1,6 +1,7 @@
 //! Credential-owned bridge sessions and native transfers (§17.6). Requests contain only
 //! public routing, data and credential handles. The existing use path owns policy checks,
-//! journal binding, custody, scrubbing and durable outcomes. No task is spawned here.
+//! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
+//! heartbeat/event tasks; session retirement cancels them.
 mod mail;
 mod socket;
 mod transfer;
