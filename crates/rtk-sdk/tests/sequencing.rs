@@ -186,14 +186,6 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_case<P, 
         )
         .await
         .unwrap();
-    let admission = pki.committer_admission(space, bob.principal, &alice);
-    for member in [&alice, &bob] {
-        member
-            .endpoint
-            .record_committer_admission(admission.clone())
-            .await
-            .unwrap();
-    }
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     // The two share no space: an introduction, accepted from Bob's airlock in a ceremony.
     assert!(matches!(
@@ -364,7 +356,7 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
-    // Carol is added before Bob has her identity facts or the committer's authorization.
+    // Carol is added before Bob has her identity facts; the device claim travels with the Add.
     common::join(pki, &alice, &a, &carol, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
@@ -383,10 +375,6 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
 
     bob.endpoint
         .record_principal(carol.facts.clone())
-        .await
-        .unwrap();
-    bob.endpoint
-        .record_committer_admission(pki.committer_admission(space, carol.principal, &alice))
         .await
         .unwrap();
     eventually(&bob.endpoint, || async {

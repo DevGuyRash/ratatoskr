@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_identity::{AdmissionRequest, MembershipLock as AdmissionLock};
+use rtk_identity::{AdmissionRequest, EndpointAdmissionPolicy, MembershipLock as AdmissionLock};
 use rtk_mls::{CommitSummary, Group, GroupPolicy, KeyPackage, MembershipLock};
 use rtk_policy::{
     CapabilityIssuer, CapabilityRoot, Right, SpaceTemplate, TemplateDocument, TemplatePolicy,
@@ -630,6 +630,7 @@ const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 pub(crate) struct AdmissionData {
     pub consent: Signed<JoinConsent>,
     pub certificate: Signed<DeviceCertificate>,
+    pub committer: Signed<rtk_identity::CommitterAdmission>,
 }
 
 fn label_for(policy: &TemplatePolicy) -> ConfidentialityLabel {
@@ -1880,6 +1881,8 @@ pub(crate) fn check_admission(
     now: Timestamp,
     trust: &crate::endpoint::TrustAnchors,
     record: &SpaceRecord,
+    policy: &EndpointAdmissionPolicy,
+    policy_generation: Generation,
     candidate: &DeviceCertificate,
     key_package_ref: KeyPackageRef,
     consent: &Signed<JoinConsent>,
@@ -1912,11 +1915,17 @@ pub(crate) fn check_admission(
     let committer_entry = committer_facts
         .entry(committer.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // The broker's or authority's authorization of this committer may not have reached this
-    // endpoint yet: a missing input, not a refusal (the commit waits for it).
-    let authorization =
-        facts::committer_admission(tx, record.space, candidate.principal, committer.device)?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    // A claim is tied to the exact Add and its signed header, never to the broker's view of
+    // the committer's rights. A missing claim is an input the commit must wait for.
+    let authorization = facts::committer_admission(
+        tx,
+        record.space,
+        candidate.principal,
+        committer.device,
+        key_package_ref,
+        policy_generation.0,
+    )?
+    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let right = match authorization.statement.right {
         rtk_identity::AdmissionRight::Invite => "invite",
         rtk_identity::AdmissionRight::Admit => "admit",
@@ -1953,7 +1962,7 @@ pub(crate) fn check_admission(
         witness_k: usize::try_from(record.policy.witness_k)
             .map_err(|_| SdkError::Invalid("witness k"))?,
         committer: authorization,
-        committer_signer: trust.broker,
+        policy_generation: policy_generation.0,
         committer_device_set: committer_facts.device_set(now)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
@@ -1964,8 +1973,30 @@ pub(crate) fn check_admission(
         inviter_principal: committer.principal,
         join_consent,
     };
-    rtk_identity::validate_add_commit(&request, now)?;
+    rtk_identity::validate_add_commit(&request, policy, now)?;
     Ok(())
+}
+
+/// Project only locally authenticated rights and MLS membership into check (c). This SDK's
+/// admission flow uses invitations; it has no sealed approval or auto-admit decision to grant
+/// either other path, so those sets remain empty instead of trusting a committer's claim.
+fn admission_policy(record: &SpaceRecord, roster: &[DeviceCertificate]) -> EndpointAdmissionPolicy {
+    let holders = |right| {
+        roster
+            .iter()
+            .map(|m| m.principal)
+            .filter(|principal| record.policy.holds(*principal, right))
+            .collect()
+    };
+    EndpointAdmissionPolicy {
+        space: record.space,
+        generation: record.policy.generation.0,
+        members: roster.iter().map(|m| (m.device, m.principal)).collect(),
+        invite_holders: holders("invite"),
+        admit_holders: holders("admit"),
+        approved_joins: BTreeSet::new(),
+        auto_admit: BTreeSet::new(),
+    }
 }
 
 fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
@@ -2003,7 +2034,20 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
     let admission = AdmissionData {
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
+        committer: Signed::sign(
+            rtk_identity::CommitterAdmission {
+                space,
+                candidate_principal: offer.certificate.statement.principal,
+                committer_principal: me.principal,
+                committer: me.device,
+                right: rtk_identity::AdmissionRight::Invite,
+                key_package_ref: offer.consent.statement.key_package_ref,
+                policy_generation: record.policy.generation.0,
+            },
+            ctx.inner.keys.signing(),
+        )?,
     };
+    facts::record_committer_admission(ctx, admission.committer.clone())?;
     let admission_data = outbox::queue(
         ctx,
         Compose::new(
@@ -2038,6 +2082,7 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
         )?;
         let reference = kp.reference();
         let group = Group::from_space(space);
+        let policy = admission_policy(&record_for_check, &group.info(p, v)?.members);
         Ok(
             group.add_member(p, signer, &header, &consent, v, |candidate| {
                 check_admission(
@@ -2045,6 +2090,8 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
                     now,
                     &inner.trust,
                     &record_for_check,
+                    &policy,
+                    header.statement.policy_generation,
                     candidate,
                     reference,
                     &consent_signed,
@@ -2349,8 +2396,11 @@ pub(crate) fn process_commit(
     now: Timestamp,
     trust: &crate::endpoint::TrustAnchors,
     record: &SpaceRecord,
+    policy_generation: Generation,
+    roster: &[DeviceCertificate],
     summary: &CommitSummary,
 ) -> Result<Vec<Signed<JoinConsent>>> {
+    let policy = admission_policy(record, roster);
     let mut consents = Vec::new();
     for added in &summary.adds {
         let data: AdmissionData = tx
@@ -2364,6 +2414,8 @@ pub(crate) fn process_commit(
             now,
             trust,
             record,
+            &policy,
+            policy_generation,
             &added.certificate,
             added.key_package_ref,
             &data.consent,
@@ -2441,9 +2493,10 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 }
 
 /// Record admission data a committer sent before an Add.
-pub(crate) fn record_admission_data(tx: &Tx<'_>, body: &[u8]) -> Result<()> {
+pub(crate) fn record_admission_data(ctx: &Ctx<'_>, body: &[u8]) -> Result<()> {
     let data: AdmissionData = rtk_codec::from_slice(body)?;
-    tx.put(
+    facts::record_committer_admission(ctx, data.committer.clone())?;
+    ctx.tx.put(
         kind::ADMISSION_DATA,
         &data.consent.statement.key_package_ref.0,
         &data,

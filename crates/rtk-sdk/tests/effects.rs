@@ -427,11 +427,6 @@ async fn takeover(op: &str, target: impl Fn(&ExternalFake) -> EffectTarget, mode
         .await
         .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
-    let admission = pki.committer_admission(space, carol.principal, &alice);
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     common::join(&pki, &alice, &a, &carol, space).await;
     // Bob saw Carol join; his agent policy acknowledges the growth before he sends again.
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
@@ -899,11 +894,6 @@ async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
         .await
         .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
-    let admission = pki.committer_admission(space, carol.principal, &alice);
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     common::join(&pki, &alice, &a, &carol, space).await;
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
     for member in [&bob, &carol] {

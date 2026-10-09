@@ -53,12 +53,6 @@ async fn a_direct_space_admits_only_its_two_principals_and_a_solo_space_only_its
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     // ...nor admitted through an offer answering another invitation: admission check (e).
-    let admission = pki.committer_admission(space, carol.principal, &alice);
-    alice
-        .endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let mut forged = invitation.clone();
     forged.statement.invitee = carol.principal;
@@ -149,20 +143,7 @@ async fn team_with_growth() -> Team {
         .await
         .unwrap();
     join(&pki, &alice, &clients[0], &bob, space).await;
-    let carol_admission = pki.committer_admission(space, carol.principal, &alice);
-    bob.endpoint
-        .record_committer_admission(carol_admission)
-        .await
-        .unwrap();
     join(&pki, &alice, &clients[0], &carol, space).await;
-    for member in [&bob, &carol] {
-        let admission = pki.committer_admission(space, dave.principal, &alice);
-        member
-            .endpoint
-            .record_committer_admission(admission)
-            .await
-            .unwrap();
-    }
     // Bob and Carol acknowledge what they have seen so far, then Dave joins.
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
     for member in [&bob, &carol] {
@@ -365,21 +346,13 @@ async fn thread_titles_stay_sealed_and_pairing_is_unavailable() {
 /// Alice proposes a direct space to `peer`; the peer answers through `answer`; once a join
 /// offer comes back, Alice admits it (the space goes live only now) and the peer joins.
 async fn complete_direct(
-    pki: &Pki,
+    _pki: &Pki,
     alice: &Member,
     a: &BrokerClient,
     peer: &Member,
-    space: SpaceId,
+    _space: SpaceId,
     offer: rtk_sdk::JoinOffer,
 ) {
-    let admission = pki.committer_admission(space, peer.principal, alice);
-    for member in [alice, peer] {
-        member
-            .endpoint
-            .record_committer_admission(admission.clone())
-            .await
-            .unwrap();
-    }
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
@@ -691,10 +664,6 @@ async fn content_queued_before_a_growth_is_held_until_a_human_confirms_the_growt
         introduce(x, y).await;
     }
     let (a, b, space) = team_of_two(&pki, &broker, &alice, &bob).await;
-    bob.endpoint
-        .record_committer_admission(pki.committer_admission(space, carol.principal, &alice))
-        .await
-        .unwrap();
     let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
     // Bob writes while offline, before anyone else joins.
     b.close().await;
@@ -770,10 +739,6 @@ async fn an_agents_policy_that_refuses_a_growth_keeps_its_queued_content_out_of_
         introduce(x, y).await;
     }
     let (a, b, space) = team_of_two(&pki, &broker, &alice, &bob).await;
-    bob.endpoint
-        .record_committer_admission(pki.committer_admission(space, mallory.principal, &alice))
-        .await
-        .unwrap();
     // Bob's posture: he does not send into a space with Mallory.
     bob.narrow_consent(
         &pki,

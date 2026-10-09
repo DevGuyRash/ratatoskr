@@ -102,14 +102,6 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
         .await
         .unwrap();
     join(pki, &alice, &a, &bob, one).await;
-    let admission = pki.committer_admission(one, raw.principal, &alice);
-    for member in [&alice, &bob] {
-        member
-            .endpoint
-            .record_committer_admission(admission.clone())
-            .await
-            .unwrap();
-    }
     let invitation = alice.endpoint.invite(one, raw.principal).await.unwrap();
     let offer = raw.offer(pki, invitation);
     let pending = alice.endpoint.admit(offer).await.unwrap();
@@ -198,12 +190,6 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
     let two = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-        .await
-        .unwrap();
-    let admission = pki.committer_admission(two, raw.principal, &alice);
-    alice
-        .endpoint
-        .record_committer_admission(admission)
         .await
         .unwrap();
     let invitation = alice.endpoint.invite(two, raw.principal).await.unwrap();

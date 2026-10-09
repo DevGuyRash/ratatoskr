@@ -50,16 +50,6 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
     // The hostile device joins through the ordinary consent-gated path.
-    let admission = pki.committer_admission(space, raw.principal, &alice);
-    alice
-        .endpoint
-        .record_committer_admission(admission.clone())
-        .await
-        .unwrap();
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let invitation = alice.endpoint.invite(space, raw.principal).await.unwrap();
     let offer = raw.offer(&pki, invitation);
     let pending = alice.endpoint.admit(offer).await.unwrap();

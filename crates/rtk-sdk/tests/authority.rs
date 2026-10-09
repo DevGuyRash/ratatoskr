@@ -470,17 +470,6 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
         .create_space(s.pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    let admission = s.pki.committer_admission(team, carol.principal, &s.bob);
-    s.bob
-        .endpoint
-        .record_committer_admission(admission.clone())
-        .await
-        .unwrap();
-    carol
-        .endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let invitation = s.bob.endpoint.invite(team, carol.principal).await.unwrap();
     let JoinDecision::Offer(offer) = carol
         .endpoint

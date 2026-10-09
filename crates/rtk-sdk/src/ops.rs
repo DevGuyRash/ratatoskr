@@ -331,7 +331,7 @@ pub(crate) fn apply_sequenced(
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
-            space::ADMISSION_CONTROL => space::record_admission_data(ctx.tx, bytes)?,
+            space::ADMISSION_CONTROL => space::record_admission_data(ctx, bytes)?,
             LOCATOR_KEY_CONTROL => {
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).

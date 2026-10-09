@@ -1,7 +1,7 @@
 //! Authenticated identity facts and authority-feed heads the endpoint holds (§4.1, §4.3, §5.1,
 //! §8.5). These are the endpoint's inputs from services built elsewhere: device-set chains and
 //! KT inclusion evidence (served by KT through the broker), committer-admission authorizations
-//! (signed by the broker or authority), and the revocation, burn and KT feed heads. Every input
+//! (signed by the committing device), and the revocation, burn and KT feed heads. Every input
 //! is verified before it is recorded, and no head ever moves backwards.
 
 use std::collections::BTreeSet;
@@ -11,8 +11,8 @@ use rtk_identity::{
     CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
 };
 use rtk_proto::{
-    BurnNotice, DeviceCertificate, FeedHead, KtTreeHead, PrincipalCredential, Signed, Statement,
-    Tombstone,
+    BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
+    Signed, Statement, Tombstone,
 };
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,7 @@ impl PrincipalFacts {
                 .map(|index| format!("verified-component-{index}"))
                 .collect(),
             host_operator: None,
+            identity_authority_operator: None,
         })
     }
 }
@@ -471,10 +472,18 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId>
     })
 }
 
-fn admission_key(space: SpaceId, candidate: PrincipalId, committer: DeviceId) -> Vec<u8> {
+fn admission_key(
+    space: SpaceId,
+    candidate: PrincipalId,
+    committer: DeviceId,
+    package: KeyPackageRef,
+    generation: u64,
+) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(candidate.as_bytes());
     key.extend_from_slice(committer.as_bytes());
+    key.extend_from_slice(&package.0);
+    key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -482,11 +491,15 @@ pub(crate) fn record_committer_admission(
     ctx: &Ctx<'_>,
     admission: Signed<CommitterAdmission>,
 ) -> Result<()> {
-    let statement = admission.verify(&ctx.inner.trust.broker)?;
+    let claim = &admission.statement;
+    let key = device_key(ctx.tx, ctx.now, claim.committer_principal, claim.committer)?;
+    let statement = admission.verify(&key)?;
     let key = admission_key(
         statement.space,
         statement.candidate_principal,
         statement.committer,
+        statement.key_package_ref,
+        statement.policy_generation,
     );
     ctx.tx.put(kind::ADMISSION, &key, &admission)
 }
@@ -496,8 +509,13 @@ pub(crate) fn committer_admission(
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
+    package: KeyPackageRef,
+    generation: u64,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    tx.get(kind::ADMISSION, &admission_key(space, candidate, committer))
+    tx.get(
+        kind::ADMISSION,
+        &admission_key(space, candidate, committer, package, generation),
+    )
 }
 
 /// A head may advance or stay; a lower position is a rollback and the same position with

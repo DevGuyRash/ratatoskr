@@ -38,7 +38,8 @@
 //! Seams for services built elsewhere are explicit inputs: [`PrincipalFacts`] (device-set chains
 //! and KT evidence from KT serving), [`AuthorityFeeds`] (revocation, burn and KT heads from the
 //! broker or identity authority), [`BurnFeedEntry`] with a signed head (a space's burn feed
-//! served by the broker), [`CommitterAdmission`](rtk_identity::CommitterAdmission) records,
+//! served by the broker), device-signed [`CommitterAdmission`](rtk_identity::CommitterAdmission)
+//! claims (also carried by the sealed admission control before each Add),
 //! Welcome/KeyPackage artifacts the caller carries between endpoints, and the signed
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]

@@ -266,14 +266,6 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
     let carol = Member::enroll(&p.pki, 185, PrincipalKind::Human).await;
     introduce(&p.alice, &carol).await;
     introduce(&p.bob, &carol).await;
-    let admission = p
-        .pki
-        .committer_admission(p.space, carol.principal, &p.alice);
-    p.bob
-        .endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let c = BrokerClient::start(carol.endpoint.clone(), p.broker.connector());
     join(&p.pki, &p.alice, &p.a, &carol, p.space).await;
     let id = p

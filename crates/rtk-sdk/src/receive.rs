@@ -1161,7 +1161,15 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
-                    let consents = space::process_commit(tx, now, &inner.trust, record, &summary)?;
+                    let consents = space::process_commit(
+                        tx,
+                        now,
+                        &inner.trust,
+                        record,
+                        header.statement.policy_generation,
+                        &group.info(p, v)?.members,
+                        &summary,
+                    )?;
                     group.merge(p, *staged, &consents, v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }

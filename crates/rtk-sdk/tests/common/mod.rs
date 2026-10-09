@@ -17,8 +17,7 @@ use std::time::Duration;
 use rtk_crypto::{ComputePool, KeyClass, MemoryKeyStore, SeededRng, SigningKey};
 use rtk_env::{Clock, SystemClock};
 use rtk_identity::{
-    CommitterAdmission, EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot,
-    TicketIssuer,
+    EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
 use rtk_net::tls::{ClientTls, TrustRoots};
@@ -195,26 +194,6 @@ impl Pki {
     /// operators (§4.3 check (b)).
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
-    }
-
-    /// The broker-signed right of `committer` to admit `candidate` into `space` (check (c)).
-    pub fn committer_admission(
-        &self,
-        space: SpaceId,
-        candidate: PrincipalId,
-        committer: &Member,
-    ) -> Signed<CommitterAdmission> {
-        Signed::sign(
-            CommitterAdmission {
-                space,
-                candidate_principal: candidate,
-                committer_principal: committer.principal,
-                committer: committer.device,
-                right: rtk_identity::AdmissionRight::Invite,
-            },
-            &self.broker,
-        )
-        .unwrap()
     }
 
     /// Fresh authority feed heads, as the broker would serve them.
@@ -792,16 +771,7 @@ pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Me
 }
 
 /// Admit `b` into `space` (created by `a`).
-pub async fn join(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
-    let admission = pki.committer_admission(space, b.principal, a);
-    a.endpoint
-        .record_committer_admission(admission.clone())
-        .await
-        .unwrap();
-    b.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
+pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
     let invitation = a.endpoint.invite(space, b.principal).await.unwrap();
     let offer = match b.endpoint.consider_invitation(invitation).await.unwrap() {
         JoinDecision::Offer(offer) => *offer,

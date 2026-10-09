@@ -217,10 +217,6 @@ async fn the_next_dispatch_passes_over_a_paused_backlog_and_a_long_settled_histo
     };
 
     // Carol joins the first space: Bob's automation there pauses until he acknowledges.
-    bob.endpoint
-        .record_committer_admission(pki.committer_admission(paused, carol.principal, &alice))
-        .await
-        .unwrap();
     join(&pki, &alice, &a, &carol, paused).await;
     let first = send(wake(paused, paused_thread)).await;
     let mut last = first;

@@ -140,11 +140,6 @@ async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry
     let carol = Member::enroll(&pki, 85, PrincipalKind::Human).await;
     introduce(&alice, &carol).await;
     introduce(&bob, &carol).await;
-    let admission = pki.committer_admission(space, carol.principal, &alice);
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());

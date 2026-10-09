@@ -52,8 +52,7 @@ pub struct TrustAnchors {
     pub kt: crate::facts::KtTrust,
     /// Pinned org roots; credentials verify through their identity-authority certificates.
     pub org_roots: Vec<OrgRoot>,
-    /// The home broker's key: it signs annotations, broker receipts, session challenges and
-    /// committer-admission authorizations.
+    /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
     /// Release signers for built-in space templates.
     pub release_signers: Vec<VerifyingKey>,
@@ -651,8 +650,9 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
-    /// Record a broker- or authority-signed committer admission authorization (§4.3 check (c)):
-    /// the right of a committer to admit a candidate principal into a space.
+    /// Record a device-signed admission claim bound to its KeyPackage and policy generation
+    /// (§4.3 check (c)). The signature authenticates the committer; the endpoint's sealed policy
+    /// and MLS roster decide whether that device may admit the candidate when the Add is applied.
     pub async fn record_committer_admission(
         &self,
         admission: Signed<rtk_identity::CommitterAdmission>,

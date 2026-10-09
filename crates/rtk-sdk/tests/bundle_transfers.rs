@@ -22,16 +22,6 @@ where
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    let admission = pki.committer_admission(space, bob.principal, &alice);
-    alice
-        .endpoint
-        .record_committer_admission(admission.clone())
-        .await
-        .unwrap();
-    bob.endpoint
-        .record_committer_admission(admission)
-        .await
-        .unwrap();
     let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
     let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
     else {
