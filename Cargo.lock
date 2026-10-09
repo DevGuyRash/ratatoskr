@@ -5982,6 +5982,9 @@ version = "0.1.0"
 [[package]]
 name = "rtk-gateway"
 version = "0.1.0"
+dependencies = [
+ "rtk-sdk",
+]
 
 [[package]]
 name = "rtk-harness"
