@@ -567,6 +567,13 @@ impl Ingest {
                 now,
             )
             .await?;
+        if let Some(receipt) = endpoint
+            .ingest_receipt(self.registration, event.id.clone())
+            .await
+            .map_err(mapped)?
+        {
+            return Ok(receipt);
+        }
         // JSON is data inside the authenticated envelope. In particular commands cannot
         // become Payload::Request or gain wake authority through this handoff.
         let (content, mentions) = message.encoded()?;

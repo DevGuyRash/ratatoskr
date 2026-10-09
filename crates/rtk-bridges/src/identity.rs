@@ -151,7 +151,7 @@ impl Identities {
             return Err(Outcome::Malformed.into());
         }
         let mut mentions = Vec::new();
-        for (start, _) in text.match_indices("<@") {
+        for (start, _) in text.match_indices("<@").take(32) {
             let Some(end) = text[start..].find('>') else {
                 continue;
             };

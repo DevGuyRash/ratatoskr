@@ -1144,6 +1144,33 @@ where
         registration: route,
         signer,
     };
+    let verifier = rtk_bridges::ingest::Verifier::Slack {
+        signing_secret: SecretHandleId::from_bytes([21; 16]),
+    };
+    let body=br#"{"event_id":"incoming","team_id":"team","event":{"user":"human","channel":"channel","ts":"human-post","text":"hello from platform <@U123>"}}"#;
+    let headers = slack_headers(body, pki.now());
+    let event = verifier
+        .verify(
+            "slack/team",
+            &headers,
+            zeroize::Zeroizing::new(body.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let parsed = event.message().unwrap();
+    assert!(matches!(
+        parsed.trust,
+        rtk_bridges::ingest::Trust::BridgeAsserted
+    ));
+    assert!(!parsed.can_approve());
+    let first = ingest
+        .accept(&alice.endpoint, event, "team", pki.now())
+        .await
+        .unwrap();
+    a.wait_accepted(first, sdk::WAIT).await.unwrap();
     let mut link_rng = rtk_crypto::SeededRng::from_u64(99);
     let link_key = rtk_crypto::SigningKey::generate(&mut link_rng, rtk_crypto::KeyClass::Device);
     let linked_account = rtk_bridges::identity::Account {
@@ -1209,33 +1236,7 @@ where
             .any(|m| m.message.space == group && m.message.seq == presence_seq)
     })
     .await;
-    let verifier = rtk_bridges::ingest::Verifier::Slack {
-        signing_secret: SecretHandleId::from_bytes([21; 16]),
-    };
-    let body=br#"{"event_id":"incoming","team_id":"team","event":{"user":"human","channel":"channel","ts":"human-post","text":"hello from platform"}}"#;
-    let headers = slack_headers(body, pki.now());
-    let event = verifier
-        .verify(
-            "slack/team",
-            &headers,
-            zeroize::Zeroizing::new(body.to_vec()),
-            pki.now(),
-            &ProviderMac,
-            &pki.pool,
-        )
-        .await
-        .unwrap();
-    let parsed = event.message().unwrap();
-    assert!(matches!(
-        parsed.trust,
-        rtk_bridges::ingest::Trust::BridgeAsserted
-    ));
-    assert!(!parsed.can_approve());
-    let first = ingest
-        .accept(&alice.endpoint, event, "team", pki.now())
-        .await
-        .unwrap();
-    a.wait_accepted(first, sdk::WAIT).await.unwrap();
+
     let event = verifier
         .verify(
             "slack/team",
