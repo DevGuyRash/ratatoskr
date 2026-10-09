@@ -517,7 +517,12 @@ where
         before_state: Vec<u8>,
         before_ledger: Option<Vec<u8>>,
     ) -> BrokerResult<AppendOutcome> {
-        self.require_not_fail_closed()?;
+        if record.approvals.is_empty() {
+            self.require_not_fail_closed()?;
+        } else {
+            // A backup without independent evidence cannot prove an approval still unused.
+            self.require_serving()?;
+        }
         let scope = Scope::Space(record.operation.space);
         self.ensure_registered(JournalKind::Evidence, scope).await?;
         let state_key = record.state_key;

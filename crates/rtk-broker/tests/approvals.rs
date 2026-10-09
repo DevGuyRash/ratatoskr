@@ -244,6 +244,26 @@ async fn e1_contention(env: Env) {
     let reply = https.frames(vec![Frame::wrap(22, &valid).unwrap()]).await;
     assert!(reply[0].open::<BudgetSettled>().is_ok());
     broker.stop().await;
+    let broker = env
+        .start(Start {
+            restored: true,
+            ..Start::default()
+        })
+        .await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let request = operations[(winners[0] + 2) % operations.len()]
+        .operation
+        .request;
+    let fresh = ApprovalDigest(rtk_crypto::sha256(b"unknown after backup restore"));
+    assert_eq!(
+        refused(&client.call(&e1_settle(space, request, fresh)).await),
+        Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+        },
+        "LocalOnly restore cannot prove an approval remains unused"
+    );
+    client.close().await;
+    broker.stop().await;
 }
 async fn e1_crashes(env: Env) {
     use rtk_broker::wire::BudgetSettled;
