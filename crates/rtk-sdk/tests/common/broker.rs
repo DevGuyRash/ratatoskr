@@ -2,7 +2,8 @@
 //! deduplication, `rtk-store` persists the space log and claims and runs the journal-first
 //! commit of execution evidence, and sessions authenticate with the device's proof of
 //! possession and send session-key-signed frame batches. It serves in-memory transports and,
-//! for the WSS binding, real TLS on loopback. The real broker pairing is covered by rtk-e2e.
+//! for the WSS binding, real TLS on loopback. `broker_wss.rs` also checks that binding against
+//! the real broker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1087,6 +1088,7 @@ where
 /// The server side of a WSS session: frames as binary WebSocket messages over TLS.
 pub struct WsServerTransport<S> {
     socket: tokio_tungstenite::WebSocketStream<S>,
+    established: bool,
 }
 
 impl<S> FrameTransport for WsServerTransport<S>
@@ -1098,19 +1100,35 @@ where
     }
 
     async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        let ready = frame.is::<SessionReady>();
         let bytes = frame.encode()?;
         self.socket
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 bytes.into(),
             ))
             .await
-            .map_err(|_| TransportError::Closed)
+            .map_err(|_| TransportError::Closed)?;
+        self.established |= ready;
+        Ok(())
     }
 
     async fn recv(&mut self) -> Result<Frame, TransportError> {
         loop {
             match self.socket.next().await {
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                    if self.established {
+                        // The real broker receives the signed batch directly after the
+                        // handshake. Only the generic FrameTransport uses an envelope.
+                        let batch = rtk_codec::from_slice_with_limits::<Signed<FrameBatch>>(
+                            &bytes,
+                            rtk_codec::Limits {
+                                max_size: MAX_FRAME_LEN,
+                                ..rtk_codec::Limits::DEFAULT
+                            },
+                        )
+                        .map_err(rtk_proto::ProtoError::from)?;
+                        return SessionBatch::wrap(&batch).map_err(|_| TransportError::Closed);
+                    }
                     return Ok(Frame::decode(&bytes, MAX_FRAME_LEN)?);
                 }
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))
@@ -1152,7 +1170,13 @@ where
                 let Ok(socket) = tokio_tungstenite::accept_async(tls).await else {
                     continue;
                 };
-                broker.serve(WsServerTransport { socket }, bound.then_some(exporter));
+                broker.serve(
+                    WsServerTransport {
+                        socket,
+                        established: false,
+                    },
+                    bound.then_some(exporter),
+                );
             }
         });
         port

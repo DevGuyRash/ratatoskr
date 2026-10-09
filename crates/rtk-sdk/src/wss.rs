@@ -1,12 +1,14 @@
 //! The WSS binding (§5): frames as binary WebSocket messages over a connection `rtk-net` dials
 //! through its validated destination policy and TLS 1.3 configuration (private-CA pinning,
-//! no 0-RTT). Endpoints only dial out. The connector exports the TLS keying material the
+//! no 0-RTT). After establishment, outbound messages carry the signed batch directly; the
+//! `SessionBatch` frame is only the client's transport-independent envelope. Endpoints only
+//! dial out. The connector exports the TLS keying material the
 //! session proof binds on native direct TLS (§4.9).
 
 use rtk_net::{Destination, Limits, Network, SendProgress, WebSocket, WebSocketMessage};
 use rtk_proto::{Frame, FrameTransport, MAX_FRAME_LEN, ProtoError, TransportError};
 
-use crate::client::Connector;
+use crate::client::{Connector, SessionBatch};
 use crate::error::Result;
 
 /// The RFC 8446 exporter label of the session's channel binding.
@@ -26,7 +28,11 @@ impl FrameTransport for WssTransport {
     /// Sends one binary message. The client never drops a pending send, so a partially
     /// flushed message is not left behind.
     async fn send(&mut self, frame: Frame) -> std::result::Result<(), TransportError> {
-        let bytes = frame.encode()?;
+        let bytes = if SessionBatch::is(&frame) {
+            frame.body
+        } else {
+            frame.encode()?
+        };
         if bytes.len() > self.max_frame_len {
             return Err(ProtoError::FrameTooLarge {
                 len: bytes.len(),
