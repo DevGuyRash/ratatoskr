@@ -1,0 +1,1157 @@
+use crate::{
+    DaemonLease, DriverTask, Invocation, SurfaceClient, SurfaceError,
+    authorization_from_environment, expected_uid_from_environment, json_arguments,
+    read_secret_value, render, reported, response_exit_code, socket_from_environment,
+};
+use bytes::Bytes;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use http::{HeaderValue, header};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+#[cfg(feature = "rehearse")]
+use rtk_api::{Operation, ops};
+use rtk_api::{OperationId, dto::*};
+#[cfg(feature = "rehearse")]
+use rtk_types::EvidenceStatus;
+use rtk_types::{EnforcementClass, HasOutcome, Outcome, SecretHandleId};
+use serde_json::Value;
+use std::{
+    io::BufRead,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Parser, Debug)]
+#[command(name = "rtk", version, about = "Ratatoskr local API client")]
+pub struct Cli {
+    /// Emit the stable capability-identified response envelope.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Unix socket for the daemon local API.
+    #[arg(long, global = true, env = "RTK_API_SOCKET")]
+    pub socket: Option<PathBuf>,
+    /// State directory used when a daemon is started by this invocation.
+    #[arg(long, global = true, env = "RTK_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Read the local API bearer value from stdin instead of the environment.
+    #[arg(long, global = true, conflicts_with = "start_daemon")]
+    pub api_token_stdin: bool,
+    /// Start an owned daemon when no API token is configured.
+    #[arg(long, global = true)]
+    pub start_daemon: bool,
+    /// Bound the complete local API exchange.
+    #[arg(long, global = true, default_value_t = 60)]
+    pub timeout_seconds: u64,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    Up(UpArgs),
+    Install(JsonArgs),
+    Send(JsonArgs),
+    Inbox(JsonArgs),
+    Ack(JsonArgs),
+    Claim(JsonArgs),
+    Result(JsonArgs),
+    Accept(JsonArgs),
+    Approve(JsonArgs),
+    Confirm(JsonArgs),
+    Reconcile(JsonArgs),
+    Explain(JsonArgs),
+    Preflight(JsonArgs),
+    Rehearse(RehearseArgs),
+    Space {
+        #[command(subcommand)]
+        command: SpaceCommand,
+    },
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
+    Dm(JsonArgs),
+    Pair(JsonArgs),
+    Join(JsonArgs),
+    Role {
+        #[command(subcommand)]
+        command: RoleCommand,
+    },
+    Grant {
+        #[command(subcommand)]
+        command: GrantCommand,
+    },
+    Consent {
+        #[command(subcommand)]
+        command: ConsentCommand,
+    },
+    Controller {
+        #[command(subcommand)]
+        command: ControllerCommand,
+    },
+    Link {
+        #[command(subcommand)]
+        command: LinkCommand,
+    },
+    /// Native opening path; the URL fragment is parsed locally and never sent to the daemon.
+    Open(OpenArgs),
+    Paste(JsonArgs),
+    Locate(JsonArgs),
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+    Bridge {
+        #[command(subcommand)]
+        command: BridgeCommand,
+    },
+    Notify {
+        #[command(subcommand)]
+        command: NotifyCommand,
+    },
+    Gateway {
+        #[command(subcommand)]
+        command: GatewayCommand,
+    },
+    Call {
+        #[command(subcommand)]
+        command: CallCommand,
+    },
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    Notice {
+        #[command(subcommand)]
+        command: NoticeCommand,
+    },
+    Andon(JsonArgs),
+    Burn(JsonArgs),
+    Checkpoint(JsonArgs),
+    Enroll(JsonArgs),
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    Recover(JsonArgs),
+    Report(JsonArgs),
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    Run(RunArgs),
+    Completion(CompletionArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct JsonArgs {
+    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    #[arg(long = "args", alias = "json-args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    #[arg(long)]
+    pub broker: Option<String>,
+    #[arg(long = "display-name")]
+    pub display_name: Option<String>,
+    #[arg(long = "args", alias = "json-args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct RehearseArgs {
+    #[arg(long, default_value = "all")]
+    pub scenario: String,
+    #[arg(long, default_value_t = 1)]
+    pub seeds: u32,
+    #[arg(long, default_value = "sqlite")]
+    pub backend: String,
+}
+
+#[derive(Args, Debug)]
+pub struct OpenArgs {
+    pub url: String,
+    #[arg(long)]
+    pub redeem: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    #[arg(long = "secret", value_name = "NAME=HANDLE[@DESTINATION]")]
+    pub secrets: Vec<String>,
+    #[arg(long, default_value = "X0")]
+    pub enforcement: String,
+    #[arg(long = "args", alias = "json-args")]
+    pub args: Option<String>,
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SecretPutArgs {
+    #[arg(long = "metadata", alias = "args")]
+    pub metadata: Option<String>,
+    #[arg(long = "value-file")]
+    pub value_file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionArgs {
+    pub shell: Shell,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+    Elvish,
+}
+
+macro_rules! simple_group {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Subcommand, Debug)]
+        pub enum $name { $( $variant(JsonArgs), )+ }
+    };
+}
+
+simple_group!(SpaceCommand { Create => "create", List => "list", Get => "get", Update => "update", Leave => "leave", Invite => "invite", Remove => "remove", Fork => "fork" });
+simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" });
+simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
+simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
+simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
+simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert" });
+simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
+simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
+simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
+simple_group!(NotifyCommand { Add => "add", Remove => "remove", List => "list" });
+simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "stop" });
+simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
+simple_group!(BundleCommand { Export => "export", Import => "import" });
+simple_group!(NoticeCommand { Post => "post", List => "list" });
+simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
+simple_group!(KeyCommand { List => "list", Bind => "bind", Revoke => "revoke" });
+simple_group!(DaemonCommand { Start => "start", Stop => "stop", Status => "status" });
+
+#[derive(Subcommand, Debug)]
+pub enum LinkCommand {
+    Create(JsonArgs),
+    Get(JsonArgs),
+    List(JsonArgs),
+    Open(OpenArgs),
+    Redeem(JsonArgs),
+    Post(JsonArgs),
+    Revoke(JsonArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SecretCommand {
+    Put(SecretPutArgs),
+    List(JsonArgs),
+    Get(JsonArgs),
+    Use(JsonArgs),
+    Relay(JsonArgs),
+    Reserve(JsonArgs),
+    Policy(JsonArgs),
+    Revoke(JsonArgs),
+    Reveal(JsonArgs),
+}
+
+fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
+    Ok(Invocation::new(
+        operation,
+        json_arguments(args.args.as_deref())?,
+    ))
+}
+
+fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError> {
+    args.secrets
+        .iter()
+        .map(|value| {
+            let (name, rest) = value.split_once('=').ok_or(SurfaceError::Malformed)?;
+            if name.is_empty() || rest.is_empty() {
+                return Err(SurfaceError::Malformed);
+            }
+            let (handle, destination) = rest.split_once('@').map_or((rest, name), |(h, d)| (h, d));
+            let handle = handle
+                .parse::<SecretHandleId>()
+                .map_err(|_| SurfaceError::Malformed)?;
+            Ok(SecretMount {
+                environment_name: name.to_owned(),
+                handle,
+                destination: destination.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = &args.args {
+        if !args.command.is_empty() || !args.secrets.is_empty() {
+            return Err(SurfaceError::Malformed);
+        }
+        return generic(
+            OperationId::Run,
+            &JsonArgs {
+                args: Some(raw.clone()),
+            },
+        );
+    }
+    if args.command.is_empty() {
+        return Err(SurfaceError::Malformed);
+    }
+    let enforcement = args
+        .enforcement
+        .parse::<EnforcementClass>()
+        .map_err(|_| SurfaceError::Malformed)?;
+    let request = RunRequest {
+        command: args.command.clone(),
+        secrets: parse_secret_mounts(args)?,
+        enforcement,
+    };
+    Ok(Invocation::new(
+        OperationId::Run,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
+    let parsed = rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
+    parsed
+        .verify_final_origin()
+        .map_err(|_| SurfaceError::Malformed)?;
+    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+        .map_err(|_| SurfaceError::Malformed)?;
+    let request = LinkOpenRequest {
+        link: public.id(),
+        capability_ref: None,
+    };
+    Ok(Invocation::new(
+        operation,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
+    let metadata = json_arguments(args.metadata.as_deref())?;
+    let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
+    let request: SecretPutRequest = if raw.get("metadata").is_some() {
+        serde_json::from_value(raw).map_err(|_| SurfaceError::Malformed)?
+    } else {
+        serde_json::from_value(serde_json::json!({ "metadata": raw }))
+            .map_err(|_| SurfaceError::Malformed)?
+    };
+    let value = read_secret_value(args.value_file.as_deref())?;
+    if request.metadata.value_len != value.len() as u64 {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(value);
+    Ok(invocation)
+}
+
+/// Convert the complete command grammar to one typed operation request.
+pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
+    let operation = operation_hint(&command);
+    let result = match command {
+        Command::Up(args) => {
+            let bytes = args.args.map_or_else(
+                || {
+                    serde_json::to_vec(&UpRequest {
+                        broker: args.broker,
+                        display_name: args.display_name,
+                    })
+                    .map_err(|_| SurfaceError::Malformed)
+                },
+                |raw| json_arguments(Some(&raw)),
+            );
+            bytes.map(|bytes| Some(Invocation::new(OperationId::Up, bytes)))
+        }
+        Command::Install(args) => generic(OperationId::Install, &args).map(Some),
+        Command::Send(args) => generic(OperationId::MessageSend, &args).map(Some),
+        Command::Inbox(args) => generic(OperationId::Inbox, &args).map(Some),
+        Command::Ack(args) => generic(OperationId::Ack, &args).map(Some),
+        Command::Claim(args) => generic(OperationId::Claim, &args).map(Some),
+        Command::Result(args) => generic(OperationId::Result, &args).map(Some),
+        Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
+        Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
+        Command::Confirm(args) => generic(OperationId::Confirm, &args).map(Some),
+        Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
+        Command::Explain(args) => generic(OperationId::Explain, &args).map(Some),
+        Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
+        Command::Space { command } => match command {
+            SpaceCommand::Create(a) => generic(OperationId::SpaceCreate, &a),
+            SpaceCommand::List(a) => generic(OperationId::SpaceList, &a),
+            SpaceCommand::Get(a) => generic(OperationId::SpaceGet, &a),
+            SpaceCommand::Update(a) => generic(OperationId::SpaceUpdate, &a),
+            SpaceCommand::Leave(a) => generic(OperationId::SpaceLeave, &a),
+            SpaceCommand::Invite(a) => generic(OperationId::SpaceInvite, &a),
+            SpaceCommand::Remove(a) => generic(OperationId::SpaceRemove, &a),
+            SpaceCommand::Fork(a) => generic(OperationId::SpaceFork, &a),
+        }
+        .map(Some),
+        Command::Template { command } => match command {
+            TemplateCommand::List(a) => generic(OperationId::TemplateList, &a),
+            TemplateCommand::Get(a) => generic(OperationId::TemplateGet, &a),
+            TemplateCommand::Apply(a) => generic(OperationId::TemplateApply, &a),
+        }
+        .map(Some),
+        Command::Dm(args) => generic(OperationId::Dm, &args).map(Some),
+        Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
+        Command::Join(args) => generic(OperationId::Join, &args).map(Some),
+        Command::Role { command } => match command {
+            RoleCommand::List(a) => generic(OperationId::RoleList, &a),
+            RoleCommand::Get(a) => generic(OperationId::RoleGet, &a),
+            RoleCommand::Create(a) => generic(OperationId::RoleCreate, &a),
+            RoleCommand::Edit(a) => generic(OperationId::RoleEdit, &a),
+            RoleCommand::ReplaceAuthority(a) => generic(OperationId::RoleReplaceAuthority, &a),
+        }
+        .map(Some),
+        Command::Grant { command } => match command {
+            GrantCommand::Issue(a) => generic(OperationId::GrantIssue, &a),
+            GrantCommand::Revoke(a) => generic(OperationId::GrantRevoke, &a),
+            GrantCommand::List(a) => generic(OperationId::GrantList, &a),
+        }
+        .map(Some),
+        Command::Consent { command } => match command {
+            ConsentCommand::List(a) => generic(OperationId::ConsentList, &a),
+            ConsentCommand::Narrow(a) => generic(OperationId::ConsentNarrow, &a),
+            ConsentCommand::Loosen(a) => generic(OperationId::ConsentLoosen, &a),
+            ConsentCommand::Replace(a) => generic(OperationId::ConsentReplace, &a),
+            ConsentCommand::BridgeOptIn(a) => generic(OperationId::ConsentBridgeOptIn, &a),
+            ConsentCommand::Withdraw(a) => generic(OperationId::ConsentWithdraw, &a),
+            ConsentCommand::Answer(a) => generic(OperationId::ConsentAnswer, &a),
+            ConsentCommand::DerivativeRelax(a) => generic(OperationId::ConsentDerivativeRelax, &a),
+        }
+        .map(Some),
+        Command::Controller { command } => match command {
+            ControllerCommand::Get(a) => generic(OperationId::ControllerGet, &a),
+            ControllerCommand::Change(a) => generic(OperationId::ControllerChange, &a),
+            ControllerCommand::Veto(a) => generic(OperationId::ControllerVeto, &a),
+            ControllerCommand::Revert(a) => generic(OperationId::ControllerRevert, &a),
+        }
+        .map(Some),
+        Command::Link { command } => match command {
+            LinkCommand::Create(a) => generic(OperationId::LinkCreate, &a),
+            LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
+            LinkCommand::List(a) => generic(OperationId::LinkList, &a),
+            LinkCommand::Open(a) => open_invocation(
+                &a,
+                if a.redeem {
+                    OperationId::LinkRedeem
+                } else {
+                    OperationId::LinkOpen
+                },
+            ),
+            LinkCommand::Redeem(a) => generic(OperationId::LinkRedeem, &a),
+            LinkCommand::Post(a) => generic(OperationId::LinkPost, &a),
+            LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
+        }
+        .map(Some),
+        Command::Open(args) => open_invocation(
+            &args,
+            if args.redeem {
+                OperationId::LinkRedeem
+            } else {
+                OperationId::LinkOpen
+            },
+        )
+        .map(Some),
+        Command::Paste(args) => generic(OperationId::Paste, &args).map(Some),
+        Command::Locate(args) => generic(OperationId::Locate, &args).map(Some),
+        Command::State { command } => match command {
+            StateCommand::Read(a) => generic(OperationId::StateRead, &a),
+            StateCommand::Write(a) => generic(OperationId::StateWrite, &a),
+            StateCommand::History(a) => generic(OperationId::StateHistory, &a),
+            StateCommand::Watch(a) => generic(OperationId::StateWatch, &a),
+        }
+        .map(Some),
+        Command::Secret { command } => match command {
+            SecretCommand::Put(a) => secret_put_invocation(&a),
+            SecretCommand::List(a) => generic(OperationId::SecretList, &a),
+            SecretCommand::Get(a) => generic(OperationId::SecretGet, &a),
+            SecretCommand::Use(a) => generic(OperationId::SecretUse, &a),
+            SecretCommand::Relay(a) => generic(OperationId::SecretRelay, &a),
+            SecretCommand::Reserve(a) => generic(OperationId::SecretReserve, &a),
+            SecretCommand::Policy(a) => generic(OperationId::SecretPolicy, &a),
+            SecretCommand::Revoke(a) => generic(OperationId::SecretRevoke, &a),
+            SecretCommand::Reveal(a) => generic(OperationId::SecretReveal, &a),
+        }
+        .map(Some),
+        Command::Webhook { command } => match command {
+            WebhookCommand::Register(a) => generic(OperationId::WebhookRegister, &a),
+            WebhookCommand::Get(a) => generic(OperationId::WebhookGet, &a),
+            WebhookCommand::List(a) => generic(OperationId::WebhookList, &a),
+            WebhookCommand::Remove(a) => generic(OperationId::WebhookRemove, &a),
+            WebhookCommand::Challenge(a) | WebhookCommand::Verify(a) => {
+                generic(OperationId::WebhookVerify, &a)
+            }
+            WebhookCommand::Rotate(a) => generic(OperationId::WebhookRotate, &a),
+            WebhookCommand::Redrive(a) => generic(OperationId::WebhookRedrive, &a),
+        }
+        .map(Some),
+        Command::Bridge { command } => match command {
+            BridgeCommand::Attach(a) => generic(OperationId::BridgeAttach, &a),
+            BridgeCommand::Detach(a) => generic(OperationId::BridgeDetach, &a),
+            BridgeCommand::List(a) => generic(OperationId::BridgeList, &a),
+            BridgeCommand::Link(a) => generic(OperationId::BridgeLink, &a),
+            BridgeCommand::Confirm(a) => generic(OperationId::BridgeConfirm, &a),
+        }
+        .map(Some),
+        Command::Notify { command } => match command {
+            NotifyCommand::Add(a) => generic(OperationId::NotifyAdd, &a),
+            NotifyCommand::Remove(a) => generic(OperationId::NotifyRemove, &a),
+            NotifyCommand::List(a) => generic(OperationId::NotifyList, &a),
+        }
+        .map(Some),
+        Command::Gateway { command } => match command {
+            GatewayCommand::Start(a) => generic(OperationId::GatewayStart, &a),
+            GatewayCommand::Status(a) => generic(OperationId::GatewayStatus, &a),
+            GatewayCommand::Stop(a) => generic(OperationId::GatewayStop, &a),
+        }
+        .map(Some),
+        Command::Call { command } => match command {
+            CallCommand::Start(a) => generic(OperationId::CallStart, &a),
+            CallCommand::Join(a) => generic(OperationId::CallJoin, &a),
+            CallCommand::Leave(a) => generic(OperationId::CallLeave, &a),
+            CallCommand::End(a) => generic(OperationId::CallEnd, &a),
+            CallCommand::Mute(a) => generic(OperationId::CallMute, &a),
+            CallCommand::Record(a) => generic(OperationId::CallRecord, &a),
+        }
+        .map(Some),
+        Command::Bundle { command } => match command {
+            BundleCommand::Export(a) => generic(OperationId::BundleExport, &a),
+            BundleCommand::Import(a) => generic(OperationId::BundleImport, &a),
+        }
+        .map(Some),
+        Command::Notice { command } => match command {
+            NoticeCommand::Post(a) => generic(OperationId::NoticePost, &a),
+            NoticeCommand::List(a) => generic(OperationId::NoticeList, &a),
+        }
+        .map(Some),
+        Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
+        Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
+        Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
+        Command::Enroll(args) => generic(OperationId::Enroll, &args).map(Some),
+        Command::Device { command } => match command {
+            DeviceCommand::List(a) => generic(OperationId::DeviceList, &a),
+            DeviceCommand::Get(a) => generic(OperationId::DeviceGet, &a),
+            DeviceCommand::Revoke(a) => generic(OperationId::DeviceRevoke, &a),
+            DeviceCommand::Rotate(a) => generic(OperationId::DeviceRotate, &a),
+        }
+        .map(Some),
+        Command::Key { command } => match command {
+            KeyCommand::List(a) => generic(OperationId::KeyList, &a),
+            KeyCommand::Bind(a) => generic(OperationId::KeyBind, &a),
+            KeyCommand::Revoke(a) => generic(OperationId::KeyRevoke, &a),
+        }
+        .map(Some),
+        Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
+        Command::Report(args) => generic(OperationId::Report, &args).map(Some),
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start(a) => generic(OperationId::DaemonStart, &a),
+            DaemonCommand::Stop(a) => generic(OperationId::DaemonStop, &a),
+            DaemonCommand::Status(a) => generic(OperationId::DaemonStatus, &a),
+        }
+        .map(Some),
+        Command::Run(args) => run_invocation(&args).map(Some),
+        Command::Rehearse(_) | Command::Completion(_) => Ok(None),
+    };
+    result.map_err(|error| (operation, error))
+}
+
+fn operation_hint(command: &Command) -> OperationId {
+    match command {
+        Command::Up(_) => OperationId::Up,
+        Command::Install(_) => OperationId::Install,
+        Command::Send(_) => OperationId::MessageSend,
+        Command::Inbox(_) => OperationId::Inbox,
+        Command::Ack(_) => OperationId::Ack,
+        Command::Claim(_) => OperationId::Claim,
+        Command::Result(_) => OperationId::Result,
+        Command::Accept(_) => OperationId::Accept,
+        Command::Approve(_) => OperationId::Approve,
+        Command::Confirm(_) => OperationId::Confirm,
+        Command::Reconcile(_) => OperationId::Reconcile,
+        Command::Explain(_) => OperationId::Explain,
+        Command::Preflight(_) => OperationId::Preflight,
+        Command::Rehearse(_) => OperationId::Rehearse,
+        Command::Space { command } => match command {
+            SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::List(_) => OperationId::SpaceList,
+            SpaceCommand::Get(_) => OperationId::SpaceGet,
+            SpaceCommand::Update(_) => OperationId::SpaceUpdate,
+            SpaceCommand::Leave(_) => OperationId::SpaceLeave,
+            SpaceCommand::Invite(_) => OperationId::SpaceInvite,
+            SpaceCommand::Remove(_) => OperationId::SpaceRemove,
+            SpaceCommand::Fork(_) => OperationId::SpaceFork,
+        },
+        Command::Template { command } => match command {
+            TemplateCommand::List(_) => OperationId::TemplateList,
+            TemplateCommand::Get(_) => OperationId::TemplateGet,
+            TemplateCommand::Apply(_) => OperationId::TemplateApply,
+        },
+        Command::Dm(_) => OperationId::Dm,
+        Command::Pair(_) => OperationId::Pair,
+        Command::Join(_) => OperationId::Join,
+        Command::Role { command } => match command {
+            RoleCommand::List(_) => OperationId::RoleList,
+            RoleCommand::Get(_) => OperationId::RoleGet,
+            RoleCommand::Create(_) => OperationId::RoleCreate,
+            RoleCommand::Edit(_) => OperationId::RoleEdit,
+            RoleCommand::ReplaceAuthority(_) => OperationId::RoleReplaceAuthority,
+        },
+        Command::Grant { command } => match command {
+            GrantCommand::Issue(_) => OperationId::GrantIssue,
+            GrantCommand::Revoke(_) => OperationId::GrantRevoke,
+            GrantCommand::List(_) => OperationId::GrantList,
+        },
+        Command::Consent { command } => match command {
+            ConsentCommand::List(_) => OperationId::ConsentList,
+            ConsentCommand::Narrow(_) => OperationId::ConsentNarrow,
+            ConsentCommand::Loosen(_) => OperationId::ConsentLoosen,
+            ConsentCommand::Replace(_) => OperationId::ConsentReplace,
+            ConsentCommand::BridgeOptIn(_) => OperationId::ConsentBridgeOptIn,
+            ConsentCommand::Withdraw(_) => OperationId::ConsentWithdraw,
+            ConsentCommand::Answer(_) => OperationId::ConsentAnswer,
+            ConsentCommand::DerivativeRelax(_) => OperationId::ConsentDerivativeRelax,
+        },
+        Command::Controller { command } => match command {
+            ControllerCommand::Get(_) => OperationId::ControllerGet,
+            ControllerCommand::Change(_) => OperationId::ControllerChange,
+            ControllerCommand::Veto(_) => OperationId::ControllerVeto,
+            ControllerCommand::Revert(_) => OperationId::ControllerRevert,
+        },
+        Command::Link { command } => match command {
+            LinkCommand::Create(_) => OperationId::LinkCreate,
+            LinkCommand::Get(_) => OperationId::LinkGet,
+            LinkCommand::List(_) => OperationId::LinkList,
+            LinkCommand::Open(args) => {
+                if args.redeem {
+                    OperationId::LinkRedeem
+                } else {
+                    OperationId::LinkOpen
+                }
+            }
+            LinkCommand::Redeem(_) => OperationId::LinkRedeem,
+            LinkCommand::Post(_) => OperationId::LinkPost,
+            LinkCommand::Revoke(_) => OperationId::LinkRevoke,
+        },
+        Command::Open(args) => {
+            if args.redeem {
+                OperationId::LinkRedeem
+            } else {
+                OperationId::LinkOpen
+            }
+        }
+        Command::Paste(_) => OperationId::Paste,
+        Command::Locate(_) => OperationId::Locate,
+        Command::State { command } => match command {
+            StateCommand::Read(_) => OperationId::StateRead,
+            StateCommand::Write(_) => OperationId::StateWrite,
+            StateCommand::History(_) => OperationId::StateHistory,
+            StateCommand::Watch(_) => OperationId::StateWatch,
+        },
+        Command::Secret { command } => match command {
+            SecretCommand::Put(_) => OperationId::SecretPut,
+            SecretCommand::List(_) => OperationId::SecretList,
+            SecretCommand::Get(_) => OperationId::SecretGet,
+            SecretCommand::Use(_) => OperationId::SecretUse,
+            SecretCommand::Relay(_) => OperationId::SecretRelay,
+            SecretCommand::Reserve(_) => OperationId::SecretReserve,
+            SecretCommand::Policy(_) => OperationId::SecretPolicy,
+            SecretCommand::Revoke(_) => OperationId::SecretRevoke,
+            SecretCommand::Reveal(_) => OperationId::SecretReveal,
+        },
+        Command::Webhook { command } => match command {
+            WebhookCommand::Register(_) => OperationId::WebhookRegister,
+            WebhookCommand::Get(_) => OperationId::WebhookGet,
+            WebhookCommand::List(_) => OperationId::WebhookList,
+            WebhookCommand::Remove(_) => OperationId::WebhookRemove,
+            WebhookCommand::Challenge(_) | WebhookCommand::Verify(_) => OperationId::WebhookVerify,
+            WebhookCommand::Rotate(_) => OperationId::WebhookRotate,
+            WebhookCommand::Redrive(_) => OperationId::WebhookRedrive,
+        },
+        Command::Bridge { command } => match command {
+            BridgeCommand::Attach(_) => OperationId::BridgeAttach,
+            BridgeCommand::Detach(_) => OperationId::BridgeDetach,
+            BridgeCommand::List(_) => OperationId::BridgeList,
+            BridgeCommand::Link(_) => OperationId::BridgeLink,
+            BridgeCommand::Confirm(_) => OperationId::BridgeConfirm,
+        },
+        Command::Notify { command } => match command {
+            NotifyCommand::Add(_) => OperationId::NotifyAdd,
+            NotifyCommand::Remove(_) => OperationId::NotifyRemove,
+            NotifyCommand::List(_) => OperationId::NotifyList,
+        },
+        Command::Gateway { command } => match command {
+            GatewayCommand::Start(_) => OperationId::GatewayStart,
+            GatewayCommand::Status(_) => OperationId::GatewayStatus,
+            GatewayCommand::Stop(_) => OperationId::GatewayStop,
+        },
+        Command::Call { command } => match command {
+            CallCommand::Start(_) => OperationId::CallStart,
+            CallCommand::Join(_) => OperationId::CallJoin,
+            CallCommand::Leave(_) => OperationId::CallLeave,
+            CallCommand::End(_) => OperationId::CallEnd,
+            CallCommand::Mute(_) => OperationId::CallMute,
+            CallCommand::Record(_) => OperationId::CallRecord,
+        },
+        Command::Bundle { command } => match command {
+            BundleCommand::Export(_) => OperationId::BundleExport,
+            BundleCommand::Import(_) => OperationId::BundleImport,
+        },
+        Command::Notice { command } => match command {
+            NoticeCommand::Post(_) => OperationId::NoticePost,
+            NoticeCommand::List(_) => OperationId::NoticeList,
+        },
+        Command::Andon(_) => OperationId::Andon,
+        Command::Burn(_) => OperationId::Burn,
+        Command::Checkpoint(_) => OperationId::Checkpoint,
+        Command::Enroll(_) => OperationId::Enroll,
+        Command::Device { command } => match command {
+            DeviceCommand::List(_) => OperationId::DeviceList,
+            DeviceCommand::Get(_) => OperationId::DeviceGet,
+            DeviceCommand::Revoke(_) => OperationId::DeviceRevoke,
+            DeviceCommand::Rotate(_) => OperationId::DeviceRotate,
+        },
+        Command::Key { command } => match command {
+            KeyCommand::List(_) => OperationId::KeyList,
+            KeyCommand::Bind(_) => OperationId::KeyBind,
+            KeyCommand::Revoke(_) => OperationId::KeyRevoke,
+        },
+        Command::Recover(_) => OperationId::Recover,
+        Command::Report(_) => OperationId::Report,
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start(_) => OperationId::DaemonStart,
+            DaemonCommand::Stop(_) => OperationId::DaemonStop,
+            DaemonCommand::Status(_) => OperationId::DaemonStatus,
+        },
+        Command::Run(_) => OperationId::Run,
+        Command::Completion(_) => OperationId::Evidence,
+    }
+}
+
+#[cfg(feature = "rehearse")]
+fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
+    let backend = match args.backend.as_str() {
+        "sqlite" => RehearsalBackend::Sqlite,
+        "postgres" => RehearsalBackend::Postgres,
+        "both" => RehearsalBackend::Both,
+        _ => {
+            let value = reported(OperationId::Rehearse, Outcome::Malformed, Some("backend"));
+            println!("{}", render(&value, json_mode));
+            return response_exit_code(&value);
+        }
+    };
+    let mut scenarios = Vec::new();
+    for seed in 0..args.seeds {
+        let reports = match rtk_harness::run_scenarios(u64::from(seed)) {
+            Ok(reports) => reports,
+            Err(error) => {
+                let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
+                println!("{}", render(&value, json_mode));
+                return response_exit_code(&value);
+            }
+        };
+        for report in reports {
+            if args.scenario != "all" && report.id != args.scenario {
+                continue;
+            }
+            let passed = report.checks.iter().all(|(_, ok)| *ok) && !report.checks.is_empty();
+            scenarios.push(rtk_api::dto::ScenarioResult {
+                scenario: report.id,
+                seed: u64::from(seed),
+                passed,
+                trace: None,
+                outcome: (!passed).then_some(Outcome::Failed),
+            });
+        }
+    }
+    if scenarios.is_empty() {
+        let value = reported(OperationId::Rehearse, Outcome::NotFound, Some("scenario"));
+        println!("{}", render(&value, json_mode));
+        return response_exit_code(&value);
+    }
+    let passed = scenarios.iter().all(|scenario| scenario.passed);
+    let result = RehearseResult {
+        passed,
+        scenarios,
+        evidence: if passed {
+            EvidenceStatus::Rehearsed
+        } else {
+            EvidenceStatus::ImplementedUnproven
+        },
+    };
+    let _ = backend;
+    let response = ops::Rehearse::response(Reply::Completed { result })
+        .ok()
+        .and_then(|response| serde_json::to_value(response).ok());
+    match response {
+        Some(value) => {
+            println!("{}", render(&value, json_mode));
+            response_exit_code(&value)
+        }
+        None => {
+            let value = reported(
+                OperationId::Rehearse,
+                Outcome::OutcomeUnknown { reason: None },
+                Some("response"),
+            );
+            println!("{}", render(&value, json_mode));
+            response_exit_code(&value)
+        }
+    }
+}
+
+#[cfg(not(feature = "rehearse"))]
+fn rehearse(_args: &RehearseArgs, json_mode: bool) -> i32 {
+    let value = reported(
+        OperationId::Rehearse,
+        Outcome::CapabilityAbsent,
+        Some("rehearse feature is disabled"),
+    );
+    println!("{}", render(&value, json_mode));
+    response_exit_code(&value)
+}
+
+fn completion(shell: Shell) -> String {
+    const COMMANDS: &[&str] = &[
+        "up",
+        "install",
+        "send",
+        "inbox",
+        "ack",
+        "claim",
+        "result",
+        "accept",
+        "approve",
+        "confirm",
+        "reconcile",
+        "explain",
+        "preflight",
+        "rehearse",
+        "space",
+        "template",
+        "dm",
+        "pair",
+        "join",
+        "role",
+        "grant",
+        "consent",
+        "controller",
+        "link",
+        "open",
+        "paste",
+        "locate",
+        "state",
+        "secret",
+        "webhook",
+        "bridge",
+        "notify",
+        "gateway",
+        "call",
+        "bundle",
+        "notice",
+        "andon",
+        "burn",
+        "checkpoint",
+        "enroll",
+        "device",
+        "key",
+        "recover",
+        "report",
+        "daemon",
+        "run",
+        "completion",
+    ];
+    let words = COMMANDS.join(" ");
+    match shell {
+        Shell::Bash => format!(
+            "_rtk_complete() {{ COMPREPLY=( $(compgen -W \"{words}\" -- \"${{COMP_WORDS[1]}}\") ); }}\ncomplete -F _rtk_complete rtk\n"
+        ),
+        Shell::Zsh => format!("#compdef rtk\n_arguments '1:command:({words})'\n"),
+        Shell::Fish => format!("complete -c rtk -f -a '{words}'\n"),
+        Shell::PowerShell => format!(
+            "Register-ArgumentCompleter -Native -CommandName rtk -ScriptBlock {{ param($wordToComplete) '{words}'.Split(' ') | Where-Object {{ $_ -like \"$wordToComplete*\" }} }}\n"
+        ),
+        Shell::Elvish => format!("set edit:completion:arg-completers[rtk] = {{ put {words} }}\n"),
+    }
+}
+
+async fn stream_secret_plan(
+    value: &Zeroizing<Vec<u8>>,
+    plan: &SecretIngestPlan,
+) -> Result<Option<Outcome>, SurfaceError> {
+    let Some(token) = std::env::var_os("RTK_CUSTODIAN_TOKEN") else {
+        return Err(SurfaceError::TargetUnavailable);
+    };
+    let token = token.to_string_lossy().into_owned();
+    let socket = tokio::net::UnixStream::connect(&plan.custodian_socket)
+        .await
+        .map_err(|_| SurfaceError::TargetUnavailable)?;
+    let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+    if peer.uid != expected_uid_from_environment() {
+        return Err(SurfaceError::Authentication);
+    }
+    let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+    let driver_task = DriverTask(Some(tokio::spawn(async move {
+        let _ = driver.await;
+    })));
+    let auth = HeaderValue::from_str(&token).map_err(|_| SurfaceError::Authentication)?;
+    let request = http::Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/imports/{}", plan.request))
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::AUTHORIZATION, auth)
+        .body(Full::new(Bytes::copy_from_slice(value)))
+        .map_err(|_| SurfaceError::Malformed)?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| SurfaceError::OutcomeUnknown)?
+        .to_bytes();
+    drop(driver_task);
+    if status != http::StatusCode::OK {
+        return Err(SurfaceError::OutcomeUnknown);
+    }
+    let parsed: Value = serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+    let outcome = parsed
+        .get("refused")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<Outcome>().ok())
+        .or_else(|| {
+            parsed
+                .get("pending-activation")
+                .map(|_| Outcome::ImportedPendingActivation)
+        });
+    Ok(outcome)
+}
+
+fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
+    let stdin = std::io::stdin();
+    let mut stdin = stdin.lock();
+    let mut value = String::new();
+    stdin
+        .read_line(&mut value)
+        .map_err(|_| SurfaceError::Authentication)?;
+    let value = value.trim_end_matches(['\r', '\n']).to_owned();
+    if value.is_empty() {
+        Err(SurfaceError::Authentication)
+    } else {
+        Ok(Zeroizing::new(value))
+    }
+}
+
+/// Execute one `rtk` process invocation and return the documented exit code.
+pub async fn run<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return code;
+        }
+    };
+    if let Command::Completion(args) = cli.command {
+        print!("{}", completion(args.shell));
+        return 0;
+    }
+    if let Command::Rehearse(args) = &cli.command {
+        let args = args.clone();
+        let json_mode = cli.json;
+        return match tokio::task::spawn_blocking(move || rehearse(&args, json_mode)).await {
+            Ok(code) => code,
+            Err(_) => {
+                let value = reported(
+                    OperationId::Rehearse,
+                    Outcome::OutcomeUnknown { reason: None },
+                    Some("harness task"),
+                );
+                println!("{}", render(&value, json_mode));
+                response_exit_code(&value)
+            }
+        };
+    }
+    let invocation = match invocation(cli.command) {
+        Ok(Some(invocation)) => invocation,
+        Ok(None) => return 0,
+        Err((operation, error)) => {
+            let value = reported(operation, error.outcome(), Some("command arguments"));
+            println!("{}", render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    let operation = invocation.operation;
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let authorization = if cli.api_token_stdin {
+        match auth_from_stdin() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let value = reported(operation, error.outcome(), Some("API token"));
+                println!("{}", render(&value, cli.json));
+                return response_exit_code(&value);
+            }
+        }
+    } else {
+        authorization_from_environment()
+    };
+    let mut lease = None;
+    let client = if let Some(authorization) = authorization {
+        SurfaceClient::new(
+            socket,
+            expected_uid_from_environment(),
+            authorization.as_str().to_owned(),
+        )
+    } else if cli.start_daemon || operation == OperationId::Up {
+        let state = cli.state_dir.clone().unwrap_or_else(|| {
+            socket
+                .parent()
+                .and_then(Path::parent)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".ratatoskr"))
+        });
+        match DaemonLease::start(state).await {
+            Ok(started) => {
+                let client = started.client().clone();
+                lease = Some(started);
+                client
+            }
+            Err(error) => {
+                let value = reported(operation, error.outcome(), Some("daemon startup"));
+                println!("{}", render(&value, cli.json));
+                return response_exit_code(&value);
+            }
+        }
+    } else if operation.spec().build_refusal().is_some() {
+        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+    } else {
+        let value = reported(
+            operation,
+            Outcome::PolicyDenied,
+            Some("local API token is not configured"),
+        );
+        println!("{}", render(&value, cli.json));
+        return response_exit_code(&value);
+    };
+    let body = match client
+        .call(
+            operation.spec(),
+            &invocation.arguments,
+            Duration::from_secs(cli.timeout_seconds.max(1)),
+        )
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some("local API exchange"));
+            println!("{}", render(&value, cli.json));
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return response_exit_code(&value);
+        }
+    };
+    let mut value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            let value = reported(
+                operation,
+                Outcome::OutcomeUnknown { reason: None },
+                Some("response"),
+            );
+            println!("{}", render(&value, cli.json));
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return response_exit_code(&value);
+        }
+    };
+    if operation == OperationId::SecretPut
+        && value["reply"]["status"] == "completed"
+        && let Some(secret_value) = invocation.secret_value.as_ref()
+        && let Ok(plan) =
+            serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+    {
+        match stream_secret_plan(secret_value, &plan).await {
+            Ok(Some(outcome)) => value = reported(operation, outcome, Some("custodian ingestion")),
+            Ok(None) => {}
+            Err(error) => value = reported(operation, error.outcome(), Some("custodian ingestion")),
+        }
+    }
+    println!("{}", render(&value, cli.json));
+    if let Some(lease) = lease {
+        lease.shutdown().await;
+    }
+    response_exit_code(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_open_keeps_fragment_out_of_daemon_arguments() {
+        let origin = rtk_net::Origin::parse("https://example.invalid").unwrap();
+        let fragment = rtk_links::urls::Fragment::generate(origin.clone());
+        let public =
+            rtk_links::urls::PublicLinkUrl::new(origin, rtk_types::LinkId::from_bytes([7; 16]))
+                .unwrap();
+        let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
+        let invocation =
+            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen).unwrap();
+        assert!(
+            !invocation
+                .arguments
+                .windows(2)
+                .any(|window| window == b"v1")
+        );
+        assert!(
+            !invocation
+                .arguments
+                .windows(4)
+                .any(|window| window == b"http")
+        );
+        assert!(
+            invocation
+                .arguments
+                .windows(4)
+                .any(|window| window == b"link")
+        );
+    }
+}

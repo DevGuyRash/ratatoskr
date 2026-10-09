@@ -1,0 +1,474 @@
+//! The `rtk` command surface for PRD §17.2, §17.5, §20.1 and §23.4.
+//!
+//! The command layer only translates user syntax into the single `rtk-api` catalogue. It does
+//! not evaluate policy or reinterpret domain outcomes. The bounded Unix transport below is
+//! shared with `rtk-mcp`; all operation responses are validated by the catalogue before they
+//! reach a caller.
+#![forbid(unsafe_code)]
+
+use bytes::Bytes;
+use http::{HeaderValue, Request as HttpRequest, header};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rtk_api::{Operation, OperationId, OperationSpec};
+use rtk_types::{HasOutcome, Outcome, Param};
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixStream,
+    process::{Child, Command},
+};
+use zeroize::Zeroizing;
+
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) struct DriverTask(pub(crate) Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for DriverTask {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+pub mod command;
+
+/// Errors at the surface transport boundary. A response received from the daemon is never
+/// converted into one of these values; only an absent, malformed or unauthenticated exchange is.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SurfaceError {
+    #[error("malformed local API request")]
+    Malformed,
+    #[error("local API bound violated")]
+    BoundViolated(Param),
+    #[error("local API target unavailable")]
+    TargetUnavailable,
+    #[error("local API authentication rejected")]
+    Authentication,
+    #[error("local API exchange has an unknown result")]
+    OutcomeUnknown,
+    #[error("local API deadline elapsed")]
+    TimedOut,
+    #[error("local API startup failed")]
+    Startup,
+}
+
+impl HasOutcome for SurfaceError {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Malformed => Outcome::Malformed,
+            Self::BoundViolated(parameter) => Outcome::BoundViolated {
+                parameter: *parameter,
+            },
+            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::Authentication => Outcome::PolicyDenied,
+            Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::TimedOut => Outcome::TimedOut,
+        }
+    }
+}
+
+/// A bounded, authenticated local-API client that accepts the encoded bearer header at the
+/// process boundary. The token remains zeroizing and is never formatted in diagnostics.
+#[derive(Clone)]
+pub struct SurfaceClient {
+    socket: PathBuf,
+    expected_uid: u32,
+    authorization: Zeroizing<String>,
+}
+
+impl SurfaceClient {
+    /// Construct a client from an already encoded `Authorization` value.
+    pub fn new(
+        socket: impl AsRef<Path>,
+        expected_uid: u32,
+        authorization: impl Into<String>,
+    ) -> Self {
+        Self {
+            socket: socket.as_ref().to_owned(),
+            expected_uid,
+            authorization: Zeroizing::new(authorization.into()),
+        }
+    }
+
+    /// The configured socket path, used only for trusted local setup and never diagnostics.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Execute one catalogue operation and validate its complete response envelope.
+    pub async fn call(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>, SurfaceError> {
+        match spec.decode_request(arguments) {
+            Ok(_) => {}
+            Err(error) => {
+                return match error.outcome() {
+                    Outcome::BoundViolated { parameter } => {
+                        Err(SurfaceError::BoundViolated(parameter))
+                    }
+                    _ => Err(SurfaceError::Malformed),
+                };
+            }
+        }
+        if let Some(outcome) = spec.build_refusal() {
+            let value = serde_json::json!({
+                "operation": spec.id,
+                "schema": spec.schema_id(),
+                "reply": {
+                    "status": "reported",
+                    "outcome": outcome,
+                    "result": null,
+                    "proposal_id": null,
+                    "retry_after": null,
+                    "reason": spec.build_refusal_reason(),
+                }
+            });
+            let bytes = serde_json::to_vec(&value).map_err(|_| SurfaceError::OutcomeUnknown)?;
+            spec.validate_response(&bytes)
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            return Ok(bytes);
+        }
+
+        let exchange = async {
+            let socket = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|_| SurfaceError::TargetUnavailable)?;
+            let peer =
+                rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+            if peer.uid != self.expected_uid {
+                return Err(SurfaceError::Authentication);
+            }
+            let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
+                .await
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            let authorization = HeaderValue::from_str(&self.authorization)
+                .map_err(|_| SurfaceError::Authentication)?;
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri(spec.path())
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json")
+                .header(header::AUTHORIZATION, authorization)
+                .body(Full::new(Bytes::copy_from_slice(arguments)))
+                .map_err(|_| SurfaceError::Malformed)?;
+            let driver_task = DriverTask(Some(tokio::spawn(async move {
+                let _ = driver.await;
+            })));
+
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            let status = response.status();
+            if status != http::StatusCode::OK {
+                return Err(match status.as_u16() {
+                    400 | 413 => SurfaceError::Malformed,
+                    401 | 403 => SurfaceError::Authentication,
+                    _ => SurfaceError::OutcomeUnknown,
+                });
+            }
+            let mut body = Vec::new();
+            let mut incoming = response.into_body();
+            while let Some(frame) = incoming.frame().await {
+                let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
+                if let Ok(data) = frame.into_data() {
+                    if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len()) {
+                        return Err(SurfaceError::Malformed);
+                    }
+                    body.extend_from_slice(&data);
+                }
+            }
+            spec.validate_response(&body)
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            // The response body is complete while HTTP keep-alive may remain open. Dropping the
+            // owned driver task aborts the connection cleanly; it must not wait for peer close.
+            drop(driver_task);
+            Ok(body)
+        };
+        tokio::time::timeout(deadline, exchange)
+            .await
+            .map_err(|_| SurfaceError::TimedOut)?
+    }
+}
+
+/// Resolve a configured API socket using the documented environment seam. The daemon's client
+/// token is intentionally accepted only as an already encoded bearer header, never as a CLI
+/// argument or a value printed by this crate.
+pub fn socket_from_environment(state_dir: Option<&Path>) -> PathBuf {
+    if let Some(socket) =
+        std::env::var_os("RTK_API_SOCKET").or_else(|| std::env::var_os("RTK_SOCKET"))
+    {
+        return PathBuf::from(socket);
+    }
+    let state = state_dir
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("RTK_STATE_DIR").map(PathBuf::from))
+        .unwrap_or_else(default_state_dir);
+    state.join("api").join("rtkd.sock")
+}
+
+/// Read a short-lived bearer value from the environment without ever including it in an error.
+pub fn authorization_from_environment() -> Option<Zeroizing<String>> {
+    ["RTK_API_TOKEN", "RTK_CLIENT_TOKEN", "RTK_TOKEN"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var_os(name).map(|value| Zeroizing::new(value.to_string_lossy().into_owned()))
+        })
+}
+
+/// The expected daemon UID is configuration, not a principal assertion. It defaults to the
+/// current account on Unix and to zero on targets without Unix peer credentials.
+pub fn expected_uid_from_environment() -> u32 {
+    if let Some(value) = std::env::var_os("RTK_SERVER_UID")
+        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()))
+    {
+        return value;
+    }
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(path).join("ratatoskr");
+    }
+    if let Some(path) = std::env::var_os("HOME") {
+        return PathBuf::from(path)
+            .join(".local")
+            .join("state")
+            .join("ratatoskr");
+    }
+    PathBuf::from(".ratatoskr")
+}
+
+/// An owned daemon started by a surface for an isolated user install or test session.
+pub struct DaemonLease {
+    child: Child,
+    client: SurfaceClient,
+}
+
+impl DaemonLease {
+    /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
+    /// automatically if the owning surface is dropped before `shutdown` is awaited.
+    pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
+        let state_dir = state_dir.as_ref().to_owned();
+        std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
+            .map_err(|_| SurfaceError::Startup)?;
+        let (_, token) =
+            rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
+        let authorization = token.authorization_header().as_str().to_owned();
+        let binary = daemon_binary();
+        let mut child = Command::new(binary)
+            .args(["run", "--state-dir"])
+            .arg(&state_dir)
+            .arg("--token-stdin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| SurfaceError::Startup)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&*seed)
+                .await
+                .map_err(|_| SurfaceError::Startup)?;
+        } else {
+            return Err(SurfaceError::Startup);
+        }
+        let socket = state_dir.join("api").join("rtkd.sock");
+        let client = SurfaceClient::new(&socket, expected_uid_from_environment(), authorization);
+        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+        loop {
+            if child
+                .try_wait()
+                .map_err(|_| SurfaceError::Startup)?
+                .is_some()
+            {
+                return Err(SurfaceError::Startup);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SurfaceError::TimedOut);
+            }
+            let probe = client
+                .call(
+                    rtk_api::ops::DaemonStatus::spec(),
+                    b"{}",
+                    Duration::from_millis(250),
+                )
+                .await;
+            if probe.is_ok() {
+                return Ok(Self { child, client });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub fn client(&self) -> &SurfaceClient {
+        &self.client
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+fn daemon_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("RTKD_BIN") {
+        return PathBuf::from(path);
+    }
+    if let Ok(current) = std::env::current_exe() {
+        let binary = format!("rtkd{}", std::env::consts::EXE_SUFFIX);
+        let mut directory = current.parent();
+        for _ in 0..2 {
+            if let Some(parent) = directory {
+                let sibling = parent.join(&binary);
+                if sibling.is_file() {
+                    return sibling;
+                }
+                directory = parent.parent();
+            }
+        }
+    }
+    PathBuf::from(format!("rtkd{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// A parsed command invocation. This is public so the MCP adapter can use exactly the same
+/// operation-name and argument validation path without duplicating command semantics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invocation {
+    pub operation: OperationId,
+    pub arguments: Vec<u8>,
+    pub secret_value: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl Invocation {
+    pub fn new(operation: OperationId, arguments: Vec<u8>) -> Self {
+        Self {
+            operation,
+            arguments,
+            secret_value: None,
+        }
+    }
+}
+
+/// Build a validated JSON response envelope for a transport or parser outcome.
+pub fn reported(
+    operation: OperationId,
+    outcome: Outcome,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "operation": operation,
+        "schema": operation.spec().schema_id(),
+        "reply": {
+            "status": "reported",
+            "outcome": outcome,
+            "result": null,
+            "proposal_id": null,
+            "retry_after": null,
+            "reason": reason,
+        }
+    })
+}
+
+/// Read a bounded JSON object from a `--args` value. File indirection uses `@path` and is read
+/// only for caller-owned request data; secrets have their separate stdin/file path below.
+pub fn json_arguments(value: Option<&str>) -> Result<Vec<u8>, SurfaceError> {
+    let bytes = match value {
+        None => b"{}".to_vec(),
+        Some(value) if value.starts_with('@') => {
+            let path = value.strip_prefix('@').ok_or(SurfaceError::Malformed)?;
+            std::fs::read(path).map_err(|_| SurfaceError::Malformed)?
+        }
+        Some(value) => value.as_bytes().to_vec(),
+    };
+    if bytes.len() > rtk_api::dto::MAX_JSON_BYTES {
+        return Err(SurfaceError::Malformed);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+    if !value.is_object() {
+        return Err(SurfaceError::Malformed);
+    }
+    Ok(bytes)
+}
+
+/// Render a validated API value for a human caller. JSON callers receive the original envelope.
+pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
+    if json_mode {
+        return serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
+    }
+    let Some(reply) = value.get("reply") else {
+        return serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
+    };
+    if reply.get("status").and_then(serde_json::Value::as_str) == Some("reported") {
+        let outcome = reply
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("outcome-unknown");
+        let reason = reply.get("reason").and_then(serde_json::Value::as_str);
+        return match reason {
+            Some(reason) => format!("{outcome}: {reason}"),
+            None => outcome.to_owned(),
+        };
+    }
+    reply.get("result").map_or_else(
+        || "completed".to_owned(),
+        |result| serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned()),
+    )
+}
+
+/// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
+pub fn response_exit_code(value: &serde_json::Value) -> i32 {
+    value
+        .get("reply")
+        .and_then(|reply| reply.get("outcome"))
+        .and_then(|outcome| outcome.as_str())
+        .and_then(|text| text.parse::<Outcome>().ok())
+        .map_or(0, |outcome| rtk_api::outcomes::exit_code(&outcome) as i32)
+}
+
+/// Read a secret value from a caller-owned file or stdin. It is bounded before allocation grows.
+pub fn read_secret_value(file: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    let mut value = Zeroizing::new(Vec::new());
+    if let Some(file) = file {
+        let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
+        let limit = 4 * 1024 * 1024;
+        let mut limited = (&mut input).take((limit + 1) as u64);
+        limited
+            .read_to_end(&mut value)
+            .map_err(|_| SurfaceError::Malformed)?;
+    } else {
+        let mut stdin = std::io::stdin().lock();
+        let limit = 4 * 1024 * 1024;
+        let mut limited = (&mut stdin).take((limit + 1) as u64);
+        limited
+            .read_to_end(&mut value)
+            .map_err(|_| SurfaceError::Malformed)?;
+    }
+    if value.len() > 4 * 1024 * 1024 {
+        return Err(SurfaceError::Malformed);
+    }
+    Ok(value)
+}

@@ -13,6 +13,26 @@ name = "rtk-mcp"
 path = "src/bin/rtk-mcp.rs"
 
 [dependencies]
+rtk-api.workspace = true
+rtk-cli = { workspace = true, default-features = false }
+rtk-types.workspace = true
+clap.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+zeroize.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true
+nix = { workspace = true, features = ["user"] }
+rtkd-core.workspace = true
+rtk-testkit.workspace = true
+tempfile.workspace = true
