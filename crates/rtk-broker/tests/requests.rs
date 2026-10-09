@@ -262,7 +262,15 @@ async fn claims(env: Env) {
         .await;
     open_or_refusal::<rtk_proto::AttemptAck>(&reply).unwrap();
 
-    let done = Spec::claim(request.request, StateChange::Complete, Generation(2));
+    // SDK results carry a fresh message request ID and close their parent work request.
+    let mut done = Spec::claim(request.request, StateChange::Complete, Generation(2));
+    done.kind = rtk_types::Kind::Result;
+    done.request = rtk_types::RequestId::from_bytes(random16());
+    done.parent = Some((
+        request.request,
+        rtk_proto::AncestryDigest::root(&space, &request.request),
+        0,
+    ));
     open_or_refusal::<SendAccepted>(&send(other, space, &done, b"done").await).unwrap();
     assert_eq!(
         refused(&send(holder, space, &claim(3), b"again").await),
