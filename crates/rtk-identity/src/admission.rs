@@ -140,7 +140,9 @@ impl EndpointAdmissionPolicy {
 }
 
 impl MembershipLock {
-    fn permits(&self, principal: PrincipalId) -> bool {
+    /// Check principal membership in this lock. Full admission additionally checks
+    /// certificate custody, authority, KT and join consent through `validate_add_commit`.
+    pub fn permits(&self, principal: PrincipalId) -> bool {
         match self {
             MembershipLock::None => true,
             MembershipLock::Pair { first, second } => principal == *first || principal == *second,
