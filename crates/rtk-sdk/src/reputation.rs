@@ -40,6 +40,11 @@ pub struct ReputationSignal {
     pub half_life: DurationMs,
     pub response: Option<Signed<ReputationResponse>>,
 }
+impl Statement for ReputationSignal {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.reputation-signal", KeyClass::Device)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReputationView {
     pub signal: ReputationSignal,
@@ -54,6 +59,87 @@ fn key(subject: PrincipalId, id: SignalId) -> Vec<u8> {
     key
 }
 impl Endpoint {
+    /// Export this observer's inputs for the subject to inspect and answer (§13.3).
+    /// Transport belongs to the caller; each observation carries its observer's signature.
+    pub async fn reputation_inputs(
+        &self,
+        subject: PrincipalId,
+        after: Option<SignalId>,
+        limit: usize,
+    ) -> Result<Vec<Signed<ReputationSignal>>> {
+        if limit == 0 || limit > 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.run(move |ctx| {
+            let after = after.map(|id| key(subject, id));
+            ctx.tx
+                .scan_after::<ReputationSignal>(
+                    SIGNAL,
+                    subject.as_bytes(),
+                    after.as_deref(),
+                    limit,
+                )?
+                .into_iter()
+                .map(|(_, signal)| {
+                    if signal.observer != ctx.inner.device {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Ok(Signed::sign(signal, ctx.inner.keys.signing())?)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Verify an observer's input addressed to this subject before presenting it for response.
+    pub async fn inspect_reputation_input(
+        &self,
+        signed: Signed<ReputationSignal>,
+    ) -> Result<ReputationView> {
+        self.run_changed(move |ctx| {
+            let signal = &signed.statement;
+            let observer = crate::facts::principal_of(ctx.tx, signal.observer)
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            signed.verify(&crate::facts::device_key(
+                ctx.tx,
+                ctx.now,
+                observer,
+                signal.observer,
+            )?)?;
+            if signal.subject != ctx.principal()?
+                || signal.observed_at > ctx.now
+                || signal.half_life == DurationMs::ZERO
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(response) = &signal.response {
+                let value = &response.statement;
+                if value.signal != signal.id
+                    || value.subject != signal.subject
+                    || value.text.len() > 4096
+                    || value.at > ctx.now
+                {
+                    return Err(Outcome::Malformed.into());
+                }
+                response.verify(&crate::facts::device_key(
+                    ctx.tx,
+                    ctx.now,
+                    value.subject,
+                    value.device,
+                )?)?;
+            }
+            let evidence_unavailable =
+                crate::dispatch::retention_gate(ctx, signal.evidence)?.is_err();
+            Ok(ReputationView {
+                half_lives: ctx.now.saturating_since(signal.observed_at).as_millis()
+                    / signal.half_life.as_millis(),
+                evidence_unavailable,
+                signal: signed.statement,
+            })
+        })
+        .await
+    }
+
     /// Derive a local signal from an event this endpoint actually holds. Decay is the local
     /// org's explicit policy input. The signal never grants a right or changes a global score.
     pub async fn observe_reputation(

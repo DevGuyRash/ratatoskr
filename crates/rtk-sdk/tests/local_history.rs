@@ -91,6 +91,37 @@ where
         .observe_reputation(alice.principal, message, DurationMs::from_hours(1))
         .await
         .unwrap();
+    let inputs = bob
+        .endpoint
+        .reputation_inputs(alice.principal, None, 128)
+        .await
+        .unwrap();
+    assert_eq!(inputs.len(), 1);
+    let input = alice
+        .endpoint
+        .inspect_reputation_input(inputs[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(input.signal.id, signal);
+    assert_eq!(input.signal.evidence, message);
+    assert_eq!(input.signal.observer, bob.device);
+    assert!(!input.evidence_unavailable);
+    let mut altered = inputs[0].clone();
+    altered.statement.kind = rtk_sdk::SignalKind::DefectReport;
+    assert!(
+        alice
+            .endpoint
+            .inspect_reputation_input(altered)
+            .await
+            .is_err()
+    );
+    assert!(
+        bob.endpoint
+            .inspect_reputation_input(inputs[0].clone())
+            .await
+            .is_err(),
+        "only the subject accepts the exported inputs"
+    );
     let bad = bob
         .endpoint
         .respond_reputation(signal, "not my signal".into())
@@ -110,6 +141,21 @@ where
     assert_eq!(before[0].half_lives, 0);
     assert!(!before[0].evidence_unavailable);
     assert!(before[0].signal.response.is_some());
+    let answered = bob
+        .endpoint
+        .reputation_inputs(alice.principal, None, 128)
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .inspect_reputation_input(answered[0].clone())
+            .await
+            .unwrap()
+            .signal
+            .response
+            .is_some()
+    );
     clock.advance(DurationMs::from_hours(2));
     assert_eq!(
         bob.endpoint.reputation(alice.principal).await.unwrap()[0].half_lives,
