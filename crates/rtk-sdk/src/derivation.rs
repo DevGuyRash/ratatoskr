@@ -53,13 +53,15 @@ pub struct ProjectionManifest {
     /// A projector is a declassification authority; recipients cannot detect omitted leaks.
     pub limitation: String,
 }
-/// A retained destination reference plus its signed provenance. References survive burn so
+/// Retained source and destination references. Content-derived provenance is deliberately
+/// absent; it is available through `projection_manifest` only while the copy is readable.
+/// References survive burn so
 /// the service driver can propagate a source's global burn through `request_burn` even after
 /// the projector has erased its local copy. A recipient-local burn is never forwarded.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionCopy {
     pub message: MessageRef,
-    pub manifest: Signed<ProjectionManifest>,
+    pub sources: Vec<MessageRef>,
 }
 
 impl Statement for ProjectionManifest {
@@ -199,11 +201,7 @@ impl Endpoint {
     }
 }
 
-fn prepare(
-    ctx: &mut Ctx<'_>,
-    plan: &ExportSelection,
-    with_attachments: bool,
-) -> Result<(Vec<Payload>, ProjectionManifest)> {
+fn check_selection(plan: &ExportSelection) -> Result<()> {
     if plan.sources.is_empty()
         || plan.sources.len() > 64
         || plan.selection_rule.len() > 1024
@@ -211,6 +209,15 @@ fn prepare(
     {
         return Err(Outcome::Malformed.into());
     }
+    Ok(())
+}
+
+fn prepare(
+    ctx: &mut Ctx<'_>,
+    plan: &ExportSelection,
+    with_attachments: bool,
+) -> Result<(Vec<Payload>, ProjectionManifest)> {
+    check_selection(plan)?;
     let source = plan.sources[0].space;
     if source == plan.destination || plan.sources.iter().any(|m| m.space != source) {
         return Err(Outcome::TargetMismatch.into());
@@ -462,6 +469,10 @@ pub(crate) fn record(
     }
     let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
     let manifest = &content.manifest.statement;
+    check_selection(&manifest.selection)?;
+    if manifest.attachments.len() > 64 || content.payloads.len() > 64 {
+        return Err(Outcome::Malformed.into());
+    }
     let key = crate::facts::device_key(ctx.tx, ctx.now, sender, manifest.projector)?;
     content.manifest.verify(&key)?;
     if manifest.selection.destination != reference.space
@@ -484,8 +495,14 @@ pub(crate) fn record(
             seq_key(reference.space, reference.seq),
         ]
         .concat();
-        ctx.tx
-            .put("projection-inventory", &key, &content.manifest)?;
+        ctx.tx.put(
+            "projection-inventory",
+            &key,
+            &ProjectionCopy {
+                message: reference,
+                sources: manifest.selection.sources.clone(),
+            },
+        )?;
     }
     ctx.tx.put(
         MANIFEST,
@@ -636,7 +653,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
 }
 impl Endpoint {
     /// Source-space inventory: each recipient group is declared as “projection to <space>”.
-    /// The signed manifests also state the projector's declassification limitation.
+    /// Only routing references survive a destination burn; no content digest or prose does.
     pub async fn projection_inventory(
         &self,
         source: SpaceId,
@@ -651,44 +668,24 @@ impl Endpoint {
             let from =
                 after.map(|m| [source.as_bytes().to_vec(), seq_key(m.space, m.seq)].concat());
             let mut output = Vec::new();
-            for (key, manifest) in ctx.tx.scan_after::<Signed<ProjectionManifest>>(
+            for (_, copy) in ctx.tx.scan_after::<ProjectionCopy>(
                 "projection-inventory",
                 source.as_bytes(),
                 from.as_deref(),
                 limit,
             )? {
-                if manifest
-                    .statement
-                    .selection
-                    .sources
-                    .iter()
-                    .any(|s| s.space == source)
-                {
-                    if key.len() != 40 {
-                        return Err(Outcome::Malformed.into());
-                    }
-                    let destination = SpaceId::from_bytes(
-                        key[16..32]
-                            .try_into()
-                            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    );
-                    let seq = rtk_types::Seq(u64::from_be_bytes(
-                        key[32..40]
-                            .try_into()
-                            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    ));
-                    let held = crate::receive::message(ctx.tx, destination, seq)?
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    output.push(ProjectionCopy {
-                        message: held.reference(),
-                        manifest,
-                    });
+                if copy.sources.iter().any(|s| s.space == source) {
+                    output.push(copy);
                 }
             }
             Ok(output)
         })
         .await
     }
+}
+
+pub(crate) fn burn_manifest(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.delete(MANIFEST, &seq_key(message.space, message.seq))
 }
 
 pub(crate) fn author_consent(

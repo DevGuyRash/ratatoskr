@@ -145,7 +145,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         ancestry_digest: AncestryDigest::root(&space, &request),
         effect_class: Some(rtk_types::EffectClass::E2),
         idempotency_key: IdempotencyKey([10; 16]),
-        ..header_template
+        ..header_template.clone()
     };
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
@@ -185,6 +185,107 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 .unwrap()
                 .is_none()
         );
+    }
+    // A malicious member bypasses the sender's projection checks. The receiver must
+    // bound even a validly signed manifest before writing its per-source indexes.
+    for variant in 0..5u8 {
+        let payloads = vec![Payload::Text(TextPayload {
+            text: "projection bound probe".into(),
+            supersedes: None,
+        })];
+        let mut manifest = rtk_sdk::ProjectionManifest {
+            selection: rtk_sdk::ExportSelection {
+                sources: vec![message],
+                destination: space,
+                thread: info.main_thread,
+                selection_rule: "explicit selection".into(),
+                audience: [alice.principal].into_iter().collect(),
+                projection: true,
+            },
+            projector: raw.device,
+            source_policy: Generation(1),
+            destination_policy: Generation(1),
+            retention: RetentionClass::default(),
+            burn: HeaderBurnClass::default(),
+            at: pki.now(),
+            content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)
+                .unwrap(),
+            attachments: Vec::new(),
+            declassified: true,
+            host_operated: false,
+            limitation: String::new(),
+        };
+        match variant {
+            0 => manifest.selection.sources.clear(),
+            1 => manifest.selection.sources = vec![message; 65],
+            2 => manifest.selection.selection_rule = "x".repeat(1025),
+            3 => {
+                manifest.selection.audience = (0..1025u128)
+                    .map(|id| rtk_types::PrincipalId::from_bytes(id.to_be_bytes()))
+                    .collect()
+            }
+            _ => {
+                manifest.attachments = vec![
+                    rtk_sdk::AttachmentInfo {
+                        name: "file".into(),
+                        media_type: "text/plain".into(),
+                        size: 1,
+                        ciphertext_hash: [71; 32],
+                    };
+                    65
+                ]
+            }
+        }
+        let content = rtk_sdk::DerivedContent {
+            manifest: raw.signer.sign_statement(manifest).unwrap(),
+            payloads,
+        };
+        let body = SealedBody::new(
+            Payload::External(rtk_proto::ExternalPayload {
+                source: format!("ratatoskr:space/{space}"),
+                event_id: format!("bound-{variant}"),
+                content: rtk_codec::to_vec(&content).unwrap(),
+                received_at: pki.now(),
+            }),
+            raw.franking(),
+        );
+        let request = RequestId::from_bytes([20 + variant; 16]);
+        let header = PublicHeader {
+            kind: Kind::External,
+            request_id: request,
+            ancestry_digest: AncestryDigest::root(&space, &request),
+            idempotency_key: IdempotencyKey([20 + variant; 16]),
+            ..header_template.clone()
+        };
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+            })
+            .await;
+            assert_eq!(
+                member
+                    .endpoint
+                    .history(space)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|m| m.message == reference)
+                    .unwrap()
+                    .status,
+                HistoryStatus::Denied(Outcome::Malformed)
+            );
+            assert!(
+                member
+                    .endpoint
+                    .projection_manifest(reference)
+                    .await
+                    .is_err()
+            );
+        }
     }
     a.close().await;
     b.close().await;

@@ -263,6 +263,16 @@ where
         &data
     );
     assert!(!blobs.has_plaintext(b"projection attachment canary"));
+    carol.endpoint.burn_local(copy).await.unwrap();
+    assert!(carol.endpoint.projection_manifest(copy).await.is_err());
+    assert!(
+        !carol
+            .snapshot()
+            .windows(32)
+            .any(|bytes| bytes == content.manifest.statement.content_digest),
+        "burn removes the recipient's digest oracle as well as its message"
+    );
+
     let prior = alice.endpoint.space_info(destination).await.unwrap().cursor;
     assert!(matches!(
         runner.run(&a, source, request, &system).await.unwrap(),
@@ -291,6 +301,14 @@ where
         .unwrap();
     assert_eq!(inventory.len(), 1);
     assert_eq!(inventory[0].message, copy);
+    assert_eq!(inventory[0].sources, vec![message]);
+    assert!(
+        !alice
+            .snapshot()
+            .windows(32)
+            .any(|bytes| bytes == content.manifest.statement.content_digest),
+        "the projector retains routing references, not a content-derived manifest"
+    );
     let burn = alice
         .endpoint
         .request_burn(inventory[0].message)
