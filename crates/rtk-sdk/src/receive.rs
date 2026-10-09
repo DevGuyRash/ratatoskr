@@ -1455,8 +1455,34 @@ pub struct HistoryEntry {
     pub sender: PrincipalId,
     /// Its kind.
     pub kind: rtk_types::Kind,
+    /// The sequencer timestamp carried by the authenticated annotation.
+    pub at: Timestamp,
+    /// The thread named by the authenticated header.
+    pub thread: rtk_types::ThreadId,
     /// Where it stands.
     pub status: HistoryStatus,
+}
+
+impl HistoryEntry {
+    fn of(record: MessageRecord) -> Self {
+        HistoryEntry {
+            message: record.reference(),
+            sender: record.sender,
+            kind: record.header.statement.kind.clone(),
+            at: record.annotation.statement.delivered_at,
+            thread: record.header.statement.thread,
+            status: match record.status {
+                MessageStatus::Validated => HistoryStatus::Validated,
+                MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
+                MessageStatus::Own => HistoryStatus::Own,
+                MessageStatus::Commit => HistoryStatus::Commit,
+                MessageStatus::Burned => HistoryStatus::Burned,
+                MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
+                MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
+                MessageStatus::Withheld => HistoryStatus::Withheld,
+            },
+        }
+    }
 }
 
 /// Why this endpoint refused a message before injection: the pipeline step and the typed
@@ -1492,22 +1518,19 @@ impl Endpoint {
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
             Ok(rows
                 .into_iter()
-                .map(|(_, record)| HistoryEntry {
-                    message: record.reference(),
-                    sender: record.sender,
-                    kind: record.header.statement.kind.clone(),
-                    status: match record.status {
-                        MessageStatus::Validated => HistoryStatus::Validated,
-                        MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
-                        MessageStatus::Own => HistoryStatus::Own,
-                        MessageStatus::Commit => HistoryStatus::Commit,
-                        MessageStatus::Burned => HistoryStatus::Burned,
-                        MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
-                        MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
-                        MessageStatus::Withheld => HistoryStatus::Withheld,
-                    },
-                })
+                .map(|(_, record)| HistoryEntry::of(record))
                 .collect())
+        })
+        .await
+    }
+
+    /// One history row selected by its full authenticated reference. This reads metadata only;
+    /// content still requires `body` or the dispatch gates.
+    pub async fn history_entry(&self, reference: MessageRef) -> Result<Option<HistoryEntry>> {
+        self.run(move |ctx| {
+            Ok(self::message(ctx.tx, reference.space, reference.seq)?
+                .filter(|record| record.reference() == reference)
+                .map(HistoryEntry::of))
         })
         .await
     }

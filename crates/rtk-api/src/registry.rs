@@ -244,6 +244,13 @@ impl OperationSpec {
         if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon) {
             result.push(F::DurablyQueued);
         }
+        if matches!(self.id, MessageSend | MessageEdit) {
+            // A caller retry key may name only one intent in the SDK's durable outbox.
+            result.push(F::CasConflict);
+        }
+        if self.id == MessageEdit {
+            result.extend([F::TargetBurned, F::NotVisible]);
+        }
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }
@@ -559,9 +566,9 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 2, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 4, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
+    MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
-    MessageEdit: "message.edit", 2, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
+    MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 2, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
     MessageSearch: "message.search", 2, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";

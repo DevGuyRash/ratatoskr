@@ -894,6 +894,30 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, None).await
+    }
+
+    /// Supersede text with a stable surface retry key, using the same author and retention
+    /// checks as `edit`. `intent` hashes the full canonical surface request.
+    pub async fn edit_idempotent(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, Some((key, intent)))
+            .await
+    }
+
+    async fn edit_submission(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        submission: Option<(RequestId, [u8; 32])>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, target.space, target.seq)?
                 .filter(|held| held.reference() == target)
@@ -904,17 +928,22 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    target.space,
-                    thread,
-                    Payload::Text(TextPayload {
-                        text,
-                        supersedes: Some(target),
-                    }),
-                ),
-            )
+            let compose = Compose::new(
+                target.space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: Some(target),
+                }),
+            );
+            match submission {
+                Some((key, intent)) => {
+                    outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
+                        outbox::queue(ctx, compose)
+                    })
+                }
+                None => outbox::queue(ctx, compose),
+            }
             .map(Ok)
         })
         .await?

@@ -7486,7 +7486,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/2"
+    "schema": "cli.json.message.edit/3"
   },
   "message.read": {
     "operation": "message.read",
@@ -7580,7 +7580,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/4"
+    "schema": "cli.json.message.send/5"
   },
   "notice.list": {
     "operation": "notice.list",

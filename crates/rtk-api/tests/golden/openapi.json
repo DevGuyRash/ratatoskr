@@ -28051,7 +28051,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.edit/2"
+                          "const": "cli.json.message.edit/3"
                         }
                       }
                     }
@@ -28076,7 +28076,7 @@
         },
         "summary": "Supersede a text message without editing a typed request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.edit/2",
+        "x-rtk-json-capability": "cli.json.message.edit/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28086,6 +28086,7 @@
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "dependency-burned",
@@ -28103,6 +28104,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -28115,6 +28117,7 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -28514,7 +28517,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/4"
+                          "const": "cli.json.message.send/5"
                         }
                       }
                     }
@@ -28539,7 +28542,7 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/4",
+        "x-rtk-json-capability": "cli.json.message.send/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28549,6 +28552,7 @@
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "dependency-burned",
