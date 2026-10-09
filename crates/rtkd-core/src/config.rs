@@ -390,3 +390,98 @@ fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
     }
     Err(Error::malformed("bound unit"))
 }
+
+/// Persistent configuration shared by file and API callers (§17.5). Replacement is atomic and
+/// durable; listener/process settings are applied at restart, never half-applied to a live role.
+#[derive(Clone)]
+pub struct ConfigStore {
+    path: PathBuf,
+    active: String,
+    current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
+    pool: std::sync::Arc<rtk_crypto::ComputePool>,
+}
+impl ConfigStore {
+    pub fn open(
+        path: PathBuf,
+        active: DaemonConfig,
+        pool: std::sync::Arc<rtk_crypto::ComputePool>,
+    ) -> Result<Self> {
+        let current = if path.try_exists()? {
+            DaemonConfig::load(&path)?
+        } else {
+            active.clone()
+        };
+        Ok(Self {
+            path,
+            active: active.to_toml()?,
+            current: std::sync::Arc::new(std::sync::Mutex::new(current)),
+            pool,
+        })
+    }
+    pub fn get(&self) -> Result<rtk_api::dto::ConfigResult> {
+        let current = self
+            .current
+            .lock()
+            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?;
+        let toml = current.to_toml()?;
+        Ok(rtk_api::dto::ConfigResult {
+            restart_required: toml != self.active,
+            toml,
+        })
+    }
+    pub async fn replace(&self, text: String) -> Result<rtk_api::dto::ConfigResult> {
+        let this = self.clone();
+        // The bounded pool owns an admitted write even if its HTTP caller disconnects. The
+        // atomic rename is the commit point; a read after an uncertain reply resolves it.
+        this.pool
+            .clone()
+            .submit(move || {
+                use std::io::Write;
+                let next = DaemonConfig::from_toml(&text)?;
+                let toml = next.to_toml()?;
+                let mut current = this.current.lock().map_err(|_| {
+                    Error::refused(rtk_types::Outcome::Failed, "configuration lock")
+                })?;
+                let parent = this
+                    .path
+                    .parent()
+                    .ok_or_else(|| Error::malformed("configuration path"))?;
+                #[cfg(unix)]
+                rtk_ipc::ensure_secure_socket_dir(parent)?;
+                if let Ok(metadata) = std::fs::symlink_metadata(&this.path)
+                    && !metadata.is_file()
+                {
+                    return Err(Error::denied("configuration must be a regular file"));
+                }
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                file.write_all(toml.as_bytes())?;
+                file.as_file().sync_all()?;
+                file.persist(&this.path)
+                    .map_err(|error| Error::from(error.error))?;
+                *current = next;
+                std::fs::File::open(parent)?.sync_all().map_err(|_| {
+                    Error::refused(
+                        rtk_types::Outcome::OutcomeUnknown { reason: None },
+                        "configuration directory synchronization",
+                    )
+                })?;
+                Ok(rtk_api::dto::ConfigResult {
+                    restart_required: toml != this.active,
+                    toml,
+                })
+            })
+            .map_err(|error| {
+                Error::refused(
+                    rtk_types::HasOutcome::outcome(&error),
+                    "configuration queue",
+                )
+            })?
+            .await
+            .map_err(|error| {
+                Error::refused(
+                    rtk_types::HasOutcome::outcome(&error),
+                    "configuration worker",
+                )
+            })?
+    }
+}

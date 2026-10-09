@@ -97,7 +97,14 @@ fn entry() -> Result<()> {
             std::io::stdin().lock().read_exact(&mut *seed)?;
             let config = match config {
                 Some(path) => rtkd_core::config::DaemonConfig::load(path)?,
-                None => Default::default(),
+                None => {
+                    let path = state_dir.join("daemon.toml");
+                    if path.try_exists()? {
+                        rtkd_core::config::DaemonConfig::load(path)?
+                    } else {
+                        Default::default()
+                    }
+                }
             };
             #[cfg(unix)]
             {
@@ -227,6 +234,7 @@ struct Control {
     peers: Vec<(ProcessRole, rtkd_core::supervisor::RoleHandle)>,
     classes: rtk_api::dto::ClassReport,
     changes: tokio::sync::watch::Sender<u64>,
+    config: rtkd_core::config::ConfigStore,
 }
 #[cfg(unix)]
 impl rtkd_core::api::ApiExecutor for Control {
@@ -238,6 +246,10 @@ impl rtkd_core::api::ApiExecutor for Control {
         use rtkd_core::api::{completed, reported};
         let operation = request.operation();
         match request {
+            rtk_api::Request::ConfigGet(_) => completed(operation, self.config.get()?),
+            rtk_api::Request::ConfigSet(document) => {
+                completed(operation, self.config.replace(document.toml).await?)
+            }
             rtk_api::Request::DaemonStatus(_) => {
                 let mut running = vec![rtk_api::dto::DaemonRole::Endpoint];
                 if self
@@ -323,6 +335,19 @@ async fn run(
         };
         let (changes, _) = tokio::sync::watch::channel(0);
         let executor = Arc::new(Control {
+            config: rtkd_core::config::ConfigStore::open(
+                state_dir.join("daemon.toml"),
+                config.clone(),
+                Arc::new(
+                    rtk_crypto::ComputePool::new(
+                        std::num::NonZeroUsize::MIN,
+                        std::num::NonZeroUsize::new(16).expect("bounded queue"),
+                    )
+                    .map_err(|error| {
+                        Error::refused(error.outcome(), "configuration compute pool")
+                    })?,
+                ),
+            )?,
             peers: vec![(ProcessRole::Custodian, custodian)],
             classes,
             changes,

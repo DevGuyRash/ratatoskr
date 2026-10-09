@@ -292,6 +292,63 @@ async fn run_serves_typed_http_with_a_real_custodian_and_sigterm_reaps_it() {
     })
     .await
     .unwrap();
+    let initial = client
+        .call::<rtk_api::ops::ConfigGet>(&rtk_api::dto::Empty {}, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let rtk_api::dto::Reply::Completed { result: initial } = initial.reply else {
+        panic!("configuration read")
+    };
+    assert!(!initial.restart_required);
+    let document = rtk_api::dto::ConfigDocument {
+        toml: "[loopback]\nallowed_origins = [\"https://frontend.example\"]\n".into(),
+    };
+    let changed = client
+        .call::<rtk_api::ops::ConfigSet>(&document, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let rtk_api::dto::Reply::Completed { result: changed } = changed.reply else {
+        panic!("configuration write")
+    };
+    assert!(changed.restart_required);
+    let read = client
+        .call::<rtk_api::ops::ConfigGet>(&rtk_api::dto::Empty {}, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let rtk_api::dto::Reply::Completed { result: read } = read.reply else {
+        panic!("configuration read after replace")
+    };
+    assert_eq!(changed, read);
+    let persisted =
+        rtkd_core::config::DaemonConfig::load(directory.path().join("daemon.toml")).unwrap();
+    assert_eq!(persisted.to_toml().unwrap(), changed.toml);
+    for invalid in [
+        "credential_value = \"forbidden\"".to_owned(),
+        format!(
+            "broker_endpoint = \"https://example.org/{}{}\"",
+            ["gh", "p_"].concat(),
+            "a".repeat(32)
+        ),
+    ] {
+        let refused = client
+            .call::<rtk_api::ops::ConfigSet>(
+                &rtk_api::dto::ConfigDocument { toml: invalid },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            refused.reply.outcome(),
+            Some(Outcome::Malformed | Outcome::PolicyDenied)
+        ));
+        assert_eq!(
+            rtkd_core::config::DaemonConfig::load(directory.path().join("daemon.toml"))
+                .unwrap()
+                .to_toml()
+                .unwrap(),
+            changed.toml
+        );
+    }
     let answer = client
         .call::<rtk_api::ops::Pair>(&Default::default(), Duration::from_secs(5))
         .await

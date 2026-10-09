@@ -17,6 +17,7 @@ rtkd-core.workspace = true
 rtk-types.workspace = true
 rtk-api.workspace = true
 rtk-env.workspace = true
+rtk-crypto.workspace = true
 rtk-ipc.workspace = true
 rtk-broker = { workspace = true, optional = true }
 tokio.workspace = true
