@@ -284,6 +284,15 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     milestones
         .record(rtk_bridges::platform::Milestone {
             platform: Platform::Email,
+            stage: rtk_bridges::platform::Stage::NotifyEgress,
+            test_record: "mail notify prerequisite".into(),
+            at: pki.now(),
+        })
+        .unwrap();
+
+    milestones
+        .record(rtk_bridges::platform::Milestone {
+            platform: Platform::Email,
             stage: rtk_bridges::platform::Stage::IngestMirror,
             test_record: "mail pipeline".into(),
             at: pki.now(),
