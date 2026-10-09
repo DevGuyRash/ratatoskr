@@ -63,9 +63,11 @@ async fn r0_discovers_handles_instructions_and_handles_fetch_tool_failures() {
             .unwrap()
             .contains("upgrade: use Authorization and POST")
     );
-    agent.cache_get(&url, response).unwrap();
+    agent
+        .cache_get(&format!("{url}#old-fragment"), response)
+        .unwrap();
     agent.truncate_next(9);
-    let cached = agent.fetch(&url).await.unwrap();
+    let cached = agent.fetch(&format!("{url}#new-fragment")).await.unwrap();
     assert!(cached.cached && cached.truncated);
     assert_eq!(cached.body.len(), 9);
     assert!(
@@ -83,6 +85,21 @@ async fn r0_discovers_handles_instructions_and_handles_fetch_tool_failures() {
     let (large_url, server) = page(&ca, vec![b'A'; 64 * 1024]).await;
     assert_eq!(agent.fetch(&large_url).await.unwrap().body.len(), 64 * 1024);
     server.await.unwrap();
+    let (large_url, server) = page(&ca, vec![b'A'; 64 * 1024 + 1]).await;
+    assert!(
+        matches!(agent.fetch(&large_url).await, Err(error) if error.outcome().to_string() == "malformed")
+    );
+    server.await.unwrap();
+    let (url, server) = page(&ca, b"within URL bound".to_vec()).await;
+    let at_limit = format!("{url}/{}", "a".repeat(2048 - url.len() - 1));
+    assert_eq!(
+        agent.fetch(&at_limit).await.unwrap().body.as_slice(),
+        b"within URL bound"
+    );
+    server.await.unwrap();
+    assert!(
+        matches!(agent.fetch(&format!("{at_limit}a")).await, Err(error) if error.outcome().to_string() == "malformed")
+    );
 }
 
 #[tokio::test]
@@ -245,6 +262,22 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
         .await
         .unwrap();
     assert_eq!(transformed.as_slice(), b"detnalp");
+    let at_limit = vec![b'x'; 16 * 1024 * 1024];
+    let output = agent
+        .run_local(
+            Path::new(env!("CARGO_BIN_EXE_rtk-testkit-echo")),
+            &[],
+            &at_limit,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.len(), 16 * 1024 * 1024);
+    // age adds its header and authentication tags, so this output exceeds the bound
+    // even though the input is valid. It must fail, never return a truncated box.
+    assert!(
+        matches!(agent.run_local(Path::new("age"), &[OsStr::new("-r"), OsStr::new(recipient)], &at_limit, Duration::from_secs(10)).await, Err(error) if error.outcome().to_string() == "failed")
+    );
 }
 
 #[test]

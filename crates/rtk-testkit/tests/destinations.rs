@@ -46,6 +46,31 @@ async fn echoing_destination_supports_every_pass_through_extraction_form() {
     let chunks = common::post(&ca, &fake.url("chunked"), &header, b"").await;
     assert_eq!(chunks.headers["transfer-encoding"], "chunked");
     assert_eq!(chunks.body, b"planted".as_slice());
+    // Inspect wire chunks, since a decoded body cannot prove per-byte boundaries.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = url::Url::parse(&fake.url("chunked")).unwrap();
+    let tcp = tokio::net::TcpStream::connect((url.host_str().unwrap(), url.port().unwrap()))
+        .await
+        .unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(ca.client_config()))
+        .connect(
+            rustls::pki_types::ServerName::try_from(url.host_str().unwrap().to_owned()).unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    tls.write_all(b"POST /chunked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-secret: planted\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let mut wire = Vec::new();
+    tls.read_to_end(&mut wire).await.unwrap();
+    let body_start = wire
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    assert_eq!(
+        &wire[body_start..],
+        b"1\r\np\r\n1\r\nl\r\n1\r\na\r\n1\r\nn\r\n1\r\nt\r\n1\r\ne\r\n1\r\nd\r\n0\r\n\r\n"
+    );
     let compressed = common::post(&ca, &fake.url("gzip"), &header, b"").await;
     assert_eq!(compressed.headers["content-encoding"], "gzip");
     let mut recovered = Vec::new();
