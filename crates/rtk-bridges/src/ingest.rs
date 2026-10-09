@@ -377,11 +377,9 @@ impl Ingest {
         files: &F,
         blobs: &B,
     ) -> Result<rtk_sdk::OutboxId> {
-        let _ingest = self
-            .store
-            .gate(self.registration, false)?
-            .write_owned()
-            .await;
+        let registration =
+            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+        let _ingest = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -478,6 +476,9 @@ impl Ingest {
         namespace: &str,
         now: Timestamp,
     ) -> Result<rtk_sdk::OutboxId> {
+        let registration =
+            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+        let _ingest = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -1080,11 +1081,9 @@ impl Ingest {
         if mail.bridge_origin || mail.from.eq_ignore_ascii_case(&event.namespace) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let _ingest = self
-            .store
-            .gate(self.registration, false)?
-            .write_owned()
-            .await;
+        let registration =
+            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+        let _ingest = registration.admit_ingest(now).await?;
         // The mailbox UID and outer headers are unsigned. Permanently deduplicate verified
         // mail by its signed entity; the UID remains only a mailbox progress cursor.
         let (event_id, digest) = match mail.signed_digest {

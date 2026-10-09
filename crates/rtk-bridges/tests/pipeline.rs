@@ -1035,6 +1035,24 @@ where
         rtk_crypto::KeyClass::Device,
     ));
     let route = RegistrationId::from_bytes([20; 16]);
+    let inbound_registration = Registration::create(
+        config(
+            20,
+            group,
+            alice.principal,
+            alice.device,
+            Mode::Mirror,
+            pki.now(),
+        ),
+        checks(alice.principal, false),
+        &milestones(),
+        store.clone(),
+        &j,
+        pki.now(),
+    )
+    .await
+    .unwrap();
+
     alice
         .endpoint
         .register_ingest_route(rtk_sdk::IngestRoute {
@@ -1278,6 +1296,45 @@ where
             .outcome(),
         Outcome::PolicyDenied
     );
+    for removed in [false, true] {
+        if removed {
+            inbound_registration.remove(&j).await.unwrap();
+        }
+        let now = if removed {
+            pki.now()
+        } else {
+            inbound_registration.config().expires
+        };
+        for with_files in [false, true] {
+            let event = verifier
+                .verify(
+                    "slack/team",
+                    &slack_headers(body, pki.now()),
+                    zeroize::Zeroizing::new(body.to_vec()),
+                    pki.now(),
+                    &ProviderMac,
+                    &pki.pool,
+                )
+                .await
+                .unwrap();
+            let result = if with_files {
+                ingest
+                    .accept_with_attachments(
+                        &alice.endpoint,
+                        event,
+                        "team",
+                        now,
+                        group,
+                        &source,
+                        &blobs,
+                    )
+                    .await
+            } else {
+                ingest.accept(&alice.endpoint, event, "team", now).await
+            };
+            assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+        }
+    }
     bridge_client.close().await;
     a.close().await;
     b.close().await;

@@ -411,6 +411,53 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     let mut rng = SeededRng::from_u64(9302);
     let signer = Arc::new(SigningKey::generate(&mut rng, KeyClass::Device));
     let registration = RegistrationId::from_bytes([93; 16]);
+    use rtk_bridges::registration::{Config, Mode, Registration, RegistrationChecks};
+    let config = Config {
+        id: registration,
+        generation: Generation(1),
+        space,
+        registrant: member.principal,
+        device: member.device,
+        platform: Platform::Email,
+        mode: Mode::Mirror,
+        credential: Some(SecretHandleId::from_bytes([9; 16])),
+        namespace: "bridge@example.test".into(),
+        target: "human@example.test".into(),
+        placement: rtk_labels::inventory::Placement::EndpointLocal,
+        expires: pki.now().saturating_add(DurationMs::from_hours(1)),
+    };
+    let mut milestones = rtk_bridges::platform::Milestones::default();
+    milestones
+        .record(rtk_bridges::platform::Milestone {
+            platform: Platform::Email,
+            stage: rtk_bridges::platform::Stage::IngestMirror,
+            test_record: "mail pipeline".into(),
+            at: pki.now(),
+        })
+        .unwrap();
+    let checks = RegistrationChecks {
+        caller: member.principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some(config.approval_text()),
+        locked: false,
+        private_repository: true,
+    };
+    let _mail_registration = Registration::create(
+        config,
+        checks,
+        &milestones,
+        store.clone(),
+        &MailJournal(rtk_bridges::registration::EndpointPublisher {
+            endpoint: &member.endpoint,
+            client: &client,
+        }),
+        pki.now(),
+    )
+    .await
+    .unwrap();
+
     member
         .endpoint
         .register_ingest_route(rtk_sdk::IngestRoute {
@@ -561,4 +608,29 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     .await
     .unwrap();
     client.close().await;
+}
+
+#[cfg(feature = "openpgp")]
+struct MailJournal<'a>(rtk_bridges::registration::EndpointPublisher<'a>);
+#[cfg(feature = "openpgp")]
+impl rtk_webhooks::registration::RegistrationJournal for MailJournal<'_> {
+    async fn declare(&self, payload: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
+        use rtk_broker::registration::DeclarationPublisher;
+        let rtk_proto::ControlPayload::Domain { body, .. } = payload else {
+            panic!("declaration");
+        };
+        let declaration: rtk_bridges::registration::Declaration =
+            rtk_codec::from_slice(body).unwrap();
+        self.0
+            .publish(declaration.space, payload)
+            .await
+            .map(|_| ())
+            .map_err(|e| rtk_webhooks::Error::new(e.outcome(), "publication"))
+    }
+    async fn remove(&self, _: &rtk_proto::AuthorityEvent) -> rtk_webhooks::Result<()> {
+        Err(rtk_webhooks::Error::new(
+            Outcome::CapabilityAbsent,
+            "no removal journal in mailbox fixture",
+        ))
+    }
 }

@@ -273,15 +273,27 @@ impl Registration {
     /// Detach waits for already admitted calls and prevents queued callers from starting.
     pub(crate) async fn admit(&self, now: Timestamp) -> Result<OwnedRwLockReadGuard<bool>> {
         let lock = self.lock.clone().read_owned().await;
+        self.require_live(*lock, now).await?;
+        Ok(lock)
+    }
+    pub(crate) async fn admit_ingest(
+        &self,
+        now: Timestamp,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<bool>> {
+        let lock = self.lock.clone().write_owned().await;
+        self.require_live(*lock, now).await?;
+        Ok(lock)
+    }
+    async fn require_live(&self, removed: bool, now: Timestamp) -> Result<()> {
         let stored: Stored = self
             .store
             .get(self.key()?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        if *lock || stored.removed || stored.config != self.config || now >= self.config.expires {
+        if removed || stored.removed || stored.config != self.config || now >= self.config.expires {
             return Err(Outcome::PolicyDenied.into());
         }
-        Ok(lock)
+        Ok(())
     }
     pub async fn remove(&self, journal: &impl RegistrationJournal) -> Result<()> {
         let mut removed = self.lock.write().await;
