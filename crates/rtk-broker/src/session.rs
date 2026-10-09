@@ -1363,7 +1363,7 @@ where
     {
         // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
         // forwarded, registered or handed to a service.
-        Err(BrokerError::refused(Outcome::JournalUnavailable))
+        Err(BrokerError::refused(shared.journals.restore_refusal()))
     } else {
         let remaining = std::time::Duration::from_millis(
             session.expires.saturating_since(shared.now()).as_millis(),
