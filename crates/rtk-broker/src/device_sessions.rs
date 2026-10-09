@@ -241,7 +241,7 @@ where
 async fn probe<'a, P, J>(
     shared: &Shared<P, J>,
     session: &'a Renewal,
-) -> BrokerResult<(&'a Renewal, Option<bool>)>
+) -> BrokerResult<(&'a Renewal, Option<Ownership>, Option<bool>)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -272,7 +272,7 @@ where
         }
         _ => None,
     };
-    Ok((session, alive))
+    Ok((session, state, alive))
 }
 
 /// Probe outside the transaction, then renew every due owner in one primary commit.
@@ -297,6 +297,19 @@ where
     while let Some(result) = pending.next().await {
         probes.push(result?);
     }
+    let now = shared.now();
+    let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
+    // The probe already read each row without a write lock. Only candidates needing a
+    // decision enter the deployment transaction, where they are revalidated under its fence.
+    probes.retain(|(session, state, _)| {
+        !matches!(state, Some(Ownership::Active { broker, session: owner, until, probe: false })
+            if *broker == shared.broker_id() && *owner == session.id
+                && session.ended(now).is_none()
+                && (*until > now.saturating_add(half) || *until == session.expires))
+    });
+    if probes.is_empty() {
+        return Ok(());
+    }
     rtk_env::failpoint!("broker.before_session_renew")
         .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
     let mut tx = shared
@@ -307,7 +320,7 @@ where
     let mut renewed = Vec::new();
     let mut ended = Vec::new();
     let mut dirty = false;
-    for (session, alive) in probes {
+    for (session, _, alive) in probes {
         let state = tx
             .get(key(session.principal, session.device))
             .await?
