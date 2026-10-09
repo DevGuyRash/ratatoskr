@@ -3,7 +3,7 @@
 
 use rtk_api::{LocalClient, dto::*, ops};
 use rtk_crypto::ComputePool;
-use rtk_types::{HeaderDigest, Seq};
+use rtk_types::{HeaderDigest, ProposalId, Seq, Timestamp};
 use rtkd_core::{
     api::{ApiCaller, ApiExecutor, LocalApi},
     config::{ConfigStore, DaemonConfig, LoopbackConfig},
@@ -199,6 +199,82 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
         resolved.reply,
         Reply::Reported {
             outcome: rtk_types::Outcome::TargetMismatch,
+            ..
+        }
+    ));
+
+    let proposal = client
+        .call::<ops::ProposalGet>(
+            &ProposalRequest {
+                proposal: ProposalId::from_bytes([9; 16]),
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("proposal response");
+    assert!(matches!(
+        proposal.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::NotFound,
+            ..
+        }
+    ));
+
+    let controller = client
+        .call::<ops::ControllerGet>(
+            &PrincipalRequest {
+                principal: endpoint.principal(),
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("controller response");
+    assert!(matches!(
+        controller.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::NotFound,
+            ..
+        }
+    ));
+
+    let andon = client
+        .call::<ops::Andon>(
+            &AndonRequest {
+                space,
+                control: rtk_proto::AndonControl::PauseDispatch,
+                scope: rtk_proto::AndonScope::Space,
+                raised: true,
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("andon response");
+    assert!(matches!(
+        andon.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+
+    let interrupt = client
+        .call::<ops::Interrupt>(
+            &InterruptRequest {
+                space,
+                interrupt: rtk_proto::InterruptPayload {
+                    request: None,
+                    reason: "test interrupt".into(),
+                    deadline: Timestamp::from_millis(u64::MAX),
+                },
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .expect("interrupt response");
+    assert!(matches!(
+        interrupt.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::DurablyQueued,
             ..
         }
     ));
