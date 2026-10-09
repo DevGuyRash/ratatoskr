@@ -1413,8 +1413,15 @@ where
             )
             .await;
         let refreshed = self.count_pending().await;
-        committed?;
+        let committed = committed?;
         refreshed?;
+        if let rtk_store::AppendOutcome::Deduplicated(entry) = committed {
+            let prior: crate::e1::Envelope = decode(entry.body())?;
+            let (_, mut result): ([u8; 32], crate::wire::BudgetSettled) =
+                decode(&prior.e1.acknowledgement)?;
+            result.deduplicated = true;
+            return Ok(result);
+        }
         self.state = state;
         self.publish(item.seq, item.generation, record).await;
         Ok(result)

@@ -226,6 +226,14 @@ async fn e1_contention(env: Env) {
         .frames(vec![Frame::wrap(20, &operations[winners[0]]).unwrap()])
         .await;
     assert!(reply[0].open::<BudgetSettled>().unwrap().deduplicated);
+    let mut changed = operations[winners[0]].clone();
+    changed.operation.settlement = rtk_broker::budget::Settlement::Usage { actual: 2 };
+    let reply = https.frames(vec![Frame::wrap(23, &changed).unwrap()]).await;
+    assert_eq!(
+        refused(&reply[0]),
+        Outcome::HeaderMismatch,
+        "an idempotency key cannot acknowledge different work"
+    );
     assert_eq!(
         env.query_count(Db::Evidence, "SELECT count(*) FROM journal_entries", &[])
             .await,

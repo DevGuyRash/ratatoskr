@@ -529,8 +529,10 @@ where
         let ledger_key = crate::budget::key(&record.operation.ledger);
         let approvals = record.approvals.clone();
         let key = crate::e1::key(record.item.dedup_key);
+        let expected_operation = record.operation.clone();
+        let expected_approvals = record.approvals.clone();
         let body = encode(&crate::e1::Envelope { e1: record })?;
-        rtk_store::commit_journal_first(
+        let outcome = rtk_store::commit_journal_first(
             &self.primary,
             &self.evidence,
             JournalKind::Evidence,
@@ -562,7 +564,15 @@ where
             &apply_evidence::<P::ApplyTxn>,
         )
         .await
-        .map_err(journal_error)
+        .map_err(journal_error)?;
+        if let AppendOutcome::Deduplicated(entry) = &outcome {
+            let prior: crate::e1::Envelope = decode(entry.body())?;
+            if prior.e1.operation != expected_operation || prior.e1.approvals != expected_approvals
+            {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+        }
+        Ok(outcome)
     }
 
     /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
