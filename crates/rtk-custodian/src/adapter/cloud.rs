@@ -181,26 +181,6 @@ fn assertion(
     })
 }
 
-// Deserializable only inside the custodian, never Debug/Display/Serialize. Drop scrubs every
-// credential-bearing field. Unknown response members are refused; no raw response is released.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenResponse {
-    #[serde(deserialize_with = "secret_string")]
-    access_token: Zeroizing<String>,
-    token_type: String,
-    expires_in: u64,
-    #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
-    ext_expires_in: Option<u64>,
-}
-fn secret_string<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Zeroizing<String>, D::Error> {
-    String::deserialize(deserializer).map(Zeroizing::new)
-}
-
 impl Custodian {
     pub(crate) async fn execute_assertion(
         &self,
@@ -422,26 +402,21 @@ impl Custodian {
         if !response.status.is_success() {
             return Err(fixed_error());
         }
-        let token: TokenResponse =
-            serde_json::from_slice(&response.body).map_err(|_| fixed_error())?;
-        if token.access_token.is_empty()
-            || token.access_token.len() > 16384
-            || !token.token_type.eq_ignore_ascii_case("Bearer")
-            || token.expires_in == 0
-            || token.expires_in > lifetime.as_millis() / 1000
-            || token.scope.as_ref().is_some_and(|s| s != &plan.scope)
+        let token = crate::issuer::decode(&response.body)?;
+        let expires_in = token.expires_in.ok_or_else(fixed_error)?;
+        if !token
+            .token_type
+            .is_some_and(|t| t.eq_ignore_ascii_case("Bearer"))
+            || expires_in == 0
+            || expires_in > lifetime.as_millis() / 1000
+            || token.scope.is_some_and(|s| s != plan.scope)
             || token
                 .ext_expires_in
                 .is_some_and(|s| s > lifetime.as_millis() / 1000)
         {
             return Err(fixed_error());
         }
-        let expires = plan
-            .at
-            .saturating_add(DurationMs::from_secs(token.expires_in));
-        Ok((
-            Zeroizing::new(token.access_token.as_bytes().to_vec()),
-            expires,
-        ))
+        let expires = plan.at.saturating_add(DurationMs::from_secs(expires_in));
+        Ok((Zeroizing::new(token.value.as_bytes().to_vec()), expires))
     }
 }

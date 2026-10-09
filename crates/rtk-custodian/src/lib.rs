@@ -68,6 +68,7 @@ mod envelope;
 mod error;
 mod grant;
 pub mod ingest;
+mod issuer;
 pub mod keys;
 pub mod lifecycle;
 pub mod model;

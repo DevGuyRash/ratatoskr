@@ -74,6 +74,7 @@ pub(crate) fn arm(
     primary: &HandleRecord,
     twin: &HandleRecord,
     owner: PrincipalId,
+    same_issuer_scope: bool,
     adapter: &str,
     op: &OperationManifest,
 ) -> Result<TwinGate> {
@@ -89,7 +90,7 @@ pub(crate) fn arm(
             twin: twin.lineage,
             twin_version: twin.version,
             same_principal: primary.bundle.policy.creator == twin.bundle.policy.creator,
-            same_issuer_scope: primary.origin == twin.origin,
+            same_issuer_scope,
             distinct_fingerprints: primary.lineage != twin.lineage,
             independent_minting: independent(primary) && independent(twin),
         },

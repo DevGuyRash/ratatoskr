@@ -297,6 +297,14 @@ pub(crate) struct IssuedSecret {
     pub aborted: bool,
 }
 
+/// Principal and scope returned by the authenticated issuer for this exact version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IssuerScope {
+    pub issuer: String,
+    pub subject: String,
+    pub scopes: std::collections::BTreeSet<String>,
+}
+
 /// Everything persisted, keyed by record.
 #[derive(Clone)]
 pub(crate) struct State {
@@ -311,6 +319,7 @@ pub(crate) struct State {
     /// Bound E2/E3 effects by external idempotency key.
     pub attempts: BTreeMap<[u8; 32], AttemptBinding>,
     pub twins: BTreeMap<SecretHandleId, TwinGate>,
+    pub issuer_scopes: BTreeMap<VersionId, IssuerScope>,
     pub preflights: BTreeMap<[u8; 32], Preflight>,
     pub pending: BTreeMap<SecretHandleId, PendingImport>,
     pub ledger: BTreeMap<u64, Signed<UseLedgerEntry>>,
@@ -334,6 +343,7 @@ impl State {
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
+            issuer_scopes: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             ledger: BTreeMap::new(),

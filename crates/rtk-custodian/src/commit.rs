@@ -38,6 +38,7 @@ pub(crate) struct Txn<'s> {
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
+    issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
@@ -101,6 +102,7 @@ impl<'s> Txn<'s> {
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
             twins: BTreeMap::new(),
+            issuer_scopes: BTreeMap::new(),
             preflights: BTreeMap::new(),
             pending: BTreeMap::new(),
             open_releases: BTreeMap::new(),
@@ -181,6 +183,16 @@ impl<'s> Txn<'s> {
         OpenRelease
     );
 
+    keyed!(
+        issuer_scope,
+        issuer_scope_mut,
+        put_issuer_scope,
+        remove_issuer_scope,
+        issuer_scopes,
+        rtk_secrets::VersionId,
+        IssuerScope
+    );
+
     /// The release book and the lineage ledgers together, for release transitions.
     pub(crate) fn releases_and_ledgers(
         &mut self,
@@ -237,6 +249,7 @@ impl<'s> Txn<'s> {
             cells: self.cells,
             attempts: self.attempts,
             twins: self.twins,
+            issuer_scopes: self.issuer_scopes,
             preflights: self.preflights,
             pending: self.pending,
             open_releases: self.open_releases,
@@ -258,6 +271,7 @@ pub(crate) struct Changes {
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
     twins: BTreeMap<SecretHandleId, Option<TwinGate>>,
+    issuer_scopes: BTreeMap<rtk_secrets::VersionId, Option<IssuerScope>>,
     preflights: BTreeMap<[u8; 32], Option<Preflight>>,
     pending: BTreeMap<SecretHandleId, Option<PendingImport>>,
     open_releases: BTreeMap<ReleaseId, Option<OpenRelease>>,
@@ -277,6 +291,7 @@ impl Changes {
             && self.cells.is_empty()
             && self.attempts.is_empty()
             && self.twins.is_empty()
+            && self.issuer_scopes.is_empty()
             && self.preflights.is_empty()
             && self.pending.is_empty()
             && self.open_releases.is_empty()
@@ -300,6 +315,7 @@ mod key {
     pub(super) const HANDLE: &str = "handle/";
     pub(super) const CELL: &str = "cell/";
     pub(super) const ATTEMPT: &str = "attempt/";
+    pub(super) const ISSUER_SCOPE: &str = "issuer-scope/";
     pub(super) const TWIN: &str = "twin/";
     pub(super) const PREFLIGHT: &str = "preflight/";
     pub(super) const PENDING: &str = "pending/";
@@ -564,6 +580,11 @@ impl Durable {
                 } else if let Some(id) = name.strip_prefix(key::TWIN) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.twins.insert(id, unseal(keys, name, sealed)?);
+                } else if let Some(id) = name.strip_prefix(key::ISSUER_SCOPE) {
+                    state.issuer_scopes.insert(
+                        rtk_secrets::VersionId(parse_hex(id)?),
+                        unseal(keys, name, sealed)?,
+                    );
                 } else if let Some(id) = name.strip_prefix(key::PREFLIGHT) {
                     state
                         .preflights
@@ -675,6 +696,11 @@ impl Durable {
         keyed!(cells, key::CELL, |id: &CellId| hex(&id.0));
         keyed!(attempts, key::ATTEMPT, |id: &[u8; 32]| hex(id));
         keyed!(twins, key::TWIN, |id: &SecretHandleId| hex(id.as_bytes()));
+        keyed!(
+            issuer_scopes,
+            key::ISSUER_SCOPE,
+            |id: &rtk_secrets::VersionId| hex(&id.0)
+        );
         keyed!(preflights, key::PREFLIGHT, |id: &[u8; 32]| hex(id));
         keyed!(pending, key::PENDING, |id: &SecretHandleId| hex(
             id.as_bytes()
@@ -796,6 +822,7 @@ impl Durable {
         apply(&mut state.cells, changes.cells);
         apply(&mut state.attempts, changes.attempts);
         apply(&mut state.twins, changes.twins);
+        apply(&mut state.issuer_scopes, changes.issuer_scopes);
         apply(&mut state.preflights, changes.preflights);
         apply(&mut state.pending, changes.pending);
         apply(&mut state.open_releases, changes.open_releases);

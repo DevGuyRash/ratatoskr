@@ -1998,6 +1998,21 @@ async fn twin_is_checked_for_current_revocation_before_either_credential_is_sent
     assert_eq!(world.fake.seen().len(), before);
 }
 #[tokio::test]
+async fn twin_scope_requires_authenticated_subject_and_scope_equality() {
+    for missing_subject in [false, true] {
+        let world = World::start(true).await;
+        {
+            let mut state = world.acme.lock().unwrap();
+            state.omit_subject = missing_subject;
+            if !missing_subject {
+                state.twin_scope = Some("orders:write".into());
+            }
+        }
+        let (_, _, _, armed) = exchange_pair(&world).await;
+        assert_eq!(armed.unwrap_err().outcome, Outcome::TwinNotIndependent);
+    }
+}
+#[tokio::test]
 async fn a_child_crash_with_a_pending_twin_retains_charge_and_allows_a_fresh_read() {
     let world = World::start(true).await;
     let (primary, _) = exchanged_pair(&world).await;
@@ -2046,4 +2061,65 @@ async fn a_child_crash_with_a_pending_twin_retains_charge_and_allows_a_fresh_rea
         custodian.explain(primary.handle).await.unwrap().spent_bits,
         1.0
     );
+}
+
+#[tokio::test]
+async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder() {
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    let valid = serde_json::to_vec(&json!({"access_token":value,"expires_in":60,
+        "refresh_token":data_encoding::HEXLOWER.encode(&random32()), "unknown":{"credential":value}})).unwrap();
+    let invalid = vec![
+        br#"{"access_token":"escaped\u0041credential","expires_in":60}"#.to_vec(),
+        serde_json::to_vec(&json!({"access_token":value,"expires_in":value})).unwrap(),
+        serde_json::to_vec(&json!({"access_token":"x".repeat(16385),"refresh_token":value}))
+            .unwrap(),
+        format!(r#"{{"access_token":"{value}","access_token":"{value}"}}"#).into_bytes(),
+    ];
+    for (body, expected_success) in
+        std::iter::once((valid, true)).chain(invalid.into_iter().map(|b| (b, false)))
+    {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |_| Reply::Raw(200, vec![], body.clone())).await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let p = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![get_order(fake.destination(), MraClass::Mra3, None)],
+            None,
+            env.now(),
+        );
+        let answer = custodian
+            .exchange(
+                &creator.context(),
+                creator.request(
+                    &p,
+                    IngestOrigin::Exchange,
+                    custodian.identity().custodian_key,
+                    0,
+                    env.now(),
+                ),
+                ExchangeSpec {
+                    token_url: format!("{}/token", fake.origin),
+                    client_id: "client".into(),
+                    code: "one-use-code".into(),
+                    redirect_uri: "https://localhost/callback".into(),
+                    code_verifier: None,
+                    twin: None,
+                    attempt_id: AttemptId::from_bytes(random16()),
+                    ext_key: ExtKey(random32()),
+                },
+            )
+            .await;
+        assert_eq!(
+            matches!(answer, IngestAnswer::Sealed { .. }),
+            expected_success
+        );
+        let encoded = rtk_codec::to_vec(&answer).unwrap();
+        assert!(!encoded.windows(value.len()).any(|w| w == value.as_bytes()));
+    }
 }

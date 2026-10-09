@@ -239,7 +239,7 @@ impl Custodian {
         let issued = self
             .redeem_code(&spec, &spec.code, spec.code_verifier.as_deref())
             .await;
-        let (value, expires_in) = match issued {
+        let (value, expires_in, issuer_scope) = match issued {
             Ok(v) => v,
             Err(e) => {
                 let stage = crate::state::AttemptStage::after(
@@ -282,7 +282,13 @@ impl Custodian {
             )
             .await?;
         let twin_payload = match twin {
-            Some((twin_request, (twin_value, _))) => {
+            Some((twin_request, (twin_value, twin_expiry, twin_scope))) => {
+                let twin_version = version_id(
+                    PolicyBundle::decode(&twin_request.policy)?.policy.handle,
+                    PolicyBundle::decode(&twin_request.policy)?
+                        .policy
+                        .generation,
+                );
                 let entropy = crate::entropy::estimate_kind(&twin_value, twin_request.kind);
                 match self
                     .create(
@@ -291,17 +297,36 @@ impl Custodian {
                         SecretValue::new(twin_value),
                         Some(entropy),
                         true,
-                        issuer_expires,
+                        twin_expiry.and_then(|s| {
+                            self.now().checked_add(rtk_types::DurationMs::from_secs(s))
+                        }),
                         exposure,
                     )
                     .await?
                 {
-                    IngestAnswer::Sealed { payload, .. } => Some(payload),
+                    IngestAnswer::Sealed { payload, .. } => {
+                        if let Some(scope) = twin_scope {
+                            self.transact(|txn, _| {
+                                txn.put_issuer_scope(twin_version, scope);
+                                Ok(())
+                            })
+                            .await?;
+                        }
+                        Some(payload)
+                    }
                     _ => None,
                 }
             }
             None => None,
         };
+        if let (Some(scope), IngestAnswer::Sealed { payload, .. }) = (issuer_scope, &answer) {
+            let policy = PolicyBundle::decode(&payload.policy)?.policy;
+            self.transact(|txn, _| {
+                txn.put_issuer_scope(version_id(policy.handle, policy.generation), scope);
+                Ok(())
+            })
+            .await?;
+        }
         let answer = match answer {
             IngestAnswer::Sealed {
                 payload,
@@ -338,7 +363,11 @@ impl Custodian {
         spec: &ExchangeSpec,
         code: &str,
         verifier: Option<&str>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Option<u64>)> {
+    ) -> Result<(
+        Zeroizing<Vec<u8>>,
+        Option<u64>,
+        Option<crate::state::IssuerScope>,
+    )> {
         let network = self
             .network(None)
             .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
@@ -379,16 +408,25 @@ impl Custodian {
         if !response.status.is_success() {
             return Err(Error::policy("issuer refused the exchange"));
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|_| Error::failed("issuer answer"))?;
-        let token = body
-            .get("access_token")
-            .and_then(serde_json::Value::as_str)
-            .filter(|t| !t.is_empty() && t.len() <= 16 * 1024)
-            .ok_or_else(|| Error::failed("issuer answer"))?;
+        let token = crate::issuer::decode(&response.body)?;
+        let scope = match (token.subject, token.scope) {
+            (Some(subject), Some(scope))
+                if !subject.is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
+            {
+                Some(crate::state::IssuerScope {
+                    issuer: rtk_net::Destination::parse(&spec.token_url)?
+                        .url()
+                        .to_owned(),
+                    subject: subject.to_owned(),
+                    scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
+                })
+            }
+            _ => None,
+        };
         Ok((
-            Zeroizing::new(token.as_bytes().to_vec()),
-            body.get("expires_in").and_then(serde_json::Value::as_u64),
+            Zeroizing::new(token.value.as_bytes().to_vec()),
+            token.expires_in,
+            scope,
         ))
     }
 

@@ -358,6 +358,8 @@ impl Custodian {
                             &primary,
                             &twin,
                             primary.bundle.policy.creator,
+                            txn.issuer_scope(&primary.version)
+                                .is_some_and(|scope| Some(scope) == txn.issuer_scope(&twin.version)),
                             adapter,
                             op,
                         ) {
