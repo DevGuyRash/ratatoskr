@@ -43,6 +43,7 @@ pub struct VerifiedSecret {
     message: MessageRef,
     sender: DeviceId,
     payload: SecretPayload,
+    constraints: SecretDeliveryConstraints,
 }
 impl VerifiedSecret {
     pub fn message(&self) -> MessageRef {
@@ -53,6 +54,9 @@ impl VerifiedSecret {
     }
     pub fn payload(&self) -> &SecretPayload {
         &self.payload
+    }
+    pub fn constraints(&self) -> &SecretDeliveryConstraints {
+        &self.constraints
     }
     pub fn into_payload(self) -> SecretPayload {
         self.payload
@@ -162,6 +166,8 @@ fn secret(
     let Payload::Secret(payload) = &validated.body().payload else {
         return Err(Outcome::PolicyDenied.into());
     };
+    check_secret_constraints(ctx, &record, payload)?;
+    let limits = constraints(ctx, &record)?;
     let mut payload = payload.clone();
     payload
         .envelopes
@@ -174,7 +180,80 @@ fn secret(
             message,
             sender: validated.header().statement.sender_device,
             payload,
+            constraints: limits,
         },
         validated.header().statement.burn_class.is_per_principal(),
     ))
+}
+
+/// Floors the custodian adapter must intersect with the creator's independently verified
+/// use policy. The value type and actual contained-use enforcement remain custodian-owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretDeliveryConstraints {
+    pub policy_generation: rtk_types::Generation,
+    pub minimum_enforcement: Option<rtk_types::EnforcementClass>,
+    pub contained_uses: Option<std::collections::BTreeSet<String>>,
+}
+impl Endpoint {
+    pub async fn secret_delivery_constraints(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<SecretDeliveryConstraints> {
+        self.run(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            constraints(ctx, &record)
+        })
+        .await
+    }
+}
+fn constraints(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<SecretDeliveryConstraints> {
+    let me = ctx.principal()?;
+    let named = record
+        .policy
+        .authority
+        .get(&me)
+        .map(|s| s.statement.rules.contained_secret_uses.clone())
+        .unwrap_or_default();
+    Ok(SecretDeliveryConstraints {
+        policy_generation: record.policy.generation,
+        minimum_enforcement: record.policy.policy.min_s2_enforcement,
+        contained_uses: record
+            .policy
+            .policy
+            .contained_secret_named_only
+            .then_some(named),
+    })
+}
+pub(crate) fn check_secret_constraints(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    payload: &rtk_proto::SecretPayload,
+) -> Result<()> {
+    let limits = constraints(ctx, record)?;
+    if let Some(minimum) = limits.minimum_enforcement {
+        let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
+            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+        if posture.declaration.enforcement < minimum
+            || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+    }
+    if let Some(named) = limits.contained_uses
+        && payload.handle.uses().iter().any(|u| {
+            matches!(
+                u.class,
+                rtk_types::UseClass::Mediated(
+                    rtk_types::MraClass::Mra4 | rtk_types::MraClass::Mra5
+                )
+            ) && !named.contains(&u.name)
+        })
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }

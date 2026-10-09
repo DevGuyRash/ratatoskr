@@ -1100,6 +1100,15 @@ impl Endpoint {
     /// `capability_ref`, and the lineage (hop count, ancestry) from the parent this endpoint
     /// holds.
     pub async fn request(&self, spec: RequestSpec) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget(spec, None).await
+    }
+    /// Claim the named budget in the header. A sender claim is not authority: every receiver
+    /// requires the matching broker-signed reservation before validating this request.
+    pub async fn request_with_budget(
+        &self,
+        spec: RequestSpec,
+        budget: Option<rtk_proto::BudgetClaim>,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let descriptor = ctx.inner.registry.resolve(&spec.op);
             if spec.deadline <= ctx.now {
@@ -1133,6 +1142,7 @@ impl Endpoint {
                     deadline: spec.deadline,
                 }),
             );
+            compose.budget_claim = budget;
             compose.audience = spec.audience;
             compose.wake = spec.wake;
             compose.wake_targets = spec.wake_targets;

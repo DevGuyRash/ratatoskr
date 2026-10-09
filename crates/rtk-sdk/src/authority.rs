@@ -30,6 +30,8 @@ pub struct AuthorityRules {
     pub minimums: SpaceMinimums,
     /// Whether this member's authority is revoked.
     pub revoked: bool,
+    #[serde(default)]
+    pub contained_secret_uses: BTreeSet<String>,
 }
 impl Default for AuthorityRules {
     fn default() -> Self {
@@ -41,6 +43,7 @@ impl Default for AuthorityRules {
             member: None,
             minimums: SpaceMinimums::default(),
             revoked: false,
+            contained_secret_uses: BTreeSet::new(),
         }
     }
 }
@@ -80,6 +83,12 @@ pub(crate) fn verify(
         || value.at > ctx.now
         || value.generation <= Generation(1)
         || value.rules.grants.len() > 1024
+        || value.rules.contained_secret_uses.len() > 64
+        || value
+            .rules
+            .contained_secret_uses
+            .iter()
+            .any(|n| n.is_empty() || n.len() > 128)
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }

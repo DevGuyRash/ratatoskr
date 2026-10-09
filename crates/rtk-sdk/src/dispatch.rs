@@ -586,6 +586,28 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     let key = seq_key(message.space, message.seq);
     let header = validated.header().statement.clone();
     let annotation = validated.annotation().statement.clone();
+    if record.policy.policy.respond_only_when_addressed
+        && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+    {
+        let explicit_audience = matches!(&header.audience, rtk_proto::Audience::Principals(principals) if principals.contains(&me));
+        let reply_to_me = validated
+            .body()
+            .reply_to
+            .map(|m| {
+                receive::message(ctx.tx, m.space, m.seq)
+                    .map(|held| held.is_some_and(|h| h.reference() == m && h.sender == me))
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if !explicit_audience
+            && !header.wake_targets.contains(&me)
+            && !entry.mentioned
+            && !reply_to_me
+        {
+            return Ok(Gate::Settled(InboxState::InboxOnly));
+        }
+    }
+
     // Burn: a global burn from the burn feed, or a trigger that fired before dispatch.
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         receive::burn_copy(ctx, message.space, message.seq)?;

@@ -257,7 +257,9 @@ fn validate_steps(
                 return Err((5, Outcome::DeclinedByRecipientPolicy));
             }
         }
-        Payload::Secret(_) => {
+        Payload::Secret(secret) => {
+            crate::handoff::check_secret_constraints(ctx, record, secret)
+                .map_err(|e| (5, e.outcome()))?;
             let result = crate::consent::decide(
                 ctx,
                 rtk_proto::ConsentAction::Secrets,
@@ -419,10 +421,7 @@ fn check_request(
     let root_authorized = record.policy.holds(sender.principal, "request:root");
     rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)
         .map_err(|e| e.outcome())?;
-    if header.budget_claim.is_some() {
-        // No budget ledger is configured for this space: a claimed spend cannot be reserved.
-        return Err(Outcome::BudgetDenied);
-    }
+    crate::budget::check(ctx, record, header).map_err(|e| e.outcome())?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
     if header.policy_generation > record.policy.generation {
@@ -475,6 +474,7 @@ pub(crate) fn authority(
         space: Some(record.space),
         thread: Some(header.thread),
         wake_requested: header.wake_requested,
+        budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
     let audience = format!("space:{}", record.space.to_bare_string());
@@ -1256,6 +1256,14 @@ fn foreign_delivery(
     )?];
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
+        Err((4, Outcome::PolicyInputStale))
+            if header.statement.kind == rtk_types::Kind::Request
+                && header.statement.budget_claim.is_some()
+                && header.statement.policy_generation <= record.policy.generation
+                && matches!(crate::budget::check(ctx, record, &header.statement), Err(SdkError::Outcome(Outcome::PolicyInputStale))) =>
+        {
+            return Ok(Processed::Wait);
+        }
         Err((step, outcome)) => {
             return Ok(Processed::Done(deny(
                 ctx,

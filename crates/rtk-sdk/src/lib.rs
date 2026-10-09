@@ -50,6 +50,7 @@ mod archive;
 mod attachment;
 mod authority;
 mod backup;
+mod budget;
 mod bundle;
 mod burn;
 mod ceremony;
@@ -97,6 +98,7 @@ pub use authority::{AuthorityRules, AuthoritySnapshot};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
+pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
@@ -117,7 +119,7 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryChange,
 };
-pub use handoff::{IngestEvent, IngestRoute, VerifiedSecret};
+pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
