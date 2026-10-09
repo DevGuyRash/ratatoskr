@@ -2456,3 +2456,89 @@ async fn a_failed_charged_commit_settles_without_leaving_a_cell_barrier() {
         2.0
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destroying_a_cell_after_commit_does_not_block_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let ca = rtk_testkit::TestCa::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let service = acme(state.clone());
+    let fake = Fake::start(&ca, {
+        let entered = entered.clone();
+        move |seen| {
+            entered.notify_one();
+            service(seen)
+        }
+    })
+    .await;
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+    std::fs::write(dir.path().join("origin"), &fake.origin).unwrap();
+    let clock = Arc::new(rtk_env::ManualClock::new(START));
+    let open = || async {
+        let mut config = child_config(dir.path(), clock.clone());
+        config.network = Some(network(&ca, &[fake.origin.as_str()], clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let creator = Creator::new(1);
+    let custodian = open().await;
+    let value = bearer();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![predicate(fake.destination())],
+        None,
+        START,
+    );
+    import(&custodian, &creator, &policy, &value, START).await;
+    let cell = Cell::register(&custodian, START).await;
+    let make = || {
+        cell.call(
+            &creator,
+            &policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text("a"))]),
+            UseEffect::Internal,
+            None,
+            START,
+        )
+    };
+
+    rtk_env::failpoints::set(
+        "custodian.release.after_commit",
+        rtk_env::failpoints::Action::Sleep(500),
+    );
+    let service = custodian.clone();
+    let call = make();
+    let running = tokio::spawn(async move { service.use_secret(call).await });
+    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if custodian.explain(policy.handle).await.unwrap().spent_bits >= 1.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    clock.advance(rtk_types::DurationMs::from_days(1));
+    custodian.destroy_cell(cell.id).await.unwrap();
+    let answer = running.await.unwrap();
+    rtk_env::failpoints::remove("custodian.release.after_commit");
+    assert_eq!(
+        refusal(&answer),
+        Outcome::SecretUseDenied { reason: None },
+        "the destroyed receiving cell makes delivery fail, but the charge remains settled"
+    );
+
+    drop(custodian);
+    let reopened = open().await;
+    assert_eq!(reopened.halted().await, None);
+}

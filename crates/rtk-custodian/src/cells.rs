@@ -294,7 +294,16 @@ impl Custodian {
         if !committed {
             self.commit_release(release, fence, 0).await?;
         }
-        self.emit_release(release, fence, channel).await?;
+        // A cell may be destroyed after the committed debit clears its barrier but before the
+        // scheduled bytes are emitted. The charge is durable, and an undeliverable record must
+        // not brick the next custodian start; drop the open record after the best-effort emit.
+        let _ = self.emit_release(release, fence, channel).await;
+        let _ = self
+            .transact(|txn, _| {
+                txn.remove_open_release(release);
+                Ok(())
+            })
+            .await;
         Ok(())
     }
 
