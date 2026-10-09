@@ -50,6 +50,14 @@ fn all_src_obligations_are_checked_and_missing_adoption_fails() {
 
 #[test]
 fn first_party_primitive_implementations_are_refused() {
+    assert!(!provenance::primitives("#[cfg(test)] use safe::Something as Digest; struct Homebrew; impl sha2::Digest for Homebrew {}").unwrap().is_empty());
+    assert!(
+        !provenance::primitives(
+            "use sha2::Digest as Local; struct Homebrew; impl Local for Homebrew {}"
+        )
+        .unwrap()
+        .is_empty()
+    );
     assert!(
         !provenance::primitives("struct Homebrew; impl sha2::Digest for Homebrew {}")
             .unwrap()
@@ -59,6 +67,40 @@ fn first_party_primitive_implementations_are_refused() {
         provenance::primitives("fn hash(bytes: &[u8]) { let _ = sha2::Sha256::digest(bytes); }")
             .unwrap()
             .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn source_scans_refuse_symlink_escape() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("xtask")).unwrap();
+    std::fs::create_dir(root.path().join("crates")).unwrap();
+    std::fs::write(
+        root.path().join("xtask/security-components.toml"),
+        "component = []",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("crates/escape")).unwrap();
+    let metadata = inventory::Metadata { packages: vec![] };
+    assert!(
+        provenance::workspace(root.path(), &metadata)
+            .unwrap_err()
+            .contains("symlink")
+    );
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("src/escape")).unwrap();
+    let package = workspace::Package {
+        name: "rtk-policy".into(),
+        manifest_path: root.path().join("Cargo.toml"),
+        deps: vec![],
+        roots: vec![],
+    };
+    assert!(
+        xtask::sans_io::check(&[package])
+            .unwrap_err()
+            .contains("symlink")
     );
 }
 

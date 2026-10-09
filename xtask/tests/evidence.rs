@@ -200,3 +200,41 @@ proptest::proptest! {
         let _ = evidence::generate(&binary,"fixture",&results,&key());
     }
 }
+
+#[test]
+fn workspace_postgres_skips_do_not_erase_an_unrelated_binarys_results() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_xtask"));
+    let name = binary.file_name().unwrap().to_str().unwrap();
+    let results = root.path().join(name);
+    std::fs::create_dir(&results).unwrap();
+    evidence::record(
+        Command::new(&binary).arg("tiers"),
+        context(),
+        &results.join("tiers.rce"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join(xtask::results::POSTGRES_SKIPPED),
+        "store-pg-test\tPG skipped in a different suite\n",
+    )
+    .unwrap();
+    evidence::publish_builds(std::slice::from_ref(&binary), "xtask-fixture", root.path()).unwrap();
+    assert!(!results.join(xtask::results::POSTGRES_SKIPPED).exists());
+    let published: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.path().join(format!("{name}-evidence.json"))).unwrap(),
+    )
+    .unwrap();
+    let manifest: rtk_labels::EvidenceManifest =
+        serde_json::from_value(published["manifest"].clone()).unwrap();
+    let id = "core.admission-validation".parse().unwrap();
+    assert!(
+        manifest.capabilities[&id]
+            .statuses
+            .contains(&EvidenceStatus::ImplementedUnproven)
+    );
+    let gaps: Vec<String> =
+        serde_json::from_slice(&std::fs::read(root.path().join("backend-gaps.json")).unwrap())
+            .unwrap();
+    assert!(gaps[0].contains("store-pg-test"));
+}

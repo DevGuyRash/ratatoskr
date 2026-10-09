@@ -2,7 +2,7 @@
 //! missing implementations honestly. It is not a substitute for an independent review.
 use crate::inventory::Metadata;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::Visit;
 
@@ -118,32 +118,48 @@ pub fn check(root: &Path, register: &Register, metadata: &Metadata) -> Result<Ve
 /// binds wrappers to adopted providers; source review must still catch ad hoc algorithms
 /// that intentionally avoid those traits. This lint never claims a cryptographic review.
 pub fn primitives(source: &str) -> Result<Vec<String>, String> {
-    struct PrimitiveCheck(Vec<String>);
+    struct Aliases(BTreeMap<String, String>);
+    impl<'ast> Visit<'ast> for Aliases {
+        fn visit_use_rename(&mut self, alias: &'ast syn::UseRename) {
+            self.0
+                .insert(alias.rename.to_string(), alias.ident.to_string());
+        }
+    }
+    struct PrimitiveCheck(Vec<String>, BTreeMap<String, String>);
     impl<'ast> Visit<'ast> for PrimitiveCheck {
         fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
             if let Some((_, path, _)) = &item.trait_ {
-                let name = path
+                let mut name = path
                     .segments
                     .last()
                     .map(|s| s.ident.to_string())
                     .unwrap_or_default();
-                if matches!(
-                    name.as_str(),
-                    "Digest"
-                        | "FixedOutput"
-                        | "FixedOutputCore"
-                        | "BlockEncrypt"
-                        | "BlockDecrypt"
-                        | "BlockCipherEncrypt"
-                        | "BlockCipherDecrypt"
-                        | "StreamCipher"
-                        | "StreamCipherCore"
-                        | "Aead"
-                        | "AeadInPlace"
-                        | "AeadInOut"
-                        | "Mac"
-                        | "MacMarker"
-                ) {
+                let mut seen = BTreeSet::new();
+                while seen.insert(name.clone()) {
+                    let Some(original) = self.1.get(&name) else {
+                        break;
+                    };
+                    name = original.clone();
+                }
+                if let Some(name) = seen.into_iter().find(|name| {
+                    matches!(
+                        name.as_str(),
+                        "Digest"
+                            | "FixedOutput"
+                            | "FixedOutputCore"
+                            | "BlockEncrypt"
+                            | "BlockDecrypt"
+                            | "BlockCipherEncrypt"
+                            | "BlockCipherDecrypt"
+                            | "StreamCipher"
+                            | "StreamCipherCore"
+                            | "Aead"
+                            | "AeadInPlace"
+                            | "AeadInOut"
+                            | "Mac"
+                            | "MacMarker"
+                    )
+                }) {
                     self.0.push(format!("first-party implementation of primitive trait {name}; adopt the implementation"));
                 }
             }
@@ -151,7 +167,9 @@ pub fn primitives(source: &str) -> Result<Vec<String>, String> {
         }
     }
     let file = syn::parse_file(source).map_err(|e| format!("Rust source: {e}"))?;
-    let mut check = PrimitiveCheck(Vec::new());
+    let mut aliases = Aliases(BTreeMap::new());
+    aliases.visit_file(&file);
+    let mut check = PrimitiveCheck(Vec::new(), aliases.0);
     check.visit_file(&file);
     Ok(check.0)
 }
@@ -164,8 +182,13 @@ pub fn workspace(root: &Path, metadata: &Metadata) -> Result<Vec<String>, String
     let mut problems = check(root, &register, metadata)?;
     fn scan(path: &Path, problems: &mut Vec<String>) -> Result<(), String> {
         for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.is_dir() {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if kind.is_symlink() {
+                return Err(format!("source scan refuses symlink {}", path.display()));
+            }
+            if kind.is_dir() {
                 scan(&path, problems)?;
             } else if path.extension().is_some_and(|s| s == "rs") {
                 for problem in

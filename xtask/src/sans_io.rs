@@ -34,8 +34,13 @@ pub fn check(packages: &[Package]) -> Result<Vec<String>, String> {
 
 fn scan_dir(dir: &Path, problems: &mut Vec<String>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if kind.is_symlink() {
+            return Err(format!("source scan refuses symlink {}", path.display()));
+        }
+        if kind.is_dir() {
             scan_dir(&path, problems)?;
         } else if path.extension().is_some_and(|s| s == "rs") {
             let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -58,6 +63,9 @@ impl Checker {
         // Resolve import chains; cycles cannot make the checker loop.
         let mut seen = BTreeSet::new();
         while let Some(first) = parts.first() {
+            // Also check the spelling before alias expansion: an absolute ::std path
+            // must not be hidden by a local import that happens to be named std.
+            self.resolved_path(&parts);
             if !seen.insert(first.clone()) {
                 break;
             }
@@ -70,6 +78,10 @@ impl Checker {
                 .chain(parts.into_iter().skip(1))
                 .collect();
         }
+        self.resolved_path(&parts);
+    }
+
+    fn resolved_path(&mut self, parts: &[String]) {
         let path = parts.join("::");
         let blocked_module = [
             "std::fs",
@@ -77,12 +89,11 @@ impl Checker {
             "std::process",
             "std::thread",
             "std::env",
-            "std::io::stdin",
-            "std::io::stdout",
-            "std::io::stderr",
+            "std::io",
             "tokio",
             "async_std",
             "getrandom",
+            "rtk_env::failpoint",
         ]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}::")));
@@ -91,12 +102,17 @@ impl Checker {
             .any(|p| matches!(p.as_str(), "OsRng" | "SystemClock"))
             || [
                 "SystemTime::now",
+                "SystemTime::elapsed",
                 "Instant::now",
+                "Instant::elapsed",
                 "Utc::now",
                 "Local::now",
                 "OffsetDateTime::now_utc",
                 "OffsetDateTime::now_local",
                 "rand::random",
+                "rand::random_range",
+                "rand::random_bool",
+                "rand::random_iter",
                 "rand::rng",
                 "rand::thread_rng",
                 "from_entropy",
@@ -251,6 +267,13 @@ impl<'ast> Visit<'ast> for Checker {
         syn::visit::visit_expr_method_call(self, node);
     }
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.path(
+            node.path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect(),
+        );
         if node.path.segments.last().is_some_and(|s| {
             matches!(
                 s.ident.to_string().as_str(),

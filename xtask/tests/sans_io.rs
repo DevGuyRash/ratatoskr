@@ -24,6 +24,12 @@ fn clocks_entropy_io_aliases_macros_and_inactive_platforms_fail() {
         "#[cfg(test)] extern crate mock as std; fn f() { std::fs::read(\"x\"); }",
         "#[cfg(test)] type std = Mock; fn f() { std::fs::read(\"x\"); }",
         "fn f() { writeln!(std::io::stdout(), \"output\"); }",
+        "use inert as std; fn f() { ::std::fs::read(\"x\"); }",
+        "fn f() { rtk_env::failpoint!(\"decision\"); }",
+        "fn f() { tokio::select! { _ = a => {} } }",
+        "fn f(reader: &mut impl std::io::Read) { reader.read(&mut []); }",
+        "fn f() { rand::random_range(0..5); }",
+        "fn f(time: std::time::Instant) { std::time::Instant::elapsed(&time); }",
     ] {
         assert!(
             !sans_io::check_source(source).unwrap().is_empty(),

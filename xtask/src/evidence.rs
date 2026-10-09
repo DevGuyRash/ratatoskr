@@ -4,7 +4,7 @@
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, EvidenceRun, ResultRecord, RunOutcome};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Run a collector's concrete test/harness/drill command, replacing the supplied outcome
@@ -147,4 +147,34 @@ pub fn publish(
         serde_json::to_vec_pretty(&published).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
+}
+
+/// Publish each binary's own collector records. Legacy workspace-level PostgreSQL skips
+/// remain a separate backend report; they cannot suppress an unrelated binary's evidence.
+/// Collectors record capability-specific skips via `record` (exit 77), or put a backend skip
+/// marker only in the result directory whose configuration actually depends on that backend.
+pub fn publish_builds(
+    binaries: &[PathBuf],
+    configuration: &str,
+    results: &Path,
+) -> Result<(), String> {
+    let gaps = crate::results::unproven(results)?;
+    std::fs::write(
+        results.join("backend-gaps.json"),
+        serde_json::to_vec_pretty(&gaps).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    for binary in binaries {
+        let name = binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("non UTF-8 binary name")?;
+        publish(
+            binary,
+            configuration,
+            &results.join(name),
+            &results.join(format!("{name}-evidence.json")),
+        )?;
+    }
+    Ok(())
 }

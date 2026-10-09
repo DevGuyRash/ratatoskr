@@ -161,6 +161,7 @@ fn ci() -> Step {
         let result_dir = results.join(name);
         std::fs::create_dir(&result_dir).map_err(|e| e.to_string())?;
         contexts.insert(name, serde_json::json!({
+            "artifact": binary,
             "build_hash": rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?),
             "configuration": configuration,
             "results_dir": result_dir,
@@ -184,26 +185,7 @@ fn ci() -> Step {
     }
     // Publish failed/skipped results too. A cargo-test summary is never promoted to
     // per-capability coverage: collectors emit explicit, build-bound EvidenceRun artifacts.
-    for binary in &binaries {
-        let name = binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("non UTF-8 binary name")?;
-        let dir = results.join(name);
-        if results.join(results::POSTGRES_SKIPPED).is_file() {
-            std::fs::copy(
-                results.join(results::POSTGRES_SKIPPED),
-                dir.join(results::POSTGRES_SKIPPED),
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        evidence::publish(
-            binary,
-            &configuration,
-            &dir,
-            &results.join(format!("{name}-evidence.json")),
-        )?;
-    }
+    evidence::publish_builds(&binaries, &configuration, &results)?;
     test_result?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
