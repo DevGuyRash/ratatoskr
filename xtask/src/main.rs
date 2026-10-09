@@ -6,11 +6,13 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, minimal, results, secrets, tiers, workspace};
+use xtask::{deps, forbid_unsafe, license, minimal, results, secrets, tiers, workspace};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  license  exact Apache-2.0 OR MIT license and both release license files
+  dco      author Signed-off-by trailers after the documented main baseline
   ci       every check below, plus fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
@@ -49,6 +51,8 @@ fn main() -> ExitCode {
         (Some("deps"), None) => check_deps(),
         (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
+        (Some("license"), None) => check_license(),
+        (Some("dco"), None) => check_dco(),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -66,6 +70,8 @@ fn ci() -> Step {
     check_unsafe()?;
     check_deps()?;
     check_secrets()?;
+    check_license()?;
+    check_dco()?;
     cargo(&[
         "deny",
         "--locked",
@@ -139,6 +145,17 @@ fn fresh_results_dir() -> Result<PathBuf, String> {
 
 fn check_tiers() -> Step {
     report("tiers", tiers::check(&workspace::packages()?))
+}
+
+fn check_license() -> Step {
+    report(
+        "license",
+        license::check(&workspace::root(), &workspace::packages()?)?,
+    )
+}
+
+fn check_dco() -> Step {
+    report("dco", license::dco(&workspace::root(), license::DCO_START)?)
 }
 
 fn check_unsafe() -> Step {

@@ -1,0 +1,113 @@
+//! DEC-B1, APX-I and SEC-22.7 through actual Git history and release staging.
+use std::path::Path;
+use std::process::Command;
+use xtask::{license, workspace::Package};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+#[test]
+fn dco_grandfathers_only_the_baseline_and_checks_author_trailers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.name", "Fixture Author"]);
+    git(root, &["config", "user.email", "fixture@example.invalid"]);
+    git(root, &["commit", "--allow-empty", "-m", "legacy history"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    assert!(license::dco(root, &base).unwrap().is_empty());
+    git(
+        root,
+        &["commit", "--allow-empty", "--signoff", "-m", "contribution"],
+    );
+    assert!(license::dco(root, &base).unwrap().is_empty());
+    git(root, &["commit", "--allow-empty", "-m", "missing signoff"]);
+    let bad = git(root, &["rev-parse", "HEAD"]);
+    let problems = license::dco(root, &base).unwrap();
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains(&bad));
+    git(
+        root,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "quoted\n\nSigned-off-by: Fixture Author <fixture@example.invalid>\n\nThis is only a quote.",
+        ],
+    );
+    assert_eq!(license::dco(root, &base).unwrap().len(), 2);
+    git(
+        root,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "wrong author\n\nSigned-off-by: Someone Else <other@example.invalid>",
+        ],
+    );
+    assert_eq!(license::dco(root, &base).unwrap().len(), 3);
+    assert!(license::dco(root, "0000000000000000000000000000000000000000").is_err());
+}
+
+#[test]
+fn exact_license_is_required_and_both_license_texts_are_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("member")).unwrap();
+    let package = Package {
+        name: "member".into(),
+        manifest_path: root.join("member/Cargo.toml"),
+        deps: vec![],
+        roots: vec![],
+    };
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nlicense = 'Apache-2.0 OR MIT'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &package.manifest_path,
+        "[package]\nlicense.workspace = true\n",
+    )
+    .unwrap();
+    for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        std::fs::write(root.join(name), format!("license text: {name}\n")).unwrap();
+    }
+    let packages = [package];
+    let out = root.join("release");
+    license::stage(root, &packages, &out).unwrap();
+    for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        assert_eq!(
+            std::fs::read(root.join(name)).unwrap(),
+            std::fs::read(out.join(name)).unwrap()
+        );
+    }
+    std::fs::write(&packages[0].manifest_path, "[package]\nlicense = 'MIT'\n").unwrap();
+    assert!(license::check(root, &packages).unwrap()[0].contains("member"));
+    assert!(license::stage(root, &packages, &root.join("bad-release")).is_err());
+    std::fs::write(
+        &packages[0].manifest_path,
+        "[package]\nlicense.workspace = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nlicense = 'MIT OR Apache-2.0'\n",
+    )
+    .unwrap();
+    assert!(license::check(root, &packages).unwrap()[0].contains("exactly"));
+    std::fs::remove_file(root.join("LICENSE-MIT")).unwrap();
+    assert!(
+        license::check(root, &packages)
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("LICENSE-MIT"))
+    );
+}
