@@ -127,13 +127,13 @@ pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
+    ReminderId, ReplyMeta, ReplyState, RequestSpec, native_locator, parse_locator, web_locator,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
-pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };

@@ -1459,6 +1459,23 @@ pub struct HistoryEntry {
     pub status: HistoryStatus,
 }
 
+/// A caller-visible message projection used by local API surfaces. The endpoint applies the
+/// retention and visibility gates before returning it; secret payloads are already reduced to
+/// their non-secret handle by the sealed-body projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleMessage {
+    pub message: MessageRef,
+    pub author: PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub payload: Payload,
+    /// Attachment metadata with its stable zero-based body index.
+    pub attachments: Vec<(u32, crate::AttachmentInfo)>,
+    pub reply_to: Option<MessageRef>,
+    pub refs: Vec<rtk_proto::Locator>,
+    pub at: Timestamp,
+}
+
 /// Why this endpoint refused a message before injection: the pipeline step and the typed
 /// outcome (§6.4, §21.1: explain names the step).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1471,6 +1488,48 @@ pub struct Refusal {
 }
 
 impl Endpoint {
+    /// Read one visible message after the same burn and local-content gates used by the inbox.
+    pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                return Err(SdkError::Outcome(outcome));
+            }
+            let held = self::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let plaintext = self::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = SealedBody::from_plaintext(&plaintext)?;
+            let payload = match &body.payload {
+                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
+                    handle: secret.handle.clone(),
+                    envelopes: Vec::new(),
+                    policy: Vec::new(),
+                }),
+                other => other.clone(),
+            };
+            Ok(VisibleMessage {
+                message,
+                author: held.sender,
+                thread: held.header.statement.thread,
+                kind: held.header.statement.kind.clone(),
+                payload,
+                attachments: body
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| {
+                        (index as u32, crate::AttachmentInfo::of(attachment))
+                    })
+                    .collect(),
+                reply_to: body.reply_to,
+                refs: body.refs,
+                at: held.received_at,
+            })
+        })
+        .await
+    }
+
     /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).
     pub async fn refusal(&self, message: MessageRef) -> Result<Option<Refusal>> {
         self.run(move |ctx| {
