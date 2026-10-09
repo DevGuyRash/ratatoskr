@@ -2633,7 +2633,7 @@ async fn sender_resume(env: Env) {
     let partial = partial.unwrap();
     assert_eq!(head.position - partial.position, 100);
     for (position, expected) in [
-        (None, 300),
+        (None, 300usize),
         (Some((partial.position, partial.hash)), 100),
         (Some((head.position, head.hash)), 0),
         (Some((head.position + 1, head.hash)), 300),
