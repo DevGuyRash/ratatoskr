@@ -37,15 +37,13 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
-    # §22.1 case decision: these pinned Mozilla trust-store data packages permit
+    # §22.1 case decision: this pinned Mozilla trust-store data package permits
     # unrestricted commercial use and redistribution under CDLA-Permissive-2.0.
     # The license requires retaining its text with redistributed data, has no
-    # share-alike obligation, and imposes no restrictions on program use. Their
-    # certificate data is consumed by rustls-platform-verifier / reqwest, not
-    # first-party code. Release license collection must include their LICENSE.
-    # See docs/DEPENDENCIES.md (rustls, reqwest); no blanket CDLA allowance.
+    # share-alike obligation, and imposes no restrictions on program use. rtk-net
+    # consumes webpki-roots directly. Release license collection must include its text.
+    # See docs/DEPENDENCIES.md#webpki-roots; no blanket CDLA allowance.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots@1.0.9" },
-    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs@1.0.9" },
 ]
 # The unused OpenSSL allowance was removed: the all-features locked graph has
 # no package requiring it. Adding such a package requires a new license decision.
