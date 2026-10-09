@@ -30,12 +30,14 @@
 
 mod bin;
 pub mod canary;
+pub mod destinations;
 mod dns;
 mod external;
 mod https;
 mod pg;
 mod port;
 pub mod s3;
+pub mod shortener;
 mod sink;
 mod time;
 mod tls;
