@@ -383,6 +383,21 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
     for (i, frames) in h.media.iter().enumerate() {
         let senders: std::collections::BTreeSet<_> = frames.iter().map(|f| f.sender).collect();
         assert_eq!(senders.len(), 2);
+        if i != 0 {
+            let speaking: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame.sender == h.fixture.devices[0].certificate.device)
+                .collect();
+            assert!(speaking.len() > 25);
+            assert!(
+                speaking.iter().skip(5).all(|frame| frame
+                    .audio
+                    .pcm
+                    .samples()
+                    .iter()
+                    .any(|s| s.abs() > 500))
+            );
+        }
         for frame in frames {
             assert_eq!(frame.plaintext.len(), FRAME_BYTES);
             assert_eq!(frame.audio.pcm.samples().len(), 960);

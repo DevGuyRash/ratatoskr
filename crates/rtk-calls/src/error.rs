@@ -9,7 +9,7 @@ pub enum Error {
     Nonconforming,
     #[error("call-participant-cap")]
     ParticipantCap,
-    #[error("call audio queue full")]
+    #[error("call-audio-queue-full")]
     AudioQueueFull,
     #[error("video: capability-absent")]
     VideoUnavailable,

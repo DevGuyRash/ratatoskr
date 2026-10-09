@@ -489,6 +489,7 @@ impl Endpoint {
             {
                 Ok((sender, plaintext)) => {
                     if !self.decoders.contains_key(&sender) {
+                        let decoder = Decoder::new()?;
                         if self.decoders.len() >= self.receive_cap {
                             // Call membership may change without an MLS commit. A
                             // departed sender must not reserve a decoder forever.
@@ -501,7 +502,7 @@ impl Endpoint {
                                 self.decoders.remove(&oldest);
                             }
                         }
-                        self.decoders.insert(sender, (Decoder::new()?, now));
+                        self.decoders.insert(sender, (decoder, now));
                     }
                     let (decoder, received) =
                         self.decoders.get_mut(&sender).ok_or(Error::Inactive)?;
@@ -594,13 +595,20 @@ impl Forwarder {
     ) -> Result<(crate::signaling::Answer, ForwarderOutput), Error> {
         offer.profile(call)?;
         let (sdp, out) = self.join(call, device, offer.sdp.as_str(), now)?;
+        let sdp = match crate::signaling::Sdp::new(sdp) {
+            Ok(sdp) => sdp,
+            Err(error) => {
+                self.legs.remove(&device);
+                return Err(error);
+            }
+        };
         Ok((
             crate::signaling::Answer {
                 call: call.id(),
                 space: call.space(),
                 epoch: call.epoch(),
                 forwarder: self.local,
-                sdp: crate::signaling::Sdp::new(sdp)?,
+                sdp,
             },
             out,
         ))

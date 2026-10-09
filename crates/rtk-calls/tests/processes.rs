@@ -85,6 +85,54 @@ impl Drop for ChildProcess {
     }
 }
 
+async fn connect_media(
+    fixture: &mut CallFixture,
+    forwarder: &mut ChildProcess,
+    address: std::net::SocketAddr,
+    index: usize,
+    seed: u64,
+) -> ChildProcess {
+    let mut child = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-calls-media"), seed).await;
+    assert!(matches!(
+        child
+            .request(Command::InstallEpoch(fixture.keys(index)))
+            .await,
+        Response::Ack
+    ));
+    let offer = match child
+        .control(Control::StartMedia {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            forwarder: address,
+            cap: fixture.call.cap(),
+            mode: fixture.call.mode(),
+        })
+        .await
+    {
+        Response::Ready {
+            offer: Some(offer), ..
+        } => offer,
+        Response::Refused { reason, .. } => panic!("{reason}"),
+        _ => panic!("media ready"),
+    };
+    let answer = match forwarder
+        .control(Control::Join {
+            call: fixture.call.clone(),
+            device: fixture.devices[index].certificate.device,
+            offer,
+        })
+        .await
+    {
+        Response::Answer(answer) => answer,
+        Response::Refused { reason, .. } => panic!("{reason}"),
+        _ => panic!("SDP answer"),
+    };
+    assert!(matches!(
+        child.control(Control::AcceptAnswer { sdp: answer }).await,
+        Response::Ack
+    ));
+    child
+}
+
 /// B4 audio evidence through the production PCM protocol, two actual media processes
 /// and the keyless forwarder. The reference signal is calculated independently here.
 #[tokio::test(flavor = "current_thread")]
@@ -104,42 +152,7 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     };
     let mut media = Vec::new();
     for i in 0..2 {
-        let mut child =
-            ChildProcess::start(env!("CARGO_BIN_EXE_rtk-calls-media"), 391 + i as u64).await;
-        assert!(matches!(
-            child.request(Command::InstallEpoch(fixture.keys(i))).await,
-            Response::Ack
-        ));
-        let offer = match child
-            .control(Control::StartMedia {
-                bind: "127.0.0.1:0".parse().unwrap(),
-                forwarder: address,
-                cap: 3,
-                mode: SpeakingMode::Hidden,
-            })
-            .await
-        {
-            Response::Ready {
-                offer: Some(offer), ..
-            } => offer,
-            _ => panic!("media ready"),
-        };
-        let answer = match forwarder
-            .control(Control::Join {
-                call: fixture.call.clone(),
-                device: fixture.devices[i].certificate.device,
-                offer,
-            })
-            .await
-        {
-            Response::Answer(answer) => answer,
-            _ => panic!("SDP answer"),
-        };
-        assert!(matches!(
-            child.control(Control::AcceptAnswer { sdp: answer }).await,
-            Response::Ack
-        ));
-        media.push(child);
+        media.push(connect_media(&mut fixture, &mut forwarder, address, i, 391 + i as u64).await);
     }
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -246,6 +259,66 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
             ..
         }
     ));
+    for child in &mut media {
+        child.stop().await;
+    }
+    media.clear();
+    // Fulfill the mode-change effects through actual replacement processes and
+    // new stream reservations, then prove audible media reaches the peer again.
+    for i in 0..2 {
+        fixture
+            .call
+            .join(
+                rtk_calls::BuildGate::for_test(),
+                rtk_calls::machine::Authority {
+                    device: fixture.devices[i].certificate.device,
+                    start: true,
+                    join: true,
+                    administer: false,
+                },
+                rtk_calls::machine::SendProfile::HIDDEN_AUDIO,
+            )
+            .unwrap();
+        media.push(connect_media(&mut fixture, &mut forwarder, address, i, 501 + i as u64).await);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if media[0].stats().await.connected && media[1].stats().await.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        assert!(matches!(
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await,
+            Response::Ack
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut audible = 0;
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("playback after rejoin");
+            };
+            for frame in frames {
+                assert_eq!(frame.sender, sender);
+                if frame.pcm.samples().iter().any(|sample| sample.abs() > 500) {
+                    audible += 1;
+                }
+            }
+            if audible >= 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     for child in &mut media {
         child.stop().await;
     }
