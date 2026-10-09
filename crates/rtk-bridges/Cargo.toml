@@ -8,7 +8,68 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+email = []
+openpgp = ["email", "dep:pgp"]
+slack = ["custodian-http"]
+github = ["custodian-http"]
+discord = ["custodian-http"]
+sms = ["custodian-http"]
+teams = ["custodian-http", "dep:rsa"]
+custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc"]
+matrix = []
+telegram = []
+voice = []
+
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-policy.workspace = true
+rtk-delivery.workspace = true
+rtk-labels.workspace = true
+rtk-net.workspace = true
+rtk-store.workspace = true
+rtk-webhooks.workspace = true
+rtk-sdk.workspace = true
+rtk-custodian = { workspace = true, optional = true, features = ["egress-proxy"] }
+rtk-ipc = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+http.workspace = true
+url.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+rusqlite.workspace = true
+ed25519-dalek.workspace = true
+pgp = { workspace = true, optional = true }
+rsa = { workspace = true, optional = true, features = ["sha2"] }
+
+[dev-dependencies]
+rtk-testkit.workspace = true
+rtk-identity.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-kt.workspace = true
+rtk-retention.workspace = true
+rtk-broker.workspace = true
+rtk-store-pg.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

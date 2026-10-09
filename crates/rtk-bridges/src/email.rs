@@ -1,0 +1,332 @@
+//! SMTP/IMAP over rtk-net's pinned TLS path, and protected OpenPGP MIME (§17.6).
+//! Authentication is performed by the custodian; these protocol helpers accept an already
+//! authenticated TLS connection and never accept passwords or credential values.
+use crate::error::malformed;
+use crate::{Error, Result};
+use rtk_types::Outcome;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
+pub const OUTER_SUBJECT: &str = "Encrypted message";
+pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
+
+fn address(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s.len() > 254
+        || !s.contains('@')
+        || !s.is_ascii()
+        || s.bytes()
+            .any(|b| b.is_ascii_control() || b"<> \"\\".contains(&b))
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+async fn line(connection: &mut rtk_net::Connection) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    for _ in 0..8192 {
+        let b = connection
+            .read_u8()
+            .await
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
+        line.push(b);
+        if b == b'\n' {
+            if !line.ends_with(b"\r\n") {
+                return Err(Outcome::Malformed.into());
+            }
+            return Ok(line);
+        }
+    }
+    Err(Outcome::Malformed.into())
+}
+async fn reply(connection: &mut rtk_net::Connection, code: &[u8; 3]) -> Result<()> {
+    for _ in 0..32 {
+        let line = line(connection).await?;
+        if line.get(..3) != Some(code) {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        match line.get(3) {
+            Some(b' ') => return Ok(()),
+            Some(b'-') => {}
+            _ => return Err(Outcome::Malformed.into()),
+        }
+    }
+    Err(Outcome::Malformed.into())
+}
+/// After TLS and EHLO/AUTH, send one envelope. Failure after DATA begins is ambiguous;
+/// failure before it cannot have delivered a message. The caller owns/drops the connection.
+pub async fn smtp_send(
+    connection: &mut rtk_net::Connection,
+    from: &str,
+    to: &str,
+    message: &[u8],
+) -> rtk_sdk::CallResult {
+    use rtk_sdk::{CallResult, ExternalResponse};
+    if address(from).is_err()
+        || address(to).is_err()
+        || message.len() > 16 * 1024 * 1024
+        || message.contains(&0)
+    {
+        return CallResult::NotSent;
+    }
+    let before = async {
+        connection
+            .write_all(format!("MAIL FROM:<{from}>\r\n").as_bytes())
+            .await
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
+        reply(connection, b"250").await?;
+        connection
+            .write_all(format!("RCPT TO:<{to}>\r\n").as_bytes())
+            .await
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
+        reply(connection, b"250").await?;
+        connection
+            .write_all(b"DATA\r\n")
+            .await
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
+        reply(connection, b"354").await
+    }
+    .await;
+    if before.is_err() {
+        return CallResult::NotSent;
+    }
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(message.len() + 16));
+    for line in message.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.starts_with(b".") {
+            wire.push(b'.');
+        }
+        wire.extend_from_slice(line);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b".\r\n");
+    if connection.write_all(&wire).await.is_err() || reply(connection, b"250").await.is_err() {
+        return CallResult::Ambiguous(ExternalResponse {
+            status: None,
+            body: vec![],
+        });
+    }
+    CallResult::Done(ExternalResponse {
+        status: Some(250),
+        body: vec![],
+    })
+}
+/// Refresh capabilities after TLS; the custodian authenticates after this call.
+pub async fn smtp_hello(connection: &mut rtk_net::Connection) -> Result<()> {
+    reply(connection, b"220").await?;
+    connection
+        .write_all(b"EHLO localhost\r\n")
+        .await
+        .map_err(|_| Error(Outcome::TargetUnavailable))?;
+    reply(connection, b"250").await
+}
+/// Fetch a single IMAP UID without marking it read. Only protocol literals are interpreted;
+/// bounded arbitrary mail bytes are returned for the authenticated email parser.
+pub async fn imap_fetch(connection: &mut rtk_net::Connection, uid: u32) -> Result<Vec<u8>> {
+    if uid == 0 {
+        return Err(Outcome::Malformed.into());
+    }
+    connection
+        .write_all(format!("rtk1 UID FETCH {uid} (BODY.PEEK[])\r\n").as_bytes())
+        .await
+        .map_err(|_| Error(Outcome::TargetUnavailable))?;
+    let mut message = None;
+    for _ in 0..64 {
+        let bytes = line(connection).await?;
+        let text = std::str::from_utf8(&bytes).map_err(malformed)?;
+        if text.starts_with("rtk1 OK ") {
+            return message.ok_or(Error(Outcome::NotFound));
+        }
+        if text.starts_with("rtk1 ") {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        if let Some((_, suffix)) = text.trim_end().rsplit_once('{') {
+            let n: usize = suffix
+                .strip_suffix('}')
+                .ok_or(Error(Outcome::Malformed))?
+                .parse()
+                .map_err(malformed)?;
+            if n > 256 * 1024 || message.is_some() {
+                return Err(Outcome::Malformed.into());
+            }
+            let mut data = vec![0; n];
+            connection
+                .read_exact(&mut data)
+                .await
+                .map_err(|_| Error(Outcome::TargetUnavailable))?;
+            message = Some(data);
+        }
+    }
+    Err(Outcome::Malformed.into())
+}
+
+#[cfg(feature = "openpgp")]
+pub struct BoundEncryptionKey {
+    pub(crate) key: pgp::packet::PublicSubkey,
+    pub principal: rtk_types::PrincipalId,
+    pub valid_until: rtk_types::Timestamp,
+}
+#[cfg(feature = "openpgp")]
+impl BoundEncryptionKey {
+    /// The caller supplies the fingerprint from the principal's verified external-key binding.
+    /// The certificate must contain a valid encryption subkey binding, never an arbitrary key.
+    pub fn parse(
+        armored: &str,
+        fingerprint: &[u8],
+        principal: rtk_types::PrincipalId,
+        valid_until: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        use pgp::{
+            composed::{Deserializable, SignedPublicKey},
+            types::KeyDetails,
+        };
+        if armored.len() > 1024 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        cert.verify_bindings()
+            .map_err(|_| Error(Outcome::SignatureInvalid))?;
+        if !cert.details.revocation_signatures.is_empty() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let sub = cert
+            .public_subkeys
+            .into_iter()
+            .find(|s| s.key.fingerprint().as_bytes() == fingerprint)
+            .ok_or(Error(Outcome::SignatureInvalid))?;
+        if sub
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation))
+            || !sub
+                .signatures
+                .iter()
+                .any(|s| s.key_flags().encrypt_comms() || s.key_flags().encrypt_storage())
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(Self {
+            key: sub.key,
+            principal,
+            valid_until,
+        })
+    }
+}
+#[cfg(feature = "openpgp")]
+pub struct ProtectedMail {
+    bytes: Vec<u8>,
+    thread: MailThread,
+}
+#[cfg(feature = "openpgp")]
+pub struct MailThread {
+    id: String,
+    ancestors: Vec<String>,
+}
+#[cfg(feature = "openpgp")]
+impl MailThread {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+#[cfg(feature = "openpgp")]
+impl ProtectedMail {
+    pub fn thread(&self) -> &MailThread {
+        &self.thread
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+#[cfg(feature = "openpgp")]
+#[allow(clippy::too_many_arguments)]
+pub fn protect(
+    from: &str,
+    to: &str,
+    date: &str,
+    subject: &str,
+    text: &str,
+    files: &[crate::outbound::File],
+    key: &BoundEncryptionKey,
+    now: rtk_types::Timestamp,
+    rng: &mut dyn rtk_crypto::Rng,
+    parent: Option<&MailThread>,
+) -> Result<ProtectedMail> {
+    address(from)?;
+    address(to)?;
+    if now >= key.valid_until {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if date.len() > 78
+        || date.chars().any(char::is_control)
+        || subject.len() > 998
+        || subject.chars().any(char::is_control)
+        || files.len() > 16
+        || text.len() > 32 * 1024
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    let mut nonce = [0; 16];
+    rng.fill_bytes(&mut nonce);
+    let boundary = data_encoding::HEXLOWER.encode(&nonce);
+    let mut inner = zeroize::Zeroizing::new(format!(
+        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: =?UTF-8?B?{}?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; protected-headers=\"v1\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        data_encoding::BASE64.encode(subject.as_bytes()),
+        data_encoding::BASE64.encode(text.as_bytes())
+    ));
+    for file in files {
+        if file.name.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.bytes.len() > 16 * 1024 * 1024
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        inner.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",url::form_urlencoded::byte_serialize(file.name.as_bytes()).collect::<String>(),data_encoding::BASE64.encode(&file.bytes)));
+    }
+    inner.push_str(&format!("--{boundary}--\r\n"));
+    let mut rng = rng;
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    builder
+        .encrypt_to_key(&mut rng, &key.key)
+        .map_err(malformed)?;
+    let encrypted = builder
+        .to_armored_string(&mut rng, Default::default())
+        .map_err(malformed)?;
+    rng.fill_bytes(&mut nonce);
+    let id = data_encoding::HEXLOWER.encode(&nonce);
+    let ancestors = parent
+        .map(|p| {
+            p.ancestors
+                .iter()
+                .cloned()
+                .chain([p.id.clone()])
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if ancestors.len() > 32 {
+        return Err(Outcome::Malformed.into());
+    }
+    let threading = parent
+        .map(|p| {
+            format!(
+                "In-Reply-To: <{}@ratatoskr.invalid>\r\nReferences: {}\r\n",
+                p.id,
+                ancestors
+                    .iter()
+                    .map(|id| format!("<{id}@ratatoskr.invalid>"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
+        .unwrap_or_default();
+    rng.fill_bytes(&mut nonce);
+    let outer = data_encoding::HEXLOWER.encode(&nonce);
+    // PGP/MIME's control part carries only its version; the sole content-bearing part is encrypted.
+    let wire = format!(
+        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: {OUTER_SUBJECT}\r\nMessage-ID: <{id}@ratatoskr.invalid>\r\n{threading}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
+    );
+    Ok(ProtectedMail {
+        bytes: wire.into_bytes(),
+        thread: MailThread { id, ancestors },
+    })
+}
