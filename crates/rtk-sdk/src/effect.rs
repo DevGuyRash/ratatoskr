@@ -929,126 +929,133 @@ impl EffectRunner {
             retries: 0,
         };
 
-        // A reconciler's resolution decides first.
-        if let Some(resolution) = log.resolutions.last().cloned()
-            && log
-                .record
-                .as_ref()
-                .is_none_or(|r| r.statement.attempt_id == resolution.statement.attempt_id)
-        {
-            match resolution.statement.resolution {
-                Resolution::ConfirmedDone => {
-                    log.response.get_or_insert_with(ExternalResponse::none);
-                    return run.finish(log, ResultStatus::Completed).await;
-                }
-                Resolution::Abandoned => return Ok(EffectOutcome::Abandoned),
-                Resolution::ConfirmedNotDone => {
-                    // One deliberate re-run under the next attempt epoch (§10.2): the resolved
-                    // attempt and its evidence gap are settled by the reconciler's record.
-                    log.record = None;
-                    log.disclosure = None;
-                    log.approvals.clear();
-                    log.record_acked = false;
-                    log.outcome = None;
-                    log.outcome_acked = false;
-                    log.call_started = None;
-                    log.not_sent = None;
-                    log.evidence_gap = false;
-                    self.save(&mut log).await?;
-                    return run.attempt(log, machine).await;
-                }
-            }
-        }
-
-        // A recorded outcome: finish its append, then act on it.
-        if let Some(outcome) = log.outcome.clone() {
-            if !log.outcome_acked {
-                match self
-                    .append(client, space, EvidenceEvent::Outcome(outcome.clone()))
-                    .await?
-                {
-                    JournalResult::DurableApplied => {}
-                    JournalResult::Fenced => return Err(SdkError::Outcome(Outcome::Fenced)),
-                    JournalResult::Unavailable => {
-                        return Err(SdkError::Outcome(Outcome::JournalUnavailable));
+        let step = async {
+            // A reconciler's resolution decides first.
+            if let Some(resolution) = log.resolutions.last().cloned()
+                && log
+                    .record
+                    .as_ref()
+                    .is_none_or(|r| r.statement.attempt_id == resolution.statement.attempt_id)
+            {
+                match resolution.statement.resolution {
+                    Resolution::ConfirmedDone => {
+                        log.response.get_or_insert_with(ExternalResponse::none);
+                        return run.finish(log, ResultStatus::Completed).await;
+                    }
+                    Resolution::Abandoned => {
+                        return Ok(std::ops::ControlFlow::Break(EffectOutcome::Abandoned));
+                    }
+                    Resolution::ConfirmedNotDone => {
+                        // One deliberate re-run under the next attempt epoch (§10.2): the resolved
+                        // attempt and its evidence gap are settled by the reconciler's record.
+                        log.record = None;
+                        log.disclosure = None;
+                        log.approvals.clear();
+                        log.record_acked = false;
+                        log.outcome = None;
+                        log.outcome_acked = false;
+                        log.call_started = None;
+                        log.not_sent = None;
+                        log.evidence_gap = false;
+                        self.save(&mut log).await?;
+                        return run.attempt(log, machine).await;
                     }
                 }
-                log.outcome_acked = true;
-                self.save(&mut log).await?;
             }
-            return match outcome.statement.status {
-                OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
-                OutcomeStatus::FailedDefinite => {
-                    run.finish(log, ResultStatus::Failed(Outcome::Failed)).await
+
+            // A recorded outcome: finish its append, then act on it.
+            if let Some(outcome) = log.outcome.clone() {
+                if !log.outcome_acked {
+                    match self
+                        .append(client, space, EvidenceEvent::Outcome(outcome.clone()))
+                        .await?
+                    {
+                        JournalResult::DurableApplied => {}
+                        JournalResult::Fenced => return Err(SdkError::Outcome(Outcome::Fenced)),
+                        JournalResult::Unavailable => {
+                            return Err(SdkError::Outcome(Outcome::JournalUnavailable));
+                        }
+                    }
+                    log.outcome_acked = true;
+                    self.save(&mut log).await?;
                 }
-                OutcomeStatus::Unknown => run.ambiguous(log, machine).await,
-            };
-        }
-
-        if let Some(record) = log.record.clone() {
-            // An attempt whose append was not acknowledged: resend the same event.
-            if !log.record_acked {
-                return run.journal_and_call(log, machine).await;
+                return match outcome.statement.status {
+                    OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
+                    OutcomeStatus::FailedDefinite => {
+                        run.finish(log, ResultStatus::Failed(Outcome::Failed)).await
+                    }
+                    OutcomeStatus::Unknown => run.ambiguous(log, machine).await,
+                };
             }
-            // The call provably never left: a new attempt under the same key is not ambiguous.
-            if log.not_sent == Some(record.statement.attempt_id) {
-                return run.attempt(log, machine).await;
-            }
-            // Journaled with no outcome: the machine decides (§10.3 recovery).
-            let evidence_complete = !log.evidence_gap && !self.endpoint.resync_pending().await?;
-            let args = self.args(space, request).await?;
-            let action = machine.recover(
-                record,
-                None,
-                &self.binding_of_self(),
-                &run.held.op,
-                args.as_slice(),
-                system.target(),
-                evidence_complete,
-                &run.effect_key,
-            )?;
-            return run.recovered(log, machine, action).await;
-        }
 
-        // Nothing journaled by this executor: another executor's sealed attempt copies, or no
-        // evidence at all.
-        let copies = self.attempt_copies(log.effect).await?;
-        if !copies.is_empty() {
-            let args = self.args(space, request).await?;
-            let mut action = RecoveryAction::Reconcile;
-            for record in &copies {
-                let signer = self.binding(record.statement.executor).await?;
-                // Only the authenticated complete replay can establish completeness.
-                action = machine.recover(
-                    record.clone(),
+            if let Some(record) = log.record.clone() {
+                // An attempt whose append was not acknowledged: resend the same event.
+                if !log.record_acked {
+                    return run.journal_and_call(log, machine).await;
+                }
+                // The call provably never left: a new attempt under the same key is not ambiguous.
+                if log.not_sent == Some(record.statement.attempt_id) {
+                    return run.attempt(log, machine).await;
+                }
+                // Journaled with no outcome: the machine decides (§10.3 recovery).
+                let evidence_complete =
+                    !log.evidence_gap && !self.endpoint.resync_pending().await?;
+                let args = self.args(space, request).await?;
+                let action = machine.recover(
+                    record,
                     None,
-                    &signer,
+                    &self.binding_of_self(),
                     &run.held.op,
                     args.as_slice(),
                     system.target(),
-                    complete,
+                    evidence_complete,
                     &run.effect_key,
                 )?;
-                if action == RecoveryAction::Contradicted {
-                    break;
-                }
+                return run.recovered(log, machine, action).await;
             }
-            log.record = copies.last().cloned();
-            log.record_acked = true;
-            log.evidence_gap = !complete;
-            self.save(&mut log).await?;
-            return run.recovered(log, machine, action).await;
+
+            // Nothing journaled by this executor: another executor's sealed attempt copies, or no
+            // evidence at all.
+            let copies = self.attempt_copies(log.effect).await?;
+            if !copies.is_empty() {
+                let args = self.args(space, request).await?;
+                let mut action = RecoveryAction::Reconcile;
+                for record in &copies {
+                    let signer = self.binding(record.statement.executor).await?;
+                    // Only the authenticated complete replay can establish completeness.
+                    action = machine.recover(
+                        record.clone(),
+                        None,
+                        &signer,
+                        &run.held.op,
+                        args.as_slice(),
+                        system.target(),
+                        complete,
+                        &run.effect_key,
+                    )?;
+                    if action == RecoveryAction::Contradicted {
+                        break;
+                    }
+                }
+                log.record = copies.last().cloned();
+                log.record_acked = true;
+                log.evidence_gap = !complete;
+                self.save(&mut log).await?;
+                return run.recovered(log, machine, action).await;
+            }
+            if (log.claim_generation > Generation(1) && !complete) || log.evidence_gap {
+                // An earlier claim holder may have attempted the effect, and nothing here proves
+                // otherwise: missing copies are not evidence of no attempt (§10.4).
+                tracing::warn!(target: "rtk_sdk", "effect evidence incomplete; no re-execution");
+                log.evidence_gap = true;
+                self.save(&mut log).await?;
+                let action = machine.mark_evidence_gap(&run.effect_key);
+                return run.recovered(log, machine, action).await;
+            }
+            run.attempt(log, machine).await
         }
-        if (log.claim_generation > Generation(1) && !complete) || log.evidence_gap {
-            // An earlier claim holder may have attempted the effect, and nothing here proves
-            // otherwise: missing copies are not evidence of no attempt (§10.4).
-            tracing::warn!(target: "rtk_sdk", "effect evidence incomplete; no re-execution");
-            log.evidence_gap = true;
-            self.save(&mut log).await?;
-            let action = machine.mark_evidence_gap(&run.effect_key);
-            return run.recovered(log, machine, action).await;
-        }
-        run.attempt(log, machine).await
+        .await?;
+        run.drive(step).await
     }
 
     /// Bring reconciliations received from the space into the log.
@@ -1318,7 +1325,30 @@ struct Run<'a, S> {
     retries: u32,
 }
 
+type RunStep = std::ops::ControlFlow<EffectOutcome, Box<AttemptLog>>;
+
 impl<S: ExternalSystem> Run<'_, S> {
+    // Complete each attempt's future before polling its retry. Recursively awaiting retries
+    // grows the poll stack across PB1-PB5 and can overflow even the bounded retry budget.
+    async fn drive(&mut self, mut step: RunStep) -> Result<EffectOutcome> {
+        loop {
+            match step {
+                std::ops::ControlFlow::Break(outcome) => return Ok(outcome),
+                std::ops::ControlFlow::Continue(log) => {
+                    let machine = self
+                        .runner
+                        .machine(
+                            &log,
+                            self.runner
+                                .classification(&self.held.op, self.system.declaration())?,
+                        )
+                        .await?;
+                    step = self.attempt(*log, machine).await?;
+                }
+            }
+        }
+    }
+
     fn endpoint(&self) -> &Endpoint {
         &self.runner.endpoint
     }
@@ -1342,7 +1372,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         &mut self,
         mut log: AttemptLog,
         mut machine: EffectMachine,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         let space = log.space;
         let request = log.request;
         // Stale authority (or a restore not yet resynchronized) starts no new E2/E3 attempt.
@@ -1412,6 +1442,19 @@ impl<S: ExternalSystem> Run<'_, S> {
             &checks,
             now,
         )?;
+        if machine.classification().class() == EffectClass::E3
+            && machine.classification().stance() == E3Stance::AtLeastOnce
+            && log.record_acked
+            && log
+                .record
+                .as_ref()
+                .is_some_and(|previous| log.not_sent != Some(previous.statement.attempt_id))
+        {
+            // Count each possible duplicate with the new attempt's CAS, exactly once.
+            // Recreating a machine or resending this attempt after PB1 must not reset or
+            // increment the durable total (§10.2).
+            log.duplicates = log.duplicates.saturating_add(1);
+        }
         log.record = Some(signed);
         log.disclosure = disclosure;
         log.approvals = approvals;
@@ -1431,7 +1474,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         &mut self,
         mut log: AttemptLog,
         mut machine: EffectMachine,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         let record = log
             .record
             .clone()
@@ -1462,7 +1505,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut log: AttemptLog,
         mut machine: EffectMachine,
         event: EvidenceEvent,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         self.recheck_approvals(&log).await?;
         if self.system.disclosure().is_some_and(|d| d.host_operated) {
             let space = log.space;
@@ -1549,11 +1592,7 @@ impl<S: ExternalSystem> Run<'_, S> {
     }
 
     /// PB3: take the one-call permit, then call.
-    async fn call(
-        &mut self,
-        mut log: AttemptLog,
-        mut machine: EffectMachine,
-    ) -> Result<EffectOutcome> {
+    async fn call(&mut self, mut log: AttemptLog, mut machine: EffectMachine) -> Result<RunStep> {
         self.recheck_approvals(&log).await?;
         if self.system.disclosure().is_some_and(|d| d.host_operated) {
             let space = log.space;
@@ -1657,7 +1696,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         result: rtk_delivery::ExternalResult,
         response: ExternalResponse,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         let attempt = log
             .record
             .as_ref()
@@ -1674,7 +1713,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         outcome: OutcomeRecord,
         response: ExternalResponse,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         let signed = Signed::sign(outcome, self.endpoint().signing_key())?;
         let checks = self.runner.checks(&self.held, &log).await?;
         let event = machine.record_outcome(
@@ -1691,9 +1730,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         let journaled = self.runner.append(self.client, log.space, event).await?;
         let state = machine.journal_result(dedup, journaled)?;
         log.outcome_acked = true;
-        log.duplicates = log
-            .duplicates
-            .max(machine.duplicate_count() + machine.observed_duplicate_count());
         self.runner.save(&mut log).await?;
         rtk_env::failpoint!("executor.pb4")?;
         match state {
@@ -1706,20 +1742,18 @@ impl<S: ExternalSystem> Run<'_, S> {
                 let ext_key = machine.external_key(&self.effect_key);
                 self.lookup(log, machine, ext_key).await
             }
-            AttemptState::RetryReady => self.retry(log).await,
+            AttemptState::RetryReady => self.retry(log),
             _ => {
                 tracing::warn!(target: "rtk_sdk", "effect outcome unknown; handed to the reconciler");
-                Ok(EffectOutcome::unknown(log.evidence_gap))
+                Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
+                    log.evidence_gap,
+                )))
             }
         }
     }
 
     /// A recorded `unknown` outcome found again on a later run.
-    async fn ambiguous(
-        &mut self,
-        log: AttemptLog,
-        mut machine: EffectMachine,
-    ) -> Result<EffectOutcome> {
+    async fn ambiguous(&mut self, log: AttemptLog, mut machine: EffectMachine) -> Result<RunStep> {
         let record = log
             .record
             .clone()
@@ -1745,15 +1779,15 @@ impl<S: ExternalSystem> Run<'_, S> {
         log: AttemptLog,
         machine: EffectMachine,
         action: RecoveryAction,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         match action {
             RecoveryAction::Lookup(ext_key) => self.lookup(log, machine, ext_key).await,
-            RecoveryAction::RetrySameKey => self.retry(log).await,
+            RecoveryAction::RetrySameKey => self.retry(log),
             RecoveryAction::Reconcile => {
                 tracing::warn!(target: "rtk_sdk", "effect outcome unknown; handed to the reconciler");
-                Ok(EffectOutcome::unknown(
+                Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                     machine.has_evidence_gap() || log.evidence_gap,
-                ))
+                )))
             }
             RecoveryAction::Contradicted => {
                 // A recomputed args commitment that does not match the journaled one: the
@@ -1764,7 +1798,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                         crate::space::contradict_with(ctx, space, "args-commitment-mismatch")
                     })
                     .await?;
-                Ok(EffectOutcome::unknown(true))
+                Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(true)))
             }
             RecoveryAction::Complete => Err(SdkError::Invalid("complete without an outcome")),
         }
@@ -1772,22 +1806,16 @@ impl<S: ExternalSystem> Run<'_, S> {
 
     /// E3 `at-least-once`: retry automatically within the run, each retry a possible duplicate
     /// that is counted (§10.2).
-    async fn retry(&mut self, mut log: AttemptLog) -> Result<EffectOutcome> {
+    fn retry(&mut self, mut log: AttemptLog) -> Result<RunStep> {
         self.retries = self.retries.saturating_add(1);
         if self.retries > AT_LEAST_ONCE_RETRIES {
-            return Ok(EffectOutcome::unknown(log.evidence_gap));
+            return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
+                log.evidence_gap,
+            )));
         }
         log.outcome = None;
         log.outcome_acked = false;
-        let machine = self
-            .runner
-            .machine(
-                &log,
-                self.runner
-                    .classification(&self.held.op, self.system.declaration())?,
-            )
-            .await?;
-        Box::pin(self.attempt(log, machine)).await
+        Ok(std::ops::ControlFlow::Continue(Box::new(log)))
     }
 
     /// E2 recovery: look the outcome up by the same `ext_key`.
@@ -1796,7 +1824,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log: AttemptLog,
         mut machine: EffectMachine,
         ext_key: ExtKey,
-    ) -> Result<EffectOutcome> {
+    ) -> Result<RunStep> {
         let now = self.endpoint().now();
         let permit = match log.record.as_ref() {
             Some(_) => self.permit(&log, ext_key)?,
@@ -1824,7 +1852,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             LookupAnswer::Found(_) => {
                 // No attempt record to journal the found outcome against: no unjournaled
                 // success is reported; the reconciler confirms it.
-                Ok(EffectOutcome::unknown(true))
+                Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(true)))
             }
             LookupAnswer::NotFound => {
                 let evidence_complete =
@@ -1838,17 +1866,19 @@ impl<S: ExternalSystem> Run<'_, S> {
                     log.outcome_acked = false;
                     Box::pin(self.attempt(log, machine)).await
                 } else {
-                    Ok(EffectOutcome::unknown(
+                    Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                         log.evidence_gap || !evidence_complete,
-                    ))
+                    )))
                 }
             }
-            LookupAnswer::Unknown => Ok(EffectOutcome::unknown(log.evidence_gap)),
+            LookupAnswer::Unknown => Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
+                log.evidence_gap,
+            ))),
         }
     }
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
-    async fn finish(&mut self, mut log: AttemptLog, status: ResultStatus) -> Result<EffectOutcome> {
+    async fn finish(&mut self, mut log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
         let response = log.response.clone().unwrap_or_else(ExternalResponse::none);
         let id = match log.result {
             Some(id) => id,
@@ -1871,10 +1901,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint().sent_ref(id).await?;
-        Ok(match status {
+        Ok(std::ops::ControlFlow::Break(match status {
             ResultStatus::Completed => EffectOutcome::Done { response, result },
             ResultStatus::Failed(_) => EffectOutcome::FailedDefinite { response, result },
-        })
+        }))
     }
 }
 

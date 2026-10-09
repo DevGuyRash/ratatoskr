@@ -870,6 +870,14 @@ impl Dns for NoDns {
 /// internal-destination grant for `127.0.0.1` on exactly `ports` (HTTPS and WSS), TLS 1.3
 /// pinned to the test CA. No bypass of the destination policy.
 pub fn loopback_network(ca: &TestCa, clock: Arc<dyn Clock>, ports: &[u16]) -> Network {
+    loopback_network_cert(ca.cert_der(), clock, ports)
+}
+
+pub fn loopback_network_cert(
+    certificate: rustls::pki_types::CertificateDer<'static>,
+    clock: Arc<dyn Clock>,
+    ports: &[u16],
+) -> Network {
     let mut policy = NetworkPolicy::default();
     for port in ports {
         policy.allowed_ports.insert((Protocol::Https, *port));
@@ -881,7 +889,7 @@ pub fn loopback_network(ca: &TestCa, clock: Arc<dyn Clock>, ports: &[u16]) -> Ne
             });
         }
     }
-    let tls = ClientTls::new(TrustRoots::Private(vec![ca.cert_der()]), None, None, clock).unwrap();
+    let tls = ClientTls::new(TrustRoots::Private(vec![certificate]), None, None, clock).unwrap();
     Network::new(policy, Arc::new(NoDns), tls)
 }
 

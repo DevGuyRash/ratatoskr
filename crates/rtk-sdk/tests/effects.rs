@@ -795,18 +795,207 @@ async fn an_ambiguous_at_least_once_e3_effect_is_retried_and_the_duplicate_count
     let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
     let system = HttpSystem::new(network, Limits::default(), e3_tolerant_target(&fake));
     fake.queue(Disposition::FailAfter(503));
+    fake.queue(Disposition::FailAfter(503));
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     let outcome = runner.run(&p.b, p.space, p.request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");
-    assert_eq!(fake.counts().performed, 2, "retried after the ambiguity");
+    assert_eq!(fake.counts().performed, 3, "retried after both ambiguities");
     assert_eq!(
         runner.duplicates(p.space, p.request).await.unwrap(),
-        1,
-        "the possible duplicate is counted and reported"
+        2,
+        "every possible duplicate is counted and reported"
     );
-    assert_eq!(runner.attempts(p.space, p.request).await.unwrap().len(), 2);
+    assert_eq!(runner.attempts(p.space, p.request).await.unwrap().len(), 3);
     p.a.close().await;
     p.b.close().await;
+}
+
+struct CrashBeforeRetry(HttpSystem);
+impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.0.declaration()
+    }
+    fn target(&self) -> &str {
+        self.0.target()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        let answer = self.0.call(permit, op, args).await;
+        failpoints::set("executor.pb1", Action::Crash);
+        answer
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.0.lookup(permit).await
+    }
+}
+
+#[tokio::test]
+async fn duplicate_retry_process_child() {
+    let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let (endpoint, pki) = common::process::open(&dir).await;
+    let (space, request, broker_port, effect_url): (SpaceId, RequestId, u16, String) =
+        rtk_codec::from_slice(&std::fs::read(dir.join("effect")).unwrap()).unwrap();
+    let entries = rtk_codec::from_slice(&std::fs::read(dir.join("evidence")).unwrap()).unwrap();
+    let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+    let head = endpoint.replay_evidence(space, entries).await.unwrap();
+    endpoint
+        .finish_evidence_replay(
+            rtk_proto::Signed::sign(
+                rtk_sdk::EvidenceHead {
+                    space,
+                    nonce,
+                    head,
+                    at: pki.now(),
+                    claims: [(request, Generation(1))].into(),
+                },
+                &pki.broker,
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    endpoint.complete_resync().await.unwrap();
+    let network = common::loopback_network_cert(
+        std::fs::read(dir.join("ca.der")).unwrap().into(),
+        pki.clock.clone(),
+        &[broker_port, port_of(&effect_url)],
+    );
+    let connector = rtk_sdk::WssConnector::new(
+        network.clone(),
+        rtk_net::Destination::parse(&format!("wss://127.0.0.1:{broker_port}/")).unwrap(),
+        Limits::default(),
+    );
+    let client = BrokerClient::start(endpoint.clone(), connector);
+    client.connected(WAIT).await.unwrap();
+    let system = CrashBeforeRetry(HttpSystem::new(
+        network,
+        Limits::default(),
+        EffectTarget {
+            effect_url,
+            lookup_url: None,
+            declaration: ExternalDeclaration {
+                durable_external_keys: false,
+                external_lookup: false,
+                external_retention: DurationMs::ZERO,
+                duplicate_tolerant: true,
+            },
+        },
+    ));
+    EffectRunner::new(endpoint)
+        .run(&client, space, request, &system)
+        .await
+        .unwrap();
+    panic!("the retry must crash at PB1");
+}
+
+async fn repeated_duplicates<P, J>(p: Pair<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    fake.queue(Disposition::FailAfter(503));
+    fake.queue(Disposition::FailAfter(503));
+    let port = p.broker.listen_wss(&ca).await;
+    p.b.close().await;
+    let dir = common::process::snapshot(&p.bob, p.pki.now());
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der()).unwrap();
+    std::fs::write(
+        dir.path().join("evidence"),
+        rtk_codec::to_vec(&p.broker.evidence_entries(p.space).await).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("effect"),
+        rtk_codec::to_vec(&(p.space, p.request, port, fake.effect_url())).unwrap(),
+    )
+    .unwrap();
+    let child =
+        common::process::child("duplicate_retry_process_child", dir.path(), "executor.pb1").await;
+    assert!(!child.status.success());
+    assert!(
+        String::from_utf8_lossy(&child.stderr).contains("executor.pb1"),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(fake.counts().performed, 1);
+    let (endpoint, pki) = common::process::open(dir.path()).await;
+    p.broker.replay_evidence(&endpoint, p.space).await;
+    endpoint.complete_resync().await.unwrap();
+    let network = loopback_network(&ca, pki.clock.clone(), &[port, port_of(&fake.effect_url())]);
+    let b = BrokerClient::start(
+        endpoint.clone(),
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap(),
+            Limits::default(),
+        ),
+    );
+    b.connected(WAIT).await.unwrap();
+    let runner = EffectRunner::new(endpoint);
+    assert_eq!(runner.duplicates(p.space, p.request).await.unwrap(), 1);
+    let system = HttpSystem::new(network, Limits::default(), e3_tolerant_target(&fake));
+    assert!(matches!(
+        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(fake.counts().performed, 3);
+    assert_eq!(runner.attempts(p.space, p.request).await.unwrap().len(), 3);
+    assert_eq!(
+        runner.duplicates(p.space, p.request).await.unwrap(),
+        2,
+        "two ambiguous calls followed by success have two possible duplicates"
+    );
+    assert!(matches!(
+        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(fake.counts().performed, 3);
+    assert_eq!(runner.duplicates(p.space, p.request).await.unwrap(), 2);
+    b.close().await;
+    drop(runner);
+    let (endpoint, _pki) = common::process::open(dir.path()).await;
+    assert_eq!(
+        EffectRunner::new(endpoint)
+            .duplicates(p.space, p.request)
+            .await
+            .unwrap(),
+        2
+    );
+    p.a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_e3_duplicates_survive_a_retry_process_crash_on_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let broker = pki.sqlite_broker();
+    Box::pin(repeated_duplicates(
+        pair_at(pki, broker, PING_E3, 8101).await,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_e3_duplicates_survive_a_retry_process_crash_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    Box::pin(repeated_duplicates(
+        pair_at(pki, broker, PING_E3, 8101).await,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
