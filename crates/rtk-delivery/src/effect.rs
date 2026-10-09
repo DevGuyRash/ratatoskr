@@ -10,7 +10,7 @@ use rtk_types::{
     AttemptId, DeviceId, DurationMs, E3Stance, EffectClass, EffectId, Generation, HasOutcome,
     Outcome, RequestId, Seq, Timestamp, UnknownReason,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Facts supplied from the registry and deployment at classification time.
@@ -29,7 +29,7 @@ pub struct EffectDeclaration {
     pub clock_skew: DurationMs,
 }
 /// Validated classification; construct through `classify_operation`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectClassification {
     class: EffectClass,
     stance: E3Stance,
@@ -96,7 +96,7 @@ pub fn classify_operation(d: Option<EffectDeclaration>) -> Result<EffectClassifi
     })
 }
 /// Other domains' decisions, evaluated afresh by the driver at each boundary.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectChecks {
     pub authority: core::result::Result<(), Outcome>,
     pub budget: core::result::Result<(), Outcome>,
@@ -151,7 +151,7 @@ impl EffectChecks {
 }
 /// State persists in the executor's local attempt log. A restarted driver must call `recover`
 /// before another call, using the independent journal's signed records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptState {
     NoAttempt,
     AppendPending,
@@ -173,7 +173,7 @@ pub enum JournalResult {
     Unavailable,
     Fenced,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalResult {
     Done,
     FailedDefinite,
@@ -227,7 +227,7 @@ pub struct CallPermit {
     pub ext_key: ExtKey,
     pub claim_generation: Generation,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectMachine {
     effect: EffectId,
     request: RequestId,
@@ -469,7 +469,9 @@ impl EffectMachine {
                 now < at || now.saturating_since(at) >= self.contract.external_retention
             })
         {
-            return Err(Outcome::ExpiredUndelivered.into());
+            // Once the sink may have forgotten its key, another call can duplicate an earlier
+            // effect. Expiry proves neither non-delivery nor a retention burn.
+            return Err(unknown(false).into());
         }
         let permit = CallPermit {
             attempt_id: r.attempt_id,
@@ -480,8 +482,8 @@ impl EffectMachine {
         Ok(permit)
     }
     /// PB5: return the coarse record for the driver to sign. Details are already sealed and
-    /// sequenced. Only a pre-call failure omits details; recovery uses that distinction for
-    /// failed-definite outcomes. Completion waits for the outcome's durable acknowledgement.
+    /// sequenced, including pre-call failures. Recovery reads the pre-call distinction from
+    /// those sealed details. Completion waits for the outcome's durable acknowledgement.
     pub fn observe(
         &mut self,
         result: ExternalResult,
@@ -491,10 +493,8 @@ impl EffectMachine {
         if self.state != AttemptState::Calling {
             return Err(DeliveryError::Invalid("call is not in flight"));
         }
-        if (result == ExternalResult::PreCallFailure) != details.is_none() {
-            return Err(DeliveryError::Invalid(
-                "only pre-call failures omit sealed outcome details",
-            ));
+        if details.is_none() {
+            return Err(DeliveryError::Invalid("outcome requires sealed details"));
         }
         let r = &self.record.as_ref().ok_or(Outcome::Malformed)?.statement;
         let status = match result {
@@ -567,6 +567,34 @@ impl EffectMachine {
         evidence_complete: bool,
         effect_key: &EffectKey,
     ) -> Result<RecoveryAction> {
+        self.recover_with_pre_call_failure(
+            record,
+            outcome,
+            binding,
+            op,
+            args,
+            target,
+            evidence_complete,
+            effect_key,
+            false,
+        )
+    }
+    /// Recover with proof from the authenticated sealed outcome details that no call byte left.
+    /// `pre_call_failure` may be true only for the supplied outcome's `details_seq`; absent
+    /// evidence never proves non-execution. The ordinary `recover` remains conservative.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_with_pre_call_failure<A: Serialize + ?Sized, T: Serialize + ?Sized>(
+        &mut self,
+        record: Signed<AttemptRecord>,
+        outcome: Option<RecoveredOutcome>,
+        binding: &SignerBinding,
+        op: &str,
+        args: &A,
+        target: &T,
+        evidence_complete: bool,
+        effect_key: &EffectKey,
+        pre_call_failure: bool,
+    ) -> Result<RecoveryAction> {
         self.state = AttemptState::OutcomeUnknown;
         let r = record
             .verify(&binding.key)
@@ -592,7 +620,17 @@ impl EffectMachine {
             self.state = AttemptState::OutcomeUnknown;
             return Ok(RecoveryAction::Contradicted);
         }
+        if pre_call_failure && outcome.is_none() {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         if let Some(ref o) = outcome {
+            o.record
+                .statement
+                .validate()
+                .map_err(|e| DeliveryError::from(e.outcome()))?;
+            if pre_call_failure && o.record.statement.status != OutcomeStatus::FailedDefinite {
+                return Err(Outcome::HeaderMismatch.into());
+            }
             let signed_outcome = o;
             let o = o
                 .record
@@ -634,10 +672,9 @@ impl EffectMachine {
                     return Ok(RecoveryAction::Complete);
                 }
                 OutcomeStatus::FailedDefinite => {
-                    // A pre-call failure has no sealed provider details. It is still a
-                    // failed-definite record, but remains retryable; a definite provider refusal
-                    // carries its sealed response sequence and is terminal.
-                    if o.record.statement.details_seq.is_none() {
+                    // The sealed details distinguish a retryable pre-call failure from a
+                    // terminal provider refusal; both have a details sequence.
+                    if pre_call_failure {
                         self.state = AttemptState::RetryReady;
                         return Ok(RecoveryAction::RetrySameKey);
                     }
@@ -661,8 +698,8 @@ impl EffectMachine {
     }
     /// Replay epoch increments from committed reconciliations, then call `recover` for every
     /// attempt in the restored epoch in journal order, starting with its first attempt. Recovering
-    /// only the latest attempt would incorrectly restart the E2 key-retention window. This is the
-    /// only restoration path to a nonzero epoch; arbitrary setters are absent.
+    /// only the latest attempt would incorrectly restart the E2 key-retention window. Both fresh
+    /// recovery and trusted checkpoint restoration validate their epoch chain through this path.
     pub fn restore_epochs(&mut self, records: &[EpochResolution]) -> Result<()> {
         if self.state != AttemptState::NoAttempt || self.record.is_some() || self.epoch != 0 {
             return Err(Outcome::PolicyDenied.into());
@@ -687,6 +724,14 @@ impl EffectMachine {
             }
         }
         self.epoch = epoch;
+        Ok(())
+    }
+    pub(crate) fn validate_checkpoint_epoch(&self, records: &[EpochResolution]) -> Result<()> {
+        let mut replay = Self::new(self.effect, self.request, self.contract)?;
+        replay.restore_epochs(records)?;
+        if replay.epoch != self.epoch {
+            return Err(Outcome::HeaderMismatch.into());
+        }
         Ok(())
     }
     /// Restore with no usable attempt record still marks the request, never executes it.
@@ -764,7 +809,12 @@ impl EffectMachine {
 
     /// Record that policy withheld a journaled attempt before any byte left the executor. The
     /// returned outcome must still be appended through the normal durable outcome boundary.
-    pub fn withhold(&mut self, _reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+    pub fn withhold(
+        &mut self,
+        _reason: Outcome,
+        details: Seq,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if self.state != AttemptState::Journaled {
             return Err(DeliveryError::Invalid("attempt is not journaled"));
         }
@@ -779,7 +829,7 @@ impl EffectMachine {
             executor: r.executor,
             time: now,
             status: OutcomeStatus::FailedDefinite,
-            details_seq: None,
+            details_seq: Some(details),
             disclosure_state: r.disclosure_ref.map(|_| DisclosureState::Rejected),
         };
         self.expected_outcome = Some(record.clone());

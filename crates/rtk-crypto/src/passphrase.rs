@@ -82,11 +82,7 @@ impl Argon2Params {
     }
 
     /// Stretch `secret` with `salt` into a 32-byte wrap key, after checking the parameters.
-    pub(crate) fn derive_key(
-        &self,
-        secret: &[u8],
-        salt: &[u8; 16],
-    ) -> Result<AeadKey, CryptoError> {
+    pub fn derive_key(&self, secret: &[u8], salt: &[u8; 16]) -> Result<AeadKey, CryptoError> {
         self.check()?;
         let mut key = Zeroizing::new([0u8; 32]);
         self.stretch(secret, salt, key.as_mut())?;

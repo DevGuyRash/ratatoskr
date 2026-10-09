@@ -106,7 +106,14 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         )
         .await;
         rtk_env::failpoints::remove(point);
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().outcome().to_string(),
+            if point == "journal.before_append" {
+                "journal-unavailable"
+            } else {
+                "outcome-unknown"
+            }
+        );
         let committed = authority.head(scope).await.unwrap();
         assert_eq!(
             committed.position,
@@ -277,7 +284,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
             &apply
         )
         .await,
-        Err(StoreError::Fenced)
+        Ok(AppendOutcome::Deduplicated(_))
     ));
     // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
     let gaps = mark_evidence_gaps(primary, evidence, space, Timestamp::from_millis(0), None)

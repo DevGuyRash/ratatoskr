@@ -5,6 +5,9 @@ use rtk_types::{CapabilityId, EvidenceStatus, HasOutcome, Outcome, Param, Timest
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod results;
+pub use results::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget, RunOutcome};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceRequirement {
     None,
@@ -40,9 +43,15 @@ impl CapabilityEvidence {
         self.statuses.contains(&status)
     }
     pub fn meets_requirement(&self) -> bool {
-        self.required_statuses()
-            .iter()
-            .all(|status| self.records(*status))
+        !self.statuses.is_empty()
+            && !self.records(EvidenceStatus::Unimplemented)
+            && !self.records(EvidenceStatus::Unreviewed)
+            && (!REVIEW_GATED.contains(&self.capability.as_str())
+                || self.records(EvidenceStatus::Reviewed))
+            && self
+                .required_statuses()
+                .iter()
+                .all(|status| self.records(*status))
     }
     fn required_statuses(&self) -> &'static [EvidenceStatus] {
         match self.requirement {
@@ -68,6 +77,10 @@ impl CapabilityEvidence {
     pub fn best_status(&self) -> EvidenceStatus {
         if self.statuses.contains(&EvidenceStatus::Unimplemented) {
             EvidenceStatus::Unimplemented
+        } else if REVIEW_GATED.contains(&self.capability.as_str())
+            && !self.records(EvidenceStatus::Reviewed)
+        {
+            EvidenceStatus::Unreviewed
         } else if self.meets_requirement() {
             // Operationally-tested is a drill status; keep the most informative present status.
             self.statuses
@@ -120,6 +133,9 @@ pub struct EvidenceManifest {
     pub pairs: Vec<PairCoverage>,
     pub groups: Vec<GroupCoverage>,
     pub bound_parameters: BTreeSet<Param>,
+    /// Actual result artifacts, including failed and skipped cases. Covered by the signature;
+    /// statuses and coverage are recomputed from these records during verification.
+    pub results: Vec<ResultRecord>,
     /// The release authority's signature over every field above.
     pub signature: Option<Signature>,
 }
@@ -135,6 +151,15 @@ pub const NAMED_GROUPS: &[&str] = &[
 /// recorded. The list is intentionally explicit so a new capability cannot silently bypass the
 /// review gate.
 pub const REVIEW_GATED: &[&str] = &[
+    "controller.set",
+    "secret.budget.partitioned",
+    "secret.budget.sequenced",
+    // Integration seams: rtk-types must register these protocols before they can be offered.
+    "reporting.franking",
+    "identity.recovery",
+    "identity.key-material-binding",
+    "extension.endpoint",
+    "extension.broker",
     "core.signature-binding",
     "core.admission-validation",
     "core.verification-states",
@@ -179,6 +204,14 @@ pub struct InterpreterGateProperty {
     pub holds: bool,
 }
 impl InterpreterSwapGate {
+    /// A failed default-runtime gate is also visible to labels, not only a typed refusal.
+    pub fn evidence_label(&self) -> &'static str {
+        if self.authorize().is_ok() {
+            "interpreter gate satisfied"
+        } else {
+            "unproven in this build"
+        }
+    }
     pub fn authorize(&self) -> Result<(), Error> {
         for property in self.properties() {
             if !property.holds {
@@ -448,6 +481,7 @@ impl EvidenceManifest {
             pairs,
             groups,
             bound_parameters,
+            results: Vec::new(),
             signature: None,
         }
     }
@@ -473,7 +507,8 @@ impl EvidenceManifest {
     }
 
     /// A security-relevant provider replacement invalidates dependent evidence until the new
-    /// build reruns its evidence set.
+    /// build reruns its evidence set. Regenerate the signed manifest with `from_results` after
+    /// that rerun; changing this in-memory status cannot produce new build evidence.
     pub fn replace_security_provider(&mut self, dependent: &[CapabilityId]) {
         for id in dependent {
             if let Some(evidence) = self.capabilities.get_mut(id) {
@@ -511,6 +546,14 @@ impl EvidenceManifest {
     /// Validate the manifest's shape. This method intentionally does not authorize claims: the
     /// caller must use `verify` with the release key and expected build context.
     pub fn validate(&self) -> Result<(), Error> {
+        self.check_result_derivation()?;
+        if self.capabilities.iter().any(|(id, evidence)| {
+            &evidence.capability != id || evidence.configuration != self.configuration
+        }) {
+            return Err(Error::invalid(
+                "capability evidence does not match its manifest context",
+            ));
+        }
         if self
             .capabilities
             .keys()

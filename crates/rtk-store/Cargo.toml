@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-object-journal = ["dep:reqwest"]
+object-journal = ["dep:reqwest", "dep:time"]
 
 [dependencies]
 rtk-types = { workspace = true }
@@ -24,6 +24,7 @@ thiserror = { workspace = true }
 rusqlite = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 [lints]
 workspace = true

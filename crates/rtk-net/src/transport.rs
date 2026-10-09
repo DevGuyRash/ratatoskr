@@ -7,7 +7,7 @@ use rtk_types::{DurationMs, Param, defaults};
 use std::{
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     time::{Instant, Sleep, timeout_at},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -50,6 +50,9 @@ impl SendProgress {
         if count != 0 {
             self.0.written.store(true, Ordering::Release);
         }
+    }
+    pub(crate) fn mark_application_write(&self) {
+        self.written(1);
     }
 }
 
@@ -114,10 +117,57 @@ pub struct Network {
     pub(crate) policy: NetworkPolicy,
     pub(crate) dns: Arc<dyn Dns>,
     pub(crate) tls: ClientTls,
+    source_address: Option<IpAddr>,
 }
 impl Network {
     pub fn new(policy: NetworkPolicy, dns: Arc<dyn Dns>, tls: ClientTls) -> Self {
-        Self { policy, dns, tls }
+        Self {
+            policy,
+            dns,
+            tls,
+            source_address: None,
+        }
+    }
+
+    /// Select the operator's identified local egress address (NP-7) for every
+    /// outbound protocol. The OS chooses the ephemeral port. A bind failure or
+    /// address-family mismatch fails closed; there is no default-route fallback.
+    /// NAT/public-address identification remains the deployment owner's obligation.
+    pub fn with_source_address(mut self, address: IpAddr) -> Result<Self> {
+        if address.is_unspecified()
+            || address.is_multicast()
+            || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+        {
+            return Err(Error::new(ErrorKind::InvalidRequest));
+        }
+        self.source_address = Some(address);
+        Ok(self)
+    }
+
+    async fn connect_tcp(&self, address: SocketAddr) -> std::result::Result<TcpStream, ErrorKind> {
+        match self.source_address {
+            Some(source) => {
+                if source.is_ipv4() != address.is_ipv4() {
+                    return Err(ErrorKind::Connect);
+                }
+                let socket = if source.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(|_| ErrorKind::Connect)?;
+                socket
+                    .bind(SocketAddr::new(source, 0))
+                    .map_err(|_| ErrorKind::Connect)?;
+                socket
+                    .connect(address)
+                    .await
+                    .map_err(|_| ErrorKind::Connect)
+            }
+            None => TcpStream::connect(address)
+                .await
+                .map_err(|_| ErrorKind::Connect),
+        }
     }
 
     /// Registration/preflight check. A later send re-resolves and revalidates.
@@ -160,7 +210,7 @@ impl Network {
         let name = rustls::pki_types::ServerName::try_from(validated.destination.host().to_owned())
             .map_err(|_| Error::new(ErrorKind::InvalidDestination))?;
         let connector = TlsConnector::from(self.tls.config.clone());
-        let (stream, peer) = timeout_at(connect_deadline, async {
+        let (stream, peer, read_prefix) = timeout_at(connect_deadline, async {
             let address_count = validated.addresses.len();
             for (index, address) in validated.addresses.iter().enumerate() {
                 let now = Instant::now();
@@ -171,17 +221,19 @@ impl Network {
                     .unwrap_or(connect_deadline)
                     .min(connect_deadline);
                 let attempt = async {
-                    let tcp = TcpStream::connect(address)
-                        .await
-                        .map_err(|_| ErrorKind::Connect)?;
+                    let mut tcp = self.connect_tcp(*address).await?;
                     tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
-                    connector
+                    let read_prefix =
+                        crate::starttls::negotiate(&mut tcp, validated.destination.protocol())
+                            .await?;
+                    let stream = connector
                         .connect(name.clone(), tcp)
                         .await
-                        .map_err(|_| ErrorKind::Tls)
+                        .map_err(|_| ErrorKind::Tls)?;
+                    Ok((stream, read_prefix))
                 };
                 match timeout_at(attempt_deadline, attempt).await {
-                    Ok(Ok(stream)) => return Ok((stream, *address)),
+                    Ok(Ok((stream, read_prefix))) => return Ok((stream, *address, read_prefix)),
                     Ok(Err(ErrorKind::Tls)) => return Err(Error::new(ErrorKind::Tls)),
                     Ok(Err(_)) => continue,
                     Err(_) if index + 1 == address_count => {
@@ -203,13 +255,20 @@ impl Network {
             internal_exception: validated.internal_exception,
             read_remaining: None,
             write_remaining: None,
+            read_prefix: read_prefix.unwrap_or_default(),
+            track_writes: true,
             request_parameter: Param::EgressEventMaxSize,
             failed: None,
         })
     }
 
-    /// Implicit TLS SMTP. Explicitly allow port 465 (or the operator's alternate).
-    /// Pass this stream to lettre inside the custodian; AUTH secrets never belong here.
+    /// SMTP over implicit TLS (`smtps`, port 465) or mandatory STARTTLS (`smtp`,
+    /// default port 25, or explicit submission port 587); ports require operator grants.
+    /// STARTTLS consumes the cleartext negotiation and replays the original SMTP greeting on
+    /// the returned TLS stream, so lettre's `connect_with_transport` can consume its expected
+    /// `220` response without a synthetic line. The caller must issue a fresh EHLO inside TLS
+    /// before AUTH.
+    /// AUTH secrets and mail delivery belong to the custodian, never to negotiation.
     pub async fn connect_smtp(
         &self,
         destination: Destination,
@@ -220,8 +279,10 @@ impl Network {
             .await
     }
 
-    /// Implicit TLS IMAP. Explicitly allow port 993. The caller owns IMAP/IDLE
-    /// parsing and calls `begin_operation` to start each bounded command/IDLE wait.
+    /// IMAP over implicit TLS (`imaps`, port 993) or mandatory STARTTLS (`imap`,
+    /// port 143); ports still require operator grants. STARTTLS consumes the greeting
+    /// and upgrade response. The caller must query capabilities anew inside TLS and
+    /// use `begin_operation` for each bounded command/IDLE wait.
     pub async fn connect_imap(
         &self,
         destination: Destination,
@@ -239,7 +300,12 @@ impl Network {
         limits: Limits,
         progress: SendProgress,
     ) -> Result<Connection> {
-        if destination.protocol() != protocol {
+        if destination.protocol() != protocol
+            && !matches!(
+                (protocol, destination.protocol()),
+                (Protocol::Smtps, Protocol::Smtp) | (Protocol::Imaps, Protocol::Imap)
+            )
+        {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }
         let (absolute, connect) = limits.deadlines()?;
@@ -264,10 +330,25 @@ pub struct Connection {
     internal_exception: Option<Origin>,
     pub(crate) read_remaining: Option<usize>,
     write_remaining: Option<usize>,
+    read_prefix: Vec<u8>,
+    track_writes: bool,
     request_parameter: Param,
     failed: Option<ErrorKind>,
 }
 impl Connection {
+    /// The selected local interface address, for operator egress diagnostics.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.stream
+            .get_ref()
+            .0
+            .local_addr()
+            .map_err(|_| Error::new(ErrorKind::Transport).with_progress(self.first_byte_written()))
+    }
+
+    pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.stream.get_ref().1.alpn_protocol()
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
@@ -279,6 +360,9 @@ impl Connection {
     }
     pub fn progress(&self) -> SendProgress {
         self.progress.clone()
+    }
+    pub(crate) fn suppress_application_writes(&mut self) {
+        self.track_writes = false;
     }
     /// Native session proof-of-possession channel binding (§4.9).
     pub fn export_keying_material(
@@ -342,6 +426,22 @@ impl AsyncRead for Connection {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if !this.read_prefix.is_empty() {
+            let max = this
+                .read_remaining
+                .unwrap_or(buf.remaining())
+                .min(buf.remaining());
+            if max == 0 {
+                return Poll::Ready(Err(this.fail(ErrorKind::ResponseTooLarge)));
+            }
+            let n = max.min(this.read_prefix.len());
+            buf.put_slice(&this.read_prefix[..n]);
+            this.read_prefix.drain(..n);
+            if let Some(left) = &mut this.read_remaining {
+                *left -= n;
+            }
+            return Poll::Ready(Ok(()));
+        }
         if this.read_remaining == Some(0) {
             // A body exactly at the cap may end here. Probe one byte to distinguish
             // EOF from overflow without returning or retaining any excess content.
@@ -386,7 +486,9 @@ impl AsyncWrite for Connection {
         }
         match Pin::new(&mut this.stream).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                this.progress.written(n);
+                if this.track_writes {
+                    this.progress.written(n);
+                }
                 if let Some(left) = &mut this.write_remaining {
                     *left -= n;
                 }

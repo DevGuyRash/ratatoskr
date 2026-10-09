@@ -9,6 +9,7 @@ use rtk_types::Timestamp;
 use std::{
     collections::VecDeque,
     future::Future,
+    io,
     net::IpAddr,
     pin::Pin,
     sync::{
@@ -131,9 +132,12 @@ pub fn network(ca: &Ca, origins: &[Origin], dns: Arc<dyn Dns>) -> Network {
 }
 
 pub async fn read_http(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
+    try_read_http(stream).await.unwrap()
+}
+pub async fn try_read_http(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let end = loop {
-        let b = stream.read_u8().await.unwrap();
+        let b = stream.read_u8().await?;
         bytes.push(b);
         assert!(bytes.len() <= 32768);
         if bytes.ends_with(b"\r\n\r\n") {
@@ -150,8 +154,8 @@ pub async fn read_http(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8
         })
         .unwrap_or(0);
     let mut body = vec![0; size];
-    stream.read_exact(&mut body).await.unwrap();
-    (headers, body)
+    stream.read_exact(&mut body).await?;
+    Ok((headers, body))
 }
 pub async fn write_http(
     stream: &mut (impl AsyncWrite + Unpin),
@@ -159,6 +163,14 @@ pub async fn write_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) {
+    try_write_http(stream, status, headers, body).await.unwrap();
+}
+pub async fn try_write_http(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
     let mut response = format!(
         "HTTP/1.1 {status} Result\r\ncontent-length: {}\r\nconnection: close\r\n",
         body.len()
@@ -167,9 +179,9 @@ pub async fn write_http(
         response.push_str(&format!("{name}: {value}\r\n"));
     }
     response.push_str("\r\n");
-    stream.write_all(response.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    stream.shutdown().await.unwrap();
+    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.shutdown().await
 }
 pub async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
     tokio::time::timeout(std::time::Duration::from_secs(10), task)

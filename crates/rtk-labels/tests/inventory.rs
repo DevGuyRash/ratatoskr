@@ -218,7 +218,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     assert!(rendered.declared_destinations.contains("missing"));
     assert_eq!(
         rendered.exported_objects,
-        "Objects shared outside this space: none. Historical: none, 0 host-readable disclosures."
+        "Objects shared outside this space: none. Historical: none."
     );
 }
 
@@ -259,5 +259,71 @@ proptest! {
             prop_assert!(rendered.chars().all(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')), "rendered declaration contains control or direction characters");
             prop_assert!(rendered.contains("Declarations are statements by members, not verified facts."));
         }
+    }
+}
+
+#[test]
+fn declaration_assurance_is_rendered_and_unapproved_destinations_are_refused() {
+    let mut rng = SeededRng::from_u64(905);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let org_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let member = member(&key);
+    let d = declaration(&member, "acme".into(), "Slack".into(), "plugin".into());
+    let org = OrgId::from_bytes([5; 16]);
+    let signed = Signed::sign(d.clone(), &key).unwrap();
+    let attestation = Signed::sign(
+        OrgEgressAttestation {
+            org,
+            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &d)
+                .unwrap(),
+        },
+        &org_key,
+    )
+    .unwrap();
+    let org_verifier = org_key.verifying_key();
+    for local in [false, true] {
+        let att = local.then_some((
+            &attestation,
+            &org_verifier,
+            EnforcementClass::X2,
+            true,
+            &org,
+        ));
+        let sequenced =
+            SequencedDeclaration::verify(signed.clone(), &key.verifying_key(), Seq(1), att)
+                .unwrap();
+        assert_eq!(
+            sequenced
+                .check_admission(&BTreeSet::new())
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotAdmitted
+        );
+        let approved = d.destinations.iter().map(|d| d.id).collect();
+        sequenced.check_admission(&approved).unwrap();
+        assert_eq!(
+            sequenced
+                .authorize_destination(
+                    d.destinations[0].id,
+                    d.policy_generation,
+                    d.issued_at,
+                    Some(&BTreeSet::new())
+                )
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        let inventory = plaintext_inventory(
+            d.space,
+            std::slice::from_ref(&member),
+            &[sequenced],
+            &BTreeMap::from([((d.member, d.device), d.policy_generation)]),
+            d.issued_at,
+        );
+        assert!(inventory.render().contains(if local {
+            "; locally-enforced."
+        } else {
+            "; declared."
+        }));
     }
 }

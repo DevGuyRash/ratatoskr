@@ -521,11 +521,41 @@ pub fn external_delivery(
 }
 
 /// Burned evidence still supports the fact of acceptance, never correctness or re-verification.
-pub fn burned_citation(authority: PrincipalId, at: Timestamp) -> String {
-    format!(
-        "attested by {authority} at {}; content no longer available.",
-        at.as_millis()
-    )
+/// `authority` must be a verified handle with its organization, or a `PrincipalId`, taken from
+/// authenticated identity state, never a display name. Non-identifier characters are escaped
+/// so caller-supplied text cannot inject controls, formatting or another attestation clause.
+/// Time is rendered in UTC from the supplied attestation time, never the local clock. Values
+/// beyond RFC 3339's calendar range use an exact, readable duration from the Unix epoch.
+pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> String {
+    let authority: String = authority
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':') {
+                c.to_string()
+            } else {
+                format!("\\u{{{:x}}}", u32::from(c))
+            }
+        })
+        .collect();
+    let millis = at.as_millis();
+    let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+        .ok()
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "Unix epoch + {} days {:02}:{:02}:{:02}.{:03}",
+                millis / 86_400_000,
+                (millis / 3_600_000) % 24,
+                (millis / 60_000) % 60,
+                (millis / 1_000) % 60,
+                millis % 1_000,
+            )
+        });
+    format!("attested by {authority} at {time}; content no longer available.")
 }
 
 // Compare with the payload's actual text/data fields, never metadata, opening keys or an

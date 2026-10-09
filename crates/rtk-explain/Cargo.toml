@@ -9,6 +9,21 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-proto.workspace = true
+rtk-crypto.workspace = true
+rtk-policy.workspace = true
+rtk-identity.workspace = true
+rtk-wake.workspace = true
+rtk-retention.workspace = true
+rtk-delivery.workspace = true
+rtk-labels.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rtk-codec.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 use rtk_proto::BrokerId;
 use rtk_store::*;
-use rtk_types::{Generation, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::Arc;
 
 // A lost append reply can be retried by a journal adapter before returning to its caller.
@@ -14,6 +14,9 @@ impl<J: JournalStore> JournalStore for LandedRetry<'_, J> {
     }
     async fn read_from(&self, s: Scope, p: u64, n: usize) -> StoreResult<Vec<JournalEntry>> {
         self.0.read_from(s, p, n).await
+    }
+    async fn find_dedup(&self, s: Scope, k: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        self.0.find_dedup(s, k).await
     }
     async fn advance_generation(&self, s: Scope, g: Generation, h: BrokerId) -> StoreResult<()> {
         self.0.advance_generation(s, g, h).await
@@ -122,6 +125,51 @@ pub async fn retry<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J)
             .unwrap(),
         Some(vec![121])
     );
+}
+
+pub async fn retry_skips_stale_validator<P: JournalApplier, J: JournalStore>(
+    primary: &P,
+    journal: &J,
+) {
+    let s = SpaceId::from_bytes([124; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([124; 32]));
+    let key = DedupKey([124; 32]);
+    primary
+        .advance_generation(s, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .advance_generation(Scope::Space(s), lease.generation, lease.holder)
+        .await
+        .unwrap();
+    rtk_env::failpoints::set("journal.after_apply", rtk_env::failpoints::Action::Error);
+    let first = commit_journal_first(
+        primary,
+        journal,
+        JournalKind::Authority,
+        lease,
+        (Scope::Space(s), key, vec![124]),
+        |_| Box::pin(async { Ok(()) }),
+        &apply,
+    )
+    .await;
+    rtk_env::failpoints::remove("journal.after_apply");
+    assert_eq!(
+        first.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let retry = commit_journal_first(
+        primary,
+        journal,
+        JournalKind::Authority,
+        lease,
+        (Scope::Space(s), key, vec![124]),
+        |_| Box::pin(async { Err(StoreError::Refused(Outcome::PolicyInputStale)) }),
+        &apply,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(retry, AppendOutcome::Deduplicated(_)));
 }
 pub async fn gap<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J, claim: SeqClaim) {
     assert_eq!(journal.qualification(), Qualification::LocalOnly);

@@ -9,6 +9,39 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-delivery.workspace = true
+rtk-labels.workspace = true
+rtk-net.workspace = true
+rtk-proto.workspace = true
+rtk-env.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+zeroize.workspace = true
+http.workspace = true
+tokio.workspace = true
+sfv.workspace = true
+time.workspace = true
+age.workspace = true
+
+[dev-dependencies]
+rtk-store.workspace = true
+rtk-store-pg.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rtk-testkit.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

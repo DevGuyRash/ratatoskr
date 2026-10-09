@@ -187,6 +187,11 @@ pub struct RecoveryEvent {
 }
 
 impl RecoveryEvent {
+    /// Exact total-loss principal marking for card/label consumers.
+    pub fn principal_marking(&self) -> Option<crate::markings::IdentityMarking> {
+        (self.kind == RecoveryEventKind::IdentityReissued)
+            .then_some(crate::markings::IdentityMarking::ReissuedNoContinuity)
+    }
     /// Sequencing-derived objection-window end.
     pub fn window_ends(&self) -> Timestamp {
         self.window_ends

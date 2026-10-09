@@ -24,7 +24,7 @@ impl RetryPolicy {
         p.validate()?;
         Ok(p)
     }
-    fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<()> {
         if self.max_attempts == 0
             || self.poison_after == 0
             || self.base == DurationMs::ZERO
@@ -79,9 +79,9 @@ pub fn retry_after(
     } else {
         rng.next_u64()
     };
-    let due = now
-        .checked_add(DurationMs::from_millis(delay))
-        .ok_or(Outcome::ExpiredUndelivered)?;
+    let Some(due) = now.checked_add(DurationMs::from_millis(delay)) else {
+        return Ok(RetryDecision::DeadLetter);
+    };
     if due.saturating_since(started_at) >= policy.horizon {
         Ok(RetryDecision::DeadLetter)
     } else {

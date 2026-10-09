@@ -1,0 +1,682 @@
+use crate::{ApiError, ErrorKind, dto::*, outcomes};
+use rtk_types::Outcome as F;
+use rtk_types::{CapabilityId, Outcome};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+mod sealed {
+    pub trait Sealed {}
+}
+/// Compile-time request/result pairing for the concrete operations in [`ops`].
+/// Sealed: adding an operation requires one reviewed entry in this catalogue.
+pub trait Operation: sealed::Sealed {
+    type Request: Serialize + DeserializeOwned + JsonSchema;
+    type Result: Serialize + DeserializeOwned + JsonSchema;
+    const ID: OperationId;
+    fn spec() -> &'static OperationSpec {
+        Self::ID.spec()
+    }
+    fn response(reply: Reply<Self::Result>) -> Result<Response<Self::Result>, ApiError> {
+        let result = Response {
+            operation: Self::ID,
+            schema: Self::spec().schema_id(),
+            reply,
+        };
+        validate_response(Self::spec(), &result)?;
+        Ok(result)
+    }
+}
+/// Only operations with an SSE event contract implement this marker.
+pub trait StreamOperation: Operation {}
+
+#[derive(Clone, Copy, Debug)]
+enum Profile {
+    Read,
+    Write,
+    Send,
+    Request,
+    Secret,
+    Link,
+    Registration,
+    Identity,
+    Bundle,
+    State,
+    Gated,
+}
+impl Profile {
+    fn outcomes(self) -> Vec<F> {
+        let mut result = vec![
+            F::Malformed,
+            F::Failed,
+            F::PolicyDenied,
+            F::PolicyInputStale,
+            F::PolicyStaleSyncRequired,
+            F::CapabilityAbsent,
+            F::CapabilityWithdrawn {
+                id: "core".parse().expect("static capability id"),
+            },
+            F::UnsupportedRequirement {
+                id: "core".parse().expect("static capability id"),
+            },
+            F::UnsupportedRequirementUnqualified,
+            F::UnsupportedForReachClass,
+            F::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            },
+            F::Overloaded,
+            F::TargetUnavailable,
+            F::NotFound,
+            F::TimedOut,
+            F::OutcomeUnknown { reason: None },
+        ];
+        if !matches!(self, Self::Read | Self::Gated) {
+            result.extend([
+                F::CeremonyRequired,
+                F::SeparationRequired,
+                F::JournalUnavailable,
+                F::Fenced,
+                F::OutcomeUnknown { reason: None },
+                F::TimedOut,
+                F::ProhibitedCombination {
+                    rule: "PC-01".parse().expect("static rule id"),
+                },
+                F::SignatureInvalid,
+                F::NotAdmitted,
+            ]);
+        }
+        match self {
+            Self::Read => result.extend([
+                F::NotVisible,
+                F::Unknown,
+                F::OfflineStale,
+                F::QuoteHiddenSyncRequired,
+                F::TargetMismatch,
+                F::NotAdmitted,
+            ]),
+            Self::Write => result.extend([
+                F::CasConflict,
+                F::LeavePending,
+                F::DeclinedByRecipientPolicy,
+            ]),
+            Self::Send => result.extend([
+                F::UnregisteredTarget,
+                F::DurablyQueued,
+                F::BudgetDenied,
+                F::BudgetUnboundable,
+                F::WakeDenied { reason: None },
+                F::WakeDowngraded { reason: None },
+                F::DeclinedByRecipientPolicy,
+                F::BurnedBeforeDelivery,
+                F::ExpiredUndelivered,
+                F::ExpiredUnacknowledged,
+                F::EpochStale,
+                F::UnsupportedForRecipient,
+                F::HeaderMismatch,
+                F::BurnConflictsRetentionFloor,
+                F::BurnConflictsAcceptanceContract,
+                F::QuoteWeakensClass,
+                F::QuoteNotInTarget,
+                F::QuoteDeniedByAuthor,
+                F::QuoteHiddenSyncRequired,
+                F::MentionUnresolved,
+                F::NotNotifiedRecipientPolicy,
+                F::ValidNotDelivered,
+                F::DependencyMissing,
+                F::DependencyBurned,
+            ]),
+            Self::Request => {
+                result.extend(Self::Send.outcomes());
+                result.extend(Self::Secret.outcomes());
+                result.extend([
+                    F::DeclinedByExecutor,
+                    F::NoWillingExecutor,
+                    F::CasConflict,
+                    F::ExpiredUnmet,
+                    F::Fired,
+                    F::Withheld,
+                    F::ExtensionBudgetExceeded {
+                        axis: rtk_types::MeterAxis::Fuel,
+                    },
+                ]);
+            }
+            Self::Secret => result.extend([
+                F::SecretUseDenied { reason: None },
+                F::SecretBudgetExhausted,
+                F::SecretBudgetUnreachable,
+                F::UnsupportedForRecipient,
+                F::CellWouldSeal,
+                F::SecretBudgetZeroVeiledRefused,
+                F::TwinNotDistinct,
+                F::TwinNotIndependent,
+                F::ImportedPendingActivation,
+                F::IssuanceAborted,
+                F::CasConflict,
+                F::DeclinedByRecipientPolicy,
+            ]),
+            Self::Link => result.extend([
+                F::NotVisible,
+                F::TargetMismatch,
+                F::DeclinedByRecipientPolicy,
+                F::QuoteDeniedByAuthor,
+                F::UnsupportedForRecipient,
+                F::BurnConflictsRetentionFloor,
+            ]),
+            Self::Registration => result.extend([
+                F::DeclinedByRecipientPolicy,
+                F::BurnedBeforeDelivery,
+                F::Withheld,
+                F::UnsupportedForRecipient,
+            ]),
+            Self::Identity => result.extend([
+                F::DeviceDuplicate,
+                F::BrokerRecordRegressed,
+                F::HandleUnavailable,
+                F::HandleRetired,
+                F::DeclinedByRecipientPolicy,
+                F::LeavePending,
+                F::CasConflict,
+            ]),
+            Self::Bundle => result.extend([
+                F::BundleStale,
+                F::OfflineStale,
+                F::ExpiredUndelivered,
+                F::EpochStale,
+                F::CasConflict,
+                F::HeaderMismatch,
+                F::BurnedBeforeDelivery,
+            ]),
+            Self::State => result.extend([F::CasConflict, F::NotVisible, F::DependencyMissing]),
+            Self::Gated => result = vec![F::CapabilityAbsent],
+        }
+        result.sort_by_key(ToString::to_string);
+        result.dedup_by(|a, b| outcomes::same_family(a, b));
+        result
+    }
+}
+
+/// One operation, shared by all surfaces. HTTP POSTs always carry its JSON argument object.
+pub struct OperationSpec {
+    pub id: OperationId,
+    pub schema_revision: u32,
+    pub description: &'static str,
+    pub streaming: bool,
+    profile: Profile,
+    request: fn(&mut SchemaGenerator) -> Schema,
+    response: fn(&mut SchemaGenerator) -> Schema,
+    decode: fn(&[u8]) -> Result<Request, ApiError>,
+    check_response: fn(&[u8]) -> Result<(), ApiError>,
+}
+impl OperationSpec {
+    /// The MCP name is also the dispatch key; surfaces must not guess its inverse.
+    pub fn mcp_name(&self) -> String {
+        self.id.as_str().replace(['.', '-'], "_")
+    }
+    /// Per-operation semantic revision. Tier-0 registration is an integration obligation.
+    pub fn schema_id(&self) -> CapabilityId {
+        format!("cli.json.{}/{}", self.id.as_str(), self.schema_revision)
+            .parse()
+            .expect("static schema capability id")
+    }
+    pub fn path(&self) -> String {
+        format!("/v1/operations/{}", self.id.as_str())
+    }
+    pub fn read_only(&self) -> bool {
+        matches!(self.profile, Profile::Read)
+            && !self.allows(&Outcome::ViewConsumedUnconfirmed)
+            && self.id != OperationId::Rehearse
+    }
+    pub fn outcomes(&self) -> Vec<F> {
+        let mut result = self.profile.outcomes();
+        use OperationId::*;
+        match self.id {
+            MessageRead | AttachmentRead | Inbox | InboxWatch | MessageSearch | LocatorResolve
+            | LinkOpen | LinkRedeem | NoticeList => {
+                result.extend([
+                    F::TargetBurned,
+                    F::ViewConsumedUnconfirmed,
+                    F::DecryptFailed,
+                ]);
+            }
+            SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            _ => {}
+        }
+        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon) {
+            result.push(F::DurablyQueued);
+        }
+        if self.id == StateWrite {
+            result.push(F::EpochStale);
+        }
+        result.sort_by_key(ToString::to_string);
+        result.dedup_by(|a, b| outcomes::same_family(a, b));
+        result
+    }
+    pub fn allows(&self, outcome: &Outcome) -> bool {
+        self.outcomes()
+            .iter()
+            .any(|allowed| outcomes::same_family(allowed, outcome))
+    }
+    /// D1 pairing is unavailable; a missing media review record only affects call assurance.
+    pub fn build_refusal_reason(&self) -> Option<&'static str> {
+        (self.id == OperationId::Pair).then_some("no-vetting-record:cpace")
+    }
+    pub fn build_refusal(&self) -> Option<Outcome> {
+        matches!(self.profile, Profile::Gated).then_some(Outcome::CapabilityAbsent)
+    }
+    pub fn request_schema(&self) -> Value {
+        self.standalone(false)
+    }
+    pub fn response_schema(&self) -> Value {
+        self.standalone(true)
+    }
+    fn standalone(&self, response: bool) -> Value {
+        let mut g = schemars::generate::SchemaSettings::draft2020_12()
+            .with_transform(crate::schema::bound_integers)
+            .into_generator();
+        let body = if response {
+            self.response_in(&mut g)
+        } else {
+            (self.request)(&mut g)
+        };
+        let mut root = serde_json::to_value(body).expect("schema is JSON");
+        let definitions = g.take_definitions(true);
+        if !response
+            && let Some(name) = root
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+        {
+            root = definitions[name].clone();
+        }
+        root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+        root["$id"] = json!(format!(
+            "urn:ratatoskr:{}:{}",
+            self.schema_id(),
+            if response { "response" } else { "request" }
+        ));
+        root["$defs"] = json!(definitions);
+        root
+    }
+    pub(crate) fn request_in(&self, g: &mut SchemaGenerator) -> Schema {
+        (self.request)(g)
+    }
+    pub(crate) fn response_in(&self, g: &mut SchemaGenerator) -> Schema {
+        let native = (self.response)(g);
+        let mut constraints = json!({"properties":{
+            "operation":{"const": self.id.as_str()}, "schema":{"const": self.schema_id()},
+            "reply":{"if":{"properties":{"status":{"const":"reported"}}, "required":["status"]},
+                "then":{"allOf":[{
+                    "if":{"properties":{"outcome":{"const":"ceremony-required"}},"required":["outcome"]},
+                    "then":{"properties":{"proposal_id":{"not":{"type":"null"}}},"required":["proposal_id"]}
+                }, {
+                    "if":{"properties":{"outcome":{"const":"overloaded"}},"required":["outcome"]},
+                    "then":{"properties":{"retry_after":{"not":{"type":"null"}}},"required":["retry_after"]}
+                }]}}
+        }});
+        if self.build_refusal().is_some() {
+            constraints["properties"]["reply"] = json!({"properties":{"status":{"const":"reported"},"outcome":{"const":"capability-absent"},"result":{"type":"null"},"reason":{"const":self.build_refusal_reason()}},"required":["status","outcome","result","reason"]});
+        }
+        schemars::json_schema!({"allOf":[native,constraints]})
+    }
+    /// Decode untrusted arguments, checking framing size, closed DTO fields and native IDs.
+    pub fn decode_request(&self, bytes: &[u8]) -> Result<Request, ApiError> {
+        bounded(bytes)?;
+        (self.decode)(bytes).or_else(|error| {
+            if let Ok(arguments) = decode::<Value>(bytes) {
+                self.check_bounds(&arguments)?;
+            }
+            Err(error)
+        })
+    }
+    /// Preserve exact bound outcomes when DTO deserialization rejects a request.
+    fn check_bounds(&self, arguments: &Value) -> Result<(), ApiError> {
+        if self.id == OperationId::BundleImport
+            && let Some(uploads) = arguments.get("uploads").and_then(Value::as_array)
+            && !(1..=rtk_types::defaults::BUNDLE_MAX_QR_PARTS as usize).contains(&uploads.len())
+        {
+            return Err(ApiError::new(ErrorKind::BoundViolated(
+                rtk_types::Param::BundleMaxQrParts,
+            )));
+        }
+        let policy = match self.id {
+            OperationId::SecretPut => &arguments["metadata"]["policy"],
+            OperationId::SecretRelay => &arguments["relay"]["narrowing"],
+            OperationId::Preflight if arguments["action"]["operation"] == "secret.put" => {
+                &arguments["action"]["arguments"]["metadata"]["policy"]
+            }
+            _ => return Ok(()),
+        };
+        if policy
+            .get("q_l")
+            .and_then(Value::as_u64)
+            .is_some_and(|bits| bits > u64::from(rtk_types::defaults::Q_L_CAP_BITS))
+        {
+            return Err(ApiError::new(ErrorKind::BoundViolated(
+                rtk_types::Param::QL,
+            )));
+        }
+        Ok(())
+    }
+    /// Check a complete server/CLI/MCP response against the same typed contract.
+    pub fn validate_response(&self, bytes: &[u8]) -> Result<(), ApiError> {
+        bounded(bytes)?;
+        (self.check_response)(bytes)
+    }
+}
+pub(crate) fn bounded(bytes: &[u8]) -> Result<(), ApiError> {
+    if bytes.len() > MAX_JSON_BYTES {
+        Err(ApiError::new(ErrorKind::SizeLimit))
+    } else {
+        Ok(())
+    }
+}
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    bounded(bytes)?;
+    serde_json::from_slice(bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
+}
+// Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
+// RawValue also preserves duplicate fields for the operation's decoder to reject.
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct RequestEnvelope {
+    #[serde(deserialize_with = "operation_name")]
+    pub operation: OperationId,
+    pub arguments: Box<serde_json::value::RawValue>,
+}
+
+fn operation_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<OperationId, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+impl<'de> Deserialize<'de> for RequestEnvelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a request object"));
+        }
+        Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl RequestEnvelope {
+    fn decode(self) -> Result<Request, ApiError> {
+        self.operation
+            .spec()
+            .decode_request(self.arguments.get().as_bytes())
+    }
+}
+
+pub(crate) fn validate_response<T>(
+    spec: &OperationSpec,
+    response: &Response<T>,
+) -> Result<(), ApiError> {
+    if response.operation != spec.id || response.schema != spec.schema_id() {
+        return Err(ApiError::new(ErrorKind::InvalidResponse));
+    }
+    match &response.reply {
+        Reply::Completed { .. } if spec.build_refusal().is_some() => {
+            return Err(ApiError::new(ErrorKind::InvalidResponse));
+        }
+        Reply::Reported {
+            outcome,
+            proposal_id,
+            retry_after,
+            reason,
+            result,
+            ..
+        } if !spec.allows(outcome)
+            || (*outcome == Outcome::CeremonyRequired && proposal_id.is_none())
+            || (*outcome == Outcome::Overloaded && retry_after.is_none())
+            || (spec.build_refusal().is_some()
+                && (result.is_some() || reason.as_deref() != spec.build_refusal_reason())) =>
+        {
+            return Err(ApiError::new(ErrorKind::InvalidResponse));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+macro_rules! stream_marker {
+    (true, $name:ident) => {
+        impl StreamOperation for $name {}
+    };
+    (false, $name:ident) => {};
+}
+macro_rules! catalogue {
+    ($( $name:ident: $id:literal, $revision:literal, $req:ty => $res:ty, $profile:ident, $stream:tt, $description:literal; )+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+        pub enum OperationId { $(#[serde(rename = $id)] $name,)+ }
+        impl OperationId {
+            pub const ALL: &'static [Self] = &[$(Self::$name,)+];
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$name => $id,)+ } }
+            pub fn spec(self) -> &'static OperationSpec { &CATALOGUE[self as usize] }
+        }
+        impl std::fmt::Display for OperationId { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) } }
+        impl std::str::FromStr for OperationId {
+            type Err = ApiError;
+            fn from_str(text: &str) -> Result<Self,Self::Err> { match text { $($id => Ok(Self::$name),)+ _ => Err(ApiError::new(ErrorKind::UnknownOperation)) } }
+        }
+        #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+        #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
+        pub enum Request { $(#[serde(rename = $id)] $name($req),)+ }
+        impl<'de> Deserialize<'de> for Request {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                <RequestEnvelope as Deserialize>::deserialize(deserializer)?.decode().map_err(serde::de::Error::custom)
+            }
+        }
+        impl Request {
+            pub fn operation(&self) -> OperationId { match self { $(Self::$name(_) => OperationId::$name,)+ } }
+            pub fn from_json(bytes: &[u8]) -> Result<Self,ApiError> {
+                decode::<RequestEnvelope>(bytes)?.decode()
+            }
+            /// Encode only the operation's arguments, checking the transport contract.
+            pub fn arguments_json(&self) -> Result<Vec<u8>,ApiError> {
+                let bytes = match self { $(Self::$name(args) => serde_json::to_vec(args),)+ }
+                    .map_err(|_| ApiError::new(ErrorKind::InvalidInput))?;
+                self.operation().spec().decode_request(&bytes)?;
+                Ok(bytes)
+            }
+        }
+        /// Concrete, zero-sized operation markers. These are not plugins or execution handlers.
+        pub mod ops {
+            use super::*;
+            $(pub struct $name;
+              impl sealed::Sealed for $name {}
+              impl Operation for $name { type Request = $req; type Result = $res; const ID: OperationId = OperationId::$name; }
+              stream_marker!($stream, $name);
+            )+
+        }
+        static CATALOGUE: &[OperationSpec] = &[$(OperationSpec {
+            id: OperationId::$name, schema_revision: $revision, description: $description,
+            streaming: $stream, profile: Profile::$profile,
+            request: |g| g.subschema_for::<$req>(), response: |g| g.subschema_for::<Response<$res>>(),
+            decode: |b| decode::<$req>(b).map(Request::$name),
+            check_response: |b| {
+                let response = decode::<Response<$res>>(b).map_err(|_| ApiError::new(ErrorKind::InvalidResponse))?;
+                validate_response(OperationId::$name.spec(), &response)
+            },
+        },)+];
+    };
+}
+
+pub fn operations() -> &'static [OperationSpec] {
+    CATALOGUE
+}
+pub fn operation(id: &str) -> Result<&'static OperationSpec, ApiError> {
+    Ok(id.parse::<OperationId>()?.spec())
+}
+
+/// Resolve exactly the name emitted by `mcp_tools`, including IDs containing hyphens.
+pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError> {
+    operations()
+        .iter()
+        .find(|spec| spec.mcp_name() == name)
+        .ok_or_else(|| ApiError::new(ErrorKind::UnknownOperation))
+}
+
+// Each line is one user-facing operation, including commands that remain build-gated.
+// Adding a row updates dispatch, typed client bindings and both generated documents.
+catalogue! {
+    Evidence: "evidence", 3, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
+    SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
+    SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
+    CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
+    ApprovalRevoke: "approval.revoke", 2, MessageRequest => ApprovalRevocationResult, Write, false, "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.";
+    SubscriptionRequest: "subscription.request", 2, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
+    ReputationInspect: "reputation.inspect", 2, PageRequest => Page<ReputationInput>, Read, false, "Read the caller's local reputation inputs and whether their evidence survives.";
+    ReputationRespond: "reputation.respond", 2, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
+    HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
+    HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
+    Up: "up", 2, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
+    Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
+    DaemonStart: "daemon.start", 2, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
+    DaemonStop: "daemon.stop", 2, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    DaemonStatus: "daemon.status", 2, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles and earned platform classes.";
+    Run: "run", 2, RunRequest => RunResult, Secret, false, "Launch an agent with scoped per-process secret mounts.";
+    SpaceCreate: "space.create", 3, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
+    SpaceList: "space.list", 2, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
+    SpaceGet: "space.get", 2, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
+    SpaceUpdate: "space.update", 3, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
+    SpaceLeave: "space.leave", 2, SpaceRequest => Committed, Identity, false, "Leave a space, reporting pending removal honestly.";
+    SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
+    SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
+    SpaceFork: "space.fork", 3, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
+    ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
+    ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
+    ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";
+    TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
+    TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
+    TemplateApply: "template.apply", 3, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
+    Dm: "dm", 2, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
+    Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
+    Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
+    JoinApprove: "join.approve", 2, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    MessageSend: "message.send", 4, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
+    MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
+    MessageEdit: "message.edit", 2, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
+    MessageCrossPost: "message.cross-post", 2, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
+    MessageSearch: "message.search", 2, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
+    Inbox: "inbox", 2, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries.";
+    InboxWatch: "inbox.watch", 2, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
+    Ack: "ack", 2, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
+    RequestSubmit: "request.submit", 2, RequestSubmitRequest => RequestView, Request, false, "Submit a typed domain request with a required deadline.";
+    RequestGet: "request.get", 2, RequestRef => RequestView, Read, false, "Read operational, acceptance and dispute state.";
+    RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
+    RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
+    RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
+    RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
+    Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
+    ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";
+    ClaimRelease: "claim.release", 2, ClaimRequest => Committed, Request, false, "Release a claim under its current generation.";
+    Result: "result", 2, ResultRequest => RequestView, Request, false, "Return a typed result under the current claim.";
+    Accept: "accept", 2, AcceptRequest => RequestView, Request, false, "Accept a result with signed, referenced evidence.";
+    Approve: "approve", 2, ApproveRequest => ProposalView, Write, false, "Propose or submit an approval; absent ceremony returns a proposal ID.";
+    Confirm: "confirm", 2, ConfirmRequest => Committed, Identity, false, "Verify a signed ceremony confirmation on an authenticated ceremony path.";
+    ProposalGet: "proposal.get", 2, ProposalRequest => ProposalView, Read, false, "Fetch typed fields for local ceremony rendering.";
+    Reconcile: "reconcile", 4, ReconcileRequest => Committed, Request, false, "Resolve a request's uncertain effect, optionally naming its attempt; the endpoint signs confirmed-done, confirmed-not-done or abandoned.";
+    ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
+    ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
+    Explain: "explain", 3, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
+    Preflight: "preflight", 10, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
+    RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
+    RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
+    RoleCreate: "role.create", 2, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document.";
+    RoleEdit: "role.edit", 2, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation.";
+    RoleReplaceAuthority: "role.replace-authority", 2, RoleWriteRequest => RoleView, Identity, false, "Replace effective authority under governance checks.";
+    GrantIssue: "grant.issue", 2, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
+    GrantRevoke: "grant.revoke", 2, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
+    GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
+    ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
+    ConsentNarrow: "consent.narrow", 3, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
+    ConsentLoosen: "consent.loosen", 2, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
+    ConsentReplace: "consent.replace", 2, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
+    ConsentBridgeOptIn: "consent.bridge-opt-in", 2, ControllerStatementRequest => Committed, Identity, false, "Opt into a named bridge under controller threshold and expiry rules.";
+    ConsentWithdraw: "consent.withdraw", 3, ConsentNarrowRequest => Committed, Identity, false, "Withdraw future consent without claiming recall of previous disclosures.";
+    ConsentAnswer: "consent.answer", 2, ControllerStatementRequest => Committed, Identity, false, "Answer an airlock ask with the canonical controller statement.";
+    ConsentDerivativeRelax: "consent.derivative-relax", 2, ControllerStatementRequest => Committed, Identity, false, "Authorize a relaxation for future derivatives only.";
+    ControllerGet: "controller.get", 2, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
+    ControllerChange: "controller.change", 2, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
+    ControllerVeto: "controller.veto", 2, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
+    ControllerRevert: "controller.revert", 2, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
+    LinkCreate: "link.create", 2, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkGet: "link.get", 2, LinkRequest => LinkView, Read, false, "Read public link metadata.";
+    LinkList: "link.list", 2, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
+    LinkOpen: "link.open", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkPost: "link.post", 2, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
+    LinkRevoke: "link.revoke", 2, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
+    Paste: "paste", 3, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
+    Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
+    LocatorResolve: "locator.resolve", 2, LocatorResolveRequest => MessageView, Read, false, "Resolve a locator with uniform not-visible for private or unknown targets.";
+    StateRead: "state.read", 2, StateReadRequest => StateValue, Read, false, "Read a current register value.";
+    StateWrite: "state.write", 2, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
+    StateHistory: "state.history", 2, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
+    StateWatch: "state.watch", 2, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
+    SecretPut: "secret.put", 6, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
+    SecretList: "secret.list", 2, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
+    SecretGet: "secret.get", 2, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
+    SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
+    SecretRelay: "secret.relay", 6, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
+    SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
+    SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
+    SecretReveal: "secret.reveal", 2, SecretRevealRequest => ProposalView, Secret, false, "Propose a separated reveal; no value can be returned by this API.";
+    WebhookRegister: "webhook.register", 2, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
+    WebhookGet: "webhook.get", 2, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
+    WebhookList: "webhook.list", 2, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
+    WebhookRemove: "webhook.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
+    WebhookVerify: "webhook.verify", 2, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
+    WebhookRotate: "webhook.rotate", 3, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
+    BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
+    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
+    BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
+    BridgeLink: "bridge.link", 2, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
+    BridgeConfirm: "bridge.confirm", 2, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
+    NotifyAdd: "notify.add", 2, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
+    NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
+    NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
+    GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the gateway with an explicit operator and infrastructure declaration.";
+    GatewayStatus: "gateway.status", 2, Empty => GatewayView, Read, false, "Read the gateway's declared plaintext inventory.";
+    GatewayStop: "gateway.stop", 2, Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
+    DelegateCreate: "delegate.create", 2, DelegateCreateRequest => DelegateView, Identity, false, "Create a scoped delegate and separated credential handoff.";
+    DelegateRevoke: "delegate.revoke", 2, PrincipalRequest => Committed, Identity, false, "Revoke a delegate and its future actions.";
+    CallStart: "call.start", 4, CallStartRequest => CallView, Write, false, "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", 4, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", 4, CallRequest => CallView, Write, false, "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", 4, CallRequest => CallView, Write, false, "End the announced call for its participants under call policy; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", 4, CallControlRequest => CallView, Write, false, "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.";
+    CallRecord: "call.record", 2, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
+    BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
+    BlobRead: "blob.read", 3, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
+    BlobRemove: "blob.remove", 3, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
+    BundleExport: "bundle.export", 4, BundleExportRequest => Vec<CompletedTransfer>, Bundle, false, "Export signed bundles in bundle-number order, or encoded QR parts in sequence/part order, as caller-owned transfers.";
+    BundleImport: "bundle.import", 4, BundleImportRequest => BundleResult, Bundle, false, "Import bounded bundles idempotently through the normal validators.";
+    NoticePost: "notice.post", 2, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
+    NoticeList: "notice.list", 2, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
+    Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
+    Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
+    Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
+    Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
+    Enroll: "enroll", 2, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment with separated secret-material handling.";
+    DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
+    DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
+    DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
+    DeviceRotate: "device.rotate", 2, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
+    KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
+    KeyBind: "key.bind", 2, ControllerStatementRequest => Committed, Identity, false, "Bind an external key to a role through the required ceremony.";
+    KeyRevoke: "key.revoke", 2, KeyRequest => Committed, Identity, false, "Revoke a key in its exact authority scope.";
+    Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
+    Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
+    DirectorySearch: "directory.search", 2, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
+    HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
+}

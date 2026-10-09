@@ -204,7 +204,7 @@ fn merge_is_idempotent_for_rewritten_rules() {
 }
 
 #[test]
-fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
+fn reordered_narrowing_is_valid_and_merges_with_itself() {
     let make = |subject, scope| mention_rule(subject, scope, None, 100);
     let role = ConsentSubject::Role {
         space: space(1),
@@ -228,14 +228,14 @@ fn ambiguous_identity_mapping_fails_closed_with_cas_conflict() {
         ],
     );
     assert!(validate_narrowing(&base, &side).is_ok());
-    assert_eq!(
-        merge_narrowings(&base, &side, &side),
-        Err(PolicyError::CasConflict)
-    );
+    let merged = merge_narrowings(&base, &side, &side).unwrap();
+    assert_eq!(merged.rules, side.rules);
+    assert_eq!(merged.base_version, Some(base.version));
+    assert_eq!(merged.version, side.version + 1);
 }
 
 #[test]
-fn unmatched_allowances_and_asks_require_renarrowing() {
+fn narrowing_cannot_add_unmatched_allowances_or_asks() {
     let make = |subject, decision, ceiling, expiry| {
         ConsentRule::new(
             subject,
@@ -295,11 +295,14 @@ fn unmatched_allowances_and_asks_require_renarrowing() {
                 make(ConsentSubject::Anyone, decision, ceiling, expiry),
             ],
         );
-        assert!(validate_narrowing(&base, &left).is_ok());
+        assert_eq!(
+            validate_narrowing(&base, &left),
+            Err(PolicyError::NonMonotoneConsent)
+        );
         for (left, right) in [(&left, &right), (&right, &left)] {
             let error = merge_narrowings(&base, left, right).unwrap_err();
-            assert_eq!(error, PolicyError::CasConflict);
-            assert_eq!(error.outcome().to_string(), "cas-conflict");
+            assert_eq!(error, PolicyError::NonMonotoneConsent);
+            assert_eq!(error.outcome().to_string(), "policy-denied");
         }
     }
 }
@@ -318,17 +321,19 @@ fn different_base_expiries_with_the_same_key_are_ambiguous() {
     let left = manifest(2, vec![make(100), make(50)]);
     let right = manifest(2, vec![make(50), make(200)]);
     let third = manifest(2, vec![make(100), make(100)]);
-    // Guessing identities here can yield expiry 50 in one association order and 100 in another.
-    // These are valid individual narrowings, but their edits need an unambiguous base to merge.
+    // `left` can be read as shortening either rule, so merging it would guess an identity.
+    // `right` and `third` each have one possible pairing, so they merge rule by rule.
     for side in [&left, &right, &third] {
         assert!(validate_narrowing(&base, side).is_ok());
     }
-    for (left, right) in [(&left, &right), (&right, &left), (&right, &third)] {
+    for (left, right) in [(&left, &right), (&right, &left), (&left, &third)] {
         assert_eq!(
             merge_narrowings(&base, left, right),
             Err(PolicyError::CasConflict)
         );
     }
+    let merged = merge_narrowings(&base, &right, &third).unwrap();
+    assert!(merged.rules.contains(&make(50)) && merged.rules.contains(&make(100)));
 }
 
 #[test]
@@ -390,4 +395,72 @@ fn a_shorter_allow_does_not_lapse_a_concurrent_deny_early() {
             expected
         );
     }
+}
+
+/// The dead-end lookahead keeps the preferred (unchanged) copy for the first of two identical
+/// rules; ignoring that preference makes the merge non-associative. Found by the reviewer fuzz.
+#[test]
+fn lookahead_preference_keeps_merges_associative() {
+    let contact = |subject, ceiling, scope, reveal| {
+        ConsentRule::new(
+            subject,
+            ConsentAction::Contact,
+            ConsentDecision::Allow,
+            ceiling,
+            scope,
+            Some(Timestamp::from_millis(150)),
+            reveal,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let s1 = SpaceId::from_bytes([1; 16]);
+    let p1 = ConsentSubject::Principal(PrincipalId::from_bytes([1; 16]));
+    let anyone = contact(ConsentSubject::Anyone, None, ConsentScope::Global, true);
+    let capped = |reveal| {
+        contact(
+            ConsentSubject::Anyone,
+            Some(WakeLevel::Urgent),
+            ConsentScope::Space(s1),
+            reveal,
+        )
+    };
+    let thread = ConsentScope::Thread(s1, ThreadId::from_bytes([1; 16]));
+    let base = manifest(1, vec![anyone.clone(), anyone.clone(), capped(true)]);
+    let left = manifest(
+        2,
+        vec![
+            anyone.clone(),
+            contact(p1.clone(), None, thread, false),
+            capped(true),
+        ],
+    );
+    let right = manifest(
+        2,
+        vec![
+            capped(true),
+            contact(p1, None, ConsentScope::Global, false),
+            anyone.clone(),
+        ],
+    );
+    let third = manifest(2, vec![anyone.clone(), anyone, capped(false)]);
+    let grouped_left = merge_narrowings(
+        &base,
+        &merge_narrowings(&base, &left, &right).unwrap(),
+        &third,
+    )
+    .unwrap();
+    let grouped_right = merge_narrowings(
+        &base,
+        &left,
+        &merge_narrowings(&base, &right, &third).unwrap(),
+    )
+    .unwrap();
+    let sorted = |m: &ConsentManifest| {
+        let mut rules: Vec<String> = m.rules.iter().map(|rule| format!("{rule:?}")).collect();
+        rules.sort();
+        rules
+    };
+    assert_eq!(sorted(&grouped_left), sorted(&grouped_right));
 }

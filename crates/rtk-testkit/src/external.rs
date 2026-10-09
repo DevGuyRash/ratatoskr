@@ -19,7 +19,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -81,22 +83,26 @@ pub struct ExternalCounts {
 pub struct ExternalFake {
     server: HttpsServer,
     state: Arc<Mutex<Ledger>>,
+    performed: watch::Receiver<u64>,
 }
 
 impl ExternalFake {
     /// Starts the fake on a loopback port with a certificate issued by `ca`.
     pub async fn start(ca: &TestCa, mode: ExternalMode) -> Self {
         let state = Arc::new(Mutex::new(Ledger::default()));
+        let (performed, receiver) = watch::channel(0);
         let router = Router::new()
             .route("/effect", post(effect))
             .route("/outcome/{key}", get(lookup))
             .with_state(Shared {
                 mode,
                 ledger: Arc::clone(&state),
+                performed,
             });
         Self {
             server: HttpsServer::start(ca, router).await,
             state,
+            performed: receiver,
         }
     }
 
@@ -131,6 +137,16 @@ impl ExternalFake {
         lock(&self.state).counts
     }
 
+    /// Waits until at least `n` effects have actually happened. Bound this wait at the test
+    /// harness edge; it observes effects independently of delayed or lost HTTP responses.
+    pub async fn wait_for_performed(&self, n: u64) {
+        self.performed
+            .clone()
+            .wait_for(|count| *count >= n)
+            .await
+            .expect("fake is running");
+    }
+
     /// How many times the effect identified by `key` was actually carried out.
     pub fn performed_for(&self, key: &str) -> u64 {
         lock(&self.state)
@@ -145,6 +161,7 @@ impl ExternalFake {
 struct Shared {
     mode: ExternalMode,
     ledger: Arc<Mutex<Ledger>>,
+    performed: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -198,7 +215,9 @@ async fn effect(
         if let Some(Disposition::FailBefore(status)) = disposition {
             return status_response(status);
         }
-        (handle(&mut ledger, shared.mode, key), disposition)
+        let response = handle(&mut ledger, shared.mode, key);
+        shared.performed.send_replace(ledger.counts.performed);
+        (response, disposition)
     };
     match disposition {
         Some(Disposition::FailAfter(status)) => status_response(status),

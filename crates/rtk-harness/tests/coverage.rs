@@ -1,0 +1,57 @@
+use proptest::prelude::*;
+use rtk_harness::coverage::{combination_report, covering_array};
+use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS};
+#[test]
+fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execution() {
+    let report = combination_report([1; 32], 17).unwrap();
+    for pair in &report.manifest.pairs {
+        assert!(
+            report
+                .planned_rows
+                .iter()
+                .any(|row| row.get(&pair.first) == Some(&pair.first_class)
+                    && row.get(&pair.second) == Some(&pair.second_class))
+        );
+        if pair.covered {
+            assert!(
+                report.observed_capabilities.contains(&pair.first)
+                    && report.observed_capabilities.contains(&pair.second)
+            );
+        }
+    }
+    assert!(report.manifest.pairs.iter().any(|p| p.covered));
+    assert!(report.manifest.pairs.iter().any(|p| !p.covered));
+    assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
+    assert_eq!(NAMED_GROUPS.len(), 21);
+    assert!(report.manifest.groups.iter().all(|g| !g.covered));
+    assert!(report.manifest.signature.is_none());
+    assert_eq!(
+        covering_array(&report.manifest.parameter_partitions).unwrap(),
+        report.planned_rows
+    );
+}
+proptest! {
+    #[test]
+    fn pairwise_rows_are_complete_for_unequal_class_counts(counts in prop::collection::vec(1usize..5,1..12)){
+        let manifest=EvidenceManifest::new([0;32],"test");
+        let partitions=manifest.parameter_partitions.keys().zip(&counts).map(|(id,n)|(id.clone(),(0..*n).map(|i|format!("class-{i}")).collect::<Vec<_>>())).collect::<std::collections::BTreeMap<_,_>>();
+        let rows=covering_array(&partitions).unwrap();let axes=partitions.iter().collect::<Vec<_>>();
+        for (i,(a,classes)) in axes.iter().enumerate(){for (b,other) in axes.iter().skip(i+1){for av in *classes{for bv in *other{prop_assert!(rows.iter().any(|row|row.get(*a)==Some(av)&&row.get(*b)==Some(bv)));}}}}
+    }
+}
+
+#[test]
+fn stub_owners_cannot_gain_evidence_from_a_harness_model() {
+    let report = combination_report([9; 32], 3).unwrap();
+    for name in ["secret.budget.partitioned", "core.typed-outcomes"] {
+        let id = rtk_types::capabilities::lookup(name)
+            .unwrap()
+            .capability_id();
+        assert!(!report.observed_capabilities.contains(&id), "{name}");
+    }
+    let canonical = rtk_harness::canonical_scenario();
+    assert_eq!(
+        canonical.evidence,
+        rtk_types::EvidenceStatus::ImplementedUnproven
+    );
+}

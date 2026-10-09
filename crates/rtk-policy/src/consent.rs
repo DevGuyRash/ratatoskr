@@ -768,26 +768,112 @@ pub fn validate_narrowing(old: &ConsentManifest, new: &ConsentManifest) -> Resul
     {
         return Err(PolicyError::NonMonotoneConsent);
     }
-    for old_rule in &old.rules {
-        let Some(_new_rule) = new
-            .rules
-            .iter()
-            .find(|candidate| narrowing_candidate(old_rule, candidate))
-        else {
-            return Err(PolicyError::NonMonotoneConsent);
-        };
+    // Rules have no identity, so accept when some one-to-one pairing exists in which every old
+    // rule has its own narrowed counterpart and every unpaired new rule is a deny. Both sides
+    // must be coverable (Mendelsohn-Dulmage), and the answer never depends on rule order.
+    let narrows = |old_index: usize, new_index: usize| {
+        narrowing_candidate(&old.rules[old_index], &new.rules[new_index])
+    };
+    let new_non_deny: Vec<usize> = (0..new.rules.len())
+        .filter(|&index| new.rules[index].decision() != ConsentDecision::Deny)
+        .collect();
+    let old_all: Vec<usize> = (0..old.rules.len()).collect();
+    if covers(&old_all, new.rules.len(), &narrows)
+        && covers(&new_non_deny, old.rules.len(), &|n, o| narrows(o, n))
+    {
+        Ok(())
+    } else {
+        Err(PolicyError::NonMonotoneConsent)
     }
-    for rule in &new.rules {
-        if !old
-            .rules
-            .iter()
-            .any(|old_rule| narrowing_candidate(old_rule, rule))
-            && rule.decision() != ConsentDecision::Deny
-        {
-            return Err(PolicyError::NonMonotoneConsent);
+}
+
+/// Whether every node in `left` can get its own distinct node among `0..right_len`.
+/// Hopcroft-Karp over candidate lists built once: a crafted manifest costs one `adjacent`
+/// call per pair plus O(E * sqrt(V)) list steps, never a cubic path search.
+fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> bool) -> bool {
+    if left.len() > right_len {
+        return false;
+    }
+    let lists: Vec<Vec<usize>> = left
+        .iter()
+        .map(|&node| {
+            (0..right_len)
+                .filter(|&candidate| adjacent(node, candidate))
+                .collect()
+        })
+        .collect();
+    let mut matched: Vec<Option<usize>> = vec![None; left.len()];
+    let mut owner: Vec<Option<usize>> = vec![None; right_len];
+    loop {
+        // Layer the nodes by their shortest alternating distance from an unmatched node.
+        let mut layer = vec![usize::MAX; left.len()];
+        let mut queue: Vec<usize> = (0..left.len()).filter(|&n| matched[n].is_none()).collect();
+        for &node in &queue {
+            layer[node] = 0;
+        }
+        let mut shortest = usize::MAX;
+        let mut head = 0;
+        while head < queue.len() {
+            let node = queue[head];
+            head += 1;
+            if layer[node] >= shortest {
+                continue;
+            }
+            for &candidate in &lists[node] {
+                match owner[candidate] {
+                    None => shortest = shortest.min(layer[node] + 1),
+                    Some(holder) if layer[holder] == usize::MAX => {
+                        layer[holder] = layer[node] + 1;
+                        queue.push(holder);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if shortest == usize::MAX {
+            break;
+        }
+        // Augment along vertex-disjoint shortest paths without recursion: manifests do not
+        // bound the rule count. `next` resumes each node's candidate list.
+        let mut next = vec![0; left.len()];
+        for start in 0..left.len() {
+            if matched[start].is_some() {
+                continue;
+            }
+            let mut path: Vec<(usize, usize)> = Vec::new();
+            let mut node = start;
+            loop {
+                let Some(&candidate) = lists[node].get(next[node]) else {
+                    // A dead end: retire the node for this phase and step back.
+                    layer[node] = usize::MAX;
+                    match path.pop() {
+                        Some((previous, _)) => {
+                            node = previous;
+                            continue;
+                        }
+                        None => break,
+                    }
+                };
+                next[node] += 1;
+                match owner[candidate] {
+                    None if layer[node] + 1 == shortest => {
+                        path.push((node, candidate));
+                        for &(n, c) in &path {
+                            matched[n] = Some(c);
+                            owner[c] = Some(n);
+                        }
+                        break;
+                    }
+                    Some(holder) if layer[holder] == layer[node].saturating_add(1) => {
+                        path.push((node, candidate));
+                        node = holder;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    Ok(())
+    matched.iter().all(Option::is_some)
 }
 
 /// Compare-and-set a controller-signed loosening against the manifest version it replaces.
@@ -814,8 +900,11 @@ pub fn combine_executor_results(results: &[ConsentResult]) -> Result<(), PolicyE
 }
 
 /// Merge concurrent narrowings from one base by taking the strictest value per rule.
-/// Rules have no stable identity: an incomplete one-to-one match, an unmatched non-deny, or
-/// incomparable replacements returns `cas-conflict` so the caller can re-narrow against one base.
+/// Invalid narrowings return `policy-denied` before merge pairing. Valid rules have no stable
+/// identity: ambiguous or incomplete merge pairings, unmatched non-denies, or incomparable
+/// replacements return `cas-conflict` so the caller can re-narrow against one base.
+/// Repairing greedy pairing dead ends is limited to the work of one 64-by-64 group of candidate
+/// pairs; unrelated rules never count toward the limit.
 pub fn merge_narrowings(
     base: &ConsentManifest,
     left: &ConsentManifest,
@@ -823,43 +912,69 @@ pub fn merge_narrowings(
 ) -> Result<ConsentManifest, PolicyError> {
     validate_narrowing(base, left)?;
     validate_narrowing(base, right)?;
-    // Distinct values under one base key cannot identify which element each side edited.
-    // Identical sides need no such guess; exact duplicate base rules are interchangeable.
-    if left.rules != right.rules
-        && base.rules.iter().enumerate().any(|(index, old)| {
-            base.rules
-                .iter()
-                .take(index)
-                .any(|other| same_key(old, other) && old != other)
-        })
-    {
-        return Err(PolicyError::CasConflict);
+    if left.rules == right.rules {
+        // Idempotent: no pairing is needed to merge a narrowing with itself.
+        let mut merged = base.clone();
+        merged.version = left.version.max(right.version).saturating_add(1);
+        merged.base_version = Some(base.version);
+        merged.rules = left.rules.clone();
+        return Ok(merged);
     }
+    let left_pairs = side_pairing(base, left).ok_or(PolicyError::CasConflict)?;
+    let right_pairs = side_pairing(base, right).ok_or(PolicyError::CasConflict)?;
     let mut rules = Vec::new();
-    let mut left_used = vec![false; left.rules.len()];
-    let mut right_used = vec![false; right.rules.len()];
-    for old in &base.rules {
-        let left_index = side_rule_index(old, left, &left_used).ok_or(PolicyError::CasConflict)?;
-        left_used[left_index] = true;
-        let right_index =
-            side_rule_index(old, right, &right_used).ok_or(PolicyError::CasConflict)?;
-        right_used[right_index] = true;
-        let left_rule = &left.rules[left_index];
-        let right_rule = &right.rules[right_index];
+    for (position, old) in base.rules.iter().enumerate() {
+        let left_rule = &left.rules[left_pairs[position]];
+        let right_rule = &right.rules[right_pairs[position]];
+        // An edit is ambiguous when a different-valued same-key base rule could have taken
+        // this rule's counterpart while this rule takes that one's: a swap that changes values.
+        let swappable = |side: &ConsentManifest, pairs: &[usize]| {
+            let chosen = &side.rules[pairs[position]];
+            base.rules.iter().enumerate().any(|(index, other)| {
+                let theirs = &side.rules[pairs[index]];
+                other != old
+                    && same_key(old, other)
+                    && theirs != chosen
+                    && narrowing_candidate(other, chosen)
+                    && narrowing_candidate(old, theirs)
+            })
+        };
+        if (left_rule != old || right_rule != old)
+            && (swappable(left, &left_pairs) || swappable(right, &right_pairs))
+        {
+            return Err(PolicyError::CasConflict);
+        }
+        let could_narrow_another = base.rules.iter().any(|other| {
+            old != other
+                && (narrowing_candidate(other, left_rule) || narrowing_candidate(other, right_rule))
+        });
         if same_key(left_rule, right_rule) {
             rules.push(merge_rule(left_rule, right_rule)?);
         } else if narrowing_candidate(left_rule, right_rule) {
             rules.push(right_rule.clone());
         } else if narrowing_candidate(right_rule, left_rule) {
             rules.push(left_rule.clone());
+        } else if [left_rule, right_rule]
+            .iter()
+            .all(|rule| rule.decision() == ConsentDecision::Allow && rule.ceiling().is_none())
+            && !could_narrow_another
+        {
+            // Independent subject and scope restrictions can intersect without removing a cap.
+            rules.push(merge_rule(left_rule, right_rule)?);
         } else {
             // Incomparable conditions cannot be expressed as one subject in this vocabulary.
             return Err(PolicyError::CasConflict);
         }
     }
+    let mut left_used = vec![false; left.rules.len()];
+    let mut right_used = vec![false; right.rules.len()];
+    for (&l, &r) in left_pairs.iter().zip(&right_pairs) {
+        left_used[l] = true;
+        right_used[r] = true;
+    }
     // An unmatched allowance could restore a domain the other side removed. Only independent
-    // denies may be added. Keep every matched non-allow too: a concurrent shorter allowance
-    // must not make a deny lapse to ask before that deny's own expiry.
+    // denies may be added. Keep matched denies too: a concurrent shorter allowance must not
+    // make a deny lapse to ask early. A matched ask already stays ask after its merged expiry.
     for (used, rule) in left_used
         .iter()
         .zip(&left.rules)
@@ -868,7 +983,7 @@ pub fn merge_narrowings(
         if !used && rule.decision() != ConsentDecision::Deny {
             return Err(PolicyError::CasConflict);
         }
-        if rule.decision() != ConsentDecision::Allow && !rules.contains(rule) {
+        if rule.decision() == ConsentDecision::Deny && !rules.contains(rule) {
             rules.push(rule.clone());
         }
     }
@@ -876,28 +991,136 @@ pub fn merge_narrowings(
     merged.version = left.version.max(right.version).saturating_add(1);
     merged.base_version = Some(base.version);
     merged.rules = rules;
+    // Overlapping rewrites can make the resulting rule identities ambiguous too. Do not
+    // publish a result that cannot be validated or used in another merge from this base.
+    validate_narrowing(base, &merged).map_err(|_| PolicyError::CasConflict)?;
     Ok(merged)
+}
+
+/// Pair every base rule with its own side rule. Take the preferred candidate as long as the
+/// rest can still be paired; only a greedy dead end pays for the coverage lookahead.
+fn side_pairing(base: &ConsentManifest, side: &ConsentManifest) -> Option<Vec<usize>> {
+    let mut used = vec![false; side.rules.len()];
+    let greedy: Vec<Option<usize>> = base
+        .rules
+        .iter()
+        .map(|old| {
+            let index = side_rule_index(old, side, &used)?;
+            used[index] = true;
+            Some(index)
+        })
+        .collect();
+    if greedy.iter().all(Option::is_some) {
+        return greedy.into_iter().collect();
+    }
+    // Rules pair only inside a connected group of candidate pairs, and groups are independent,
+    // so the lookahead repairs only groups whose greedy pairing misses a base rule or an allow
+    // or ask. Elsewhere the greedy choice is already the lookahead's choice.
+    let offset = base.rules.len();
+    let mut parent: Vec<usize> = (0..offset + side.rules.len()).collect();
+    fn root(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            parent[node] = parent[parent[node]];
+            node = parent[node];
+        }
+        node
+    }
+    for (o, old) in base.rules.iter().enumerate() {
+        for (n, new) in side.rules.iter().enumerate() {
+            if narrowing_candidate(old, new) {
+                let (a, b) = (root(&mut parent, o), root(&mut parent, offset + n));
+                parent[a] = b;
+            }
+        }
+    }
+    let group: Vec<usize> = (0..parent.len())
+        .map(|node| root(&mut parent, node))
+        .collect();
+    let mut broken = vec![false; parent.len()];
+    for (o, choice) in greedy.iter().enumerate() {
+        broken[group[o]] |= choice.is_none();
+    }
+    for (n, rule) in side.rules.iter().enumerate() {
+        broken[group[offset + n]] |= !used[n] && rule.decision() != ConsentDecision::Deny;
+    }
+    // The lookahead costs about (base rules x side rules)^2 coverage steps per repaired group.
+    // Bound the total to one group of 64 rules a side: unrelated rules and complete groups are
+    // free, so only crafted or unusually dense dead ends return `cas-conflict`.
+    const MAX_LOOKAHEAD_RULES: usize = 64;
+    let mut sizes = vec![(0usize, 0usize); parent.len()];
+    for node in 0..parent.len() {
+        if node < offset {
+            sizes[group[node]].0 += 1;
+        } else {
+            sizes[group[node]].1 += 1;
+        }
+    }
+    let work = (0..parent.len())
+        .filter(|&g| broken[g])
+        .fold(0usize, |total, g| {
+            let pairs = sizes[g].0.saturating_mul(sizes[g].1);
+            total.saturating_add(pairs.saturating_mul(pairs))
+        });
+    if work > (MAX_LOOKAHEAD_RULES * MAX_LOOKAHEAD_RULES).pow(2) {
+        return None;
+    }
+    let mut used = vec![false; side.rules.len()];
+    for (o, choice) in greedy.iter().enumerate() {
+        if let (false, Some(index)) = (broken[group[o]], choice) {
+            used[*index] = true;
+        }
+    }
+    let mut pairs = Vec::with_capacity(base.rules.len());
+    for (position, old) in base.rules.iter().enumerate() {
+        let g = group[position];
+        if !broken[g] {
+            pairs.push(greedy[position]?);
+            continue;
+        }
+        let rest: Vec<usize> = (position + 1..offset).filter(|&o| group[o] == g).collect();
+        let mut candidates: Vec<usize> = (0..side.rules.len())
+            .filter(|&index| !used[index] && narrowing_candidate(old, &side.rules[index]))
+            .collect();
+        candidates.sort_by_key(|&index| {
+            let rule = &side.rules[index];
+            (
+                rule != old,
+                rule.decision() == ConsentDecision::Deny,
+                !same_key(rule, old),
+            )
+        });
+        let chosen = candidates.into_iter().find(|&chosen| {
+            let free: Vec<usize> = (0..side.rules.len())
+                .filter(|&index| index != chosen && !used[index] && group[offset + index] == g)
+                .collect();
+            let free_non_deny: Vec<usize> = (0..free.len())
+                .filter(|&k| side.rules[free[k]].decision() != ConsentDecision::Deny)
+                .collect();
+            covers(&rest, free.len(), &|o, k| {
+                narrowing_candidate(&base.rules[o], &side.rules[free[k]])
+            }) && covers(&free_non_deny, rest.len(), &|k, o| {
+                narrowing_candidate(&base.rules[rest[o]], &side.rules[free[k]])
+            })
+        })?;
+        used[chosen] = true;
+        pairs.push(chosen);
+    }
+    Some(pairs)
 }
 
 fn side_rule_index(old: &ConsentRule, side: &ConsentManifest, used: &[bool]) -> Option<usize> {
     side.rules
         .iter()
         .enumerate()
-        .filter(|(index, _)| !used[*index])
-        .find(|(_, rule)| *rule == old)
-        .or_else(|| {
-            side.rules
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .find(|(_, rule)| same_key(rule, old) && narrowing_candidate(old, rule))
-        })
-        .or_else(|| {
-            side.rules
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !used[*index])
-                .find(|(_, rule)| narrowing_candidate(old, rule))
+        .filter(|(index, rule)| !used[*index] && narrowing_candidate(old, rule))
+        .min_by_key(|(_, rule)| {
+            // Only denies may be added independently; leave them unmatched before an allow
+            // or ask that must account for an existing rule. Exact matches still come first.
+            (
+                *rule != old,
+                rule.decision() == ConsentDecision::Deny,
+                !same_key(rule, old),
+            )
         })
         .map(|(index, _)| index)
 }
@@ -910,7 +1133,10 @@ fn same_key(left: &ConsentRule, right: &ConsentRule) -> bool {
 }
 
 fn narrowing_candidate(old: &ConsentRule, new: &ConsentRule) -> bool {
-    if old.action() != new.action() || old.bridge() != new.bridge() {
+    if old.action() != new.action()
+        || old.bridge() != new.bridge()
+        || (new.reveal() && !old.reveal())
+    {
         return false;
     }
     let subject_narrow = subject_narrows(old.subject(), new.subject());
@@ -1001,6 +1227,20 @@ fn derivative_value_widens(old: DerivativeValue, new: DerivativeValue) -> bool {
 }
 
 fn merge_rule(left: &ConsentRule, right: &ConsentRule) -> Result<ConsentRule, PolicyError> {
+    let subject = if subject_narrows(left.subject(), right.subject()) {
+        right.subject()
+    } else if subject_narrows(right.subject(), left.subject()) {
+        left.subject()
+    } else {
+        return Err(PolicyError::CasConflict);
+    };
+    let scope = if scope_narrows(left.scope(), right.scope()) {
+        right.scope()
+    } else if scope_narrows(right.scope(), left.scope()) {
+        left.scope()
+    } else {
+        return Err(PolicyError::CasConflict);
+    };
     let decision = if decision_rank(left.decision()) >= decision_rank(right.decision()) {
         left.decision()
     } else {
@@ -1016,13 +1256,13 @@ fn merge_rule(left: &ConsentRule, right: &ConsentRule) -> Result<ConsentRule, Po
     };
     let derivative = merge_derivative(left.derivative(), right.derivative());
     ConsentRule::new(
-        left.subject().clone(),
+        subject.clone(),
         left.action(),
         decision,
         ceiling,
-        left.scope(),
+        scope,
         expiry,
-        left.reveal() || right.reveal(),
+        left.reveal() && right.reveal(),
         left.bridge().cloned(),
         derivative,
     )
@@ -1232,4 +1472,27 @@ pub fn validate_agent_bridge_opt_in(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::covers;
+    use std::cell::Cell;
+
+    #[test]
+    fn dense_2000_rule_coverage_bounds_candidate_evaluations() {
+        let count = 2_000;
+        let left: Vec<usize> = (0..count).collect();
+        let evaluations = Cell::new(0);
+        assert!(covers(&left, count, &|old, new| {
+            evaluations.set(evaluations.get() + 1);
+            assert!(
+                evaluations.get() <= count * count,
+                "coverage must evaluate each candidate at most once"
+            );
+            // The public regression's staircase: descending base expiries, ascending
+            // principal-specific replacements. Repeated augmenting searches are cubic.
+            old + new < count
+        }));
+    }
 }

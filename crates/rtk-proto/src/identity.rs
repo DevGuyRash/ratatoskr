@@ -93,6 +93,8 @@ pub enum PrincipalKind {
 pub enum KeyMaterial {
     /// A native Ed25519 key.
     Ed25519(VerifyingKey),
+    /// An external Ed25519 signer (for example an HSM), whose role requires a live KT binding.
+    ExternalEd25519(VerifyingKey),
     /// An SSH public key in OpenSSH format; signs with `sshsig`, namespace
     /// `ratatoskr-controller`.
     Ssh(String),
@@ -119,9 +121,17 @@ pub enum KeyMaterial {
 impl KeyMaterial {
     /// The key's identifier within a controller set.
     pub fn id(&self) -> Result<ControllerKeyId, ProtoError> {
+        // The same physical key cannot count twice under different custody declarations.
+        let native;
+        let material = if let Self::ExternalEd25519(key) = self {
+            native = Self::Ed25519(*key);
+            &native
+        } else {
+            self
+        };
         Ok(ControllerKeyId(tagged_digest(
             "ratatoskr.controller-key",
-            self,
+            material,
         )?))
     }
 }

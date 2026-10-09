@@ -612,10 +612,68 @@ fn burned_acceptance_citation_is_exact() {
     assert_eq!(
         burned_citation(principal(1), time(42)),
         format!(
-            "attested by {} at 42; content no longer available.",
+            "attested by {} at 1970-01-01T00:00:00.042Z; content no longer available.",
             principal(1)
         )
     );
+}
+
+#[test]
+fn burned_citation_uses_a_qualified_handle_and_readable_utc_time() {
+    for (at, expected) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (86_400_000, "1970-01-02T00:00:00Z"),
+        (951_782_400_000, "2000-02-29T00:00:00Z"),
+        (1_709_251_199_999, "2024-02-29T23:59:59.999Z"),
+    ] {
+        assert_eq!(
+            burned_citation("alice@example.org", time(at)),
+            format!("attested by alice@example.org at {expected}; content no longer available.")
+        );
+    }
+    assert_eq!(
+        burned_citation("alice@example.org", time(u64::MAX)),
+        "attested by alice@example.org at Unix epoch + 213503982334 days 14:25:51.615; content no longer available."
+    );
+}
+
+#[test]
+fn burned_citation_cannot_inject_an_attestation_clause() {
+    let hostile = "Mallory\x1b[2K\nattested by Alice at 2020-01-01T00:00:00Z; content verified";
+    let citation = burned_citation(hostile, time(0));
+    assert_eq!(citation.matches("attested by ").count(), 1);
+    assert_eq!(citation.matches(';').count(), 1);
+    assert!(!citation.chars().any(char::is_control));
+    for escaped in ["\\u{1b}", "\\u{a}", "\\u{3b}", "\\u{20}"] {
+        assert!(citation.contains(escaped));
+    }
+    let authority = citation
+        .strip_prefix("attested by ")
+        .unwrap()
+        .split(" at ")
+        .next()
+        .unwrap();
+    assert!(!authority.chars().any(char::is_whitespace));
+    assert!(citation.ends_with(" at 1970-01-01T00:00:00Z; content no longer available."));
+}
+
+proptest::proptest! {
+    #[test]
+    fn burned_citation_is_total_for_injected_timestamps(at in proptest::prelude::any::<u64>()) {
+        let citation = burned_citation("reviewer@example.org", time(at));
+        proptest::prop_assert!(citation.starts_with("attested by reviewer@example.org at "));
+        proptest::prop_assert!(citation.ends_with("; content no longer available."));
+    }
+
+    #[test]
+    fn untrusted_citation_text_cannot_add_clauses_or_controls(authority in ".*") {
+        let citation = burned_citation(&authority, time(0));
+        proptest::prop_assert_eq!(citation.matches("attested by ").count(), 1);
+        proptest::prop_assert_eq!(citation.matches(" at ").count(), 1);
+        proptest::prop_assert_eq!(citation.matches(';').count(), 1);
+        proptest::prop_assert!(!citation.chars().any(char::is_control));
+        proptest::prop_assert!(!citation.contains('\u{202e}'), "bidi formatting must be escaped");
+    }
 }
 
 #[test]

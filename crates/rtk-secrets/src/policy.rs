@@ -1,0 +1,724 @@
+//! Owner-signed use policies. Biscuit construction and verification are exclusively through
+//! `rtk-policy`; the audience commits to the canonical policy, including acknowledgments.
+use crate::budget::{BudgetPolicy, Rate};
+use crate::custody::CapabilityEvidence;
+use crate::{CustodianId, Error, Result, VersionId};
+use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey};
+use rtk_policy::{
+    Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
+    OperationRegistry, OperationRequest, Right,
+};
+use rtk_proto::{RelayTarget, Signed, Statement};
+use rtk_types::{
+    ControllerSeparation, DurationMs, EffectClass, Generation, HasOutcome, MraClass, Outcome,
+    Param, PrincipalId, SecretHandleId, Timestamp, UseClass, defaults,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Parameter {
+    Integer(i64),
+    Text(String),
+    Boolean(bool),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParameterRule {
+    Integer { min: i64, max: i64 },
+    Text { max_bytes: u32 },
+    Enumeration(BTreeSet<String>),
+    Boolean,
+}
+impl ParameterRule {
+    fn validate(&self) -> bool {
+        match self {
+            Self::Integer { min, max } => min <= max,
+            Self::Text { max_bytes } => *max_bytes > 0,
+            Self::Enumeration(v) => !v.is_empty(),
+            Self::Boolean => true,
+        }
+    }
+    fn allows(&self, value: &Parameter) -> bool {
+        match (self, value) {
+            (Self::Integer { min, max }, Parameter::Integer(n)) => (*min..=*max).contains(n),
+            (Self::Text { max_bytes }, Parameter::Text(s)) => {
+                s.len() <= *max_bytes as usize && !s.chars().any(char::is_control)
+            }
+            (Self::Enumeration(v), Parameter::Text(s)) => v.contains(s),
+            (Self::Boolean, Parameter::Boolean(_)) => true,
+            _ => false,
+        }
+    }
+    fn narrows(&self, parent: &Self) -> bool {
+        match (self, parent) {
+            (Self::Integer { min: a, max: b }, Self::Integer { min: c, max: d }) => {
+                a >= c && b <= d
+            }
+            (Self::Text { max_bytes: a }, Self::Text { max_bytes: b }) => a <= b,
+            (Self::Enumeration(a), Self::Enumeration(b)) => a.is_subset(b),
+            (Self::Enumeration(a), Self::Text { max_bytes }) => {
+                a.iter().all(|s| s.len() <= *max_bytes as usize)
+            }
+            (Self::Boolean, Self::Boolean) => true,
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Destination {
+    /// Exact normalized origin and TLS/issuer identity pin. Normalization and network policy
+    /// belong to `rtk-net`; the driver supplies its validated result, never the cell's claim.
+    Origin {
+        origin: String,
+        identity_pin: [u8; 32],
+    },
+    Executable {
+        digest: [u8; 32],
+        arguments: Vec<String>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainedForm {
+    HttpHeader,
+    HttpBasic,
+    FormFill,
+    Env,
+    File,
+    Stdin,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UseForm {
+    Bound {
+        adapter: String,
+        operation: String,
+        domain: String,
+    },
+    Contained {
+        form: ContainedForm,
+        position: String,
+        method: Option<String>,
+        path_prefix: Option<String>,
+    },
+    Veiled {
+        form: ContainedForm,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseClause {
+    pub name: String,
+    pub form: UseForm,
+    pub destination: Destination,
+    pub class: UseClass,
+    pub parameters: BTreeMap<String, ParameterRule>,
+    pub effect: EffectClass,
+    pub charged: bool,
+    /// Full adapter-declared projected alphabet, including error symbols and timing buckets.
+    /// Bound at policy creation; a request or relay cannot lower the charge.
+    pub response_alphabet: crate::ledger::Charge,
+    pub rate: Option<Rate>,
+    pub twin: Option<VersionId>,
+}
+impl UseClause {
+    pub fn validate_parameters(&self, parameters: &BTreeMap<String, Parameter>) -> Result<()> {
+        if self.parameters.len() != parameters.len()
+            || self
+                .parameters
+                .iter()
+                .any(|(k, r)| parameters.get(k).is_none_or(|v| !r.allows(v)))
+        {
+            return Err(Error::outside());
+        }
+        Ok(())
+    }
+    fn narrows(&self, parent: &Self) -> bool {
+        let mut allowed = self.clone();
+        allowed.parameters = parent.parameters.clone();
+        allowed.rate = parent.rate;
+        allowed.charged = parent.charged;
+        allowed == *parent
+            && (!parent.charged || self.charged)
+            && match (self.rate, parent.rate) {
+                (Some(a), Some(b)) => a.narrows(b),
+                (None, Some(_)) => false,
+                _ => true,
+            }
+            && self.parameters.len() == parent.parameters.len()
+            && self
+                .parameters
+                .iter()
+                .all(|(k, v)| parent.parameters.get(k).is_some_and(|p| v.narrows(p)))
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reveal {
+    #[default]
+    Never,
+    Controller,
+    HumanRecipient,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledgments {
+    pub reveal_equivalent: bool,
+    pub reviewed_not_tested: bool,
+    pub same_host_custody: bool,
+    pub accept_unevidenced_recovery: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipient {
+    pub principal: PrincipalId,
+    pub agent: bool,
+    pub custodian: CustodianId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPolicy {
+    pub targets: Vec<RelayTarget>,
+    pub maximum_depth: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsePolicy {
+    pub handle: SecretHandleId,
+    pub lineage: rtk_types::LineageId,
+    pub creator: PrincipalId,
+    pub generation: Generation,
+    pub evidence: CapabilityEvidence,
+    pub recipients: Vec<Recipient>,
+    pub uses: Vec<UseClause>,
+    pub relay: Option<RelayPolicy>,
+    pub depth: u32,
+    pub budget: BudgetPolicy,
+    pub expires: Timestamp,
+    pub reveal: Reveal,
+    pub acknowledgments: Acknowledgments,
+    pub high_value: bool,
+    pub require_charged: bool,
+    pub require_attested: bool,
+    pub revocation_freshness: DurationMs,
+}
+impl UsePolicy {
+    pub fn validate(&self, now: Timestamp) -> Result<()> {
+        self.evidence
+            .validate_kind()
+            .map_err(|e| Error::policy(e.reason))?;
+        if self.expires <= now || self.uses.is_empty() || self.recipients.is_empty() {
+            return Err(Error::policy("expiry, uses and recipients required"));
+        }
+        Param::RevocationFeedFreshness
+            .check(defaults::Value::Duration(self.revocation_freshness))
+            .map_err(|_| Error::policy("revocation-feed-freshness"))?;
+        let principals: BTreeSet<_> = self.recipients.iter().map(|r| r.principal).collect();
+        if principals.len() != self.recipients.len() {
+            return Err(Error::policy("duplicate recipient"));
+        }
+        self.budget
+            .validate(&self.recipients.iter().map(|r| r.custodian).collect())?;
+        if let Some(relay) = &self.relay
+            && (relay.targets.is_empty() || self.depth > relay.maximum_depth)
+        {
+            return Err(Error::policy("invalid relay permission"));
+        }
+        let agent = self.recipients.iter().any(|r| r.agent);
+        let mut names = BTreeSet::new();
+        let mut domains = BTreeSet::new();
+        for u in &self.uses {
+            if u.response_alphabet.factor() < 2 {
+                return Err(Error::policy(
+                    "response alphabet must include sealed and error",
+                ));
+            }
+            if u.name.is_empty()
+                || !names.insert(&u.name)
+                || matches!(u.name.as_str(), "sign" | "mac" | "decrypt")
+                || u.parameters.values().any(|r| !r.validate())
+            {
+                return Err(Error::policy("invalid use or raw crypto operation"));
+            }
+            if let Some(rate) = u.rate {
+                rate.validate()
+                    .map_err(|_| Error::policy("invalid-secret-use-rate"))?;
+            }
+            match &u.destination {
+                Destination::Origin { origin, .. } if origin.is_empty() => {
+                    return Err(Error::policy("empty destination"));
+                }
+                _ => {}
+            }
+            match (&u.form, u.class) {
+                (
+                    UseForm::Bound {
+                        adapter,
+                        operation,
+                        domain,
+                    },
+                    UseClass::Mediated(
+                        MraClass::Mra1 | MraClass::Mra2 | MraClass::Mra3 | MraClass::Mra4,
+                    ),
+                ) => {
+                    if adapter.is_empty()
+                        || operation.is_empty()
+                        || domain.is_empty()
+                        || u.name != format!("bound:{adapter}:{operation}")
+                    {
+                        return Err(Error::policy("invalid bound-use name"));
+                    }
+                    domains.insert(domain);
+                }
+                (UseForm::Contained { form, position, .. }, UseClass::Mediated(MraClass::Mra4)) => {
+                    if position.is_empty() || u.rate.is_none() {
+                        return Err(Error::policy("contained-use-without-rate-or-position"));
+                    }
+                    if self.high_value || self.evidence.hard_floor() {
+                        return Err(Error::policy("pass-through forbidden for this capability"));
+                    }
+                    if agent && !self.acknowledgments.reveal_equivalent {
+                        return Err(Error::policy("reveal-equivalent acknowledgment required"));
+                    }
+                    if matches!(
+                        form,
+                        ContainedForm::HttpHeader
+                            | ContainedForm::HttpBasic
+                            | ContainedForm::FormFill
+                    ) && !matches!(u.destination, Destination::Origin { .. })
+                    {
+                        return Err(Error::policy("network form needs exact origin"));
+                    }
+                }
+                (
+                    UseForm::Veiled {
+                        form: ContainedForm::Env | ContainedForm::File | ContainedForm::Stdin,
+                    },
+                    UseClass::Veiled,
+                ) => {
+                    if self.evidence.hard_floor()
+                        || !matches!(u.destination, Destination::Executable { .. })
+                    {
+                        return Err(Error::policy("invalid veiled capability or destination"));
+                    }
+                }
+                _ => return Err(Error::policy("use form and admission class disagree")),
+            }
+            if u.class == UseClass::Mediated(MraClass::Mra4) {
+                if self.high_value || self.evidence.hard_floor() {
+                    return Err(Error::policy("pass-through forbidden for this capability"));
+                }
+                if u.rate.is_none() {
+                    return Err(Error::policy("contained-use-without-rate-or-position"));
+                }
+                if agent && !self.acknowledgments.reveal_equivalent {
+                    return Err(Error::policy("reveal-equivalent acknowledgment required"));
+                }
+            }
+            if u.class == UseClass::Mediated(MraClass::Mra3)
+                && agent
+                && !self.acknowledgments.reviewed_not_tested
+            {
+                return Err(Error::policy("reviewed-not-tested acknowledgment required"));
+            }
+            if u.class == UseClass::Mediated(MraClass::Mra2) && u.twin.is_none() {
+                return Err(Error::policy("MRA-2 requires an independent twin"));
+            }
+        }
+        if matches!(
+            self.evidence.kind,
+            rtk_types::SecretKind::SigningKey
+                | rtk_types::SecretKind::MacKey
+                | rtk_types::SecretKind::DecryptionKey
+                | rtk_types::SecretKind::SshKey
+        ) && (domains.len() != 1
+            || self
+                .uses
+                .iter()
+                .any(|u| !matches!(u.form, UseForm::Bound { .. })))
+        {
+            return Err(Error::policy("key requires exactly one adapter domain"));
+        }
+        Ok(())
+    }
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest("ratatoskr.secret.policy", self)
+            .map_err(|_| Error::malformed("policy encoding"))
+    }
+    pub fn audience(&self) -> Result<String> {
+        Ok(format!("secret-policy:{}", hex(&self.digest()?)))
+    }
+    pub fn clause(&self, name: &str) -> Result<&UseClause> {
+        self.uses
+            .iter()
+            .find(|u| u.name == name)
+            .ok_or_else(Error::outside)
+    }
+    /// Explicit subset checking makes an attempted widening a refusal. It also checks all
+    /// tail fields; an attenuation cannot turn on acknowledgments, reveal or remove floors.
+    pub fn intersect(&self, child: &Self, now: Timestamp) -> Result<Self> {
+        child.validate(now)?;
+        let immutable = child.handle == self.handle
+            && child.lineage == self.lineage
+            && child.creator == self.creator
+            && child.generation == self.generation
+            && child.evidence == self.evidence
+            && child.high_value == self.high_value
+            && child.acknowledgments == self.acknowledgments;
+        let reveal = child.reveal == self.reveal || child.reveal == Reveal::Never;
+        let relay = match (&child.relay, &self.relay) {
+            (None, _) => true,
+            (Some(c), Some(p)) => {
+                c.maximum_depth <= p.maximum_depth
+                    && c.targets.iter().all(|t| p.targets.contains(t))
+            }
+            _ => false,
+        };
+        let counts = match (child.budget.count, self.budget.count) {
+            (_, None) => true,
+            (Some(c), Some(p)) => c <= p,
+            _ => false,
+        };
+        if !immutable
+            || !reveal
+            || !relay
+            || !counts
+            || child.expires > self.expires
+            || child.depth < self.depth
+            || child.revocation_freshness > self.revocation_freshness
+            || self.require_attested && !child.require_attested
+            || self.require_charged && !child.require_charged
+            || child
+                .uses
+                .iter()
+                .any(|u| !self.clause(&u.name).is_ok_and(|p| u.narrows(p)))
+        {
+            return Err(Error::denied("relay policy widens parent"));
+        }
+        Ok(child.clone())
+    }
+    /// Metadata intersection is checked above; Biscuit's child must also retain all parent
+    /// checks and rights. Drivers append this with rtk-policy's holder-proven attenuation API.
+    pub fn attenuation(&self) -> Result<Attenuation> {
+        let mut rights =
+            BTreeSet::from([Right::new("secret:use").map_err(|_| Error::policy("secret right"))?]);
+        if self.relay.is_some() {
+            rights.insert(
+                Right::new("secret:share").map_err(|_| Error::policy("secret share right"))?,
+            );
+        }
+        Ok(Attenuation {
+            rights: Some(rights),
+            expires: Some(self.expires),
+            ..Attenuation::default()
+        })
+    }
+}
+
+/// Policy metadata plus its existing capability wrapper. Token bytes never implement Debug.
+pub struct PolicyCredential {
+    policy: UsePolicy,
+    token: CapabilityToken,
+    root_policy: Option<UsePolicy>,
+    relays: Vec<Signed<RelayCertificate>>,
+}
+impl PolicyCredential {
+    pub fn mint(
+        policy: UsePolicy,
+        issuer: &CapabilityIssuer,
+        holder: [u8; 32],
+        now: Timestamp,
+        token_expires: Timestamp,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
+        policy.validate(now)?;
+        if token_expires > policy.expires || token_expires <= now {
+            return Err(Error::policy("token lifetime exceeds policy"));
+        }
+        let claims = CapabilityClaims::new(
+            policy.creator.to_string(),
+            policy.audience()?,
+            holder,
+            policy.attenuation()?.rights.unwrap_or_default(),
+            now,
+            token_expires,
+        );
+        let token = issuer
+            .mint(&OperationRegistry::core(), now, &claims, rng)
+            .map_err(|e| Error::from(e.outcome()))?;
+        Ok(Self {
+            policy,
+            token,
+            root_policy: None,
+            relays: vec![],
+        })
+    }
+    pub fn from_parts(policy: UsePolicy, token: CapabilityToken) -> Self {
+        Self {
+            policy,
+            token,
+            root_policy: None,
+            relays: vec![],
+        }
+    }
+    /// Restore a relay's root policy, custodian-signed transfer chain, and the child token
+    /// attenuated by `rtk-policy`. Verification authenticates every transfer and intersection.
+    pub fn from_relay(
+        root_policy: UsePolicy,
+        relays: Vec<Signed<RelayCertificate>>,
+        token: CapabilityToken,
+    ) -> Result<Self> {
+        let policy = relays
+            .last()
+            .ok_or_else(|| Error::denied("relay chain empty"))?
+            .statement
+            .child
+            .clone();
+        Ok(Self {
+            policy,
+            token,
+            root_policy: Some(root_policy),
+            relays,
+        })
+    }
+    pub fn policy(&self) -> &UsePolicy {
+        &self.policy
+    }
+    /// Original owner metadata for persisting or extending a relay chain.
+    pub fn root_policy(&self) -> &UsePolicy {
+        self.root_policy.as_ref().unwrap_or(&self.policy)
+    }
+    pub fn relay_certificates(&self) -> &[Signed<RelayCertificate>] {
+        &self.relays
+    }
+    pub fn token(&self) -> &CapabilityToken {
+        &self.token
+    }
+    pub fn verify(
+        &self,
+        root: CapabilityRoot,
+        input: &PolicyVerification<'_>,
+    ) -> Result<VerifiedPolicy<'_>> {
+        self.policy.validate(input.now)?;
+        let root_policy = self.root_policy.as_ref().unwrap_or(&self.policy);
+        let mut parent = root_policy;
+        for signed in &self.relays {
+            let cert = &signed.statement;
+            let key = input.relay_signers.get(&cert.source).ok_or_else(|| {
+                Error::denied("relay custodian signing key missing from KT evidence")
+            })?;
+            signed
+                .verify(key)
+                .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+            if cert.parent_digest != parent.digest()?
+                || !parent.recipients.iter().any(|r| r.custodian == cert.source)
+                || cert.at > input.now
+                || cert.child.depth
+                    != parent
+                        .depth
+                        .checked_add(1)
+                        .ok_or_else(|| Error::denied("relay depth overflow"))?
+            {
+                return Err(Error::denied("relay certificate binding"));
+            }
+            let permission = parent
+                .relay
+                .as_ref()
+                .ok_or_else(|| Error::denied("parent not relayable"))?;
+            if parent.depth >= permission.maximum_depth
+                || !permission.targets.contains(&cert.target)
+            {
+                return Err(Error::denied("relay certificate target"));
+            }
+            if let RelayTarget::Principal(p) = cert.target
+                && !cert.child.recipients.iter().all(|r| r.principal == p)
+            {
+                return Err(Error::denied("relay recipient binding"));
+            }
+            parent.intersect(&cert.child, input.now)?;
+            parent = &cert.child;
+        }
+        if parent != &self.policy {
+            return Err(Error::denied("relay chain tip differs from policy"));
+        }
+
+        crate::budget::check_freshness(
+            input.revocation_as_of,
+            input.now,
+            self.policy.revocation_freshness,
+        )?;
+        let mut operation = OperationRequest::new(
+            if input.relay {
+                "secret.relay"
+            } else {
+                "secret.use"
+            },
+            Vec::new(),
+        );
+        operation.space = Some(input.space);
+        operation.target = Some(input.caller);
+        let verification = rtk_policy::verify_capability(
+            &OperationRegistry::core(),
+            &self.token,
+            root,
+            input.now,
+            &operation,
+            &root_policy.audience()?,
+            input.holder,
+            input.revoked,
+            input.revocation_as_of,
+        )
+        .map_err(|e| Error::from(e.outcome()))?;
+        if verification.issuer != self.policy.creator.to_string()
+            || !self
+                .policy
+                .recipients
+                .iter()
+                .any(|r| r.principal == input.caller && r.agent == input.caller_is_agent)
+        {
+            return Err(Error::denied("policy issuer or caller mismatch"));
+        }
+        Ok(VerifiedPolicy {
+            policy: &self.policy,
+            caller: input.caller,
+            holder: input.holder,
+            space: input.space,
+            at: input.now,
+            relay: input.relay,
+        })
+    }
+}
+/// Key bindings must come from authenticated KT, not from the relay certificate itself.
+pub struct PolicyVerification<'a> {
+    /// Current principal kind from identity evaluation, never the creator's self-declaration.
+    pub caller_is_agent: bool,
+    pub relay_signers: &'a BTreeMap<CustodianId, VerifyingKey>,
+    pub now: Timestamp,
+    pub caller: PrincipalId,
+    pub holder: [u8; 32],
+    pub space: rtk_types::SpaceId,
+    pub relay: bool,
+    pub revoked: &'a [Vec<u8>],
+    pub revocation_as_of: Timestamp,
+}
+pub struct VerifiedPolicy<'a> {
+    policy: &'a UsePolicy,
+    pub(crate) caller: PrincipalId,
+    pub(crate) holder: [u8; 32],
+    pub(crate) space: rtk_types::SpaceId,
+    pub(crate) at: Timestamp,
+    pub(crate) relay: bool,
+}
+impl VerifiedPolicy<'_> {
+    pub fn policy(&self) -> &UsePolicy {
+        self.policy
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerGrantKind {
+    PassThrough,
+    HighValueWrite,
+    Reveal,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerGrant {
+    pub kind: ControllerGrantKind,
+    pub creator: PrincipalId,
+    pub handle: SecretHandleId,
+    pub generation: Generation,
+    pub recipient: PrincipalId,
+    pub destination: Destination,
+    pub use_name: String,
+    pub expires: Timestamp,
+    pub acknowledgment: String,
+}
+impl Statement for ControllerGrant {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.controller-grant", KeyClass::Controller)
+    }
+}
+/// Trust facts supplied by identity/ceremony evaluation, bound to the verifying key below.
+pub struct ControllerEvidence {
+    pub creator: PrincipalId,
+    pub key: VerifyingKey,
+    pub human: bool,
+    pub separation: ControllerSeparation,
+    pub user_verified: bool,
+    pub ceremony_completed: bool,
+}
+#[derive(Clone, Debug)]
+pub struct VerifiedControllerGrant {
+    grant: ControllerGrant,
+}
+impl VerifiedControllerGrant {
+    pub fn verify(
+        signed: &Signed<ControllerGrant>,
+        evidence: &ControllerEvidence,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if !evidence.human
+            || !evidence.user_verified
+            || !evidence.ceremony_completed
+            || evidence.separation == ControllerSeparation::Cc3
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        let grant = signed
+            .verify(&evidence.key)
+            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+        if grant.creator != evidence.creator {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        if grant.expires <= now {
+            return Err(Error::denied("controller grant expired"));
+        }
+        let ack = match grant.kind {
+            ControllerGrantKind::PassThrough => "acknowledged: reveal-equivalent",
+            ControllerGrantKind::HighValueWrite => {
+                "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
+            }
+            ControllerGrantKind::Reveal => "reveal",
+        };
+        if grant.acknowledgment != ack {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        Ok(Self {
+            grant: grant.clone(),
+        })
+    }
+    pub fn permits(
+        &self,
+        kind: ControllerGrantKind,
+        policy: &UsePolicy,
+        recipient: PrincipalId,
+        clause: &UseClause,
+        now: Timestamp,
+    ) -> bool {
+        let g = &self.grant;
+        g.kind == kind
+            && g.creator == policy.creator
+            && g.handle == policy.handle
+            && g.generation == policy.generation
+            && g.recipient == recipient
+            && g.destination == clause.destination
+            && g.use_name == clause.name
+            && now < g.expires
+    }
+    pub fn grant(&self) -> &ControllerGrant {
+        &self.grant
+    }
+}
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A custodian's signed assertion that transfer-before-emission completed under the
+/// anchored parent budget. It is not signed by an agent or a relay carrier. The driver
+/// signs this only after persisting `UseState::relay` and the lineage slice transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCertificate {
+    pub source: CustodianId,
+    pub parent_digest: [u8; 32],
+    pub child: UsePolicy,
+    pub target: RelayTarget,
+    pub at: Timestamp,
+}
+impl Statement for RelayCertificate {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.secret.relay-certificate", KeyClass::Device)
+    }
+}

@@ -19,12 +19,13 @@ pub enum CancellationState {
 pub struct CleanupStep {
     pub request: RequestId,
     pub deadline: Timestamp,
-    pub complete: bool,
+    pub completed_at: Option<Timestamp>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ForceCloseRecord {
     pub request: RequestId,
     pub outstanding_cleanup: Vec<RequestId>,
+    pub completed_late: BTreeMap<RequestId, Timestamp>,
     pub unknown_attempts: BTreeSet<AttemptId>,
     pub at: Timestamp,
 }
@@ -55,7 +56,10 @@ impl Cancellation {
     pub fn stop(&mut self) -> Result<()> {
         self.transition(CancellationState::Stopped)
     }
-    pub fn complete_cleanup(&mut self, request: RequestId) -> Result<()> {
+    /// Record the first completion time, even when it is late. Persist the changed projection
+    /// on `TimedOut` too: it records real completion without claiming the deadline was met.
+    /// Replaying a completion never changes its time or its timeliness.
+    pub fn complete_cleanup(&mut self, request: RequestId, now: Timestamp) -> Result<()> {
         if self.state != CancellationState::Stopped {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -64,11 +68,31 @@ impl Cancellation {
             .iter_mut()
             .find(|s| s.request == request)
             .ok_or(Outcome::NotFound)?;
-        s.complete = true;
+        if *s.completed_at.get_or_insert(now) >= s.deadline {
+            return Err(Outcome::TimedOut.into());
+        }
         Ok(())
     }
-    pub fn cleanup(&mut self) -> Result<()> {
-        if self.cleanup.iter().any(|s| !s.complete) {
+    /// The driver evaluates this at cleanup deadlines even when no worker result arrives.
+    /// Expiry never asserts completion or automatically force-closes the request.
+    pub fn expired_cleanup(&self, now: Timestamp) -> impl Iterator<Item = &CleanupStep> {
+        self.cleanup
+            .iter()
+            .filter(move |step| step.completed_at.is_none() && now >= step.deadline)
+    }
+    pub fn cleanup(&mut self, now: Timestamp) -> Result<()> {
+        if self.state != CancellationState::Stopped {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.expired_cleanup(now).next().is_some()
+            || self
+                .cleanup
+                .iter()
+                .any(|s| s.completed_at.is_some_and(|at| at >= s.deadline))
+        {
+            return Err(Outcome::TimedOut.into());
+        }
+        if self.cleanup.iter().any(|s| s.completed_at.is_none()) {
             return Err(Outcome::PolicyDenied.into());
         }
         self.transition(CancellationState::CleanedUp)
@@ -90,8 +114,17 @@ impl Cancellation {
             outstanding_cleanup: self
                 .cleanup
                 .iter()
-                .filter(|s| !s.complete)
+                .filter(|s| s.completed_at.is_none())
                 .map(|s| s.request)
+                .collect(),
+            completed_late: self
+                .cleanup
+                .iter()
+                .filter_map(|s| {
+                    s.completed_at
+                        .filter(|at| *at >= s.deadline)
+                        .map(|at| (s.request, at))
+                })
                 .collect(),
             unknown_attempts: self.unknown_attempts.clone(),
             at: now,
@@ -423,7 +456,7 @@ impl NoticeBoard {
             return Err(Outcome::PolicyDenied.into());
         }
         if notice.payload.expiry <= now {
-            return Err(Outcome::ExpiredUndelivered.into());
+            return Err(Outcome::TimedOut.into());
         }
         if self.notices.contains_key(&notice.id) {
             return Err(Outcome::CasConflict.into());

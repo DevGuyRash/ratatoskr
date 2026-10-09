@@ -199,8 +199,12 @@ fn external_binding_is_live(
     }) else {
         return Ok(false);
     };
-    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+    if kt_head_at > now || sequenced_at > now || now.saturating_since(kt_head_at) > kt_max_staleness
+    {
         return Err(IdentityError::PolicyInputStale);
+    }
+    if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at) {
+        return Ok(false);
     }
     Ok(matches!(
         binding.state(
@@ -224,45 +228,153 @@ fn verify_controller_signature(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
+    verify_controller_material(
+        key,
+        signature,
+        statement.statement.principal,
+        statement.statement.statement_class(),
+        &statement.statement,
+        bindings,
+        now,
+        sequenced_at,
+        kt_head_at,
+        kt_max_staleness,
+        verifier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_controller_material<T: serde::Serialize>(
+    key: &KeyMaterial,
+    signature: &ControllerSignature,
+    principal: PrincipalId,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
+) -> Result<bool, IdentityError> {
+    let binding = bindings.iter().find(|binding| {
+        binding.principal() == principal
+            && binding.key() == key
+            && binding.role() == rtk_proto::BindingRole::Controller
+    });
+    if (!matches!(key, KeyMaterial::Ed25519(_)) || binding.is_some())
+        && !external_binding_is_live(
+            principal,
+            key,
+            bindings,
+            now,
+            sequenced_at,
+            kt_head_at,
+            kt_max_staleness,
+        )?
+    {
+        return Ok(false);
+    }
     match (key, signature) {
-        (KeyMaterial::Ed25519(verifying), ControllerSignature::Ed25519(_)) => {
-            Ok(statement.verify_ed25519(verifying).unwrap_or(false))
-        }
+        (
+            KeyMaterial::Ed25519(key) | KeyMaterial::ExternalEd25519(key),
+            ControllerSignature::Ed25519(signature),
+        ) => Ok(key.verify(class, value, signature).is_ok()),
         (KeyMaterial::Ssh(public), ControllerSignature::Sshsig(armored)) => {
-            if !external_binding_is_live(
-                statement.statement.principal,
-                key,
-                bindings,
-                now,
-                sequenced_at,
-                kt_head_at,
-                kt_max_staleness,
-            )? {
-                return Ok(false);
-            }
             let public = rtk_crypto::SshPublicKey::from_openssh(public)
                 .map_err(|_| IdentityError::SignatureInvalid)?;
             Ok(rtk_crypto::verify_sshsig(
                 &public,
                 rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
-                statement.statement.statement_class(),
-                &statement.statement,
+                class,
+                value,
                 armored,
                 false,
             )
             .is_ok())
         }
-        (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_))
-        | (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
-            Err(IdentityError::ExternalControllerUnavailable)
+        (
+            KeyMaterial::OpenPgp {
+                fingerprint,
+                primary,
+            },
+            ControllerSignature::OpenPgp(bytes),
+        ) => {
+            let Some(armored) = binding.and_then(|binding| binding.openpgp_certificate.as_ref())
+            else {
+                return Err(IdentityError::PolicyInputStale);
+            };
+            let cert = rtk_crypto::OpenPgpCert::from_armored(armored)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if cert.fingerprint() != *primary {
+                return Ok(false);
+            }
+            let Ok(signature) = std::str::from_utf8(bytes) else {
+                return Ok(false);
+            };
+            Ok(
+                rtk_crypto::verify_openpgp_detached(&cert, fingerprint, class, value, signature)
+                    .is_ok(),
+            )
+        }
+        (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
+            let verifier = verifier.ok_or(IdentityError::PolicyInputStale)?;
+            Ok(crate::external::verify_webauthn(verifier, key, class, value, signature).is_ok())
         }
         _ => Ok(false),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_controller_proof<T: serde::Serialize>(
+    set: &WireControllerSet,
+    principal: PrincipalId,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    signatures: &[(ControllerKeyId, ControllerSignature)],
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced_at: Timestamp,
+    head: Timestamp,
+    max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
+) -> Result<usize, IdentityError> {
+    let mut counted = BTreeSet::new();
+    for key in set.keys() {
+        let id = key
+            .id()
+            .map_err(|_| IdentityError::Invalid("controller key"))?;
+        for (signer, signature) in signatures {
+            if *signer == id
+                && verify_controller_material(
+                    key,
+                    signature,
+                    principal,
+                    class,
+                    value,
+                    bindings,
+                    now,
+                    sequenced_at,
+                    head,
+                    max_staleness,
+                    verifier,
+                )?
+            {
+                counted.insert(id);
+                break;
+            }
+        }
+    }
+    Ok(counted.len())
+}
+
 /// Verifies controller signatures and counts distinct keys. External keys count only through a
 /// live role binding at a fresh KT head; native Ed25519 keys remain directly verifiable.
+/// Supply the adopted WebAuthn verifier for passkey assertions. Missing verification input
+/// yields `policy-input-stale`; each assertion is checked independently without a binding cache.
+#[allow(clippy::too_many_arguments)]
 pub fn valid_controller_signature_count(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
@@ -271,6 +383,7 @@ pub fn valid_controller_signature_count(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<usize, IdentityError> {
     Ok(valid_controller_signers(
         set,
@@ -280,10 +393,12 @@ pub fn valid_controller_signature_count(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?
     .len())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn valid_controller_signers(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
@@ -292,6 +407,7 @@ fn valid_controller_signers(
     sequenced_at: Timestamp,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<Vec<ControllerKeyId>, IdentityError> {
     let mut counted = BTreeSet::new();
     for key in set.keys() {
@@ -308,6 +424,7 @@ fn valid_controller_signers(
                     sequenced_at,
                     kt_head_at,
                     kt_max_staleness,
+                    verifier,
                 )?
             {
                 valid = true;
@@ -329,15 +446,12 @@ pub fn apply_controller_change(
     change: &ControllerSetChange,
     device_keys: &[VerifyingKey],
 ) -> Result<WireControllerSet, IdentityError> {
-    let supported =
-        |key: &KeyMaterial| matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_));
+    // Role membership alone grants nothing: external signatures additionally require a live
+    // binding and verified material. All §4.11 controller formats may be enrolled.
     let mut keys = set.keys().to_vec();
     match change {
         ControllerSetChange::AddKey(key) => {
-            if !supported(key) {
-                return Err(IdentityError::ExternalControllerUnavailable);
-            }
-            if let KeyMaterial::Ed25519(candidate) = key
+            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = key
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);
@@ -358,13 +472,19 @@ pub fn apply_controller_change(
             }
         }
         ControllerSetChange::ReplaceKey { old, new } => {
-            if !supported(new) {
-                return Err(IdentityError::ExternalControllerUnavailable);
-            }
-            if let KeyMaterial::Ed25519(candidate) = new
+            if let KeyMaterial::Ed25519(candidate) | KeyMaterial::ExternalEd25519(candidate) = new
                 && device_keys.iter().any(|device| device == candidate)
             {
                 return Err(IdentityError::PolicyDenied);
+            }
+            let new_id = new
+                .id()
+                .map_err(|_| IdentityError::Invalid("controller key"))?;
+            if keys
+                .iter()
+                .any(|key| key.id().is_ok_and(|id| id == new_id && id != *old))
+            {
+                return Err(IdentityError::DeviceSetConflict);
             }
             let Some(slot) = keys
                 .iter_mut()
@@ -413,6 +533,7 @@ fn has_controller_veto(
     window: &Range<Timestamp>,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
     for (veto, veto_at) in vetoes {
         if !window.contains(veto_at) || *veto_at > now {
@@ -450,6 +571,7 @@ fn has_controller_veto(
                 *veto_at,
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )? {
                 return Ok(true);
             }
@@ -551,6 +673,7 @@ pub fn evaluate_controller_change(
     bindings: &[ExternalRoleBinding],
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<ControllerEvaluation, IdentityError> {
     let ControllerStatementBody::ControllerChange {
         base_version,
@@ -560,13 +683,6 @@ pub fn evaluate_controller_change(
     else {
         return Err(IdentityError::Invalid("not a controller change"));
     };
-    if set
-        .keys()
-        .iter()
-        .any(|key| !matches!(key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)))
-    {
-        return Err(IdentityError::ExternalControllerUnavailable);
-    }
     if statement.statement.principal != owner
         || *base_version != set.version()
         || *proposed_at > sequenced_at
@@ -585,6 +701,7 @@ pub fn evaluate_controller_change(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?;
     let count = signer_ids.len();
     let change_digest = statement
@@ -630,6 +747,7 @@ pub fn evaluate_controller_change(
             &window,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )? || has_device_veto(owner, change_digest, device_veto, device_set, now, &window)
             || has_recovery_veto(
                 owner,
@@ -656,6 +774,7 @@ pub fn evaluate_controller_change(
                 &window,
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )?
             && has_controller_veto(
                 set,
@@ -669,6 +788,7 @@ pub fn evaluate_controller_change(
                 &(open.proposed_at..open.window_ends),
                 kt_head_at,
                 kt_max_staleness,
+                verifier,
             )?
         {
             competing_veto = true;
@@ -724,6 +844,7 @@ pub fn evaluate_high_risk_statement(
     bindings: &[ExternalRoleBinding],
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<StatementEvaluation, IdentityError> {
     if device_set.principal() != owner {
         return Err(IdentityError::NotAdmitted);
@@ -742,6 +863,7 @@ pub fn evaluate_high_risk_statement(
         sequenced_at,
         kt_head_at,
         kt_max_staleness,
+        verifier,
     )?;
 
     let count = signer_ids.len();
@@ -781,6 +903,7 @@ pub fn evaluate_high_risk_statement(
             &window,
             kt_head_at,
             kt_max_staleness,
+            verifier,
         )? || has_device_veto(owner, digest, device_veto, device_set, now, &window)
             || has_recovery_veto(owner, digest, recovery_veto, device_set, now, &window)
     };
@@ -854,9 +977,6 @@ pub fn default_org_managed_set(
 ) -> Result<WireControllerSet, IdentityError> {
     let mut ids = BTreeSet::new();
     for key in &keys {
-        if !matches!(&key.key, KeyMaterial::Ed25519(_) | KeyMaterial::Ssh(_)) {
-            return Err(IdentityError::ExternalControllerUnavailable);
-        }
         let id = key
             .key
             .id()

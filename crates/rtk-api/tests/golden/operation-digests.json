@@ -1,0 +1,944 @@
+{
+  "accept": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "f2bed2a79ae25edd0e6db2015cf74ae63fd1d1c3e2ef64d9171039cd60de710b",
+    "response": "2b794af212d7f721cb040b2b2359c60f439a4539c080c7eb9d620cce7f9561e9",
+    "schema": "cli.json.accept/2"
+  },
+  "ack": {
+    "outcomes": "76b579d095771ed7165b739bf379c6ea17491130baf9cfb6a6aa30e059c59a32",
+    "request": "b7bd4d0f8f7a76bfaf0ba461df6e8d19819eccd098f9c7909f2f2870ca012ea3",
+    "response": "c9ae969100b470d76ac13c5a95cb4dade8d7a17b3ae9edd3794179863ffa5b24",
+    "schema": "cli.json.ack/2"
+  },
+  "andon": {
+    "outcomes": "76b579d095771ed7165b739bf379c6ea17491130baf9cfb6a6aa30e059c59a32",
+    "request": "a036944ac9a3de695a294a9b69e58346c69439c70acfc1bb4c4af6ae8d02f7a9",
+    "response": "95ba8b3a56a62d75c4f3f8990115e84bd2b64bb0c83939f90fd20d2af411523c",
+    "schema": "cli.json.andon/2"
+  },
+  "approval.revoke": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "f3f790421149b0db8a87aef2495c91260619e9b43af7468214b1a7453817ba38",
+    "response": "be55a0d223896062ec28176206e3a4a0a69f1ca8de39d4c0b94dab821e4f40c7",
+    "schema": "cli.json.approval.revoke/2"
+  },
+  "approve": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "732f76f5e701f5a336a18560184303cc3fc0d888a955d4961e55a33dd0fb1de3",
+    "response": "13ca81f362ac8fb8901b34a6530fc5d1cb383fb8142b60fe2d890a2f05157e89",
+    "schema": "cli.json.approve/2"
+  },
+  "attachment.read": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "bf3d01ff0650b03ba9f36902e97754001301ce852b19bdee99344cb321ae07a5",
+    "response": "0c099820acf82e1370541a4bdcc042579b80372799176adee52fa95f2951c3f1",
+    "schema": "cli.json.attachment.read/3"
+  },
+  "blob.read": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "f5ce15b6ce49b90bcaf16a740d80d20025945f9cb91193024224c570c48b16cb",
+    "response": "6f11727e4451ab6491f6599db682d354d1741c6911690dff86e1024c529abdc0",
+    "schema": "cli.json.blob.read/3"
+  },
+  "blob.remove": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "ee378c8ac3326ff7144b26c935d2f29b7f1ef54aab9c04e76870a80c4838259b",
+    "response": "578e853b6fd1a71384e7697301c43dd34d12b93e55c12502cb3e1d2a23fde315",
+    "schema": "cli.json.blob.remove/3"
+  },
+  "blob.write": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "4c8785d74ad621a56d869615a4516287fb90b88871eb4758f29b79a1c734603c",
+    "response": "7525ece7e873c9b22b752379ade62fc26a156095e57509b1aaf8b57238bab6b3",
+    "schema": "cli.json.blob.write/3"
+  },
+  "bridge.attach": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "d3c8a088913e7043e6fd5b4c5abb9a320bdd20188b126d24a3595f0c8162e91b",
+    "response": "b44366cbd775fab0ccb7b7a0703b1118fd689a3c252434989ff5103a80d1d9d2",
+    "schema": "cli.json.bridge.attach/2"
+  },
+  "bridge.confirm": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "57c0af7393f3f8ffebd7713fa08342b40ab1847a550872f6e57aaed782c3a9a5",
+    "response": "331f317d7657ee86cf95b779b3ab863c9cd81d6aa1dccb24a7d3d87f2ba1e3e7",
+    "schema": "cli.json.bridge.confirm/2"
+  },
+  "bridge.detach": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "d3517f54c09cd611687d770c6b029389d643161ddc7ec1c4ce478281b55aa1c4",
+    "response": "137e030339eb884ad1d4b94b87db9e68f3527e668bc66f37ecdd2a76e1a2af31",
+    "schema": "cli.json.bridge.detach/2"
+  },
+  "bridge.link": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "8688598ca26e7f9be6f8b972686ab1f3acea13c052398fb643cde23d9751b806",
+    "response": "dae373bdf64891deb795aea907a59219acbc76da04d7859cb5e75a1fa1b09fd8",
+    "schema": "cli.json.bridge.link/2"
+  },
+  "bridge.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "153353de07913c53fc46592dfce9d8dc3e399cceafc9f86915cc99d536160f5a",
+    "response": "d77cefd7c9ba9bb9e5f96a1a28757764a4b79f7fdf87fcd14eb954b3c50693ec",
+    "schema": "cli.json.bridge.list/2"
+  },
+  "bundle.export": {
+    "outcomes": "f0a77fb61444eea8c23631f48e13b1011e2f45c565327299340634777e2e4cea",
+    "request": "c1597fea96aa715c0e758d1d02d5a5c6dd36dcf7965c39d943ef7a49d00fa41a",
+    "response": "16f1005854df89489e7747aaae01bbd5b90ded0e18b80de226c536d375230130",
+    "schema": "cli.json.bundle.export/4"
+  },
+  "bundle.import": {
+    "outcomes": "f0a77fb61444eea8c23631f48e13b1011e2f45c565327299340634777e2e4cea",
+    "request": "b2f26b87703eb36b3ed4764daada3ec209436894a54cea883f88b4c7c3adceb3",
+    "response": "4a2a768fefecac2d26e3286f98d979a90c1198ad570fac35d128dda54ab894ec",
+    "schema": "cli.json.bundle.import/4"
+  },
+  "burn": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "d3f1439296d39649522d0220da8b93a14ea1684020883be82c950d282c8f5583",
+    "response": "dcff33875786d82720fcb3c010129e938899cf916d255aea16517e2b9e98eceb",
+    "schema": "cli.json.burn/2"
+  },
+  "call.end": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "2c8fbad5e986fd79794f3db70fa6b45d7abdf3aabe4e932973060bb6b1affbd4",
+    "response": "ee9965a1dd044d61acb4a84a0f8c2f8c30ff4fdb15279a7d281e0f159c7df92c",
+    "schema": "cli.json.call.end/4"
+  },
+  "call.join": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "578570de2a0071364d4e14ef1e35113c6c4d4da3c9f11047f84d55b33869878a",
+    "response": "840ef8b98b8b8321a48d83151b6b80c8520c4818f2c14690c0cc8df29391ed9c",
+    "schema": "cli.json.call.join/4"
+  },
+  "call.leave": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "178a1940a207236a1ccfbed9ecff6c8a993f5cb514123b6cf4772cedffaf211d",
+    "response": "4dc826be4448670043711d000695bea335e37c05dc6c9ec41922b592007366b5",
+    "schema": "cli.json.call.leave/4"
+  },
+  "call.mute": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "d5305cdbfb3472dbe6a2201f1b6e2d79fbd5f16e140bbd9b8c53af1b5d1528e6",
+    "response": "01195a11bd9230451bc5cffab29144b3c60ea61c5feeb39fac0af7bff703078c",
+    "schema": "cli.json.call.mute/4"
+  },
+  "call.record": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "57b7f747b15c57c5f51c2aa113c002c5e4dd7d950d241826664b27cd8269693a",
+    "response": "3568604af168d22c636118352f9dae8427bd9e6578962cbb6ba0d42ee5c61755",
+    "schema": "cli.json.call.record/2"
+  },
+  "call.set_speaking_mode": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "4e74a1406f8eb63f047a48ac41b2ae1e3c6b8adcf663bd43ed576d0077adc459",
+    "response": "5157f7adcc793f85872e871f185102cc5fe1c0df305fe892e52fc95327f65dae",
+    "schema": "cli.json.call.set_speaking_mode/2"
+  },
+  "call.start": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "324e1294e9a56ad7a31d1a574dce21830568a389180706abdb75b4f261d89a76",
+    "response": "9682d4184aef20a8b8c118e28ad48857e79bde5048f45f820507439fb6f791f4",
+    "schema": "cli.json.call.start/4"
+  },
+  "checkpoint": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "7cff9206ec7578c0f3220f5630e3c4f9df422076fb295dfd3a93edb8739b0665",
+    "response": "e6a23480b7669bf13910e84c02c98602ca4574e7b51604b3bbce8f40a5f7504b",
+    "schema": "cli.json.checkpoint/2"
+  },
+  "claim": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "405f81820749975aa90784b9b3d6b5af6ec6cd39841172c9f58090960d7c4491",
+    "response": "88242d7bd33a25b2ef21f8e49cc8181b9cac9b131763fb8edb3f7006269f41d6",
+    "schema": "cli.json.claim/2"
+  },
+  "claim.release": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "54220eb2046a699284e79a95b3bc7414ab1112a4c97495787dde40a57c7758c1",
+    "response": "d7aa0432fab21c8bcde8b1cfe9b4495b9d8d83c97ae208760608ec762f444b57",
+    "schema": "cli.json.claim.release/2"
+  },
+  "claim.renew": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "01acab19eacfcaef6db536e9072c25113d676657f19cc594110f965bc2ab735a",
+    "response": "d36cec791c459cfe38b721c3740889d72b420bc537be2371af5d7c847834edf8",
+    "schema": "cli.json.claim.renew/2"
+  },
+  "confirm": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "3b4b1ef497300199f662ce9f3fb77df5a243c3da048321ad2b7014f83cc7a23f",
+    "response": "ae7e0f88ce2d9630d2cad3ede34b48a058f487753f0efc61196d8af866e17008",
+    "schema": "cli.json.confirm/2"
+  },
+  "consent.answer": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "05ed186a0b3e1c3221c9b12b325dc66832b2f5c025c65493fde5e5b54915ec59",
+    "response": "a8288f1f43028f247154ff15fa100ccb3c5519c52ab767e119f81d30b47078bb",
+    "schema": "cli.json.consent.answer/2"
+  },
+  "consent.bridge-opt-in": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "512deddb2719f53c14a915de770ddd70d08f1c5f0741842ee53bd4e9eb23284c",
+    "response": "659ad310844edc1212f218c5f798ef2d7c28956dc824d29e65ba87fcb500d9ea",
+    "schema": "cli.json.consent.bridge-opt-in/2"
+  },
+  "consent.derivative-relax": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "390e7059268c6e67627c3f0ba361ed4bcbc886d710b9a8c5e3cb0a6e07c909fd",
+    "response": "b7a42854eaebf7cd4a8d82be48e3a34d572607277ef73259bc57e45936ca8552",
+    "schema": "cli.json.consent.derivative-relax/2"
+  },
+  "consent.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "ea79f8540ca17841f54efbb4e916025f323e7717af4be27730f8c77452bdba84",
+    "response": "9b07144527339e6065422f0a6fcc1fe1c227f1b2dd3ecd9b4c535a5dee232903",
+    "schema": "cli.json.consent.list/2"
+  },
+  "consent.loosen": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "982a82dd91872cffa72a9614bc00d6bd3ecd1c62f4a29d35627f2c85ead7d898",
+    "response": "31759c60afad272aafeed4df7d7bf18a812c621623d26e023b0e23a07ef75599",
+    "schema": "cli.json.consent.loosen/2"
+  },
+  "consent.narrow": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "208e2d04f747847388c023e34870ced7ddfc521e55ccd121c74fb76cbcb7e4af",
+    "response": "f5eb9a19064b1c988fe3a76a378ed9b30ab9930702ec8f56965b1412b74a4e3c",
+    "schema": "cli.json.consent.narrow/3"
+  },
+  "consent.replace": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e93e4959c7badc191ab807cae381e93f670258903bfa5abc948de39e7c1ce42f",
+    "response": "63913c3da8837679965940d8535c515ac2d99b61e94888ae6e039c0357933bde",
+    "schema": "cli.json.consent.replace/2"
+  },
+  "consent.withdraw": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "52a3fc10c7143cb37e943389089e57ae97252a52087e3e70a944cb4a896d1748",
+    "response": "f5f7480cc0fc2e46971509a4f44421f7500306eea967363842ae9be13b67714f",
+    "schema": "cli.json.consent.withdraw/3"
+  },
+  "controller.change": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e4825e7033baf66e73285e52896611946614e60fb534157655fc6a57396c1c3e",
+    "response": "33b49cf7c5297fd5d717c43b578a3267f86a60a9f895c730bcb0673ac4376faa",
+    "schema": "cli.json.controller.change/2"
+  },
+  "controller.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "cdd3cf722163f76b1a8ab5b4bb22de818d266a448cedfed90b28f68b93a934ee",
+    "response": "179e44cddadf23eff145cbc712d5dce12bb0a71f56051ba42f74bbf33ae47538",
+    "schema": "cli.json.controller.get/2"
+  },
+  "controller.revert": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "bed7aa618885bad49af5cf270fd526a6d11ff06f78f8316ad43844391f55a1ef",
+    "response": "e4a1bcff76bf0d8db3ab46cd157a98ded74187e798498dc76301a775dd2a9b3d",
+    "schema": "cli.json.controller.revert/2"
+  },
+  "controller.veto": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "d0fcdac96c72f3f8ae6fc1b7897dc97d8616f078c2f461778dbd1a623a30d30a",
+    "response": "c07acd3bdac986089f0dcd66edbda19b41bf058797218f582f3c72ba63a39185",
+    "schema": "cli.json.controller.veto/2"
+  },
+  "daemon.start": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "42c7ebfd09acc4cdad69a0623b302227dcfa0cd81e363f1800c013e77b20c0f7",
+    "response": "01304ea342c5c306400ad201d6ed7902ffdca7adb2b777b39766c1505e0e1e25",
+    "schema": "cli.json.daemon.start/2"
+  },
+  "daemon.status": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "bc086ca7d5befa14e2521900144fd56d0693808e02658878e7f96c4187baf7ca",
+    "response": "2fa859127c6548f6711c2f6f52583ab2abefb793e2fa85db3fb6d6d090a2527b",
+    "schema": "cli.json.daemon.status/2"
+  },
+  "daemon.stop": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "a98077e758f9a6eef468d063cfad7d734d48f11cb42944bd8eaa5e6c1dee837e",
+    "response": "d302025824498af80684aff4583fca016570a15cbe228b4be6e14ef7b4caf3f1",
+    "schema": "cli.json.daemon.stop/2"
+  },
+  "delegate.create": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "f8023893096dc2e4bf535176b4c09aab6600879c0cca845204c3bb9bf055051e",
+    "response": "fd66b8f3799186fe605cf7fa33cb65d3996ea42435d9f727351664ed666bc157",
+    "schema": "cli.json.delegate.create/2"
+  },
+  "delegate.revoke": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "25ac02aa24a023b2046038c24a15e473c5f06530567fa9289b7e817560c2c023",
+    "response": "49ad8a3157fbf5077ab8963f7c4072658371791895a863f470cd9c4b029270a8",
+    "schema": "cli.json.delegate.revoke/2"
+  },
+  "device.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "bf77786ee422e0d78ca2fc25ea5091703d1292e02fbdc6df7eb34564624e9454",
+    "response": "6eab6fb7d1f6fd8e3b46fdfdcfd9a07e15efc1bd07100313d210346077d3c8da",
+    "schema": "cli.json.device.get/2"
+  },
+  "device.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "75084dd262faf689af68e177dab0981966b1a88e10d9ae7e24aae8061039f2a2",
+    "response": "fd29e36fac747ebdca1481d8f7f6d77e27520a081c8e4e54abb792012f486ec1",
+    "schema": "cli.json.device.list/2"
+  },
+  "device.revoke": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "63be4e970872f8a1990683b564b922774e648902795339de45c420476db4a15f",
+    "response": "641987180557660cf1828fc86fc7904d66dbb9f00f8d0e66ab1670e5d805a491",
+    "schema": "cli.json.device.revoke/2"
+  },
+  "device.rotate": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "5f12252722f45a5a3a610027c279ad15c08609d885a3871375ccfdefe1eb2683",
+    "response": "e9a60b1b8c33b29b8e7f4977f9439a463e73b0d43988133b90b9273e879e5e96",
+    "schema": "cli.json.device.rotate/2"
+  },
+  "directory.search": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "040b527639827e941af1399b56de83c57fad1fd98a899524535dedd58606f57f",
+    "response": "b3229ab69cc64727c10ffb33c8787f5b9bcd5793df6bd263e9c007afe70847fb",
+    "schema": "cli.json.directory.search/2"
+  },
+  "dm": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "3b865e20bee7a9016094cc7fc0025d86e130109c6b63d81dc4a7ce2ba844b827",
+    "response": "16b3fd4a24c39d982e961d54225d6ab99f12a9fbedb0f2fc93deb1a43c6d0b3d",
+    "schema": "cli.json.dm/2"
+  },
+  "enroll": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "6101aad64a967f584e3e7abef83b43a2a8139e8c4e4159ee7e04776afc6d2b33",
+    "response": "6782c3d65391b66eb5dfa7455e8f440b5bfbe33d6d2cafde57f803f99a8e99b7",
+    "schema": "cli.json.enroll/2"
+  },
+  "evidence": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "6e3af73019881c0d696d7de1d2f30aef7158bf2ee67ac29bdd1f140a4ce1ef41",
+    "response": "dba24838b45be26ebeaceefbb4f010ae325443d9f008bd58a80e824f18b2450f",
+    "schema": "cli.json.evidence/3"
+  },
+  "explain": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "0d0f5eab0fc23e3191f467c62dc309cc4c9067ce4ec8cbd0580f64350463fc75",
+    "response": "fb1817702792c980360c762d6e2f57037bcc2d930c1c79cf398ab90fe8d56aaa",
+    "schema": "cli.json.explain/3"
+  },
+  "gateway.start": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "158379f037925fcacdf2c7d8cb24c227d41014a23de88ee4111282f6552ecf22",
+    "response": "20d93248dbb9ebc4ad8f1684ff445d4924e327c6f6d35dcce5e421416dc0fd9c",
+    "schema": "cli.json.gateway.start/3"
+  },
+  "gateway.status": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "1742d15b091931b4bcf7c591124efd114849459dd9bf322f9d2e115270796098",
+    "response": "a4a9d229dc02c13584d873520a98df66691ec7d817db3bb9ef7388ed41747ecd",
+    "schema": "cli.json.gateway.status/2"
+  },
+  "gateway.stop": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "144b60a18692d4db907f583a8bd948dbb60503cb597d324888c61abcbde32926",
+    "response": "0750447aed1b34d2fb3bc4849b4f7d2f54ce89acc4aa452521ed5f3c3ebf2d4a",
+    "schema": "cli.json.gateway.stop/2"
+  },
+  "grant.issue": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e1b1989c8867b2ade290e739688eacda9496b128f87288be3716f871a87544ed",
+    "response": "4738ce435f296f01350e4f1fba7253149e4af6ca48b0920f5e7d9087316bee32",
+    "schema": "cli.json.grant.issue/2"
+  },
+  "grant.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "e55ccf0ba55f8f3936a9fe823009a9c148fddbecf6c7dd74b83ac973518c8ca5",
+    "response": "0d53699124b27946b7e72154f854fb398892555a620757056cd79bff7bcc7b4e",
+    "schema": "cli.json.grant.list/2"
+  },
+  "grant.revoke": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "610ae66085c3f712b3055ea740d6965d1d4a1d0b4b16c4ac8198e37987db7955",
+    "response": "b0a288338a0c0874626a4f64154ff90f4bb7f61bd47e9de50489958dd6d8966e",
+    "schema": "cli.json.grant.revoke/2"
+  },
+  "handle.issue": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "1681d212ee2f3b6bcde1e89bdc719f152ea5d062cf476a52960605cdff7067f7",
+    "response": "614df3a007e5356db674fb9353eab0f8dd7135e0c2dc88374c66ac66234e3b7e",
+    "schema": "cli.json.handle.issue/3"
+  },
+  "handle.rename": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "89d1fa0642ac32e12036dbe6e22a5ad33482eacc4d2fd326d691d0c73d1e8f82",
+    "response": "18e2eff455aaf9ead4b12f37ff8e691abc72756004e9e4827684f1bce1db2638",
+    "schema": "cli.json.handle.rename/3"
+  },
+  "handle.resolve": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "03c315de523566d979c1ac603b506203ddf7606968f06e0e6e919a9f5bc36612",
+    "response": "c0607882f32224d4f95fa1f3f23dd97019fa2b740e4efe329728bd284b61fb6a",
+    "schema": "cli.json.handle.resolve/3"
+  },
+  "inbox": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "560b3e691dc909ab2b3ddc07fab84ae5d08fe6b80a6438a3f6d2da1841d81437",
+    "response": "88cc2858e2466096dda8b8763d46fbb34f6b51895afafb92d9f754b8470b3cab",
+    "schema": "cli.json.inbox/2"
+  },
+  "inbox.watch": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "0538057242cecfe8ff031323dc4e46610cb46aa262da776d131bdcce42a1dd1c",
+    "response": "dd82fdaa3675596f3b5701e20d8f384d216f73e6c65faca7cbe589f315b4d223",
+    "schema": "cli.json.inbox.watch/2"
+  },
+  "install": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "c749edbc4c64fae178a5b50329e21037450de17d39685be204cc4dab06f99c53",
+    "response": "0a377cd334df6be8451f0a1445f0447dc8f0ce1bb46849a121b91f95382436af",
+    "schema": "cli.json.install/2"
+  },
+  "interrupt": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "b29bd68768fd09133a98a3b6aca0c80e9661639343d61b55efbc44ddc12ad4d7",
+    "response": "38575984d7ccb5096667c9b4eb125c0bde29591dc1c52230b83a2d4e8b9a44aa",
+    "schema": "cli.json.interrupt/2"
+  },
+  "introduction.send": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "6729350bb4efdf060a4cebea6b2e0cb20bb33bd85346cdbf0b64272f0d44a948",
+    "response": "f5d012fef1894602665ca13f8ce56a1996a5a9eae577586d9bae2ab5deca1aaf",
+    "schema": "cli.json.introduction.send/2"
+  },
+  "join": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "d5a6c3e77937909852d6d4b77cf792367967b582f9582908a139fcafce0ccf05",
+    "response": "5ad3250253c7fe2ad3b8ee67a838a24276976f8181f494f84ff017076ff119e6",
+    "schema": "cli.json.join/3"
+  },
+  "join.approve": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "570f918a9882e8ed1f619ff2134ce22c323ef26d31a254bcddb38d18c7d8be80",
+    "response": "5a0a7c971718caef1590cd3815253427ddf91e549f0b0733a5f4a537ec8b5860",
+    "schema": "cli.json.join.approve/2"
+  },
+  "key.bind": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "f59cefaf8810d1c519d7555388b7aad7f29d80f359e0a6c0d0ecf420a57c507a",
+    "response": "348f32211b8f7f9606c364c0c3ebd44a7569c5f650545988060a5f3656818992",
+    "schema": "cli.json.key.bind/2"
+  },
+  "key.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "52916ad9399c7c54091dca6c1ba1a8f5ad69cf2547a5d5a325c6f41683a99c12",
+    "response": "df910232401da18b1c98d95762177ce5c77bef5f55cc3effb27743a0a32cccd2",
+    "schema": "cli.json.key.list/2"
+  },
+  "key.revoke": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "dd78016e6f41fb39e1b59696bd8da6396022d6ffd66a035e65cf8833430aad20",
+    "response": "9f36b4cf8bb844d4ae7f55b25612f854338dab664c5a920d94f7ad7effb85bc8",
+    "schema": "cli.json.key.revoke/2"
+  },
+  "link.create": {
+    "outcomes": "3fa6b6811bf1a7b0ec3f1a8c58c328f6cd6ce13bbb23e4008ee0914e81a554e8",
+    "request": "582ae6e685b4f29a76cd3325cb2059d20243a328e889fb4f1809e72d2dc9bbff",
+    "response": "db513b040d9b2dbc894ef566d62c016974276b30f6116251baff48d09488ccb1",
+    "schema": "cli.json.link.create/2"
+  },
+  "link.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "1e1a5df2c514e5cbe302fa0d1c37f52aaf4cc62386eaee7a1965a4bb07fde755",
+    "response": "23304baa08bee287d62a53bab4656faf737a86a017f09121b5ce7a6e0db66d1d",
+    "schema": "cli.json.link.get/2"
+  },
+  "link.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "1c54b91fff4341c44ffe3e8170b386573af09c11e1e12470158040e1ac8f2975",
+    "response": "81b70e2f84e3961fffafd2eed9c209d491fd2b6c3054f9fc37bb8f03c163c2eb",
+    "schema": "cli.json.link.list/2"
+  },
+  "link.open": {
+    "outcomes": "efcfeafdff2235b0b060a7035c8f54c21dfb323e350825f516dec7b8799c90e0",
+    "request": "ff2c15badaab984dc1f2f726a812c435d034a66919c2ac9652121df755068289",
+    "response": "94a67e42f70c86b12e59f0183e9ec156c74cdc2189bb318acb39897e56a81978",
+    "schema": "cli.json.link.open/2"
+  },
+  "link.post": {
+    "outcomes": "3fa6b6811bf1a7b0ec3f1a8c58c328f6cd6ce13bbb23e4008ee0914e81a554e8",
+    "request": "556654df153dcb5855eaef3531115510b4533793d7c5d123346dd6a69998ca0c",
+    "response": "08d36f35173b7ef587e3775980edbda6c22c4ea2f5695374f3c25a6989adc53e",
+    "schema": "cli.json.link.post/2"
+  },
+  "link.redeem": {
+    "outcomes": "efcfeafdff2235b0b060a7035c8f54c21dfb323e350825f516dec7b8799c90e0",
+    "request": "9e3f779adbece16b848410da381b40fec14ee9761254412bf6989bf9bc92e454",
+    "response": "26dd5baf2d02f5e1a2bb5a2261ec4d4ccca59c288a29ed37269ef5cf2727a199",
+    "schema": "cli.json.link.redeem/2"
+  },
+  "link.revoke": {
+    "outcomes": "3fa6b6811bf1a7b0ec3f1a8c58c328f6cd6ce13bbb23e4008ee0914e81a554e8",
+    "request": "48cc154cf3162f7313f5a63861d47017fb00c69f66177ac0cad76813bdacd15b",
+    "response": "dec2a48dbd773538f4dfde96f66898d7bd7ea5067bb7f9c082a17b01d855cf90",
+    "schema": "cli.json.link.revoke/2"
+  },
+  "locate": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "5772abccfaf5b24e3f2cde1979f59dfe02dd77d0db453636b20d9cc8aa9413c8",
+    "response": "e3a1585b5b9b741e24e1d937728032570439add2dbaecf3f11c689425d881ee9",
+    "schema": "cli.json.locate/2"
+  },
+  "locator.resolve": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "408001ccc95c7c1ba4ba3acd492dadb6834eb24a2ef8756f68ed7a78f6ba2f6d",
+    "response": "f0c2fb795fa064c078df9d931daa81ca2b8877c89b9a421e3e347e28a9e5db53",
+    "schema": "cli.json.locator.resolve/2"
+  },
+  "message.cross-post": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "a93fe518d04ebb9742b9b85f2b467c7b40a3a6817b1276b6e97e299d4914cf57",
+    "response": "3456a2ceeed0a5759e10e1bf0d05d6eec70ce709d40ae60948aca65d47f9bad7",
+    "schema": "cli.json.message.cross-post/2"
+  },
+  "message.edit": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "777d8eb3ea1e484f05f6a9d7e97c00eed19ae8b987186e73435a4e4b109c7c4d",
+    "response": "c2e6acebd8172e3b74813888f08712b9e1a54db0f816d1ea3cfcb7b56404359f",
+    "schema": "cli.json.message.edit/2"
+  },
+  "message.read": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "100bbf3613b38c1f47c85b9e14c0f4a0ae1735ff110bf14f685bc706ca9e499e",
+    "response": "243e5616939023aebdfc686b2077938426eed7ff07818aae4e86379bb98aa5d3",
+    "schema": "cli.json.message.read/2"
+  },
+  "message.search": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "18fdf10fcb89995d39963c406f8a5c16b080291873d73d16d3b1b54fae19b414",
+    "response": "a9c5460fd59533b9a167970b85b31d43613dce8c6d82ebd1b713e4a4e5e3ff55",
+    "schema": "cli.json.message.search/2"
+  },
+  "message.send": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "4b62fa53eef0f064ab6a264391b191be8f558b1f41da76a4cb4f602db6864b6f",
+    "response": "f240b8677b840499c699125474bb08264e8f865070cd43ed224969606a91b9cf",
+    "schema": "cli.json.message.send/4"
+  },
+  "notice.list": {
+    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "request": "256d7b389e082b8ca692c01ac8566331c9d8500df543dfa83b33d13e317e5585",
+    "response": "83c13e4c0566fb76b2f7525bc2cf1ace55d4473e6cf80e8e834456f61bc8a538",
+    "schema": "cli.json.notice.list/2"
+  },
+  "notice.post": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "3a72fb37784c861617c8c221fb9beda7d228eef370a66a4d907b5f3d9683c770",
+    "response": "d00cb90a250383ff79797a41c1aa1c8a6ea2bcff99430cc7aff751a39eb692a5",
+    "schema": "cli.json.notice.post/2"
+  },
+  "notify.add": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "e958d5284375ef9e582ae73f0c6cfe16a37674c02d48aa2c39b7c45b0da1946b",
+    "response": "da3a29b9cdf5dd64bc2e18e234ea0b77be1fea46355716cf9c661572862735c2",
+    "schema": "cli.json.notify.add/2"
+  },
+  "notify.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "40f348d044783ca27023b4f16756b237a8a61b8ab7c5478308ef4d0ebc731e2e",
+    "response": "3a4a59a8f5127dccb28323979cc4047a58c155c30fbe6d9f0480a466eedaba4a",
+    "schema": "cli.json.notify.list/2"
+  },
+  "notify.remove": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "a76c7773938d0395bd82feed980a94e0332836828f10b0bdc291542a49d4ef4f",
+    "response": "4c3da33bc8e91627704a07b8358e9e83c6914f226623b9ecdf273a1e085d9de9",
+    "schema": "cli.json.notify.remove/2"
+  },
+  "pair": {
+    "outcomes": "a8382a1778ec5c9adb0405f9f31a2440e5bd41b3db2fe93205dd31fc9c3dee32",
+    "request": "9133a8c5fd79da1603caac562e5d5f16dcb9853599fdad6a262ef8bdae2badff",
+    "response": "894ddca927d5c8ae423c3020bfeabd8d39eeaa58d593da1be2ae78484288a4cf",
+    "schema": "cli.json.pair/2"
+  },
+  "paste": {
+    "outcomes": "3fa6b6811bf1a7b0ec3f1a8c58c328f6cd6ce13bbb23e4008ee0914e81a554e8",
+    "request": "c3a307e0adc87778dfc27714bec7a8202b4d3879ee23913877645f2db67e7155",
+    "response": "491fb96d4631da387daa705b142394fea4d5ae96dc174006d2374939d07b6a76",
+    "schema": "cli.json.paste/3"
+  },
+  "preflight": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "3f88a1f5a4a90084da133a355e7264e630bc6193fd70021d996026325665bafb",
+    "response": "773a27bcae421d9747758315ed3d953af06c72b1f13818770d87bb9b4008e985",
+    "schema": "cli.json.preflight/10"
+  },
+  "progress.send": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "80c787a8ac99816e1012c84300b977612e5b06bfb02b73e43d7edd68eb2257d1",
+    "response": "a21dd4c02db74ab83e6f820900e5e3bd02b2bb30fcb069112794ed6589279128",
+    "schema": "cli.json.progress.send/2"
+  },
+  "proposal.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "8dcb406e4ae39b4dc1cfd147ae6702175f55e6e5223b8fae9432b36c4c2256d4",
+    "response": "1674fb48cd20781bbf0a18eae29d058836d858786937ddd4b7b8eadad42998f1",
+    "schema": "cli.json.proposal.get/2"
+  },
+  "reaction.send": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "5bffcab33ce3f65d3551278ce6f715a51541fae5580f4f1c6568a2cd2063142b",
+    "response": "913cf56dc7f9d9c950cb839651556832649f21fd72b735d3c75f6101e0c7c00f",
+    "schema": "cli.json.reaction.send/2"
+  },
+  "reconcile": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "fdae64757e9dc5089794d491951e0aaba764b1fa108d168c719fa9e484d4ace1",
+    "response": "c8f401bca357b99a7e70f2f7cb6452dae3b7d40d4e9a0f48f0e980086b62d04a",
+    "schema": "cli.json.reconcile/4"
+  },
+  "recover": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e1065cc54143bb946571732db9e0e94be06e124ad22fdc6a5baf539f1937b231",
+    "response": "26cd901b39eb808705f18b82a515150fe60cefde66e4dc53bb8bc50f17b8bbc6",
+    "schema": "cli.json.recover/2"
+  },
+  "rehearse": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "3b40c3252b0d368b368616a2e87335752102d1a10bd344cd4f24cfd00ecd887b",
+    "response": "26cf16d3c130976775ffbf27406bc1421ad58296b7c58e1eb9712fa59159f666",
+    "schema": "cli.json.rehearse/4"
+  },
+  "report": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "a384fcdd7c57d9ce72c8a08278b18f3fd259aa5985c1d2479bbaebd5a02c5c9e",
+    "response": "ed365b1852bf4c901bdac32bd705519c5faf1f27745102dea30639306976b5bb",
+    "schema": "cli.json.report/2"
+  },
+  "reputation.inspect": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "f4b375ff6243f2b30e55a56f660e3c97bf50813e43600a54717c723ebde61350",
+    "response": "bfa5b42f70c8561a4ce5f8185027d69ab8e860b307c98aa885bb2c3cee9dd754",
+    "schema": "cli.json.reputation.inspect/2"
+  },
+  "reputation.respond": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "85a1440e605b0b4da940f7bc85f0e32b4f3287663c54b8fe3a358b4ef83d849c",
+    "response": "8feb77e496dc682568d0397e0cfbb63f3181f3be5a2c2f76325edeb993bf0096",
+    "schema": "cli.json.reputation.respond/2"
+  },
+  "request.cancel": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "142a9c4060df9c9371cad800460805c5bf9310f9fde9e1516a61673b6e3f5772",
+    "response": "0d8e67ff7a448616759ca1f21029244c42e7befb550173abcdb66420ce1b1fb9",
+    "schema": "cli.json.request.cancel/2"
+  },
+  "request.dispute": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "d34f4f10a75ca45b1ee9d403af4c214498f319861b7782475e5b721de3166d1f",
+    "response": "fdbdadb3eb1d4388b78b51e5b9eea21c83b2f472b3860ed380ad34cbed00cacd",
+    "schema": "cli.json.request.dispute/2"
+  },
+  "request.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "5a55c08cb4b9c990f5ecae93938c1e78bb9da664d3d5cd48b0921762949e8943",
+    "response": "d4d2562f64f8826524a57c05d071a526c47a9be579993b6882c2cd4841bd0f09",
+    "schema": "cli.json.request.get/2"
+  },
+  "request.redrive": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "d74f35c2ca4e3eff2f3cb3f0070a4e711d8ca03f52d29566c9097d24143d855f",
+    "response": "529e204270ec0b1a11fca1bf620614187bd2c9b8a2e4b8be43e4aed6ddb30f62",
+    "schema": "cli.json.request.redrive/2"
+  },
+  "request.resolve": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "0fec1e2857e081be980c86340f4afe359482cd7056f3e792a17a3538cc050037",
+    "response": "a84a39960168ccec92e666e5c38f6d4e04855570eb08a53018d8e159e33e91fe",
+    "schema": "cli.json.request.resolve/2"
+  },
+  "request.submit": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "a08045be93ed9850a1868b9e1c70efe14e745931bb01c8238e0f437813951257",
+    "response": "1c1f45b0fdf930cd73df3509065f47750277e11e357c40c6f7c0f2b6e0f279ae",
+    "schema": "cli.json.request.submit/2"
+  },
+  "result": {
+    "outcomes": "975706aaa587cdd6825d2c9d87f210f9b6c0554076ca46ac9d2f02c2ca397b4d",
+    "request": "45412a7447093c15814af2aac904fba5b8018c2a47598efe51242cf32ccc819e",
+    "response": "896a52804a6fac47a09897436679995f1637fb2215a5f1746db39ce7cd353c24",
+    "schema": "cli.json.result/2"
+  },
+  "role.create": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "2a6b0bdcfa47d6598a8e28857072c7a2d152eb66a3a0cc7e8ba462582ae1cd0c",
+    "response": "c5cdb54af7342cd250565d0a87564e81f68dbeee94436c7e51d8148766f89061",
+    "schema": "cli.json.role.create/2"
+  },
+  "role.edit": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "2bb8798d401db2c2b8fa2405aa7432d725cfc59f493ef83c77644f368d9aa776",
+    "response": "cb4f6fbafdfb877c9f383b73120e7860143ae7861fde0ac9fd2305c81951e8ff",
+    "schema": "cli.json.role.edit/2"
+  },
+  "role.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "3072d059ac3da3645d5a1fa4dcac451f00deb923aec49572af98f703000cfc6d",
+    "response": "8341a5145f5df6b503dd85162b2c12eefb11c6136ed89840c97dbf825ee4d489",
+    "schema": "cli.json.role.get/2"
+  },
+  "role.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "42d5d4ee986bc244b819a991b3076c7fb9446c229a0fa856da29b63560f3db97",
+    "response": "c5b0a61544fde13d1ac064b5581d507df16871589a71c5b3bb5f28cc9bc9c7d9",
+    "schema": "cli.json.role.list/2"
+  },
+  "role.replace-authority": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e4a4a0c5b3a10b0140f8f47aa8f6302d49f27d6517311cfc6429f8e5151ed2e5",
+    "response": "d6c21e43ee9c4198354bf1cd8ea4ff7c4bfe823d2b41e0a10816b14f9445e8e3",
+    "schema": "cli.json.role.replace-authority/2"
+  },
+  "run": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "a341cc0699509cdcbeac05ff8620a2d3a7f2d1b1016962e734f31a85c734a9b7",
+    "response": "24612fb77561f0f58ff65ddfbd5fdde0c6307ee53b8ee08b55f3ba07c1955314",
+    "schema": "cli.json.run/2"
+  },
+  "secret.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "04cdf0fcae7012314208e9d1cd631957564d2aeab269caec4b6578d964456ed2",
+    "response": "e1988b90ddf126f10f9719116766a7873281a3b4af2104493e22b519ef2cd570",
+    "schema": "cli.json.secret.get/2"
+  },
+  "secret.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "0999fa0efcdf5ae502055ff6e85acd72c281d20f87d00846058cb38bfc455605",
+    "response": "ac3c882870121dae2b376cf96638bdfc22a6acd0505c37238e16944332eaa5a6",
+    "schema": "cli.json.secret.list/2"
+  },
+  "secret.policy": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "9915541606f93c6e6682f281a34b8167ea5dea0dde00753f74b61d02b88f75d9",
+    "response": "5e67aaf60bd92e5080a40de55784aa13767d7dbde11ed2ffcd2a4af60b060328",
+    "schema": "cli.json.secret.policy/2"
+  },
+  "secret.put": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "548df6864f3ca3e74f7a628e20c8490315a52ffbd9b8a086ca76fcfc89c464fa",
+    "response": "4e180a764ebfbbd060d06773697c2c378da49af26b221f114e5e2857c63f0bd8",
+    "schema": "cli.json.secret.put/6"
+  },
+  "secret.relay": {
+    "outcomes": "3fe190b7cf78623e6c750391fc8ee14c13d070599a40041686805db3b291143f",
+    "request": "510d9eb167e7f0b04294a8ee5040e78a86e2027458f508937242b646ae98c319",
+    "response": "cf0ffe773d0fa120e34e8d53b1da39274db599b8af4f8f0fb6751276c295c303",
+    "schema": "cli.json.secret.relay/6"
+  },
+  "secret.reserve": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "9a16ac903d3b00608386b47e78268fd1927ee65ad61b8ce1f0e6e536d648d915",
+    "response": "6c13fe515ff08d6c4a2abaf9d9e235450e6aed907a007dd62515f5e21420e024",
+    "schema": "cli.json.secret.reserve/2"
+  },
+  "secret.reveal": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "30faa4dadd603fb0d687960dcc3de091b158b070bb11d7a9d12f35ed1759d5a6",
+    "response": "598078bfbc3430d2d1fbe07a4ae4e308dcbdf9f585600cb6d65c01f7c725b861",
+    "schema": "cli.json.secret.reveal/2"
+  },
+  "secret.revoke": {
+    "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
+    "request": "2431a703483c150337305922b3983c4e01acb85a6db7c856b85f4bb1a07e2730",
+    "response": "cd865e1f30eddce041142fa88ba41fd0c84da196e01230f3108f0932e80f00cc",
+    "schema": "cli.json.secret.revoke/2"
+  },
+  "secret.use": {
+    "outcomes": "3fe190b7cf78623e6c750391fc8ee14c13d070599a40041686805db3b291143f",
+    "request": "dbbd60af61fba4a82fb84ff04e326a45b0144150ffa13fb43d339ff7b37f8a67",
+    "response": "bf27aca1bf4e48336c65271e06e2d2078bc580eac6c2922aee72580259c0381f",
+    "schema": "cli.json.secret.use/2"
+  },
+  "space.create": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "4d1993da6155584dafe4b926f32239afbb56a7a7196b96a0eb92e34cc9c276be",
+    "response": "664864ab05b6b18576856555d2f428a69b8c5464d219161d36024309d75bfe84",
+    "schema": "cli.json.space.create/3"
+  },
+  "space.fork": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "0680bd676ed39770de9d11e1678b82c69c3607fa649fad49563838e541eeac13",
+    "response": "6fbba3d109973a04215686fae18bff1e2ac1b0122f6b04559cf47e4b33a6d19f",
+    "schema": "cli.json.space.fork/3"
+  },
+  "space.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "4ed1a4984cad12973d9e407436e081f89a9c8616ee438597a4ffc80ef5616382",
+    "response": "e06665d713b2cf232bcf9e6e669318780d06cc9a8e455eb0b621f71a3509788a",
+    "schema": "cli.json.space.get/2"
+  },
+  "space.invite": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "d73b4ab990d87aee54d402ed865e213884d156117287de53ac18b19563b85109",
+    "response": "31b1323440d72e1a3b1eaab2ccd4ab5610130f749c293cb552697de1ef1c7a83",
+    "schema": "cli.json.space.invite/2"
+  },
+  "space.leave": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "8a868387f011926343d61ea38b0c05b37230b0c5b4600521c75755f13db9a251",
+    "response": "024031dc0dc0378b18ea1ef285944caa94b0d021c5f554b1b681fceaba1e0a56",
+    "schema": "cli.json.space.leave/2"
+  },
+  "space.legal_hold.apply": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "d0ed7357cb72897b840b6b28013cfba15e01cf9d417ad2f98b1c6de46fa3f271",
+    "response": "43a223221efb6548b72a0024d15376a64d8952aae53fd229738bbd62a2377b34",
+    "schema": "cli.json.space.legal_hold.apply/2"
+  },
+  "space.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "f466d8f8ae60d53fd14065211a2d664782ed41494baf8043363ab176d6162b93",
+    "response": "375e2c47a1788b91b4466c3ef76dbdde3dc1742483b8a18f0d8077b12f937b6f",
+    "schema": "cli.json.space.list/2"
+  },
+  "space.policy.set_envelope": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "7c5f4b345c82d9dd4881566186afef006339ec3c01475bd52866f9cfa11244b1",
+    "response": "1f429badfe1e6ea6e6bd58d62dcc70328528badc4f58de611d2aade479ce5f1d",
+    "schema": "cli.json.space.policy.set_envelope/2"
+  },
+  "space.remove": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "e062964202b731465695b899902141c2c4281445ff1cf1888be05a878e0cff4a",
+    "response": "5e239cebefada09e64be4ef9add1f949db9d483cba7d8127d8e40a6858ef7ec8",
+    "schema": "cli.json.space.remove/2"
+  },
+  "space.update": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "400510013799fc5eee3e33d25c554d6c4491d436921b4fcb42c3495325eacc81",
+    "response": "ecc968501b13a3a63ec56385051e622ca5889254f9382a53599f791274f2ca4d",
+    "schema": "cli.json.space.update/3"
+  },
+  "state.history": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "76d06c0b430135ed6a928119a46a54640d53aef4747e29ee615f6e241b065ef5",
+    "response": "c30e89d55ea9cad9ab5a77f733ded3fe145f51b171794ce01b36885acf5a0d4c",
+    "schema": "cli.json.state.history/2"
+  },
+  "state.read": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "8d90145ab796e1864c1f3fce10c181469024e1e2db91b79c85dbf29279c4e1b1",
+    "response": "d5d18f8c1c0102f490a2b26394feae99fe0b13d8358d5c546b1c4a87ff6e242c",
+    "schema": "cli.json.state.read/2"
+  },
+  "state.watch": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "75082327fb2606ce8f0f19231bf1ad3964ba9836aa56c123aa76803b2e52f5ce",
+    "response": "cc230209b87fbdf624c00b3bfe6975deac0b8def9a8e2b534412d0ed0ef7ba7e",
+    "schema": "cli.json.state.watch/2"
+  },
+  "state.write": {
+    "outcomes": "819a43acd4f280fa0c38dbf4c77e8b6091a5e2cb83b946bde2f355ae60833461",
+    "request": "cafc90608f63cd438ab1e0195133adb193bb16ab20f8228cad9a2113d37f2768",
+    "response": "b95563078686f715b1f7b6e6a8510c9a990c2da982df2ea318fd9d6c6b43ea7c",
+    "schema": "cli.json.state.write/2"
+  },
+  "subscription.request": {
+    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "request": "2aa45792629d8148045798ef54fdb4560c4cee45f1455ee539e5597942b64370",
+    "response": "cf686df5aa6f51946846e2143d79548ead4bc0ad212f3309b37fee58995f7818",
+    "schema": "cli.json.subscription.request/2"
+  },
+  "template.apply": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "67db1113d41ca17eb56a14d1e33af328d309a2d06bb3034d3280a2844d04b344",
+    "response": "f76561e2f2fcbc3be29f9c1fcf9f0ba332458df2f3fe03fcbf1db6cbc29ac92a",
+    "schema": "cli.json.template.apply/3"
+  },
+  "template.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "23a9e0eef06ef41e37a1a06cc681f6f67027afdb78ce28ad9f45b7ad5fd9210f",
+    "response": "4fba1c46680572627451a40bc6068a813366e46b035f59ea069fff089dc19b1f",
+    "schema": "cli.json.template.get/2"
+  },
+  "template.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "68b6ef1e287daed3d95eca72898bb2aa6538c2c8e682d64983d0242286d10c8e",
+    "response": "edfc6054775504db80a2284b6aac178028a35a45bdd56955f18d80679308720b",
+    "schema": "cli.json.template.list/2"
+  },
+  "thread.create": {
+    "outcomes": "76b579d095771ed7165b739bf379c6ea17491130baf9cfb6a6aa30e059c59a32",
+    "request": "5f654952cffabf8219747fdf66d0f48e15100f5171234af4652746b61215d661",
+    "response": "6e5ac88c6c415322cfe0b24fa16436633cd8072320548cb485cc944b55e29e85",
+    "schema": "cli.json.thread.create/2"
+  },
+  "thread.follow": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "b40d0f1e0a9c940cf736021a53d3e0973b87337a87b978a28809f8dc4e3a7b25",
+    "response": "cf513e4489df02223c648641f827fa6993b7347a72bc399423d8ee7ef2c8faee",
+    "schema": "cli.json.thread.follow/2"
+  },
+  "thread.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "c5b2ac46efc02ed2699e09a5e9684da7a70ce5b0d1b67bc66caac7b6c82d3146",
+    "response": "da1b23f46bd6c0382c8ac826e2316ef3c6513efa8b3cccb6bd91ec25b9c975af",
+    "schema": "cli.json.thread.list/2"
+  },
+  "thread.unfollow": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "cffdf1f29212802a8504245e686e59777c3a662734963db532b6492030c75f65",
+    "response": "ba34edd86106b83a5130c130987a3bfd910c14a551db64aab142d361d2b5d651",
+    "schema": "cli.json.thread.unfollow/2"
+  },
+  "up": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "787c8effff41a37542bd3a6a3287394e8849a1ed75981c7b1c21893a6117770e",
+    "response": "89d7f9921482524d9553efbf20483d6d053655604d0ad40478d5a7c8be0902d0",
+    "schema": "cli.json.up/2"
+  },
+  "webhook.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "809785a5ee2b6e7bd7786db8ffe13eec37925d4768041886a83469c2a14168bc",
+    "response": "096c8cdb4efffb6f593e427315b4533634a822efa8905628a23dd7bfb0dbb16a",
+    "schema": "cli.json.webhook.get/2"
+  },
+  "webhook.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "8dd843608a8ec75ed3702e188bc9a51faa57a0338bb6d4b12bdeb9fbf68d8a43",
+    "response": "50bf0741c4e5a6262c47c9531e8af1c67e8298cf7dc0c3fd212d910b33d67164",
+    "schema": "cli.json.webhook.list/2"
+  },
+  "webhook.redrive": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "4dc1a35823f75be03789e84fea603dad2dbcc914f6bf67a9ac7cb2b9d4a1975f",
+    "response": "e017c7f59cac20f838c6f4814ff56f561e12d4c878b34801b258bda625fe1610",
+    "schema": "cli.json.webhook.redrive/2"
+  },
+  "webhook.register": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "86dc33000a208332b4ba6c26e2710ebcd6fed53f2e3dd10b22c35bde5d5832d4",
+    "response": "0fa0ecb226c171c786ed22a21680b91cb5eadd85c4a08b5a4d507d1ee3a8ff93",
+    "schema": "cli.json.webhook.register/2"
+  },
+  "webhook.remove": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "9ea6397114fc6be6ceeaac70ddaf20c0f2d6c78df39ef791be2cb63666093ce6",
+    "response": "8137cc577bc9acba7f5f98ca3eb55e28aac58772a902bdb1bca76f2b0be885ad",
+    "schema": "cli.json.webhook.remove/2"
+  },
+  "webhook.rotate": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "2c2134b1457086f6aec889a28682f73750a82ca5025426d5afda0a2f40a06783",
+    "response": "87b1f9fb575915aa5f890e1f8cbb55b8f8230ffd185e24378ba058b30babd65e",
+    "schema": "cli.json.webhook.rotate/3"
+  },
+  "webhook.verify": {
+    "outcomes": "11293921eba83ed8a9164e0c819bb54046586094aca79db906c1b2d3f44a3b61",
+    "request": "c35ab078342acea320d0b5014b395e6731fb58ccc8220a005f63cb754e07acea",
+    "response": "7f1320d3a405d4ffa750d4e55d45afd6c104364b795681adefbbbae8723d710d",
+    "schema": "cli.json.webhook.verify/2"
+  }
+}

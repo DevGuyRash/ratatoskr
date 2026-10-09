@@ -5,13 +5,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-/// Encrypted outbound protocols supported by this crate. Mail uses implicit TLS.
+/// Encrypted outbound protocols. `Smtp` and `Imap` require STARTTLS before use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
     Https,
     Wss,
     Smtps,
     Imaps,
+    Smtp,
+    Imap,
 }
 
 impl Protocol {
@@ -21,6 +23,8 @@ impl Protocol {
             Self::Wss => "wss",
             Self::Smtps => "smtps",
             Self::Imaps => "imaps",
+            Self::Smtp => "smtp",
+            Self::Imap => "imap",
         }
     }
     pub fn default_port(self) -> u16 {
@@ -28,6 +32,8 @@ impl Protocol {
             Self::Https | Self::Wss => 443,
             Self::Smtps => 465,
             Self::Imaps => 993,
+            Self::Smtp => 25,
+            Self::Imap => 143,
         }
     }
 }
@@ -93,7 +99,8 @@ impl Destination {
             "wss" => Protocol::Wss,
             "smtps" => Protocol::Smtps,
             "imaps" => Protocol::Imaps,
-            "smtp" | "imap" => return Err(Error::new(ErrorKind::CapabilityAbsent)),
+            "smtp" => Protocol::Smtp,
+            "imap" => Protocol::Imap,
             _ => return Err(Error::new(ErrorKind::InvalidDestination)),
         };
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
@@ -191,8 +198,10 @@ impl Destination {
                 Param::SinkUrlMaxLength,
             ));
         }
-        if matches!(protocol, Protocol::Smtps | Protocol::Imaps)
-            && (url.query().is_some() || !matches!(url.path(), "" | "/"))
+        if matches!(
+            protocol,
+            Protocol::Smtps | Protocol::Imaps | Protocol::Smtp | Protocol::Imap
+        ) && (url.query().is_some() || !matches!(url.path(), "" | "/"))
         {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }

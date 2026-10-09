@@ -1,201 +1,40 @@
 #![cfg(feature = "object-journal")]
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
 use rtk_proto::{BrokerId, DedupKey, EntryHash, Scope};
 use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, StoreError};
-use rtk_types::{Generation, SpaceId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use rtk_types::{DurationMs, Generation, HasOutcome, SpaceId, Timestamp};
 
-type ObjectRecord = (Vec<u8>, String);
-type Objects = HashMap<String, ObjectRecord>;
+// These scenarios exercise process-global storage failpoints. Do not let one scenario
+// inject its crash window into another scenario's independent HTTP fixture.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Clone, Default)]
-struct FakeStore {
-    objects: Arc<Mutex<Objects>>,
-    next_tag: Arc<Mutex<u64>>,
-    ignore_cas: Arc<std::sync::atomic::AtomicBool>,
-    ignore_absence: Arc<std::sync::atomic::AtomicBool>,
-}
+#[path = "common/object_server.rs"]
+mod server;
+use server::{fake_s3, sign};
 
-async fn fake_s3() -> (
-    String,
-    FakeStore,
-    tokio::task::JoinHandle<()>,
-    reqwest::Client,
-) {
-    let ca = rtk_testkit::TestCa::new();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
-    let client = reqwest::Client::builder()
-        .use_preconfigured_tls(ca.client_config())
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+#[path = "common/dedup_lookup.rs"]
+mod lookup;
+
+#[tokio::test]
+async fn fresh_append_after_4000_objects_uses_constant_requests() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new(client, &endpoint, sign)
+        .await
         .unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let store = FakeStore::default();
-    let state = store.clone();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            while connections.try_join_next().is_some() {}
-            let Ok((socket, _)) = listener.accept().await else {
-                break;
-            };
-            let state = state.clone();
-            let acceptor = acceptor.clone();
-            connections.spawn(async move {
-                let Ok(mut socket) = acceptor.accept(socket).await else {
-                    return;
-                };
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                let (head, body_prefix) = loop {
-                    let count = socket.read(&mut buffer).await.unwrap_or(0);
-                    if count == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&buffer[..count]);
-                    if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                    {
-                        break (request[..index].to_vec(), request[index + 4..].to_vec());
-                    }
-                    if request.len() > 64 * 1024 {
-                        return;
-                    }
-                };
-                let text = String::from_utf8_lossy(&head);
-                let mut lines = text.lines();
-                let Some(request_line) = lines.next() else {
-                    return;
-                };
-                let mut fields = request_line.split_whitespace();
-                let method = fields.next().unwrap_or("");
-                let path = fields.next().unwrap_or("").to_owned();
-                let mut authorization = String::new();
-                let mut content_length = 0_usize;
-                let mut if_match = None;
-                let mut if_none_match = false;
-                for line in lines {
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("authorization") {
-                            authorization = value.trim().to_owned();
-                        } else if name.eq_ignore_ascii_case("content-length") {
-                            content_length = value.trim().parse().unwrap_or(0);
-                        } else if name.eq_ignore_ascii_case("if-match") {
-                            if_match = Some(value.trim().to_owned());
-                        } else if name.eq_ignore_ascii_case("if-none-match") {
-                            if_none_match = value.trim() == "*";
-                        }
-                    }
-                }
-                let mut body = body_prefix;
-                while body.len() < content_length {
-                    let count = socket.read(&mut buffer).await.unwrap_or(0);
-                    if count == 0 {
-                        return;
-                    }
-                    body.extend_from_slice(&buffer[..count]);
-                }
-                assert_eq!(
-                    authorization,
-                    auth(method, &path, &body),
-                    "authenticated request bytes"
-                );
-                let (status, response_body, tag) = {
-                    let mut objects = state.objects.lock().unwrap();
-                    let mut response_body = Vec::new();
-                    let mut tag = None;
-                    let status = match method {
-                        "GET" => {
-                            if let Some((value, current_tag)) = objects.get(&path) {
-                                response_body = value.clone();
-                                tag = Some(current_tag.clone());
-                                "200 OK"
-                            } else {
-                                "404 Not Found"
-                            }
-                        }
-                        "PUT" => {
-                            let existing = objects.get(&path).cloned();
-                            let allowed = if if_none_match {
-                                existing.is_none()
-                            } else {
-                                if_match.as_deref()
-                                    == existing.as_ref().map(|(_, tag)| tag.as_str())
-                            };
-                            let allowed = allowed
-                                || (if_match.is_some()
-                                    && state.ignore_cas.load(std::sync::atomic::Ordering::SeqCst));
-                            let allowed =
-                                allowed && !(path.contains("/dedup/") && if_match.is_some());
-                            let allowed = allowed
-                                || (if_none_match
-                                    && state
-                                        .ignore_absence
-                                        .load(std::sync::atomic::Ordering::SeqCst));
-                            if !allowed {
-                                "412 Precondition Failed"
-                            } else {
-                                let mut counter = state.next_tag.lock().unwrap();
-                                *counter += 1;
-                                let new_tag = format!("\"{}\"", *counter);
-                                objects.insert(path, (body, new_tag.clone()));
-                                tag = Some(new_tag);
-                                "200 OK"
-                            }
-                        }
-                        _ => "405 Method Not Allowed",
-                    };
-                    (status, response_body, tag)
-                };
-                let mut response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    response_body.len()
-                );
-                if let Some(tag) = tag {
-                    response.push_str(&format!("ETag: {tag}\r\n"));
-                }
-                response.push_str("\r\n");
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.write_all(&response_body).await;
-            });
-        }
-    });
-    (format!("https://{}", address), store, task, client)
+    let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+    lookup::seed(&primary, &journal).await;
+    state.requests.store(0, std::sync::atomic::Ordering::SeqCst);
+    lookup::fresh_append(&primary, &journal).await;
+    // The append needs ten requests; checking the preceding key and another scope adds five.
+    assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 15);
+    task.abort();
+    let _ = task.await;
 }
 
-fn auth(method: &str, path: &str, body: &[u8]) -> String {
-    let mut bytes = method.as_bytes().to_vec();
-    bytes.extend_from_slice(path.as_bytes());
-    bytes.extend_from_slice(body);
-    let mac = rtk_crypto::hmac_sha256(b"test-only-custodian-key", &bytes);
-    format!(
-        "RTK-Test-HMAC {}",
-        mac.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    )
-}
-fn sign(
-    mut request: reqwest::Request,
-) -> std::future::Ready<rtk_store::StoreResult<reqwest::Request>> {
-    let signature = auth(
-        request.method().as_str(),
-        request.url().path(),
-        request
-            .body()
-            .and_then(|b| b.as_bytes())
-            .unwrap_or_default(),
-    );
-    request
-        .headers_mut()
-        .insert(reqwest::header::AUTHORIZATION, signature.parse().unwrap());
-    std::future::ready(Ok(request))
-}
 #[tokio::test]
 async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
+    let _serial = SERIAL.lock().await;
     let (endpoint, _state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(client.clone(), &endpoint, sign)
         .await
@@ -224,6 +63,13 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
     rtk_env::failpoints::remove("object.after_entry_put");
     assert!(orphan.is_err());
     assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    assert!(
+        journal
+            .find_dedup(scope, DedupKey([1; 32]))
+            .await
+            .unwrap()
+            .is_none()
+    );
     let next = rtk_store::SequencerLease::new(Generation(2), BrokerId::from_bytes([2; 32]));
     journal
         .advance_generation(scope, next.generation, next.holder)
@@ -288,6 +134,15 @@ async fn object_cas_orphans_dedup_fences_and_zero_cursor() {
         matches!(repaired, AppendOutcome::Committed(_)),
         "orphan index must not count as committed dedup evidence"
     );
+    assert_eq!(
+        journal
+            .find_dedup(scope, DedupKey([1; 32]))
+            .await
+            .unwrap()
+            .unwrap()
+            .position(),
+        2
+    );
     cas::conformance(journal).await;
     let authority = ObjectJournalStore::new(client.clone(), &format!("{endpoint}/authority"), sign)
         .await
@@ -329,3 +184,417 @@ mod cas;
 
 #[path = "common/journals.rs"]
 mod journals;
+
+#[tokio::test]
+async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
+    let _serial = SERIAL.lock().await;
+    use rtk_store::{IndependentKind, Qualification};
+    let (endpoint, state, task, client) = fake_s3().await;
+    for condition in 0..7 {
+        let mut evidence = server::deployment();
+        match condition {
+            0 => evidence.journal.storage = evidence.primary.storage.clone(),
+            1 => evidence.journal.credentials = evidence.primary.credentials.clone(),
+            2 => {
+                evidence.journal.backup_repositories = evidence.primary.backup_repositories.clone()
+            }
+            3 => evidence.synchronous_ack_domains = ["region-a".into()].into(),
+            4 => evidence.compliance_retention_days = 36,
+            5 => evidence.backup_retention_days = u64::MAX,
+            _ => evidence.journal.credentials.clear(),
+        }
+        assert!(
+            ObjectJournalStore::new_independent(
+                client.clone(),
+                &endpoint,
+                sign,
+                evidence,
+                std::sync::Arc::new(rtk_env::SystemClock)
+            )
+            .await
+            .is_err(),
+            "C3 condition {condition}"
+        );
+    }
+    state
+        .ignore_retention
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        ObjectJournalStore::new_independent(
+            client.clone(),
+            &endpoint,
+            sign,
+            server::deployment(),
+            std::sync::Arc::new(rtk_env::SystemClock)
+        )
+        .await
+        .is_err()
+    );
+    state
+        .ignore_retention
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let journal = ObjectJournalStore::new_independent(
+        client.clone(),
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        journal.qualification(),
+        Qualification::Independent {
+            kind: IndependentKind::ObjectStore
+        }
+    );
+    cas::conformance(journal.clone()).await;
+    let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+    let restored = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+    qualified::restore(&primary, &restored, &journal).await;
+    let reopened = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        journal.head(Scope::Deployment).await.unwrap(),
+        reopened.head(Scope::Deployment).await.unwrap()
+    );
+    task.abort();
+    let _ = task.await;
+}
+#[path = "common/qualified_journal.rs"]
+mod qualified;
+
+#[tokio::test]
+async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+    let _serial = SERIAL.lock().await;
+    use rtk_types::HasOutcome;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new(client, &endpoint, sign)
+        .await
+        .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    state
+        .lose_head_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = journal
+        .append_cas(
+            Scope::Deployment,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([1; 32]),
+            vec![1],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    assert!(matches!(
+        journal
+            .append_cas(
+                Scope::Deployment,
+                1,
+                lease,
+                EntryHash::GENESIS,
+                DedupKey([1; 32]),
+                vec![1]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    task.abort();
+    let _ = task.await;
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+    #[test]
+    fn malformed_retention_headers_never_qualify(value in "[a-z]{0,40}") {
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let _serial=SERIAL.lock().await;
+            let (endpoint,state,task,client)=fake_s3().await;
+            *state.retention_override.lock().unwrap()=Some(value);
+            let result=ObjectJournalStore::new_independent(client,&endpoint,sign,server::deployment(), std::sync::Arc::new(rtk_env::SystemClock)).await;
+            task.abort();let _=task.await;
+            proptest::prop_assert!(result.is_err());
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn qualified_object_retention_uses_the_injected_clock() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let first = state.retention_dates();
+    assert!(first.iter().any(|date| date == "2023-12-21T22:13:21Z"));
+    clock.advance(DurationMs::from_millis(86_400_000));
+    journal
+        .advance_generation(
+            Scope::Deployment,
+            Generation(1),
+            BrokerId::from_bytes([4; 32]),
+        )
+        .await
+        .unwrap();
+    let later = state.retention_dates();
+    assert!(later.iter().any(|date| date == "2023-12-22T22:13:21Z"));
+    assert!(
+        later.iter().any(|date| !first.contains(date)),
+        "retention header did not follow the injected clock"
+    );
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn qualified_head_survives_server_clock_skew_and_delayed_puts() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    state
+        .server_time
+        .store(1_700_000_031, std::sync::atomic::Ordering::SeqCst);
+    state
+        .head_write_delay_seconds
+        .store(5, std::sync::atomic::Ordering::SeqCst);
+    let journal = ObjectJournalStore::new_independent(
+        client.clone(),
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([8; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(
+            Scope::Deployment,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([8; 32]),
+            vec![8],
+        )
+        .await
+        .unwrap();
+    let first = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(first.position, 1);
+    for (path, modified) in state.last_modified.lock().unwrap().iter() {
+        if path.ends_with("/head") {
+            assert_eq!(
+                time::OffsetDateTime::parse(
+                    modified,
+                    &time::format_description::well_known::Rfc2822
+                )
+                .unwrap()
+                .unix_timestamp(),
+                1_700_000_036
+            );
+        }
+    }
+    // A different client opens the same journal later, without the writer's clock state.
+    clock.advance(DurationMs::from_millis(86_400_000));
+    let reopened =
+        ObjectJournalStore::new_independent(client, &endpoint, sign, server::deployment(), clock)
+            .await
+            .unwrap();
+    assert_eq!(reopened.head(Scope::Deployment).await.unwrap(), first);
+    assert!(matches!(
+        reopened
+            .append_cas(
+                Scope::Deployment,
+                1,
+                lease,
+                EntryHash::GENESIS,
+                DedupKey([8; 32]),
+                vec![8]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    reopened
+        .append_cas(
+            Scope::Deployment,
+            2,
+            lease,
+            first.hash,
+            DedupKey([9; 32]),
+            vec![9],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.head(Scope::Deployment).await.unwrap().position, 2);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([10; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let next = rtk_store::SequencerLease::new(Generation(2), BrokerId::from_bytes([11; 32]));
+    state
+        .ignore_retention
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        journal
+            .advance_generation(Scope::Deployment, next.generation, next.holder)
+            .await,
+        Err(StoreError::CommitUnknown)
+    ));
+    assert!(
+        matches!(
+            journal.head(Scope::Deployment).await,
+            Err(StoreError::CommitUnknown)
+        ),
+        "an unverified repair must never make the head usable"
+    );
+    state
+        .ignore_retention
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let head = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(head.generation, next.generation);
+    assert_eq!(head.position, 0);
+    assert!(matches!(
+        journal
+            .append_cas(
+                Scope::Deployment,
+                1,
+                next,
+                head.hash,
+                DedupKey([10; 32]),
+                vec![10]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Committed(_)
+    ));
+    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn qualified_object_write_rejects_a_same_etag_successor_version() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    state
+        .same_etag_head_successor
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([6; 32]));
+    let result = journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await;
+    assert!(
+        state
+            .same_etag_head_successor_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn qualified_retries_check_the_head_lock_at_its_original_write_time() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(Timestamp::from_millis(
+        1_700_000_000_000,
+    )));
+    let journal = ObjectJournalStore::new_independent(
+        client,
+        &endpoint,
+        sign,
+        server::deployment(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([7; 32]));
+    let scope = Scope::Deployment;
+    let key = DedupKey([7; 32]);
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![7])
+        .await
+        .unwrap();
+    *state.retention_override.lock().unwrap() = Some("invalid-retention".into());
+    let lookup = journal.find_dedup(scope, key).await;
+    *state.retention_override.lock().unwrap() = None;
+    assert!(
+        matches!(lookup, Err(StoreError::CommitUnknown)),
+        "dedup lookup bypassed head retention verification"
+    );
+    clock.advance(DurationMs::from_millis(86_400_000));
+    assert!(matches!(
+        journal
+            .append_cas(scope, 1, lease, EntryHash::GENESIS, key, vec![7])
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    task.abort();
+    let _ = task.await;
+}

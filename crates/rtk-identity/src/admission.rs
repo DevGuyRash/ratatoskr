@@ -1,6 +1,6 @@
 //! Endpoint-side admission validation, KT freshness, membership locks and pre-send holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::{
@@ -33,7 +33,7 @@ pub enum MembershipLock {
     BridgedPair { parties: BTreeSet<PrincipalId> },
 }
 
-/// The admission rights a sequenced authority record can grant to a committer.
+/// The admission path claimed by a commit. A broker signature grants none of these rights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AdmissionRight {
     /// The committer holds `invite`.
@@ -44,11 +44,11 @@ pub enum AdmissionRight {
     AutoAdmit,
 }
 
-/// A broker/authority-signed admission authorization. The validator checks the signature and
-/// binds its principal, space and committer to the candidate commit.
+/// Device-signed committer context. Possession proves who made the claim, never the right:
+/// check (c) always consults the endpoint's independently authenticated sealed role state.
 pub const ADMISSION_AUTHORIZATION: StatementClass = StatementClass::new(
     "ratatoskr.identity.admission-authorization",
-    KeyClass::Broker,
+    KeyClass::Device,
 );
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,11 +63,73 @@ pub struct CommitterAdmission {
     pub committer: rtk_types::DeviceId,
     /// Granted right.
     pub right: AdmissionRight,
+    /// Exact Add payload and current policy snapshot; an old signature cannot be redirected.
+    pub key_package_ref: KeyPackageRef,
+    pub policy_generation: u64,
 }
 
 impl Statement for CommitterAdmission {
     fn statement_class(&self) -> StatementClass {
         ADMISSION_AUTHORIZATION
+    }
+}
+
+/// The endpoint's local projection of authenticated sealed roles and join policy (§4.3).
+///
+/// The SDK supplies the sealed policy state at the commit's sequencing position separately
+/// from the untrusted commit. Never deserialize it from broker input or
+/// populate it from `CommitterAdmission`. Tier-1 policy evaluation is an injected decision;
+/// identity does not trust a broker's evaluation or depend on `rtk-policy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointAdmissionPolicy {
+    pub space: SpaceId,
+    pub generation: u64,
+    /// Current MLS members, binding each device to its principal.
+    pub members: BTreeMap<rtk_types::DeviceId, PrincipalId>,
+    pub invite_holders: BTreeSet<PrincipalId>,
+    pub admit_holders: BTreeSet<PrincipalId>,
+    /// Approved requests bind the candidate and its exact KeyPackage, not just its name.
+    pub approved_joins: BTreeSet<(PrincipalId, [u8; 32])>,
+    /// Results of the declared auto-admit rule for the committer, candidate and KeyPackage.
+    /// External commits are limited to verified devices of the candidate's own principal.
+    pub auto_admit: BTreeSet<(rtk_types::DeviceId, PrincipalId, [u8; 32])>,
+}
+
+impl EndpointAdmissionPolicy {
+    /// Checks the committer's rights at sequencing. An unrelated intervening policy edit does
+    /// not invalidate a claim, but a removed right does; a header ahead of local state must wait.
+    pub fn permits(
+        &self,
+        claim: &CommitterAdmission,
+        package: KeyPackageRef,
+        generation: u64,
+    ) -> bool {
+        if self.space != claim.space
+            || generation > self.generation
+            || claim.policy_generation != generation
+            || claim.key_package_ref != package
+        {
+            return false;
+        }
+        let candidate = (claim.candidate_principal, package.0);
+        if claim.right == AdmissionRight::AutoAdmit {
+            return (self.members.get(&claim.committer) == Some(&claim.committer_principal)
+                || claim.committer_principal == claim.candidate_principal)
+                && self
+                    .auto_admit
+                    .contains(&(claim.committer, candidate.0, candidate.1));
+        }
+        if self.members.get(&claim.committer) != Some(&claim.committer_principal) {
+            return false;
+        }
+        match claim.right {
+            AdmissionRight::Invite => self.invite_holders.contains(&claim.committer_principal),
+            AdmissionRight::Admit => {
+                self.admit_holders.contains(&claim.committer_principal)
+                    && self.approved_joins.contains(&candidate)
+            }
+            AdmissionRight::AutoAdmit => false,
+        }
     }
 }
 
@@ -103,6 +165,8 @@ pub struct KtAdmissionEvidence {
     /// The host/operator identifier, when the host co-signed this head. It is excluded from the
     /// independent witness count rather than invalidating the whole head.
     pub host_operator: Option<String>,
+    /// The identity authority is also excluded from the independent witness count (§3.6).
+    pub identity_authority_operator: Option<String>,
 }
 
 impl KtAdmissionEvidence {
@@ -119,13 +183,78 @@ impl KtAdmissionEvidence {
             .iter()
             .map(|w| w.trim().to_ascii_lowercase())
             .filter(|w| {
-                self.host_operator
-                    .as_ref()
-                    .is_none_or(|host| w != &host.trim().to_ascii_lowercase())
+                !w.is_empty()
+                    && [&self.host_operator, &self.identity_authority_operator]
+                        .iter()
+                        .all(|operator| {
+                            operator
+                                .as_ref()
+                                .is_none_or(|operator| w != &operator.trim().to_ascii_lowercase())
+                        })
             })
             .all(|w| unique.insert(w))
             && unique.len() >= required_k
     }
+}
+
+/// Inclusion verified by the KT driver for the complete custodian certificate (including its
+/// key and separation class), at the same witnessed head as its certifying device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KtCustodianEvidence {
+    pub certificate_digest: [u8; 32],
+    pub device: KtAdmissionEvidence,
+}
+
+/// Only the sealing gate constructs this value. The custodian/SDK seals to this certificate,
+/// after cryptographic inclusion verification in `rtk-kt` has supplied the evidence input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedCustodianKey(rtk_proto::CustodianKeyCertificate);
+
+impl AuthorizedCustodianKey {
+    pub fn certificate(&self) -> &rtk_proto::CustodianKeyCertificate {
+        &self.0
+    }
+}
+
+/// Digest whose inclusion the KT adapter must prove; binds the full signed certificate.
+pub fn custodian_certificate_digest(
+    certificate: &Signed<rtk_proto::CustodianKeyCertificate>,
+) -> Result<[u8; 32], IdentityError> {
+    rtk_proto::tagged_digest("ratatoskr.identity.custodian-inclusion", certificate)
+        .map_err(|_| IdentityError::Invalid("custodian inclusion digest"))
+}
+
+/// Refuses sealing without an active certifying device and fresh witnessed inclusion of the
+/// exact custodian key. Caller-provided KT evidence is a trusted adapter result, not wire data.
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_custodian_sealing(
+    certificate: &Signed<rtk_proto::CustodianKeyCertificate>,
+    devices: &DeviceSet,
+    device: &Signed<DeviceCertificate>,
+    current_key: &VerifyingKey,
+    evidence: Option<&KtCustodianEvidence>,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    witness_k: usize,
+) -> Result<AuthorizedCustodianKey, IdentityError> {
+    let device = devices.verify_current_device(device, current_key)?;
+    let verified = crate::core::verify_custodian_key_certificate(certificate, &device)?;
+    rtk_types::Param::KtMaxStaleness
+        .check(rtk_types::defaults::Value::Duration(max_staleness))
+        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
+    rtk_types::Param::KtWitnessK
+        .check(rtk_types::defaults::Value::Count(witness_k as u64))
+        .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtWitnessK))?;
+    let evidence = evidence.ok_or(IdentityError::PolicyInputStale)?;
+    if evidence.device.device != verified.device
+        || evidence.device.device_key != device.device_key
+        || evidence.certificate_digest != custodian_certificate_digest(certificate)?
+        || verified.issued_at > evidence.device.head_at
+        || !evidence.device.fresh(now, max_staleness, witness_k)
+    {
+        return Err(IdentityError::PolicyInputStale);
+    }
+    Ok(AuthorizedCustodianKey(verified))
 }
 
 /// The inputs that a compliant endpoint must authenticate before it accepts an Add leaf.
@@ -143,10 +272,10 @@ pub struct AdmissionRequest {
     pub kt_max_staleness: DurationMs,
     /// Required number of independent witnesses.
     pub witness_k: usize,
-    /// Broker/authority-signed committer right.
+    /// Device-signed claim, checked against the separately supplied endpoint policy.
     pub committer: Signed<CommitterAdmission>,
-    /// Broker key that signed the committer authorization.
-    pub committer_signer: VerifyingKey,
+    /// Policy generation authenticated by the MLS commit/header.
+    pub policy_generation: u64,
     /// Authenticated device set of the committer's principal.
     pub committer_device_set: DeviceSet,
     /// The committer's current device certificate from that set.
@@ -183,6 +312,7 @@ impl AdmissionAccepted {
 /// Validates checks (a)–(f) in order.  It has no I/O, clock reads, randomness or key derivation.
 pub fn validate_add_commit(
     request: &AdmissionRequest,
+    policy: &EndpointAdmissionPolicy,
     now: Timestamp,
 ) -> Result<AdmissionAccepted, IdentityError> {
     let certificate = request
@@ -212,12 +342,6 @@ pub fn validate_add_commit(
             check: AdmissionCheck::KeyTransparency,
         });
     }
-    let committer = request
-        .committer
-        .verify(&request.committer_signer)
-        .map_err(|_| IdentityError::AdmissionRejected {
-            check: AdmissionCheck::CommitterRight,
-        })?;
     let committer_certificate = request
         .committer_device_set
         .verify_current_device(
@@ -227,10 +351,24 @@ pub fn validate_add_commit(
         .map_err(|_| IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,
         })?;
+    let committer = request
+        .committer
+        .verify(&committer_certificate.device_key)
+        .map_err(|_| IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight,
+        })?;
+    if request.policy_generation > policy.generation {
+        return Err(IdentityError::PolicyInputStale);
+    }
     if committer.space != request.space
         || committer.candidate_principal != certificate.principal
         || committer.committer_principal != committer_certificate.principal
         || committer.committer != committer_certificate.device
+        || !policy.permits(
+            committer,
+            request.key_package_ref,
+            request.policy_generation,
+        )
     {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,
@@ -269,6 +407,42 @@ pub fn validate_add_commit(
     Ok(AdmissionAccepted {
         device: certificate.device,
     })
+}
+
+/// A local agent-policy decision over the precise growth being reviewed. Supplied by the
+/// endpoint's policy evaluator, never by a broker message or by the agent model itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentExpansionApproval {
+    pub space: SpaceId,
+    pub snapshot: SendSnapshot,
+    pub policy_generation: u64,
+    pub decision: rtk_proto::ConsentDecision,
+}
+
+/// Clears `expansion: hold` only for the exact snapshot accepted by the current agent policy.
+/// Seeing a bridge in this diff does not create the separate author bridge opt-in.
+pub fn confirm_expansion_by_policy(
+    kind: rtk_proto::PrincipalKind,
+    proposal: rtk_types::ProposalId,
+    space: SpaceId,
+    current: SendSnapshot,
+    policy_generation: u64,
+    approval: &AgentExpansionApproval,
+) -> Result<SendSnapshot, IdentityError> {
+    if kind != rtk_proto::PrincipalKind::Agent {
+        return Err(IdentityError::CeremonyRequired { proposal });
+    }
+    if approval.space != space
+        || approval.snapshot != current
+        || approval.policy_generation != policy_generation
+    {
+        return Err(IdentityError::PolicyInputStale);
+    }
+    match approval.decision {
+        rtk_proto::ConsentDecision::Allow => Ok(current),
+        rtk_proto::ConsentDecision::Ask => Err(IdentityError::CeremonyRequired { proposal }),
+        rtk_proto::ConsentDecision::Deny => Err(IdentityError::PolicyDenied),
+    }
 }
 
 /// The last snapshot acknowledged by a sender.

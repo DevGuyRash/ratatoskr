@@ -63,6 +63,8 @@ rtk-e2e = { path = "crates/rtk-e2e" }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_bytes = { version = "0.11", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
+schemars = { version = "1.2.2", default-features = false, features = ["derive", "std"] }
+jsonschema = { version = "0.58.6", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
@@ -88,7 +90,8 @@ subtle = { version = "2", default-features = false }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 rand_chacha = { version = "0.3", default-features = false }
 biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
-age = "0.11"
+age = { version = "0.11", default-features = false }
+bech32 = { version = "0.9", default-features = false }
 pgp = { version = "0.21", default-features = false }
 ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
 opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf"] }
@@ -100,6 +103,7 @@ futures = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", default-features = false }
 hyper = { version = "1", default-features = false }
+h2 = { version = "0.4.20", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 tower = "0.5"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
@@ -139,12 +143,17 @@ nix = { version = "0.30", default-features = false, features = ["user", "socket"
 clap = { version = "4", features = ["derive", "env"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
+sfv = { version = "0.16", default-features = false, features = ["parsed-types"] }
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing"] }
 signed_note = { version = "=0.2.0", default-features = false }
 ct-merkle = { version = "0.3", default-features = false }
 vrf-rfc9381 = { version = "=0.0.7", default-features = false, features = ["edwards25519"] }
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
+vt100 = { version = "0.16", default-features = false }
+filedescriptor = { version = "0.8", default-features = false }
+portable-pty = { version = "0.9", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"
