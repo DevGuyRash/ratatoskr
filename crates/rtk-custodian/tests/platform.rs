@@ -876,4 +876,22 @@ async fn twilio_mms_sends_hosted_media_urls_with_custodian_basic_auth() {
         ))
         .await;
     assert_eq!(output(&result, secret.as_bytes()).0, 201);
+    let raw = Request::Post {
+        target: "+15550000002".into(),
+        text: "a file".into(),
+        files: vec![File {
+            name: "file.txt".into(),
+            media_type: "text/plain".into(),
+            bytes: vec![1],
+        }],
+    };
+    let refused = c
+        .use_secret(call(&creator, &cell, &p, &profile, &raw, effect(), &env))
+        .await;
+    assert_eq!(refusal(&refused), rtk_types::Outcome::CapabilityAbsent);
+    assert_eq!(
+        fake.seen().len(),
+        1,
+        "an unavailable raw upload must not reach the provider"
+    );
 }

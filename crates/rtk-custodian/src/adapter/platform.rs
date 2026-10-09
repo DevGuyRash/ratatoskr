@@ -334,6 +334,12 @@ impl BoundAdapter for Adapter {
         if !enabled(&platform) {
             return Err(Outcome::CapabilityAbsent.into());
         }
+        if platform == "twilio"
+            && (matches!(&request,Request::Post {files,..} if !files.is_empty())
+                || matches!(&request, Request::Upload { .. }))
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
         let allowed = match request {
             Request::PostMedia { .. } => matches!(platform.as_str(), "sms" | "twilio"),
             Request::Notify { .. } => true,
