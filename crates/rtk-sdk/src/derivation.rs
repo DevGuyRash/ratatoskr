@@ -253,6 +253,7 @@ fn prepare(
     let mut classes = Vec::new();
     let mut payloads = Vec::new();
     let mut total = 0usize;
+    let mut attachment_count = 0usize;
     for reference in &plan.sources {
         if let Err(outcome) = crate::dispatch::retention_gate(ctx, *reference)? {
             return Err(outcome.into());
@@ -309,6 +310,10 @@ fn prepare(
         // Blob adapters re-key attachments before composition; never copy their space keys.
         if !with_attachments && !body.attachments.is_empty() {
             return Err(Outcome::CapabilityAbsent.into());
+        }
+        attachment_count += body.attachments.len();
+        if attachment_count > 64 {
+            return Err(Outcome::Malformed.into());
         }
         author_consent(
             ctx,

@@ -122,7 +122,7 @@ where
         alice.endpoint.space_info(source).await.unwrap().cursor >= seq
     })
     .await;
-    let plan = ExportSelection {
+    let mut plan = ExportSelection {
         sources: vec![message],
         destination,
         thread,
@@ -218,6 +218,57 @@ where
             .outcome(),
         Outcome::CapabilityAbsent
     );
+    // The signed manifest and sealed body share one aggregate limit across all sources.
+    // The first source has one attachment; these sources take the total to 64, then 65.
+    let small_data = b"bounded projection attachment";
+    let mut extra_sources = Vec::new();
+    for count in [63, 1] {
+        let mut compose = Compose::new(
+            source,
+            source_thread,
+            Payload::Text(TextPayload {
+                text: format!("source with {count} attachments"),
+                supersedes: None,
+            }),
+        );
+        compose.derivative_policy.project = DerivativeValue::Allow;
+        for index in 0..count {
+            compose.attachments.push(
+                bob.endpoint
+                    .prepare_attachment(
+                        source,
+                        std::io::Cursor::new(small_data.to_vec()),
+                        format!("part-{index}.txt"),
+                        "text/plain".into(),
+                        small_data.len() as u64,
+                        &blobs,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let id = bob.endpoint.send(compose).await.unwrap();
+        let seq = b.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+        })
+        .await;
+        extra_sources.push(bob.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut oversized = plan.clone();
+    oversized.sources.extend(&extra_sources);
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system_with_blobs(oversized, data.len() as u64, &blobs)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Malformed,
+        "65 attachments across valid sources are refused before exporting"
+    );
+    plan.sources.push(extra_sources[0]);
     let system = alice
         .endpoint
         .export_system_with_blobs(plan.clone(), data.len() as u64, &blobs)
@@ -323,6 +374,8 @@ where
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(content.manifest.statement.selection, plan);
+    assert_eq!(content.manifest.statement.attachments.len(), 64);
+    assert_eq!(content.payloads.len(), 2);
     content
         .manifest
         .verify(&alice.endpoint.device_key())
@@ -339,6 +392,14 @@ where
             .await
             .unwrap(),
         &data
+    );
+    assert_eq!(
+        &*carol
+            .endpoint
+            .read_attachment(copy, 63, small_data.len() as u64, &blobs)
+            .await
+            .unwrap(),
+        small_data
     );
     assert!(!blobs.has_plaintext(b"projection attachment canary"));
     carol.endpoint.burn_local(copy).await.unwrap();
@@ -383,7 +444,7 @@ where
         .unwrap();
     assert_eq!(inventory.len(), 1);
     assert_eq!(inventory[0].message, copy);
-    assert_eq!(inventory[0].sources, vec![message]);
+    assert_eq!(inventory[0].sources, plan.sources);
     assert!(
         !alice
             .snapshot()
