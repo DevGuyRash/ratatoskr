@@ -171,7 +171,7 @@ fn directory_scans_fail_closed_on_unreadable_entries_and_symlinks() {
     std::fs::write(&file, b"planted-canary").unwrap();
     for path in [&file, dir.path()] {
         let permissions = std::fs::metadata(path).unwrap().permissions();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let result = scanner.scan_dir(dir.path());
         std::fs::set_permissions(path, permissions).unwrap();
         assert_eq!(
