@@ -81,8 +81,8 @@ pub(crate) enum Command {
     },
     Deliver {
         recipient: Recipient,
-        seq: Seq,
-        reply: oneshot::Sender<BrokerResult<bool>>,
+        seqs: Vec<Seq>,
+        reply: oneshot::Sender<BrokerResult<Vec<bool>>>,
     },
     DeliveryState {
         target: rtk_types::MessageRef,
@@ -307,40 +307,42 @@ where
         // A non-delivery command is an ordering barrier, especially a burn.
         if let Command::Deliver {
             recipient,
-            seq,
+            seqs,
             reply,
         } = command
         {
-            let mut batch = vec![(recipient, seq, reply)];
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
-            while batch.len() < shared.limits.space_mailbox {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Command::Deliver {
+            let mut requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
+            let mut replies = vec![(requests.len(), reply)];
+            // Drain work already waiting. A lone decision has no batching timer; a page is
+            // one command, and arrivals during the preceding commit are coalesced here.
+            while requests.len() < shared.limits.space_mailbox {
+                match rx.try_recv() {
+                    Ok(Command::Deliver {
                         recipient,
-                        seq,
+                        seqs,
                         reply,
-                    })) => batch.push((recipient, seq, reply)),
-                    Ok(Some(command)) => {
+                    }) => {
+                        replies.push((seqs.len(), reply));
+                        requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
+                    }
+                    Ok(command) => {
                         pending = Some(command);
                         break;
                     }
                     _ => break,
                 }
             }
-            let requests: Vec<_> = batch
-                .iter()
-                .map(|(recipient, seq, _)| (*recipient, *seq))
-                .collect();
             let result = actor.deliver_batch(&requests).await;
             let result = actor.fenced(result).await;
             match result {
                 Ok(results) => {
-                    for ((_, _, reply), result) in batch.into_iter().zip(results) {
-                        let _ = reply.send(Ok(result));
+                    let mut results = results.into_iter();
+                    for (len, reply) in replies {
+                        let _ = reply.send(Ok(results.by_ref().take(len).collect()));
                     }
                 }
                 Err(error) => {
-                    for (_, _, reply) in batch {
+                    for (_, reply) in replies {
                         let _ = reply.send(Err(error.clone()));
                     }
                 }
@@ -804,13 +806,11 @@ where
             }
             Command::Deliver {
                 recipient,
-                seq,
+                seqs,
                 reply,
             } => {
-                let result = self
-                    .deliver_batch(&[(recipient, seq)])
-                    .await
-                    .map(|results| results.first().copied().unwrap_or(false));
+                let requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
+                let result = self.deliver_batch(&requests).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::DeliveryState {

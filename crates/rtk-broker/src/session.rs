@@ -1147,52 +1147,47 @@ impl Outbox {
         // frame of an item burned since its content was produced.
         let budget = shared.limits.max_body_bytes;
         let mut size = 0usize;
-        let mut out = Vec::new();
-        while out.len() < max {
-            let Some(next) = self.ready.front() else {
-                break;
-            };
-            if !out.is_empty() && size.saturating_add(next.frame.body.len()) > budget {
+        let mut count = 0;
+        let mut checks: BTreeMap<SpaceId, Vec<(usize, Seq)>> = BTreeMap::new();
+        let mut allowed = Vec::new();
+        for ready in self.ready.iter().take(max) {
+            if count > 0 && size.saturating_add(ready.frame.body.len()) > budget {
                 break;
             }
-            let Some(Ready { frame, item }) = self.ready.pop_front() else {
-                break;
-            };
-            if let Some((space, seq, then)) = item
-                && self.burned(shared, space, seq, then).await?
+            allowed.push(true);
+            if let Some((space, seq, then)) = ready.item
+                && let Some(sub) = self.spaces.get(&space)
             {
-                continue;
+                if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
+                    allowed[count] = false;
+                } else {
+                    checks.entry(space).or_default().push((count, seq));
+                }
             }
-            size = size.saturating_add(frame.body.len());
-            out.push(frame);
+            size = size.saturating_add(ready.frame.body.len());
+            count += 1;
         }
-        Ok(out)
-    }
-
-    /// Whether the item at `seq` of `space`, produced at burn count `then`, was burned since.
-    async fn burned<P, J>(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        space: SpaceId,
-        seq: Seq,
-        then: u64,
-    ) -> BrokerResult<bool>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
-        let Some(sub) = self.spaces.get(&space) else {
-            return Ok(false);
-        };
-        if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
-            return Ok(true);
+        for (space, checks) in checks {
+            if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+                let burns = shared.journals.journaled_burns(space).await?;
+                for (index, seq) in checks {
+                    allowed[index] = !burns.contains(&seq);
+                }
+            } else if let Some(sub) = self.spaces.get(&space) {
+                let seqs = checks.iter().map(|(_, seq)| *seq).collect();
+                let decisions = delivery_allowed(shared, space, seqs, sub.recipient).await?;
+                for ((index, _), decision) in checks.into_iter().zip(decisions) {
+                    allowed[index] = decision;
+                }
+            }
         }
-        if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
-            // Like CursorRead, recovery reads return the surviving stored log without
-            // recording a delivery decision or requiring a writable sequencer lease (§19).
-            return Ok(shared.journals.journaled_burns(space).await?.contains(&seq));
-        }
-        Ok(!delivery_allowed(shared, space, seq, sub.recipient).await?)
+        // Keep the entire page queued if any decision failed; no frame is lost on retry.
+        Ok(self
+            .ready
+            .drain(..count)
+            .zip(allowed)
+            .filter_map(|(ready, allowed)| allowed.then_some(ready.frame))
+            .collect())
     }
 
     async fn catch_up_page<P, J>(
@@ -1445,21 +1440,21 @@ async fn ask<T>(
 async fn delivery_allowed<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
-    seq: Seq,
+    seqs: Vec<Seq>,
     recipient: Recipient,
-) -> BrokerResult<bool>
+) -> BrokerResult<Vec<bool>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let (reply, response) = oneshot::channel();
     let handle = handle(shared, space);
-    // Each session owns at most one delivery decision at a time. Internal fan-out waits for
+    // Each session owns at most one bounded delivery page at a time. Internal fan-out waits for
     // the bounded mailbox instead of closing an otherwise healthy sender under pressure.
     tokio::select! {
         () = shared.cancel.cancelled() => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         result = async {
-            handle.submit_wait(Command::Deliver { seq, recipient, reply }).await;
+            handle.submit_wait(Command::Deliver { seqs, recipient, reply }).await;
             response.await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
         } => result,
     }
@@ -2174,15 +2169,23 @@ where
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
-            let allowed = match &recovery_burns {
-                Some(burns) => !burns.contains(&item.seq),
-                None => delivery_allowed(shared, read.space, item.seq, recipient).await?,
-            };
-            if !allowed {
+            if recovery_burns
+                .as_ref()
+                .is_some_and(|burns| burns.contains(&item.seq))
+            {
                 continue;
             }
             wanted.push((item.seq, item.generation, record, class));
         }
+    }
+    if recovery_burns.is_none() && !wanted.is_empty() {
+        let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();
+        let allowed = delivery_allowed(shared, read.space, seqs, recipient).await?;
+        wanted = wanted
+            .into_iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .collect();
     }
     let space = read.space;
     let keys = shared.keys.clone();
