@@ -147,7 +147,8 @@ where
                 let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
                 let wire: rtk_proto::BrokerConsentFilter = decode(&filter)?;
                 let audience = data_encoding::HEXLOWER.encode(self.broker_id().as_bytes());
-                // The authority journal authenticates the original publisher's holder.
+                // Only this trusted journal-load path may use the stored holder: publication
+                // already authenticated it against the principal and the live session.
                 let imported = self
                     .journals
                     .compute()
