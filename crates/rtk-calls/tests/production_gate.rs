@@ -53,13 +53,29 @@ fn test_entry_points_cannot_open_a_production_build() {
         env!("CARGO_BIN_EXE_rtk-calls-media"),
         env!("CARGO_BIN_EXE_rtk-forwarder"),
     ] {
-        for flag in ["--media-test", "--synthetic-test"] {
-            let output = Command::new(binary).arg(flag).output().unwrap();
-            assert!(!output.status.success());
-            assert_eq!(
-                String::from_utf8(output.stderr).unwrap().trim(),
-                "capability-absent: unproven in this build"
-            );
-        }
+        let output = Command::new(binary).arg("--media-test").output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            "capability-absent: unproven in this build"
+        );
+    }
+}
+
+#[test]
+fn obsolete_synthetic_entry_point_cannot_open_even_an_evidence_build() {
+    for binary in [
+        env!("CARGO_BIN_EXE_rtk-calls-media"),
+        env!("CARGO_BIN_EXE_rtk-forwarder"),
+    ] {
+        let output = Command::new(binary)
+            .arg("--synthetic-test")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            "capability-absent: unproven in this build"
+        );
     }
 }

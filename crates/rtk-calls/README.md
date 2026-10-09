@@ -4,7 +4,7 @@
 
 ## Release gate and evidence
 
-This component has no §22.4 media transport review record. Production start/join and both ordinary binary invocations refuse with shared outcome `capability-absent` and local reason **unproven in this build**. `BuildGate::current()` advertises no call capability. `--features test-support` exposes `BuildGate::for_test()` and the binaries' explicit `--media-test` entry point (`--synthetic-test` remains an alias) for integration evidence. This is not a production approval, independent review, release signature, or permission to label the composition enforced.
+This component has no §22.4 media transport review record. Production start/join and both ordinary binary invocations refuse with shared outcome `capability-absent` and local reason **unproven in this build**. `BuildGate::current()` advertises no call capability. `--features test-support` exposes `BuildGate::for_test()` and the binaries' explicit `--media-test` entry point for integration evidence. This is not a production approval, independent review, release signature, or permission to label the composition enforced.
 
 Run `cargo test -p rtk-calls --features test-support` to exercise real MLS groups, separate binaries, authenticated Unix IPC, real loopback UDP, epoch rotation/removal and replay rejection, the deterministic speaking/silent/muted trace comparison, and a real-process arrival-timing regression with an extra 1 ms of encode cost on nonzero audio (`test-support` failpoint `calls.encode_active`). Default-feature tests check the production refusal. `tests/transport.rs` compares the same sender identity, epoch and network schedule, including SRTP and SRTCP, over 12 seconds per run. Tests use no audio devices or external media service.
 

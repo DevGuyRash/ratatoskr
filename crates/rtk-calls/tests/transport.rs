@@ -3,7 +3,7 @@ mod common;
 use common::CallFixture;
 use rtk_calls::{
     BuildGate, Error,
-    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, MediaCrypto},
+    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, MediaCrypto},
     machine::*,
     media::*,
 };
@@ -399,7 +399,6 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
             );
         }
         for frame in frames {
-            assert_eq!(frame.plaintext.len(), FRAME_BYTES);
             assert_eq!(frame.audio.pcm.samples().len(), 960);
             if frame.sender != h.fixture.devices[0].certificate.device {
                 assert!(frame.audio.pcm.samples().iter().all(|s| s.abs() < 32));

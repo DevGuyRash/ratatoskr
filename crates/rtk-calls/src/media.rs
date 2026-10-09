@@ -4,7 +4,7 @@
 use crate::{
     BuildGate, Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
-    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, FRAME_MILLIS, MediaCrypto},
+    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
     machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
 };
 use rtk_types::DeviceId;
@@ -23,7 +23,6 @@ use str0m::{
     net::{Protocol, Receive},
     rtp::{Extension, ExtensionMap},
 };
-use zeroize::Zeroizing;
 
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 2048;
@@ -45,9 +44,6 @@ pub enum Voice {
     Silent,
 }
 impl Voice {
-    pub fn frame(self) -> [u8; FRAME_BYTES] {
-        [if self == Self::Speaking { 0x55 } else { 0 }; FRAME_BYTES]
-    }
     fn pcm(self) -> PcmFrame {
         let mut frame = vec![0; SAMPLES_PER_FRAME];
         if self == Self::Speaking {
@@ -63,7 +59,6 @@ impl Voice {
 /// Plaintext stays at the endpoint and is zeroized when the consumer releases it.
 pub struct ReceivedFrame {
     pub sender: DeviceId,
-    pub plaintext: Zeroizing<Vec<u8>>,
     pub audio: ReceivedAudio,
 }
 
@@ -542,7 +537,6 @@ impl Endpoint {
                     match decoded {
                         Ok(pcm) => out.media.push(ReceivedFrame {
                             sender,
-                            plaintext,
                             audio: ReceivedAudio {
                                 sender,
                                 timestamp: media.time.numer(),
