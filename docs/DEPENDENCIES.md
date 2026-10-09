@@ -1,5 +1,7 @@
 # Dependency manifest
 
+The SDK's optional `gateway` feature exposes the existing API, IPC, links, custodian and HTTP-signature implementations to the separately built gateway, together with the contracts already used by the SDK. It adds no external dependency or version. Keeping these service dependencies optional preserves the SDK's default dependency surface; the gateway does not link the daemon.
+
 ### `bech32`
 
 - **Version · license:** 0.9 · MIT.

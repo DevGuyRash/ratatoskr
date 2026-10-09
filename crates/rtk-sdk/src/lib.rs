@@ -44,6 +44,29 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+/// Public service contracts for the separately built gateway (PRD B2). These are the
+/// same implementations the SDK builds on; no daemon implementation is linked.
+#[cfg(feature = "gateway")]
+pub mod services {
+    pub use rtk_api as api;
+    pub use rtk_codec as codec;
+    pub use rtk_crypto as crypto;
+    pub use rtk_custodian as custodian;
+    pub use rtk_env as env;
+    pub use rtk_identity as identity;
+    pub use rtk_ipc as ipc;
+    pub use rtk_kt as kt;
+    pub use rtk_labels as labels;
+    pub use rtk_links as links;
+    pub use rtk_mls as mls;
+    pub use rtk_net as net;
+    pub use rtk_policy as policy;
+    pub use rtk_proto as proto;
+    pub use rtk_store as store;
+    pub use rtk_types as types;
+    pub use rtk_webhooks::http_signatures;
+}
+
 mod admission_key;
 mod andon;
 mod approval;

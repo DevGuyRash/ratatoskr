@@ -8,7 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# B2: optional public service surfaces used by the separately built gateway.
+gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-links", "dep:rtk-custodian", "dep:rtk-webhooks"]
+
 [dependencies]
+rtk-api = { workspace = true, optional = true }
+rtk-ipc = { workspace = true, optional = true }
+rtk-links = { workspace = true, optional = true }
+rtk-custodian = { workspace = true, optional = true }
+rtk-webhooks = { workspace = true, optional = true }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
