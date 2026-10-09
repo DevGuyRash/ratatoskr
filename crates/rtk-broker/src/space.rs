@@ -2079,6 +2079,7 @@ where
         }
         if let Some(seq) = delivered_through {
             txn.set_cursor(caller.device, seq).await?;
+            txn.prune_acknowledged(caller.device).await?;
             let cursor = txn.get_cursor(caller.device).await?.unwrap_or(seq);
             let queued = txn.queue(caller.device).await?;
             let pending = queued.iter().filter(|s| **s > cursor).count();

@@ -296,6 +296,21 @@ pub trait SequencedTxn: Sized + Send {
     ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
     /// Reads the recipient's queued pointers under the lock.
     fn queue(&mut self, recipient: DeviceId) -> impl Future<Output = StoreResult<Vec<Seq>>> + Send;
+    /// Deletes this recipient's pointers at or below its stored acknowledgement cursor.
+    /// Runs under the space fence; cursor advancement and pruning can commit atomically.
+    /// Neither ciphertext nor another recipient's pointers are removed. A missing cursor
+    /// removes nothing. Backends must implement this before offering queue reclamation.
+    fn prune_acknowledged(
+        &mut self,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send {
+        let _ = recipient;
+        async {
+            Err(StoreError::Invalid(
+                "queue reclamation is unsupported".into(),
+            ))
+        }
+    }
     /// Reads the current claim under the sequencer lock.
     fn get_claim(
         &mut self,

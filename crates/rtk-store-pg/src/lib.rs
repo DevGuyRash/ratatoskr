@@ -460,6 +460,16 @@ impl SequencedTxn for PgSequencedTxn {
         let result=async { client.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
         client.finish(&mut self.client, result)
     }
+    async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = client.execute(
+            "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq <= (SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2)",
+            &[&space_bytes(self.space), &recipient.as_bytes().as_slice()],
+        ).await.map_err(pg_error);
+        client.finish(&mut self.client, result)
+    }
     async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),

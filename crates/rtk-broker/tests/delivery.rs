@@ -14,6 +14,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
     a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
@@ -1105,4 +1106,96 @@ async fn fan_out_limit(env: Env) {
     }
     owner.close().await;
     process.stop().await;
+}
+
+async fn acknowledged_queues(env: Env) {
+    let options = || Start {
+        limits: Limits {
+            recipient_queue_limit: 8,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    for _ in 0..12 {
+        let mut last = None;
+        for _ in 0..8 {
+            last = Some(send_text(&mut alice, space, 1, b"bounded queue").await);
+        }
+        let last = last.unwrap().annotation.statement;
+        let queued = env
+            .query_count(
+                Db::Primary,
+                "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+                &[
+                    SqlParam::Bytes(space.as_bytes().to_vec()),
+                    SqlParam::Bytes(bob_id.device.as_bytes().to_vec()),
+                ],
+            )
+            .await;
+        assert!(queued <= 8);
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(MessageRef {
+                space,
+                seq: last.seq,
+                header_digest: last.header_digest,
+            }),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        let receipts = rtk_proto::Receipts {
+            receipts: vec![Signed::sign(receipt, &bob_id.key).unwrap()],
+        };
+        open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+                &[
+                    SqlParam::Bytes(space.as_bytes().to_vec()),
+                    SqlParam::Bytes(bob_id.device.as_bytes().to_vec())
+                ]
+            )
+            .await,
+            0,
+            "acknowledged pointer rows are reclaimed in every batch"
+        );
+    }
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+    let broker = env.start(options()).await;
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Bytes(bob_id.device.as_bytes().to_vec())
+            ]
+        )
+        .await,
+        0
+    );
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let read = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 4,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some(),
+        "pruning pointers retains cursor history"
+    );
+    bob.close().await;
+    broker.stop().await;
 }

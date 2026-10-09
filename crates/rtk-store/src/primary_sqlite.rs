@@ -248,6 +248,16 @@ impl SequencedTxn for SqliteSequencedTxn {
         let s = self.space;
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
     }
+    async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
+        let space = self.space;
+        self.session.call(move |db| {
+            let removed = db.execute(
+                "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq <= (SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2)",
+                params![space.as_bytes(), recipient.as_bytes()],
+            ).map_err(sqlite_error)?;
+            Ok(removed as u64)
+        }).await
+    }
     async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
         let s = self.space;
         self.session
