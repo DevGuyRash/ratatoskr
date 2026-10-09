@@ -1209,6 +1209,8 @@ async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+    assert!(rendered.text.contains("Unsigned argument: 5"));
+    assert!(rendered.text.contains("Resolved immutable scope"));
     // Its release verifies through release transparency (decision B3).
     let now = t.carol.endpoint.now();
     t.carol

@@ -539,7 +539,7 @@ pub(crate) fn authority(
 /// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
 pub(crate) const MAX_HOPS: u32 = 16;
 
-const fn rtk_policy_args_limit() -> usize {
+pub(crate) const fn rtk_policy_args_limit() -> usize {
     64 * 1024
 }
 

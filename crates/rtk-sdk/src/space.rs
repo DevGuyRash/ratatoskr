@@ -1729,6 +1729,10 @@ fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDec
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
                         sender: statement.inviter,
+                        invitation_digest: rtk_proto::tagged_digest(
+                            "ratatoskr.sdk.invitation",
+                            &invitation,
+                        )?,
                         org: facts::load(ctx.tx, statement.inviter)?
                             .map(|facts| facts.credential.statement.org),
                         space: statement.space,
@@ -1739,6 +1743,11 @@ fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDec
                     space: statement.space,
                     inviter: statement.inviter,
                     direct,
+                    invitation_digest: rtk_proto::tagged_digest(
+                        "ratatoskr.sdk.invitation",
+                        &invitation,
+                    )?,
+                    policy: statement.policy.clone(),
                 })
             };
             let proposal = crate::ceremony::proposal(me, &decision, ctx.now, until)?;

@@ -76,6 +76,18 @@ pub(crate) fn derived(
         && let Some(mut request) = crate::request::load(tx, message.space, header.request_id)?
         && request.message() == message
     {
+        let prefix = crate::request::key(message.space, header.request_id);
+        loop {
+            let page =
+                tx.scan_after::<rtk_types::ProposalId>("proposal-request", &prefix, None, 64)?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, proposal) in page {
+                tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                tx.delete("proposal-request", &key)?;
+            }
+        }
         request.op.clear();
         crate::request::store(tx, &request)?;
         tx.clear_secret(

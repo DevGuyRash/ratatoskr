@@ -102,7 +102,7 @@ pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
-    GrowthDecision, IntroductionDecision, RenderedProposal, TypedDecision,
+    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RenderedProposal, TypedDecision,
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
@@ -144,6 +144,6 @@ pub use reporting::{
 pub use reputation::{ReputationResponse, ReputationSignal, ReputationView, SignalId, SignalKind};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, SpaceInfo, SpaceKind, SpaceState, Welcome,
+    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
 };
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

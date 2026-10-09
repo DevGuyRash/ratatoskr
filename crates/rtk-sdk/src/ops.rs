@@ -343,7 +343,13 @@ pub(crate) fn apply_sequenced(
                 crate::andon::apply(ctx.tx, record, sender, bytes)?;
             }
             crate::approval::CEREMONY_CONTROL if !history_only => {
-                crate::approval::record_ceremony(ctx.tx, bytes)?;
+                crate::approval::record_ceremony(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
             }
             MENTION_RESULT_CONTROL => {
                 let me = ctx.principal()?;
@@ -1326,7 +1332,7 @@ impl Endpoint {
                 request_generation: crate::ceremony::REQUEST_GENERATION,
                 op: held.op.clone(),
                 args: args.to_vec(),
-                scope: crate::ceremony::request_scope(held.message()),
+                scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
             }))
         })
         .await?
@@ -1350,7 +1356,14 @@ impl Endpoint {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
                 return Ok(Err(crate::ceremony::require(
                     ctx,
-                    crate::ceremony::TypedDecision::HumanApproval(approval),
+                    crate::ceremony::TypedDecision::HumanApproval(
+                        crate::ceremony::HumanApprovalDecision {
+                            approval,
+                            schema: descriptor.args_schema_id,
+                            args: request.args.clone(),
+                            scope: request.scope.clone(),
+                        },
+                    ),
                     expiry.saturating_since(ctx.now),
                 )?));
             }
@@ -1376,11 +1389,17 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let crate::ceremony::TypedDecision::HumanApproval(approval) =
+            let crate::ceremony::TypedDecision::HumanApproval(decision) =
                 crate::ceremony::decision(&pending)?
             else {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             };
+            crate::ceremony::separated_device(
+                ctx,
+                decision.approval.approver_principal,
+                confirmation.statement.device,
+            )?;
+            let approval = decision.approval;
             let principal = ctx.principal()?;
             let devices = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
@@ -1397,7 +1416,8 @@ impl Endpoint {
             let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
             let evidence = crate::approval::CeremonyEvidence {
                 approval: signed.digest()?,
-                proposal: pending,
+                signed_approval: signed.clone(),
+                proposal: crate::ceremony::compact_approval(&pending)?,
                 confirmation,
             };
             outbox::queue(

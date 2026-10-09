@@ -376,7 +376,7 @@ pub fn operations() -> OperationRegistry {
         .unwrap();
     for (op, schema, ceremony) in [
         (DEPLOY_E2, "deploy.release/1", false),
-        (PAYOUT_E2, "treasury.payout/1", true),
+        (PAYOUT_E2, "rtk.scalar.u64/1", true),
     ] {
         let mut descriptor = OperationDescriptor::new(
             op,
@@ -630,6 +630,7 @@ impl Member {
             ConsentAction::Mention,
             ConsentAction::ReplyNotification,
             ConsentAction::SpacePosture,
+            ConsentAction::Derivatives,
         ];
         for action in keep.iter().chain(untouched.iter()) {
             all.push(allow(*action));

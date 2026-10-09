@@ -47,6 +47,7 @@ pub(crate) struct HeldApproval {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CeremonyEvidence {
     pub approval: ApprovalDigest,
+    pub signed_approval: Signed<Approval>,
     pub proposal: Proposal,
     pub confirmation: Signed<CeremonyConfirmation>,
 }
@@ -83,9 +84,26 @@ pub(crate) fn record(
 }
 
 /// Record the ceremony evidence of a human-required approval; it is checked when used.
-pub(crate) fn record_ceremony(tx: &Tx<'_>, body: &[u8]) -> Result<()> {
-    let evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
-    tx.put(kind::CEREMONY_EVIDENCE, &evidence.approval.0, &evidence)
+pub(crate) fn record_ceremony(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    body: &[u8],
+) -> Result<()> {
+    let mut evidence: CeremonyEvidence = rtk_codec::from_slice(body)?;
+    evidence
+        .signed_approval
+        .verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    if evidence.signed_approval.digest()? != evidence.approval
+        || evidence.signed_approval.statement.space_id != space
+        || evidence.signed_approval.statement.approver_principal != sender
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    evidence.proposal = ceremony::compact_approval(&evidence.proposal)?;
+    ctx.tx
+        .put(kind::CEREMONY_EVIDENCE, &evidence.approval.0, &evidence)
 }
 
 /// Whether executing `op` in this space needs approvals at its commit point.
@@ -197,7 +215,20 @@ fn evaluate(
             .get::<CeremonyEvidence>(kind::CEREMONY_EVIDENCE, &digest.0)?
         {
             Some(evidence)
-                if ceremony_matches(&evidence, &approval.approval, &devices, ctx.now) =>
+                if ceremony::separated_device(
+                    ctx,
+                    approval.principal,
+                    evidence.confirmation.statement.device,
+                )
+                .is_ok()
+                    && ceremony_matches(
+                        &evidence,
+                        &approval.approval,
+                        &devices,
+                        &descriptor.args_schema_id,
+                        args,
+                        ctx.now,
+                    ) =>
             {
                 (
                     true,
@@ -226,7 +257,7 @@ fn evaluate(
         policy_generation: record.policy.generation,
         op: op.to_owned(),
         args: args.to_vec(),
-        scope: ceremony::request_scope(held.message()),
+        scope: ceremony::operation_scope(op, args, held.message())?,
         request,
         request_generation: ceremony::REQUEST_GENERATION,
         threshold: record.policy.approval_threshold.max(1),
@@ -245,17 +276,21 @@ fn ceremony_matches(
     evidence: &CeremonyEvidence,
     approval: &Signed<Approval>,
     devices: &rtk_identity::DeviceSet,
+    schema: &str,
+    args: &[u8],
     now: Timestamp,
 ) -> bool {
-    let Ok(ceremony::TypedDecision::HumanApproval(decided)) =
-        ceremony::decision(&evidence.proposal)
-    else {
+    let Ok(proposal) = ceremony::restore_approval(&evidence.proposal, args) else {
         return false;
     };
-    decided == approval.statement
+    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(&proposal) else {
+        return false;
+    };
+    decided.approval == approval.statement
+        && decided.schema == schema
         && evidence.proposal.principal == approval.statement.approver_principal
         && ceremony::complete(
-            &evidence.proposal,
+            &proposal,
             &evidence.confirmation,
             devices,
             Separation::Required,

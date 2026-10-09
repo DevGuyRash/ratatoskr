@@ -34,7 +34,7 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypedDecision {
     /// CER-4: an approval whose registry entry requires a human.
-    HumanApproval(Approval),
+    HumanApproval(HumanApprovalDecision),
     /// CER-6b: sending into a membership that grew under `expansion: hold`.
     DestinationGrowth(GrowthDecision),
     /// CER-3a: answering an `ask` from the airlock with a join.
@@ -100,6 +100,8 @@ pub struct AirlockDecision {
     pub inviter: PrincipalId,
     /// Whether it is a direct space with the inviter.
     pub direct: bool,
+    pub invitation_digest: [u8; 32],
+    pub policy: crate::SpacePolicy,
 }
 
 /// Accepting an introduction from the airlock: a principal sharing no space with this one
@@ -108,10 +110,20 @@ pub struct AirlockDecision {
 pub struct IntroductionDecision {
     /// The introducing principal.
     pub sender: PrincipalId,
+    pub invitation_digest: [u8; 32],
     /// Its org, from its authenticated credential.
     pub org: Option<rtk_types::OrgId>,
     /// The proposed direct space.
     pub space: SpaceId,
+}
+
+/// Exact typed inputs behind a human approval, checked against all three signed digests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanApprovalDecision {
+    pub approval: Approval,
+    pub schema: String,
+    pub args: Vec<u8>,
+    pub scope: ApprovalScope,
 }
 
 /// Acknowledging a contradicted space.
@@ -166,21 +178,30 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
+fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
-        TypedDecision::HumanApproval(approval) => {
+        TypedDecision::HumanApproval(value) => {
+            let approval = &value.approval;
             let verb = match approval.decision {
                 rtk_proto::ApprovalDecision::Approve => "Approve",
                 rtk_proto::ApprovalDecision::Reject => "Reject",
             };
             text.push_str(&format!(
-                "{verb} operation \"{}\" in space {} for request {} (generation {}).\n",
+                "{verb} operation {:?} in space {} for request {} (generation {}).\n",
                 approval.op_id,
                 approval.space_id,
                 approval.request_id,
                 approval.request_generation.0
             ));
+            text.push_str(&render_arguments(value)?);
+            match &value.scope {
+                ApprovalScope::Resolved(messages) => {
+                    text.push_str("Resolved immutable scope:\n");
+                    for (seq, digest) in messages { text.push_str(&format!("  sequence {}, header {}\n", seq.0, hex(digest.as_bytes()))); }
+                }
+                ApprovalScope::Standing { selector, reach_bound, expiry } => text.push_str(&format!("Approves future deliveries matching {:?} until {} (milliseconds since the epoch), at most {} messages.\n", selector, expiry.as_millis(), reach_bound)),
+            }
             text.push_str(&format!(
                 "Operation digest: {}\nArguments digest: {}\nScope digest: {}\n",
                 hex(&approval.op_digest),
@@ -230,6 +251,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
                 ));
             }
             text.push_str("Accept?\n");
+            text.push_str(&format!("Invitation digest: {}\nConfidentiality: {:?}; visibility: {:?}; minimum label: {:?}. Retention floor: {} milliseconds; ceiling: {:?}; auditor: {:?}.\n", hex(&airlock.invitation_digest), airlock.policy.policy.confidentiality, airlock.policy.policy.discoverability, airlock.policy.policy.min_label, airlock.policy.retention_floor.as_millis(), airlock.policy.retention_ceiling, airlock.policy.auditor));
         }
         TypedDecision::IntroductionAccept(intro) => {
             let org = intro
@@ -264,7 +286,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
         proposal.id,
         proposal.expiry.as_millis()
     ));
-    text
+    Ok(text)
 }
 
 /// Decode a proposal's typed decision; the class must agree.
@@ -278,6 +300,15 @@ pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
         },
     )
     .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    if let TypedDecision::HumanApproval(value) = &decision
+        && (value.args.len() > crate::receive::rtk_policy_args_limit()
+            || rtk_proto::args_digest(&value.args)? != value.approval.args_digest
+            || rtk_proto::operation_digest(&value.approval.op_id, &value.args)?
+                != value.approval.op_digest
+            || value.scope.digest()? != value.approval.scope_digest)
+    {
+        return Err(Outcome::Malformed.into());
+    }
     if decision.class() != proposal.class {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -287,7 +318,7 @@ pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
 /// The rendering of a proposal: only its typed fields, with the class's wording.
 pub(crate) fn render(proposal: &Proposal) -> Result<RenderedProposal> {
     let decision = decision(proposal)?;
-    let text = render_decision(proposal, &decision);
+    let text = render_decision(proposal, &decision)?;
     let digest = rtk_proto::rendered_digest(proposal, &text)?;
     Ok(RenderedProposal {
         proposal: proposal.clone(),
@@ -318,11 +349,29 @@ pub(crate) fn proposal(
 
 /// Keep a pending proposal so a conforming client can fetch and complete it.
 pub(crate) fn keep(tx: &Tx<'_>, proposal: &Proposal) -> Result<()> {
-    tx.put(kind::PROPOSAL, proposal.id.as_bytes(), proposal)
+    if let TypedDecision::HumanApproval(value) = decision(proposal)? {
+        let mut key = crate::request::key(value.approval.space_id, value.approval.request_id);
+        key.extend_from_slice(proposal.id.as_bytes());
+        tx.put("proposal-request", &key, &proposal.id)?;
+    }
+    let mut metadata = proposal.clone();
+    metadata.decision.clear();
+    tx.put_with_secret(
+        kind::PROPOSAL,
+        proposal.id.as_bytes(),
+        &metadata,
+        Some(&proposal.decision),
+    )
 }
 
 pub(crate) fn pending(tx: &Tx<'_>, id: ProposalId) -> Result<Option<Proposal>> {
-    tx.get(kind::PROPOSAL, id.as_bytes())
+    let Some(mut proposal) = tx.get::<Proposal>(kind::PROPOSAL, id.as_bytes())? else {
+        return Ok(None);
+    };
+    if let Some(bytes) = tx.get_secret(kind::PROPOSAL, id.as_bytes())? {
+        proposal.decision = bytes.to_vec();
+    }
+    Ok(Some(proposal))
 }
 
 /// Propose `decision` to this endpoint's human and refuse the machine path with
@@ -429,6 +478,9 @@ impl Endpoint {
             if proposal.principal != ctx.principal()? || ctx.now >= proposal.expiry {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
+            if channel != CeremonyChannel::SharedShell {
+                separated_device(ctx, proposal.principal, device)?;
+            }
             let rendered = render(&proposal)?;
             Ok(Signed::sign(
                 CeremonyConfirmation {
@@ -445,4 +497,112 @@ impl Endpoint {
         })
         .await
     }
+}
+
+fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
+    // Extension owners may use this fixed primitive schema. An unknown schema gets no
+    // digest-only human confirmation; its owning surface must provide a conforming client.
+    if value.schema == "rtk.scalar.u64/1" {
+        let amount: u64 = rtk_codec::from_slice(&value.args)?;
+        return Ok(format!("Unsigned argument: {amount}\n"));
+    }
+    match value.approval.op_id.as_str() {
+        "fork" | "cross-post" => {
+            let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
+            Ok(format!(
+                "Sources: {:?}\nDestination space: {}; thread: {}\nAudience: {:?}\nSelection note (data): {:?}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                plan.sources,
+                plan.destination,
+                plan.thread,
+                plan.audience,
+                plan.selection_rule,
+                plan.projection
+            ))
+        }
+        "declassify" => {
+            let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
+                .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;
+            let custodians: Vec<_> = plan
+                .custodians
+                .iter()
+                .map(|c| c.statement.principal)
+                .collect();
+            Ok(format!(
+                "Create archive {:?} from sources {:?}.\nArchive retention: {} milliseconds. Custodians: {:?}.\nOld-epoch erasure requires every custodian to destroy every old key copy; broker backups age out under their declared retention.\n",
+                plan.archive,
+                plan.sources,
+                plan.retention.as_millis(),
+                custodians
+            ))
+        }
+        _ => Err(Outcome::CapabilityAbsent.into()),
+    }
+}
+
+pub(crate) fn operation_scope(
+    op: &str,
+    args: &[u8],
+    request: rtk_types::MessageRef,
+) -> Result<ApprovalScope> {
+    let sources = match op {
+        "fork" | "cross-post" => {
+            Some(rtk_codec::from_slice::<crate::ExportSelection>(args)?.sources)
+        }
+        "declassify" => rtk_codec::from_slice::<crate::ArchivePlan>(args)
+            .ok()
+            .map(|p| p.sources),
+        _ => None,
+    };
+    if let Some(sources) = sources {
+        if sources.is_empty()
+            || sources.len() > 64
+            || sources.iter().any(|m| m.space != request.space)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(ApprovalScope::Resolved(
+            sources
+                .into_iter()
+                .map(|m| (m.seq, m.header_digest))
+                .collect(),
+        ));
+    }
+    Ok(request_scope(request))
+}
+
+/// Confirmation evidence keeps only hashes after signing. The immutable request supplies
+/// the arguments again during verification, so burning it erases this controlled copy too.
+pub(crate) fn compact_approval(proposal: &Proposal) -> Result<Proposal> {
+    let mut typed: TypedDecision = rtk_codec::from_slice(&proposal.decision)?;
+    if let TypedDecision::HumanApproval(value) = &mut typed {
+        value.args.clear();
+    }
+    let mut result = proposal.clone();
+    result.decision = rtk_codec::to_vec(&typed)?;
+    Ok(result)
+}
+pub(crate) fn restore_approval(proposal: &Proposal, args: &[u8]) -> Result<Proposal> {
+    let mut typed: TypedDecision = rtk_codec::from_slice(&proposal.decision)?;
+    let TypedDecision::HumanApproval(value) = &mut typed else {
+        return Err(Outcome::Malformed.into());
+    };
+    value.args = args.to_vec();
+    let mut result = proposal.clone();
+    result.decision = rtk_codec::to_vec(&typed)?;
+    decision(&result)?;
+    Ok(result)
+}
+
+pub(crate) fn separated_device(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<()> {
+    let posture = crate::posture::current(ctx.tx, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(())
 }
