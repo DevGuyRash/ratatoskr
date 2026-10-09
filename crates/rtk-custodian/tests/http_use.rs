@@ -627,6 +627,26 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     let answer = custodian.use_secret(attempt(effect)).await;
     assert_eq!(json_of(&done(&answer))["outcome"], "created");
     assert_eq!(orders(), 1);
+    assert_mediated_label(&custodian, &creator, &policy, &cell, fake.destination()).await;
+    let replay_cell = Cell::register(&custodian, START).await;
+    let replay = replay_cell.call(
+        &creator,
+        &policy,
+        "bound:acme-http:create_order",
+        &order(1),
+        effect,
+        None,
+        START,
+    );
+    assert_eq!(done(&custodian.use_secret(replay).await), done(&answer));
+    assert_mediated_label(
+        &custodian,
+        &creator,
+        &policy,
+        &replay_cell,
+        fake.destination(),
+    )
+    .await;
     // A later retry of the finished use answers from the stored result.
     assert_eq!(
         done(&custodian.use_secret(attempt(effect)).await),
@@ -2299,5 +2319,50 @@ async fn a_pre_send_twin_failure_resolves_the_reservation_in_process() {
             .unwrap()
             .spent_bits,
         0.0
+    );
+}
+
+/// Observe Λ through the next charged use of a different credential in that cell.
+async fn assert_mediated_label(
+    custodian: &Custodian,
+    creator: &Creator,
+    primary: &UsePolicy,
+    cell: &Cell,
+    destination: Destination,
+) {
+    let probe = policy(
+        creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![predicate(destination)],
+        None,
+        START,
+    );
+    import(
+        custodian,
+        creator,
+        &probe,
+        data_encoding::HEXLOWER.encode(&random32()).as_bytes(),
+        START,
+    )
+    .await;
+    let before = custodian.explain(primary.handle).await.unwrap().spent_bits;
+    done(
+        &custodian
+            .use_secret(cell.call(
+                creator,
+                &probe,
+                "bound:acme-http:verify_key_prefix",
+                &params(&[("prefix", text("a"))]),
+                UseEffect::Internal,
+                None,
+                START,
+            ))
+            .await,
+    );
+    assert_eq!(
+        custodian.explain(primary.handle).await.unwrap().spent_bits,
+        before + 1.0,
+        "replayed/resumed output must label its receiving cell"
     );
 }

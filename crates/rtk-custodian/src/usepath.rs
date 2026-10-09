@@ -74,7 +74,7 @@ enum Admitted {
     /// Resume a bound E2/E3 use without a new spend.
     Resume(Bound, AttemptBinding),
     /// Answer from the stored result of a finished attempt.
-    Answer(UseAnswer),
+    Answer(UseAnswer, bool),
     /// A sequenced preflight passed: reserve at the space's register first.
     Reserve(ReserveRequest),
 }
@@ -304,7 +304,15 @@ impl Custodian {
             .admit_use(call, &request, content, &prepared, cell_id, register, now)
             .await?;
         match admitted {
-            Admitted::Answer(answer) => {
+            Admitted::Answer(answer, charged) => {
+                if matches!(answer.result, UseResult::Done { .. }) {
+                    self.deliver_into_cell(
+                        cell_id,
+                        &record,
+                        output_provenance(prepared.clause.class, charged),
+                    )
+                    .await?;
+                }
                 // A charged predicate refused for capacity was never sent; the constant `sealed`
                 // answer still comes at the probe's scheduled time (Appendix G AT-G4).
                 if let (Some(predicate), UseResult::Refused(Outcome::SecretBudgetExhausted)) = (
@@ -321,7 +329,7 @@ impl Custodian {
                 reserve: Some(reserve),
             }),
             Admitted::Resume(bound, binding) => {
-                self.resume_attempt(&record, &request, prepared, bound, binding, now)
+                self.resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
                     .await
             }
             Admitted::Use(admitted, attempt) => {
@@ -771,7 +779,10 @@ impl Custodian {
                             attempt: Some(bound.attempt),
                         },
                     )?;
-                    return Ok(Admitted::Answer(refused(error.outcome, Some(signed))));
+                    return Ok(Admitted::Answer(
+                        refused(error.outcome, Some(signed)),
+                        false,
+                    ));
                 }
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
@@ -817,7 +828,7 @@ impl Custodian {
                 };
                 txn.put_attempt(bound.key, binding.clone());
                 return Ok(match answer {
-                    Some(answer) => Admitted::Answer(answer),
+                    Some(answer) => Admitted::Answer(answer, binding.release.is_some()),
                     None => Admitted::Resume(bound, binding),
                 });
             }
@@ -952,7 +963,7 @@ impl Custodian {
                         attempt: bound(request).map(|b| b.attempt),
                     };
                     let signed = txn.record(keys, entry)?;
-                    Ok(Admitted::Answer(refused(e.outcome, Some(signed))))
+                    Ok(Admitted::Answer(refused(e.outcome, Some(signed)), false))
                 }
             }
         })
@@ -1180,15 +1191,7 @@ impl Custodian {
                 .await;
             match projection {
                 Ok(projection) => {
-                    let provenance = match class {
-                        UseClass::Mediated(MraClass::Mra1) => {
-                            rtk_secrets::release::Provenance::KeyBound
-                        }
-                        _ if admitted.charged() => {
-                            rtk_secrets::release::Provenance::ChargedProjection
-                        }
-                        _ => rtk_secrets::release::Provenance::UncertifiedMediated,
-                    };
+                    let provenance = output_provenance(class, admitted.charged());
                     self.deliver_into_cell(cell_id, record, provenance).await?;
                     let scrubber =
                         Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
@@ -1515,11 +1518,13 @@ impl Custodian {
 
     /// Resume a bound use: E2 calls again with the same external key (the external system
     /// deduplicates), and a use admitted but never sent, or refused before sending, calls now.
+    #[allow(clippy::too_many_arguments)]
     async fn resume_attempt(
         &self,
         record: &HandleRecord,
         request: &UseRequest,
         prepared: Prepared,
+        cell: CellId,
         bound: Bound,
         binding: AttemptBinding,
         now: Timestamp,
@@ -1555,14 +1560,22 @@ impl Custodian {
             Ok::<_, Error>((output, echo || projection.echo_detected()))
         };
         let (stage, outcome, output) = match run.await {
-            Ok((output, echo)) => (
-                AttemptStage::Done {
-                    output: output.clone(),
-                    echo_detected: echo,
-                },
-                None,
-                Some((output, echo)),
-            ),
+            Ok((output, echo)) => {
+                self.deliver_into_cell(
+                    cell,
+                    record,
+                    output_provenance(prepared.clause.class, binding.release.is_some()),
+                )
+                .await?;
+                (
+                    AttemptStage::Done {
+                        output: output.clone(),
+                        echo_detected: echo,
+                    },
+                    None,
+                    Some((output, echo)),
+                )
+            }
             Err(e) => (
                 AttemptStage::after(crate::net::external_result(&e), e.outcome.clone()),
                 Some(e.outcome),
@@ -1677,4 +1690,15 @@ fn admission<'a>(
     admission.grammar_valid = grammar_valid;
     admission.parameters_safe = parameters_safe;
     admission
+}
+
+fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Provenance {
+    use rtk_secrets::release::Provenance;
+    if charged {
+        Provenance::ChargedProjection
+    } else if class == UseClass::Mediated(MraClass::Mra1) {
+        Provenance::KeyBound
+    } else {
+        Provenance::UncertifiedMediated
+    }
 }
