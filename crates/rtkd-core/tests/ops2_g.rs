@@ -70,6 +70,7 @@ async fn local_api(
         custodian: None,
         state_dir: directory.to_owned(),
         embedded_broker: false,
+        gateway: Default::default(),
         changes,
     });
     let executor = Arc::new(Executor { context });

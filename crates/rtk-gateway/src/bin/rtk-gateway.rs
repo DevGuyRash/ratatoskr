@@ -23,6 +23,9 @@ async fn main() {
             Some(principal) => rtk_gateway::run_custodian(args[1].clone().into(), principal).await,
             None => Err(Outcome::Malformed.into()),
         },
+        Some("managed") if args.len() == 2 => {
+            rtk_gateway::launch::run_managed(std::path::Path::new(&args[1])).await
+        }
         Some("run" | "init") if args.len() == 2 => {
             match rtk_gateway::launch::load(std::path::Path::new(&args[1])) {
                 Ok(config) => {

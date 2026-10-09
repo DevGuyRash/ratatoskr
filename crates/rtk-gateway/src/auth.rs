@@ -453,6 +453,45 @@ pub fn parse_authorization(headers: &http::HeaderMap) -> Result<Zeroizing<Vec<u8
 }
 
 impl AuthStore {
+    /// Permanently revoke this principal's registrations and queued delegated operations.
+    pub async fn revoke(&self, principal: PrincipalId) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.endpoint.set_delegate_revoked(principal, true).await?;
+        let private = self.private.clone();
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let records = {
+                        let mut statement = tx.prepare(
+                    "SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2 LIMIT 4097"
+                ).map_err(store_error)?;
+                        let rows = statement
+                            .query_map(
+                                rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                            )
+                            .map_err(store_error)?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(store_error)?
+                    };
+                    if records.len() > 4096 {
+                        return Err(StoreError::Refused(Outcome::Overloaded));
+                    }
+                    for (key, bytes) in records {
+                        let mut record: Record = codec::from_slice(&bytes)
+                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        if record.registration.principal == principal {
+                            record.revoked = true;
+                            put(tx, &key, &record)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })?
+            .await??;
+        Ok(())
+    }
+
     pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {
         let private = self.private.clone();
         Ok(self

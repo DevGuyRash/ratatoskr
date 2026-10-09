@@ -329,9 +329,12 @@ async fn run(
             custodian: Some(custodian_peer),
             state_dir: state_dir.clone(),
             embedded_broker: false,
+            gateway: Default::default(),
             changes,
         });
-        let executor = Arc::new(Control { context });
+        let executor = Arc::new(Control {
+            context: context.clone(),
+        });
         let (tokens, _) = rtkd_core::api::bootstrap_token(seed)?;
         let socket = config
             .socket_directory()
@@ -346,10 +349,13 @@ async fn run(
         )
         .await?;
         let mut signal_result = Ok(());
-        api.run(async {
-            signal_result = shutdown_signal().await;
-        })
-        .await?;
+        let api_result = api
+            .run(async {
+                signal_result = shutdown_signal().await;
+            })
+            .await;
+        context.gateway.shutdown().await;
+        api_result?;
         signal_result.map_err(Error::from)
     }
     .await;

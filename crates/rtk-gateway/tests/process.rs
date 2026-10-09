@@ -438,6 +438,7 @@ async fn scenario(mut env: Env) {
     let trust = pki.trust();
     let mut config = GatewayConfig {
         state: state.path().to_owned(),
+        custodian_device: None,
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
         origin: origin.clone(),
         operator_key: controller.verifying_key(),

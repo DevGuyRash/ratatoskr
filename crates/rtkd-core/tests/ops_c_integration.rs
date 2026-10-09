@@ -254,12 +254,12 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
+            outcome: Outcome::TargetUnavailable,
             result: None,
             proposal_id: None,
             reason: Some(reason),
             ..
-        } if reason == "unproven in this build"
+        } if reason == "gateway is not running"
     ));
 
     let response = daemon

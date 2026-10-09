@@ -22,6 +22,7 @@ pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+pub mod gateway;
 pub mod governance;
 pub mod handle;
 pub mod integration;
@@ -46,6 +47,7 @@ pub struct DispatchContext {
     pub custodian: Option<CustodianPeer>,
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
+    pub gateway: gateway::Manager,
     pub changes: watch::Sender<u64>,
 }
 
@@ -148,11 +150,14 @@ pub async fn dispatch(
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
+            gateway::dispatch(operation, request, context).await
+        }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeConfirm | GatewayStart | GatewayStatus | GatewayStop
-        | DelegateCreate | DelegateRevoke | NotifyAdd | NotifyRemove | NotifyList
-        | DirectorySearch => integration::dispatch(operation, request, context).await,
+        | BridgeLink | BridgeConfirm | NotifyAdd | NotifyRemove | NotifyList | DirectorySearch => {
+            integration::dispatch(operation, request, context).await
+        }
         CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
         | CallSetSpeakingMode => call::dispatch(operation, request, context).await,
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {

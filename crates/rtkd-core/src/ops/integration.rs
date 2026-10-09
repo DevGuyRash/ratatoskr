@@ -4,8 +4,6 @@ use super::*;
 ///
 /// The endpoint does not own the authority journal, broker directory, bridge store, or gateway
 /// process. A request cannot be reported as completed until the corresponding service is present.
-/// Gateway and delegate operations are the explicit reach-class gate from PRD §17.4 and therefore
-/// retain the typed `capability-absent` refusal with the required evidence label.
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -38,11 +36,6 @@ pub async fn dispatch(
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
         | Request::BridgeConfirm(_)
-        | Request::GatewayStart(_)
-        | Request::GatewayStatus(_)
-        | Request::GatewayStop(_)
-        | Request::DelegateCreate(_)
-        | Request::DelegateRevoke(_)
         | Request::NotifyAdd(_)
         | Request::NotifyRemove(_)
         | Request::NotifyList(_) => {
@@ -63,13 +56,6 @@ pub async fn dispatch(
                 | OperationId::BridgeLink
                 | OperationId::BridgeConfirm => {
                     (Outcome::TargetUnavailable, "bridge service assembly")
-                }
-                OperationId::GatewayStart
-                | OperationId::GatewayStatus
-                | OperationId::GatewayStop
-                | OperationId::DelegateCreate
-                | OperationId::DelegateRevoke => {
-                    (Outcome::CapabilityAbsent, "unproven in this build")
                 }
                 OperationId::NotifyAdd | OperationId::NotifyRemove | OperationId::NotifyList => (
                     Outcome::TargetUnavailable,

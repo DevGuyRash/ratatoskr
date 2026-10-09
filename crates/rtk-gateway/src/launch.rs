@@ -58,6 +58,10 @@ pub struct LinkFile {
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     pub state: PathBuf,
+    /// Operator's registered device identity for this gateway's managed custodian.
+    /// Required for daemon management; standalone configurations remain compatible.
+    #[serde(default)]
+    pub custodian_device: Option<rtk_sdk::services::types::DeviceId>,
     pub listen: SocketAddr,
     pub origin: String,
     pub operator_key: VerifyingKey,
@@ -225,6 +229,35 @@ pub async fn initialize(config: GatewayConfig) -> Result<serde_json::Value> {
     )
 }
 pub async fn run(config: GatewayConfig) -> Result<()> {
+    run_owned(config, None).await
+}
+
+/// Management is available only over the private pipes inherited from the daemon.
+pub async fn run_managed(path: &Path) -> Result<()> {
+    let mut parent = crate::management::Parent::open().await?;
+    let result = match load(path) {
+        Ok(config) => run_owned(config, Some(&mut parent)).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        if !parent.started {
+            parent
+                .send(
+                    rtk_sdk::services::api::OperationId::GatewayStart,
+                    Err(error),
+                )
+                .await?;
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn run_owned(
+    config: GatewayConfig,
+    mut parent: Option<&mut crate::management::Parent>,
+) -> Result<()> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let declaration = config.declaration.as_ref().ok_or_else(|| {
         Error::new(
@@ -238,6 +271,18 @@ pub async fn run(config: GatewayConfig) -> Result<()> {
         declaration.statement.principal,
         clock.now(),
     )?;
+    if let Some(parent) = parent.as_ref() {
+        if parent.start.operator != declaration.statement.operator.to_string()
+            || parent.start.infrastructure != declaration.statement.infrastructure
+            || parent.start.listen != config.listen
+            || Some(parent.start.custodian) != config.custodian_device
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "gateway request does not match provisioned declaration",
+            ));
+        }
+    }
     let pool = Arc::new(ComputePool::new(
         2.try_into().map_err(|_| Error::from(Outcome::Malformed))?,
         128.try_into()
@@ -415,10 +460,22 @@ pub async fn run(config: GatewayConfig) -> Result<()> {
         custodian.shutdown().await;
         return Err(error);
     }
-    println!(
-        "{}",
-        serde_json::json!({"listening":address,"operator":gateway.declaration.operator,"reach":"R1","evidence":"unproven in this build","enforcement":"X0","wake":"none"})
-    );
+    if let Some(parent) = parent.as_mut() {
+        let result = crate::management::view(&gateway).await;
+        if let Err(error) = parent
+            .send(rtk_sdk::services::api::OperationId::GatewayStart, result)
+            .await
+        {
+            custodian.shutdown().await;
+            return Err(error);
+        }
+        parent.started = true;
+    } else {
+        println!(
+            "{}",
+            serde_json::json!({"listening":address,"operator":gateway.declaration.operator,"reach":"R1","evidence":"unproven in this build","enforcement":"X0","wake":"none"})
+        );
+    }
     let shutdown = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let feed_endpoint = gateway.endpoint.clone();
@@ -442,9 +499,15 @@ pub async fn run(config: GatewayConfig) -> Result<()> {
         }
         Ok(())
     });
-    tasks.spawn(gateway.serve(listener, identity, shutdown.clone()));
+    tasks.spawn(gateway.clone().serve(listener, identity, shutdown.clone()));
     let mut custodian = custodian;
     let result = tokio::select! {
+        result = async {
+            match parent.as_mut() {
+                Some(parent) => parent.serve(&gateway, &config.state).await,
+                None => std::future::pending().await,
+            }
+        } => result,
         joined=tasks.join_next()=>joined.unwrap_or(Ok(Ok(()))).unwrap_or_else(|_|Err(Error::from(Outcome::Failed))),
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=custodian.child.wait()=>Err(Error::new(Outcome::TargetUnavailable,"required custodian exited")),
@@ -452,8 +515,20 @@ pub async fn run(config: GatewayConfig) -> Result<()> {
     shutdown.cancel();
     while tasks.join_next().await.is_some() {}
     custodian.shutdown().await;
+    drop(gateway);
     if let Ok(client) = Arc::try_unwrap(client) {
         client.close().await;
+    }
+    if let Some(parent) = parent.as_mut()
+        && parent.stopped
+        && result.is_ok()
+    {
+        parent
+            .send(
+                rtk_sdk::services::api::OperationId::GatewayStop,
+                Ok(serde_json::json!({})),
+            )
+            .await?;
     }
     result
 }

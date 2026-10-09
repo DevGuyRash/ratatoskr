@@ -58,6 +58,7 @@ impl Api {
             custodian: None,
             state_dir: path.to_owned(),
             embedded_broker: false,
+            gateway: Default::default(),
             changes,
         });
         let tokens = rtk_ipc::TokenRegistry::new();

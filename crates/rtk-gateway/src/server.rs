@@ -770,7 +770,10 @@ fn random_request() -> RequestId {
     );
     RequestId::from_bytes(bytes)
 }
-fn operation_response(id: OperationId, result: Result<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn operation_response(
+    id: OperationId,
+    result: Result<serde_json::Value>,
+) -> serde_json::Value {
     let reply = match result {
         Ok(result) => serde_json::json!({"status":"completed","result":result}),
         Err(error) => {
