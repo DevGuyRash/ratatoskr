@@ -27,7 +27,6 @@ on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
     revocations_take_effect_at_peers_and_survive_a_partition => revocation_propagation;
-    revocations_cross_a_saturated_link_ahead_of_queued_traffic => revocation_priority;
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
     a_forwarding_broker_carries_a_space_between_brokers_that_do_not_peer => relayed_space;
     a_fail_closed_intermediary_refuses_writes_but_relays_recovery_reads => fail_closed_relay;
@@ -50,6 +49,23 @@ on_both! {
     external_binding_revocations_are_scoped_and_replayed => external_binding;
     secret_revocations_require_explicit_entitlement => secret_entitlement;
     secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
+}
+
+// The priority probe controls Tokio time while still using real stores and TLS sockets.
+mod revocations_cross_a_saturated_link_ahead_of_queued_traffic {
+    #[tokio::test]
+    async fn sqlite() {
+        if let Some(env) = super::Env::new(super::Backend::Sqlite).await {
+            super::revocation_priority(env).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres() {
+        if let Some(env) = super::Env::new(super::Backend::Postgres).await {
+            super::revocation_priority(env).await;
+        }
+    }
 }
 
 struct SecretAuthority {
@@ -620,6 +636,15 @@ async fn with_fake_peer(
     f_org: &Org,
     receive_buffer: Option<u32>,
 ) -> (Site, TestBroker, FakePeer) {
+    with_fake_peer_options(env, f_org, receive_buffer, Start::default()).await
+}
+
+async fn with_fake_peer_options(
+    env: &Env,
+    f_org: &Org,
+    receive_buffer: Option<u32>,
+    options: Start,
+) -> (Site, TestBroker, FakePeer) {
     let ca = PeerCa::new();
     let a_site = Site::main(env, &ca, "a.peers.test", env.org.id, "a.example");
     let key = FakePeer::key_below(a_site.id());
@@ -639,7 +664,7 @@ async fn with_fake_peer(
             vec![pin],
             Start {
                 trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
-                ..Start::default()
+                ..options
             },
         )
         .await;
@@ -1332,12 +1357,16 @@ async fn revocation_propagation(env: Env) {
 
 /// A link saturated with ordinary traffic still carries a revocation first
 /// (FED-18.6-REVOCATION-PRIORITY): a scripted peer stops reading while A sends it a member's
-/// deliveries until A's queue for the link is full; a revocation committed then reaches the
+/// deliveries form a known backlog on the link; a revocation committed then reaches the
 /// peer ahead of everything queued (behind only what was already on the wire), and the queued
 /// deliveries follow it.
 async fn revocation_priority(env: Env) {
     let f_org = Org::new(false);
-    let (_a_site, a, mut fake) = with_fake_peer(&env, &f_org, Some(4_096)).await;
+    let mut options = Start::default();
+    // One delivery decision per pump iteration makes the persisted decision for message N
+    // a barrier: each of its N - 1 predecessors has already been handed to the link.
+    options.limits.catch_up_page = 1;
+    let (_a_site, a, mut fake) = with_fake_peer_options(&env, &f_org, Some(4_096), options).await;
     let alice_id = env.org.identity();
     let dave = f_org.identity();
     let erin_id = env.org.identity();
@@ -1345,81 +1374,120 @@ async fn revocation_priority(env: Env) {
     let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
     let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
     let space = create_space(&mut alice).await;
-    add_members(&mut alice, space, 0, &[&dave]).await;
+    let added = add_members(&mut alice, space, 0, &[&dave]).await;
+    const FLOOD: usize = 320;
+    const QUEUED_THROUGH: usize = 256;
+    let body = vec![0x5a; 64 * 1024];
+    let mut expected = Vec::new();
+    for _ in 0..FLOOD {
+        let accepted = send_text(&mut alice, space, 1, &body).await;
+        expected.push(accepted.annotation.statement.message_ref());
+        // This peer remains live during setup; it stops reading only after subscription.
+        fake.send(&PeerMessage::Ping).await;
+    }
     let home = SessionId::from_bytes(random16());
     let resume = Frame::wrap(
         7,
         &SessionResume {
             cursors: vec![Cursor {
                 space,
-                after: Seq(0),
+                after: Seq(added),
             }],
         },
     )
     .unwrap();
     fake.send(&forwarded(1, route(fake.id, 1), space, home, &dave, resume))
         .await;
-    let frames = response(&mut fake, 1).await;
+    let mut initial = Vec::new();
+    let frames = response_keeping(&mut fake, 1, &mut initial).await;
     assert!(
         frames[0].open::<Accepted>().is_ok(),
         "Dave's subscription runs at A"
     );
 
-    // The peer stops reading; Alice's large messages back the link up.
-    const FLOOD: usize = 480;
-    let body = vec![0x5a; 64 * 1024];
-    for _ in 0..FLOOD {
-        send_text(&mut alice, space, 1, &body).await;
-        // Keep the deliberately non-reading peer's inbound side alive while the ordinary
-        // delivery lane fills. The broker's heartbeat timeout measures inbound activity, so a
-        // slow PostgreSQL flood must not turn into a link teardown before the priority assertion.
-        fake.send(&PeerMessage::Ping).await;
+    // The first delivery proves that catch-up finished its notices pass, which uses retry
+    // timers. Then stop reading and freeze time while the remaining catch-up saturates TLS.
+    if initial.is_empty() {
+        initial.push(fake.recv(WAIT).await.expect("the first catch-up delivery"));
     }
-    let ack: AuthorityAck =
-        open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
-    assert!(!ack.deduplicated);
+    let mut received: Vec<_> = initial
+        .iter()
+        .map(|message| {
+            let PeerMessage::Deliver { frame, .. } = message else {
+                panic!("expected a catch-up delivery, got {message:?}");
+            };
+            Item::from_frame(frame)
+                .expect("message frame")
+                .annotation()
+                .statement
+                .message_ref()
+        })
+        .collect();
 
-    // Count the flood's messages (not Dave's Welcome) on each side of the revocation.
-    let mut before = 0usize;
-    let mut after = 0usize;
-    let mut revocation = None;
-    while revocation.is_none() || before + after < FLOOD {
-        match fake.recv(WAIT).await {
-            Some(PeerMessage::Deliver { frame, .. }) => {
-                if matches!(Item::from_frame(&frame), Some(Item::Message(_))) {
-                    if revocation.is_none() {
-                        before += 1;
-                    } else {
-                        after += 1;
+    // Slow database I/O must not turn this ordering probe into the separate write-deadline
+    // test. The testkit's wall-clock watchdog still bounds a missing queue barrier or frame.
+    rtk_testkit::with_paused_time(async {
+        // Sender acknowledgments alone do not prove that the asynchronous delivery pump ran.
+        // Its durable decision for this message proves that all 255 earlier flood messages
+        // were handed to the link before the revocation is submitted.
+        let barrier = expected[QUEUED_THROUGH - 1];
+        while a.running.delivery_outcome(barrier, dave.device).await
+            != Some(rtk_retention::copy::CopyState::Delivered)
+        {
+            tokio::task::yield_now().await;
+        }
+        let ack: AuthorityAck =
+            open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
+        assert!(!ack.deduplicated);
+
+        // Count every flood message on each side of the revocation.
+        let mut before = received.len();
+        let mut after = 0usize;
+        let mut revocation = None;
+        while revocation.is_none() || before + after < FLOOD {
+            match fake.recv(WAIT).await {
+                Some(PeerMessage::Deliver { frame, .. }) => {
+                    if let Some(Item::Message(message)) = Item::from_frame(&frame) {
+                        received.push(message.annotation.statement.message_ref());
+                        if revocation.is_none() {
+                            before += 1;
+                        } else {
+                            after += 1;
+                        }
                     }
                 }
+                Some(PeerMessage::Authority {
+                    credential, event, ..
+                }) => revocation = Some((credential, event)),
+                Some(_) => {}
+                None => panic!(
+                    "the link went quiet: {before} before, {after} after, revocation {}",
+                    revocation.is_some()
+                ),
             }
-            Some(PeerMessage::Authority {
-                credential, event, ..
-            }) => revocation = Some((credential, event)),
-            Some(_) => {}
-            None => panic!(
-                "the link went quiet: {before} before, {after} after, revocation {}",
-                revocation.is_some()
-            ),
         }
-    }
-    let (credential, event) = revocation.unwrap();
-    assert_eq!(
-        *credential, erin_id.credential,
-        "it names the principal's org"
-    );
-    assert!(matches!(
-        *event,
-        AuthorityEvent::Revocation {
-            target: RevocationTarget::Device { device, .. },
-            ..
-        } if device == erin_spare.device
-    ));
-    assert!(
-        before < 128 && after >= 256,
-        "the revocation passed the queued deliveries ({before} before it, {after} after)"
-    );
+        assert_eq!(
+            received, expected,
+            "every queued delivery arrives once and in order"
+        );
+        let (credential, event) = revocation.unwrap();
+        assert_eq!(
+            *credential, erin_id.credential,
+            "it names the principal's org"
+        );
+        assert!(matches!(
+            *event,
+            AuthorityEvent::Revocation {
+                target: RevocationTarget::Device { device, .. },
+                ..
+            } if device == erin_spare.device
+        ));
+        assert!(
+            before < 128 && after >= 256,
+            "the revocation passed the queued deliveries ({before} before it, {after} after)"
+        );
+    })
+    .await;
     alice.close().await;
     erin.close().await;
     a.stop().await;
