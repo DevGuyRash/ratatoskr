@@ -278,7 +278,8 @@ impl Custodian {
             .await?;
         // One cell has one ordered release channel. Queue its charged uses before
         // admission so a live release barrier is never reported as a policy refusal.
-        let needs_release = record.bundle.policy.require_charged
+        let needs_release = record.bundle.policy.high_value
+            || record.bundle.policy.require_charged
             || prepared.clause.charged
             || matches!(prepared.clause.form, UseForm::Veiled { .. })
             || prepared.operation.is_some_and(|op| op.predicate.is_some())

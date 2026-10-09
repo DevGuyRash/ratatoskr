@@ -14,7 +14,7 @@ use rtk_secrets::policy::{
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn fixed(value: &str) -> ParameterRule {
     ParameterRule::Enumeration(BTreeSet::from([value.to_owned()]))
@@ -1731,6 +1731,148 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
         }
     );
     assert_eq!(fake.seen().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_value_same_cell_uses_queue_before_release_admission() {
+    let env = Env::new();
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let second_entered = Arc::new(tokio::sync::Notify::new());
+    let second_release = Arc::new(tokio::sync::Notify::new());
+    let request_count = Arc::new(Mutex::new(0usize));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, {
+        let request_count = request_count.clone();
+        let first_entered = first_entered.clone();
+        let first_release = first_release.clone();
+        let second_entered = second_entered.clone();
+        let second_release = second_release.clone();
+        move |_| {
+            let index = {
+                let mut request_count = request_count.lock().unwrap();
+                let index = *request_count;
+                *request_count += 1;
+                index
+            };
+            let answer = Reply::Raw(202, vec![], b"accepted".to_vec());
+            match index {
+                0 => {
+                    first_entered.notify_one();
+                    Reply::Wait(first_release.clone(), Box::new(answer))
+                }
+                1 => {
+                    second_entered.notify_one();
+                    Reply::Wait(second_release.clone(), Box::new(answer))
+                }
+                _ => answer,
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("webhook-v1"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "webhook-v1",
+        "deliver",
+        "standard-webhooks-hmac",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.response_alphabet = rtk_secrets::ledger::Charge::alphabet(502, 1).unwrap();
+    clause.parameters = BTreeMap::from([
+        ("path".into(), fixed("/events")),
+        ("event".into(), fixed("order.created")),
+        ("subject".into(), ParameterRule::Text { max_bytes: 256 }),
+        ("msg_id".into(), ParameterRule::Text { max_bytes: 128 }),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+    ]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    p.high_value = true;
+    let key = random32();
+    import(&custodian, &creator, &p, &key, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[
+        ("path", text("/events")),
+        ("event", text("order.created")),
+        ("subject", text("order-1")),
+        ("msg_id", text("event-1")),
+        (
+            "timestamp",
+            Parameter::Integer((env.now().as_millis() / 1000) as i64),
+        ),
+    ]);
+    let controller =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    let grant = || GrantFacts {
+        grant: Signed::sign(
+            ControllerGrant {
+                kind: ControllerGrantKind::HighValueWrite,
+                creator: creator.principal,
+                handle: p.handle,
+                generation: p.generation,
+                recipient: principal(AGENT),
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: p.expires,
+                acknowledgment: "write side effects: reviewed, not tested (T-ORP-CHANNEL)".into(),
+            },
+            &controller,
+        )
+        .unwrap(),
+        key: controller.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: true,
+    };
+    let make = || {
+        let mut call = cell.call(&creator, &p, &clause.name, &args, effect(), None, env.now());
+        call.facts.grant = Some(grant());
+        call
+    };
+    let first_call = make();
+    let first_service = custodian.clone();
+    let first = tokio::spawn(async move { first_service.use_secret(first_call).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first high-value use reaches the destination");
+    env.clock.advance(rtk_types::DurationMs::from_mins(60));
+
+    let second_call = make();
+    let second_service = custodian.clone();
+    let mut second = tokio::spawn(async move { second_service.use_secret(second_call).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
+            .await
+            .is_err(),
+        "a same-cell high-value use must queue behind the open release"
+    );
+
+    first_release.notify_one();
+    done(&first.await.unwrap());
+    second_entered.notified().await;
+    env.clock.advance(rtk_types::DurationMs::from_mins(60));
+    second_release.notify_one();
+    done(&second.await.unwrap());
+    assert_eq!(fake.seen().len(), 2);
 }
 
 #[cfg(feature = "adapter-ssh")]
