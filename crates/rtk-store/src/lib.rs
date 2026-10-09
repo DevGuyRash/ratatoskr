@@ -367,6 +367,7 @@ pub struct SequencedItem {
     /// The scoped idempotency key.
     pub dedup_key: DedupKey,
     /// Exactly one ciphertext stored per space.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
