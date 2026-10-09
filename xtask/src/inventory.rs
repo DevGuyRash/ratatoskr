@@ -263,15 +263,6 @@ pub fn generate(
     })
 }
 
-/// Fail if a stored inventory omits or alters anything in a freshly observed inventory.
-pub fn check(actual: &Inventory, expected: &Inventory) -> Result<(), String> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err("INV-1..INV-8: stale, incomplete, or altered supply inventory".into())
-    }
-}
-
 /// Query PostgreSQL rather than guessing configuration from defaults. A private Unix socket
 /// and RAII guard contain the probe; no TCP listener or persistent cluster is created.
 pub fn postgres() -> Result<Option<PostgresEvidence>, String> {

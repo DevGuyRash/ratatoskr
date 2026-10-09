@@ -50,6 +50,11 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
     )
     .unwrap();
     assert_eq!(before.categories.len(), 8);
+    assert!(
+        before.categories["INV-1"]
+            .iter()
+            .any(|e| e.component.contains("fixture@1.0.0") && e.source == "Cargo.toml")
+    );
     assert!(before.absent.contains_key("INV-6"));
     let after = inventory::generate(
         root,
@@ -64,11 +69,10 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
             .iter()
             .any(|e| e.source == "build.rs")
     );
-    assert!(inventory::check(&before, &after).is_err());
-    inventory::check(&after, &after).unwrap();
+    assert_ne!(before, after);
     let mut missing = after.clone();
     missing.categories.remove("INV-7");
-    assert!(inventory::check(&missing, &after).is_err());
+    assert_ne!(missing, after);
     std::fs::write(root.join("extension.wasm"), [0, 97, 115, 109]).unwrap();
     let wasm = inventory::generate(
         root,
@@ -79,7 +83,43 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
     )
     .unwrap();
     assert!(!wasm.absent.contains_key("INV-6"));
-    assert!(inventory::check(&after, &wasm).is_err());
+    assert_ne!(after, wasm);
+    for name in ["binding.h", "page.html", "machine.qcow2", "Dockerfile"] {
+        std::fs::write(root.join(name), "fixture input").unwrap();
+    }
+    let inputs = inventory::generate(
+        root,
+        &metadata(root, true),
+        &[
+            "binding.h".into(),
+            "page.html".into(),
+            "machine.qcow2".into(),
+            "Dockerfile".into(),
+        ],
+        "rustc 1.98.1 (fixture)",
+        pg(),
+    )
+    .unwrap();
+    assert!(
+        inputs.categories["INV-3"]
+            .iter()
+            .any(|e| e.source == "binding.h")
+    );
+    assert!(
+        inputs.categories["INV-5"]
+            .iter()
+            .any(|e| e.source == "page.html")
+    );
+    assert!(
+        inputs.categories["INV-7"]
+            .iter()
+            .any(|e| e.source == "machine.qcow2")
+    );
+    assert!(
+        inputs.categories["INV-7"]
+            .iter()
+            .any(|e| e.source == "Dockerfile")
+    );
     std::fs::write(
         root.join("rust-toolchain.toml"),
         "[toolchain]\nchannel='stable'",

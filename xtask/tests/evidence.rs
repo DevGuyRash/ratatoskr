@@ -5,6 +5,22 @@ use std::path::Path;
 use std::process::Command;
 use xtask::evidence;
 
+// Stand in for an external collector producing the documented RCE input format.
+fn record_fixture(
+    command: &mut Command,
+    mut run: EvidenceRun,
+    output: &Path,
+) -> Result<bool, String> {
+    let status = command.output().map_err(|e| e.to_string())?.status;
+    run.outcome = if status.success() {
+        RunOutcome::Passed
+    } else {
+        RunOutcome::Failed
+    };
+    std::fs::write(output, rtk_codec::to_vec(&run).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(status.success())
+}
 fn context() -> EvidenceRun {
     EvidenceRun {
         build_hash: rtk_crypto::sha256(&std::fs::read(env!("CARGO_BIN_EXE_xtask")).unwrap()),
@@ -33,7 +49,7 @@ fn generate(dir: &Path) -> rtk_labels::EvidenceManifest {
 fn actual_command_result_is_bound_to_binary_configuration_and_signature() {
     let dir = tempfile::tempdir().unwrap();
     assert!(
-        evidence::record(
+        record_fixture(
             Command::new(env!("CARGO_BIN_EXE_xtask")).arg("tiers"),
             context(),
             &dir.path().join("tiers.rce")
@@ -98,7 +114,7 @@ fn failures_skips_stale_results_and_fake_reviews_never_become_proof() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.rce");
     assert!(
-        !evidence::record(
+        !record_fixture(
             Command::new(env!("CARGO_BIN_EXE_xtask")).arg("unknown-command"),
             context(),
             &file
@@ -116,7 +132,7 @@ fn failures_skips_stale_results_and_fake_reviews_never_become_proof() {
         )
         .is_err()
     );
-    evidence::record(
+    record_fixture(
         Command::new(env!("CARGO_BIN_EXE_xtask")).arg("tiers"),
         context(),
         &file,
@@ -202,39 +218,53 @@ proptest::proptest! {
 }
 
 #[test]
-fn workspace_postgres_skips_do_not_erase_an_unrelated_binarys_results() {
+fn failed_tests_keep_their_error_and_publish_unproven_manifests_and_backend_gaps() {
     let root = tempfile::tempdir().unwrap();
     let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_xtask"));
     let name = binary.file_name().unwrap().to_str().unwrap();
-    let results = root.path().join(name);
-    std::fs::create_dir(&results).unwrap();
-    evidence::record(
-        Command::new(&binary).arg("tiers"),
-        context(),
-        &results.join("tiers.rce"),
-    )
-    .unwrap();
     std::fs::write(
         root.path().join(xtask::results::POSTGRES_SKIPPED),
-        "store-pg-test\tPG skipped in a different suite\n",
+        "store-pg-test\tPG skipped\n",
     )
     .unwrap();
-    evidence::publish_builds(std::slice::from_ref(&binary), "xtask-fixture", root.path()).unwrap();
-    assert!(!results.join(xtask::results::POSTGRES_SKIPPED).exists());
+    let publish = |directory: &Path, tests| {
+        evidence::publish_builds(
+            std::slice::from_ref(&binary),
+            "xtask-fixture",
+            directory,
+            tests,
+        )
+    };
+    assert_eq!(
+        publish(root.path(), Err("cargo test failed".into())).unwrap_err(),
+        "cargo test failed"
+    );
+    assert!(
+        !root.path().join(name).exists(),
+        "CI must not create unused per-binary collector directories"
+    );
     let published: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root.path().join(format!("{name}-evidence.json"))).unwrap(),
     )
     .unwrap();
     let manifest: rtk_labels::EvidenceManifest =
         serde_json::from_value(published["manifest"].clone()).unwrap();
-    let id = "core.admission-validation".parse().unwrap();
+    assert!(manifest.results.is_empty());
     assert!(
-        manifest.capabilities[&id]
-            .statuses
-            .contains(&EvidenceStatus::ImplementedUnproven)
+        manifest
+            .capabilities
+            .values()
+            .all(|entry| !entry.meets_requirement())
     );
     let gaps: Vec<String> =
         serde_json::from_slice(&std::fs::read(root.path().join("backend-gaps.json")).unwrap())
             .unwrap();
     assert!(gaps[0].contains("store-pg-test"));
+    let blocked = root.path().join("not-a-directory");
+    std::fs::write(&blocked, "publication cannot write here").unwrap();
+    assert_eq!(
+        publish(&blocked, Err("cargo test failed".into())).unwrap_err(),
+        "cargo test failed"
+    );
+    assert!(publish(&blocked, Ok(())).is_err());
 }

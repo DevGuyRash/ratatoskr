@@ -2,39 +2,9 @@
 //! Ordinary test success is only implementation evidence. Statuses and combination coverage
 //! are derived by rtk-labels; xtask never accepts an edited status or a forged review claim.
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
-use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, EvidenceRun, ResultRecord, RunOutcome};
+use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultRecord, RunOutcome};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-/// Run a collector's concrete test/harness/drill command, replacing the supplied outcome
-/// with its actual exit status, and write canonical RCE even if the test fails. Independent
-/// reviews are not executable tests and cannot be minted through this interface.
-pub fn record(
-    command: &mut Command,
-    mut context: EvidenceRun,
-    output: &Path,
-) -> Result<bool, String> {
-    if matches!(context.kind, EvidenceKind::IndependentReview { .. }) {
-        return Err(
-            "independent review requires an authenticated review collector, not a test command"
-                .into(),
-        );
-    }
-    let result = command
-        .output()
-        .map_err(|e| format!("cannot run evidence collector: {e}"))?;
-    context.outcome = match result.status.code() {
-        Some(0) => RunOutcome::Passed,
-        Some(77) => RunOutcome::Skipped,
-        _ => RunOutcome::Failed,
-    };
-    let bytes = rtk_codec::to_vec(&context).map_err(|e| e.to_string())?;
-    // Validate the same bounds the consumer enforces before persisting a result.
-    ResultRecord::from_artifact("collector", &bytes).map_err(|e| e.to_string())?;
-    std::fs::write(output, bytes).map_err(|e| format!("{}: {e}", output.display()))?;
-    Ok(result.status.success())
-}
 
 /// Generate and sign evidence for the exact executable bytes and configuration. Only RCE
 /// `EvidenceRun` files are admitted; the trusted pipeline owns this fresh result directory.
@@ -149,32 +119,36 @@ pub fn publish(
     .map_err(|e| e.to_string())
 }
 
-/// Publish each binary's own collector records. Legacy workspace-level PostgreSQL skips
-/// remain a separate backend report; they cannot suppress an unrelated binary's evidence.
-/// Collectors record capability-specific skips via `record` (exit 77), or put a backend skip
-/// marker only in the result directory whose configuration actually depends on that backend.
+/// Publish conservative CI manifests and workspace backend gaps even after test failure.
+/// No current suite emits capability-bound records; the standalone CLI consumes those when
+/// supplied explicitly. A publication error must never replace the primary test failure.
 pub fn publish_builds(
     binaries: &[PathBuf],
     configuration: &str,
     results: &Path,
+    test_result: Result<(), String>,
 ) -> Result<(), String> {
-    let gaps = crate::results::unproven(results)?;
-    std::fs::write(
-        results.join("backend-gaps.json"),
-        serde_json::to_vec_pretty(&gaps).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    for binary in binaries {
-        let name = binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("non UTF-8 binary name")?;
-        publish(
-            binary,
-            configuration,
-            &results.join(name),
-            &results.join(format!("{name}-evidence.json")),
-        )?;
-    }
-    Ok(())
+    let publication = (|| {
+        let gaps = crate::results::unproven(results)?;
+        std::fs::write(
+            results.join("backend-gaps.json"),
+            serde_json::to_vec_pretty(&gaps).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let empty = tempfile::tempdir().map_err(|e| e.to_string())?;
+        for binary in binaries {
+            let name = binary
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("non UTF-8 binary name")?;
+            publish(
+                binary,
+                configuration,
+                empty.path(),
+                &results.join(format!("{name}-evidence.json")),
+            )?;
+        }
+        Ok(())
+    })();
+    test_result.and(publication)
 }

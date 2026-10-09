@@ -152,31 +152,7 @@ fn ci() -> Step {
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    let builds = results.join("builds.json");
-    let mut contexts = std::collections::BTreeMap::new();
-    for binary in &binaries {
-        let name = binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("non UTF-8 binary name")?;
-        let result_dir = results.join(name);
-        std::fs::create_dir(&result_dir).map_err(|e| e.to_string())?;
-        contexts.insert(name, serde_json::json!({
-            "artifact": binary,
-            "build_hash": rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?),
-            "configuration": configuration,
-            "results_dir": result_dir,
-        }));
-    }
-    std::fs::write(
-        &builds,
-        serde_json::to_vec_pretty(&contexts).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let env = [
-        (results::RESULTS_ENV, results.as_os_str()),
-        ("RTK_EVIDENCE_BUILDS", builds.as_os_str()),
-    ];
+    let env = [(results::RESULTS_ENV, results.as_os_str())];
     let mut test_result = cargo_with(&["test", "--locked", "--workspace"], &env);
     for package in ALL_FEATURES_PACKAGES {
         if test_result.is_err() {
@@ -184,10 +160,9 @@ fn ci() -> Step {
         }
         test_result = cargo_with(&["test", "--locked", "-p", package, "--all-features"], &env);
     }
-    // Publish failed/skipped results too. A cargo-test summary is never promoted to
-    // per-capability coverage: collectors emit explicit, build-bound EvidenceRun artifacts.
-    evidence::publish_builds(&binaries, &configuration, &results)?;
-    test_result?;
+    // The suite has no capability-bound collector yet; manifests remain unproven.
+    // Publish backend gaps even after failed tests, preserving the primary test error.
+    evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
