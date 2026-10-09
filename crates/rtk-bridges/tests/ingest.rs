@@ -155,7 +155,7 @@ async fn github_dedup_key_uses_signed_body_and_not_the_unsigned_delivery_header(
     )
     .unwrap();
     let verifier = Verifier::Github { registration };
-    let body=br#"{"repository":{"full_name":"owner/repo"},"comment":{"id":12,"user":{"id":7},"body":"hello"},"issue":{"number":3}}"#;
+    let body=br#"{"action":"created","repository":{"full_name":"owner/repo"},"comment":{"id":12,"user":{"id":7},"body":"hello"},"issue":{"number":3}}"#;
     let mut headers = http::HeaderMap::new();
     headers.insert(
         "x-hub-signature-256",
@@ -191,6 +191,37 @@ async fn github_dedup_key_uses_signed_body_and_not_the_unsigned_delivery_header(
         )
         .await
         .unwrap();
+    for action in ["edited", "deleted", "unknown"] {
+        let mut json: serde_json::Value = serde_json::from_slice(body).unwrap();
+        json["action"] = action.into();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let mut headers = headers.clone();
+        headers.insert(
+            "x-hub-signature-256",
+            format!(
+                "sha256={}",
+                data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &bytes))
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert_eq!(
+            verifier
+                .verify(
+                    "github/owner/repo",
+                    &headers,
+                    Zeroizing::new(bytes),
+                    Timestamp::from_millis(1000),
+                    &Mac,
+                    &pool
+                )
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
     assert_eq!(first.event_id(), second.event_id());
     assert!(
         verifier
@@ -489,4 +520,69 @@ fn github_markdown_files_are_managed_attachments_but_prose_links_are_not_fetched
 proptest::proptest! {
     #[test]
     fn github_attachment_parser_is_total(text in ".{0,8192}") {let _=github_files(&text);}
+}
+
+#[cfg(feature = "sms")]
+#[tokio::test]
+async fn telnyx_only_accepts_inbound_message_events() {
+    use ed25519_dalek::Signer;
+    use rtk_webhooks::{
+        ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
+        signing::{Ed25519VerifyingKey, TrustedKey},
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let registration = IngestRegistration::new(
+        IngestConfig {
+            id: rtk_types::RegistrationId::from_bytes([1; 16]),
+            registrant: rtk_types::PrincipalId::from_bytes([2; 16]),
+            device: rtk_types::DeviceId::from_bytes([3; 16]),
+            space: rtk_types::SpaceId::from_bytes([4; 16]),
+            capability: rtk_proto::CapabilityRef(vec![5; 32]),
+            origin: "https://member.example.test".into(),
+        },
+        VerifiedProfile::telnyx("telnyx/account".into()).unwrap(),
+        Placement::Host,
+        false,
+        Ok(()),
+        rtk_types::DurationMs::from_days(30),
+        vec![TrustedKey::Ed25519(
+            Ed25519VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap(),
+        )],
+    )
+    .unwrap();
+    let verifier = Verifier::Telnyx { registration };
+    for (event_type, direction, accepted) in [
+        ("message.received", "inbound", true),
+        ("message.finalized", "outbound", false),
+        ("message.received", "outbound", false),
+        ("message.sent", "inbound", false),
+    ] {
+        let body = serde_json::to_vec(&serde_json::json!({"data":{"id":"event","occurred_at":"2021-02-25T15:02:10Z","event_type":event_type,"payload":{"id":"message","direction":direction}}})).unwrap();
+        let mut signed = b"1614265330|".to_vec();
+        signed.extend_from_slice(&body);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("telnyx-timestamp", "1614265330".parse().unwrap());
+        headers.insert(
+            "telnyx-signature-ed25519",
+            data_encoding::BASE64
+                .encode(&key.sign(&signed).to_bytes())
+                .parse()
+                .unwrap(),
+        );
+        let result = verifier
+            .verify(
+                "telnyx/account",
+                &headers,
+                Zeroizing::new(body),
+                Timestamp::from_millis(1_614_265_330_000),
+                &Mac,
+                &pool(),
+            )
+            .await;
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.err().unwrap().outcome(), Outcome::PolicyDenied);
+        }
+    }
 }

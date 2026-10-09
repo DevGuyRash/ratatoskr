@@ -283,7 +283,9 @@ impl Verifier {
                     .await
                     .map_err(mapped)?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-                if json.pointer("/comment/user/type").and_then(|v| v.as_str()) == Some("Bot") {
+                if json.get("action").and_then(|v| v.as_str()) != Some("created")
+                    || json.pointer("/comment/user/type").and_then(|v| v.as_str()) == Some("Bot")
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 (
@@ -330,6 +332,15 @@ impl Verifier {
                     .await
                     .map_err(mapped)?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                if json.pointer("/data/event_type").and_then(|v| v.as_str())
+                    != Some("message.received")
+                    || json
+                        .pointer("/data/payload/direction")
+                        .and_then(|v| v.as_str())
+                        != Some("inbound")
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 (
                     Platform::Sms,
                     event.payload().event_id.clone(),
