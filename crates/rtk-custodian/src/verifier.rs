@@ -184,15 +184,9 @@ impl VClient {
                 Ok(Ok(principal)) => {
                     signers.insert(principal);
                 }
-                Ok(Err(error)) if error.outcome == Outcome::SecretBudgetUnreachable => {}
-                Ok(Err(error)) => {
-                    tasks.shutdown().await;
-                    return Err(error);
-                }
-                Err(_) => {
-                    tasks.shutdown().await;
-                    return Err(Outcome::Failed.into());
-                }
+                // A malformed, mismatched, or incorrectly signed endpoint reply is
+                // not a vote. It cannot veto the independent members' quorum.
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         let proof = QuorumEvidence {

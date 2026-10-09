@@ -3062,3 +3062,42 @@ async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
     assert_eq!(fake.seen().len(), 2);
     assert_eq!(custodian.halted().await, None);
 }
+
+#[tokio::test]
+async fn a_bad_verifier_is_a_non_vote_and_cannot_veto_an_honest_quorum() {
+    use rtk_custodian::verifier::{AuthorizeRequest, AuthorizeVote, VClient, VerifierEndpoint};
+    use rtk_secrets::epoch::{VerifierSet, VerifierState};
+    for bad_reply in [0, 1, 2] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let device = device_key();
+        let mut fakes = Vec::new();
+        let mut endpoints = Vec::new();
+        for i in 0..3 {
+            let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Verifier);
+            let public = key.verifying_key();
+            let fake = Fake::start(&ca, move |seen| {
+                if i == 0 && bad_reply == 0 { return Reply::Raw(200, vec![], b"invalid vote".to_vec()); }
+                let mut request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
+                if i == 0 && bad_reply == 1 { request.statement.id = rtk_secrets::AuthorizationId(random16()); }
+                let mut vote = Signed::sign(AuthorizeVote { verifier: principal(7+i), request: request.statement }, &key).unwrap();
+                if i == 0 && bad_reply == 2 {
+                    vote = Signed::sign(vote.statement, &device_key()).unwrap();
+                }
+                let reply = Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap());
+                if i == 0 { reply } else { Reply::Delayed(50, Box::new(reply)) }
+            }).await;
+            let config = network(&ca, &[&fake.origin], env.clock.clone());
+            let tls = rtk_net::tls::ClientTls::new(config.roots, None, None, config.clock).unwrap();
+            endpoints.push(VerifierEndpoint { principal: principal(7+i), key: public, url: rtk_net::Destination::parse(&fake.origin).unwrap(), network: rtk_net::Network::new(config.policy, config.dns, tls) });
+            fakes.push(fake);
+        }
+        let client = VClient::new(endpoints, env.compute.clone()).unwrap();
+        let mut state = VerifierState::new(VerifierSet { id: rtk_secrets::ConfigId(random32()), members: BTreeSet::from([principal(7),principal(8),principal(9)]), independent: BTreeSet::from([principal(7),principal(8),principal(9)]), threshold: 2, bootstrap: false }).unwrap();
+        let custodian = env.open().await;
+        let request = AuthorizeRequest { custodian: custodian.identity().custodian_key, id: rtk_secrets::AuthorizationId(random16()), epoch: state.epoch(), command: random32(), release: None, anchor: None };
+        let (authorization, proof) = client.authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state).await.unwrap();
+        assert_eq!(proof.signers, BTreeSet::from([principal(8),principal(9)]));
+        state.redeem(&authorization, request.command, Some(&proof)).unwrap();
+    }
+}
