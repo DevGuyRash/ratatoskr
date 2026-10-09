@@ -192,6 +192,23 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 impl Sessions {
+    pub(crate) fn end_all<P, J>(&self, shared: &Arc<Shared<P, J>>)
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let sessions: Vec<_> = self
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.closer.close(Outcome::Failed);
+            self.end(shared, &session);
+        }
+    }
     pub(crate) fn cluster_sessions(&self) -> Vec<Arc<Session>> {
         self.live
             .lock()
@@ -580,11 +597,20 @@ impl Sessions {
             let principal = session.caller.principal;
             let id = session.id;
             shared.tracker.spawn(async move {
-                tokio::select! {
-                    () = shared_task.cancel.cancelled() => {}
-                    result = crate::device_sessions::release(&shared_task, principal, device, id) => {
-                        if let Err(error) = result { tracing::warn!(%error, "device ownership expires after unsuccessful release"); }
-                    }
+                // Shutdown joins cleanup rather than canceling it. A stalled primary still
+                // has a bounded deadline, after which the short ownership lease expires.
+                let deadline = std::time::Duration::from_millis(
+                    shared_task.limits.handshake_timeout_ms.min(5_000),
+                );
+                if !matches!(
+                    tokio::time::timeout(
+                        deadline,
+                        crate::device_sessions::release(&shared_task, principal, device, id)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("device ownership expires after unsuccessful release");
                 }
             });
         }

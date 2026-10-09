@@ -657,6 +657,7 @@ where
     /// none is left; a task still running after each ten seconds is reported.
     pub async fn shutdown(&self) {
         self.shared.cancel.cancel();
+        self.sessions.end_all(&self.shared);
         self.shared.leases.stop();
         self.shared.tracker.close();
         while tokio::time::timeout(
