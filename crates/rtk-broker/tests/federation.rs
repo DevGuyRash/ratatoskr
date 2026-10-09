@@ -2786,10 +2786,12 @@ async fn blocked_writes(env: Env) {
     };
     let (pause_tx, pause_rx) = tokio::sync::oneshot::channel();
     let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let stop = tokio_util::sync::CancellationToken::new();
     let cancelled = stop.clone();
     let relay = tokio::spawn(async move {
         let (mut incoming, _) = listener.accept().await.unwrap();
+        started_rx.await.unwrap();
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         let mut outgoing = socket.connect(target).await.unwrap();
@@ -2813,6 +2815,7 @@ async fn blocked_writes(env: Env) {
     let b = b_site
         .start(&env, vec![b_peer], Pair::options(&env, &foreign))
         .await;
+    started_tx.send(()).unwrap();
     wait_peered(&a, b_site.id()).await;
     wait_peered(&b, a_site.id()).await;
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
