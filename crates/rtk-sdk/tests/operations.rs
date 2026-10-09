@@ -4,6 +4,148 @@
 
 mod common;
 
+async fn metadata_only_locators_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 8001, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 8002, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let shown = alice
+        .endpoint
+        .send_text(space, thread, "visible content".into())
+        .await
+        .unwrap();
+    a.wait_accepted(shown, WAIT).await.unwrap();
+    let shown = alice.endpoint.sent_ref(shown).await.unwrap();
+    let visible_locator = alice.endpoint.create_locator(shown).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .resolve_locator(visible_locator.clone())
+            .await
+            .is_ok()
+    })
+    .await;
+    b.close().await;
+    for (index, audience) in [
+        Audience::Principals(BTreeSet::from([alice.principal])),
+        Audience::ThreadSubscribers,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "metadata possession grants no access".into(),
+                supersedes: None,
+            }),
+        );
+        compose.audience = audience;
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(id).await.unwrap();
+        let locator = alice.endpoint.create_locator(target).await.unwrap();
+        let mut delivery = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.message_ref() == target)
+            .unwrap();
+        delivery.mls.clear();
+        bob.endpoint.process_delivery(delivery).await.unwrap();
+        let status = bob
+            .endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.message == target)
+            .unwrap()
+            .status;
+        assert_eq!(
+            status,
+            if index == 0 {
+                rtk_sdk::HistoryStatus::NotAddressed
+            } else {
+                rtk_sdk::HistoryStatus::Withheld
+            }
+        );
+        for locator in [
+            locator.clone(),
+            rtk_sdk::web_locator(&locator, "https://broker.example").unwrap(),
+        ] {
+            assert_eq!(
+                bob.endpoint
+                    .resolve_locator(locator)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::NotVisible
+            );
+        }
+        // A later burn notice must not turn an unseen target into a visible burned target.
+        let feeds = pki
+            .global_burn(broker, &alice, target, index as u64 + 2)
+            .await;
+        bob.endpoint.apply_feeds(feeds).await.unwrap();
+        assert_eq!(
+            bob.endpoint
+                .resolve_locator(locator)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
+        );
+    }
+    // Someone who actually received the target still gets its precise burned outcome.
+    bob.endpoint.burn_local(shown).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .resolve_locator(visible_locator)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_only_locators_are_not_visible_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    metadata_only_locators_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_only_locators_are_not_visible_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    metadata_only_locators_case(&pki, &broker).await;
+}
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

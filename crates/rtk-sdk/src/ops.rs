@@ -2101,11 +2101,15 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         _ => {}
     }
     let held = receive::message(ctx.tx, target.space, target.seq)?.ok_or_else(not_visible)?;
+    // Header possession is not receipt of the target (§6.12). A burned body retains its
+    // authenticated sender certificate; metadata-only burn notices never acquire one.
+    if !(held.has_content()
+        || (held.status == MessageStatus::Burned && held.sender_certificate.is_some()))
+    {
+        return Err(not_visible());
+    }
     if held.status == MessageStatus::Burned {
         return Err(SdkError::Outcome(Outcome::TargetBurned));
-    }
-    if matches!(held.status, MessageStatus::Denied(_)) {
-        return Err(not_visible());
     }
     if held.reference().header_digest != target.header_digest {
         return Err(SdkError::Outcome(Outcome::TargetMismatch));
