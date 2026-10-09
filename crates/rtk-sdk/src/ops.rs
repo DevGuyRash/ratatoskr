@@ -294,7 +294,9 @@ pub(crate) fn apply_sequenced(
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, &body.payload)?;
     crate::attachment::record(ctx.tx, message, body)?;
-    crate::search::index(ctx.tx, message, body)?;
+    if !header.statement.burn_class.is_per_principal() {
+        crate::search::index(ctx.tx, message, body)?;
+    }
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;

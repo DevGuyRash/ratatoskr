@@ -46,6 +46,46 @@ where
             .unwrap()
             .is_empty()
     );
+    for trigger in [
+        rtk_types::BurnTrigger::ViewOnce,
+        rtk_types::BurnTrigger::AfterNReads { n: 2 },
+    ] {
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "unsearchableword".into(),
+                supersedes: None,
+            }),
+        );
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let hidden = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(hidden).await.unwrap().is_some()
+        })
+        .await;
+        assert!(
+            bob.endpoint
+                .search(space, "unsearchableword".into(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        bob.endpoint.dispatch(hidden).await.unwrap();
+        assert!(
+            bob.endpoint
+                .search(space, "unsearchableword".into(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        bob.endpoint.acknowledge(hidden).await.unwrap();
+    }
     let signal = bob
         .endpoint
         .observe_reputation(alice.principal, message, DurationMs::from_hours(1))
