@@ -86,7 +86,7 @@ impl Custodian {
                 UseLedgerEntry {
                     seq: 0,
                     handle,
-                    event,
+                    event: event.clone(),
                     use_name: String::new(),
                     destination: String::new(),
                     stamp: None,

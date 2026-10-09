@@ -471,31 +471,41 @@ impl Custodian {
     /// (passport tombstones, use-ledger records of refused attempts).
     pub(crate) async fn transact<T>(
         &self,
-        decide: impl FnOnce(&mut Txn<'_>, &Durable) -> Result<T>,
+        mut decide: impl FnMut(&mut Txn<'_>, &Durable) -> Result<T>,
     ) -> Result<T> {
         let mut durable = self.inner.durable.lock().await;
-        self.refresh_deployment(&mut durable).await?;
-        if let Some(outcome) = &durable.halted {
-            return Err(Error::new(outcome.clone(), "custodian halted"));
+        for _ in 0..64 {
+            self.refresh_deployment(&mut durable).await?;
+            if let Some(outcome) = &durable.halted {
+                return Err(Error::new(outcome.clone(), "custodian halted"));
+            }
+            let (result, changes) = {
+                let mut txn = Txn::new(&durable.state);
+                let result = decide(&mut txn, &durable);
+                (result, txn.finish())
+            };
+            match self.commit_changes(&mut durable, changes).await {
+                Err(error) if self.retry_head(&mut durable, &error) => continue,
+                committed => {
+                    committed?;
+                    return result;
+                }
+            }
         }
-        let (result, changes) = {
-            let mut txn = Txn::new(&durable.state);
-            let result = decide(&mut txn, &durable);
-            (result, txn.finish())
-        };
-        self.commit_changes(&mut durable, changes).await?;
-        result
+        Err(Error::new(
+            Outcome::Overloaded,
+            "deployment write contention",
+        ))
     }
 
-    /// Obtain exactly the protected commands this transition needs while holding the
-    /// commit lock, then run its pure decisions with the resulting one-shot grants.
+    /// Recompute V commands and decisions under the winning head after a CAS race.
     pub(crate) async fn transact_v<T>(
         &self,
-        commands: impl FnOnce(
+        mut commands: impl FnMut(
             &State,
             &rtk_secrets::epoch::VerifierState,
         ) -> Result<Vec<([u8; 32], Option<rtk_secrets::ReleaseId>)>>,
-        decide: impl FnOnce(
+        mut decide: impl FnMut(
             &mut Txn<'_>,
             &Durable,
             &mut std::collections::VecDeque<(
@@ -505,27 +515,49 @@ impl Custodian {
         ) -> Result<T>,
     ) -> Result<T> {
         let mut durable = self.inner.durable.lock().await;
-        self.refresh_deployment(&mut durable).await?;
-        if let Some(outcome) = &durable.halted {
-            return Err(Error::new(outcome.clone(), "custodian halted"));
+        for _ in 0..64 {
+            self.refresh_deployment(&mut durable).await?;
+            if let Some(outcome) = &durable.halted {
+                return Err(Error::new(outcome.clone(), "custodian halted"));
+            }
+            let commands = commands(&durable.state, &durable.verifier)?;
+            let mut verifier = durable.verifier.clone();
+            let mut grants = std::collections::VecDeque::new();
+            for (command, release) in commands {
+                grants.push_back(
+                    self.authorize_v(&mut verifier, command, release, None)
+                        .await?,
+                );
+            }
+            let (result, changes) = {
+                let mut txn = Txn::new(&durable.state);
+                txn.verifier = Some(verifier);
+                let result = decide(&mut txn, &durable, &mut grants);
+                (result, txn.finish())
+            };
+            match self.commit_changes(&mut durable, changes).await {
+                Err(error) if self.retry_head(&mut durable, &error) => continue,
+                committed => {
+                    committed?;
+                    return result;
+                }
+            }
         }
-        let commands = commands(&durable.state, &durable.verifier)?;
-        let mut verifier = durable.verifier.clone();
-        let mut grants = std::collections::VecDeque::new();
-        for (command, release) in commands {
-            grants.push_back(
-                self.authorize_v(&mut verifier, command, release, None)
-                    .await?,
-            );
+        Err(Error::new(
+            Outcome::Overloaded,
+            "deployment write contention",
+        ))
+    }
+
+    fn retry_head(&self, durable: &mut Durable, error: &Error) -> bool {
+        if error.reason == crate::store::HEAD_MOVED && self.inner.keys.shared_deployment() {
+            // Nothing was published. Refresh verifies the fence and rollback anchor
+            // before any retry; an actual takeover remains permanently fenced.
+            durable.halted = None;
+            true
+        } else {
+            false
         }
-        let (result, changes) = {
-            let mut txn = Txn::new(&durable.state);
-            txn.verifier = Some(verifier);
-            let result = decide(&mut txn, &durable, &mut grants);
-            (result, txn.finish())
-        };
-        self.commit_changes(&mut durable, changes).await?;
-        result
     }
 
     /// Read the committed state.
@@ -556,9 +588,11 @@ impl Custodian {
             ));
         }
         let counter = self.inner.key_store.state_counter();
-        let loaded = self.inner.store.load().await?;
-        let head = loaded
-            .head
+        let head = self
+            .inner
+            .store
+            .head()
+            .await?
             .ok_or_else(|| Error::malformed("deployment head missing"))?;
         let known = durable.anchor.head();
         if head.counter < durable.counter
@@ -576,6 +610,27 @@ impl Custodian {
         if head.anchored.fencing != known.fencing {
             durable.halted = Some(Outcome::Fenced);
             return Err(Outcome::Fenced.into());
+        }
+        if head.anchored == *known && head.counter == durable.counter {
+            return Ok(());
+        }
+        let loaded = self.inner.store.load().await?;
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("deployment head missing"))?;
+        // The snapshot may be newer than the head probe. Validate it independently.
+        if head.anchored.fencing != known.fencing {
+            durable.halted = Some(Outcome::Fenced);
+            return Err(Outcome::Fenced.into());
+        }
+        if head.counter < durable.counter
+            || head.counter < counter
+            || head.anchored.sequence < known.sequence
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::policy("deployment register rollback"));
         }
         let fresh = Durable::load(
             &self.inner.keys,

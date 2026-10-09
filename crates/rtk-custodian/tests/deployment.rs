@@ -340,3 +340,210 @@ async fn racing_deployment_bootstraps_leave_one_readable_authority() {
     assert_eq!(first.halted().await, None);
     assert_eq!(second.halted().await, None);
 }
+
+async fn concurrent_uses(store: Option<StoreConfig>) {
+    let first_env = Env::new();
+    let second_env = Env::new();
+    let store = store.unwrap_or_else(|| StoreConfig::Sqlite(first_env.db()));
+    let deployment = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |seen| {
+        assert!(seen.authorization.is_some());
+        Reply::Json(200, serde_json::json!({"match":true}))
+    })
+    .await;
+    let config = |env: &Env| {
+        let mut config = env.config();
+        config.store = store.clone();
+        config.deployment_keys = Some(deployment.clone());
+        config.reviewed_adapters.insert(reviewed("acme-http"));
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config
+    };
+    let first = Custodian::open(config(&first_env)).await.unwrap();
+    let second = Custodian::open(config(&second_env)).await.unwrap();
+    assert_ne!(
+        first.identity().custodian_key,
+        second.identity().custodian_key
+    );
+    let creator = Creator::new(1);
+    let source_env = Env::new();
+    let source = source_env.open().await;
+    let mut clause = bound(
+        "acme-http",
+        "verify_key_prefix",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    clause.charged = true;
+    clause
+        .parameters
+        .insert("prefix".into(), ParameterRule::Text { max_bytes: 32 });
+    let mut p = policy(
+        &creator,
+        first.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        None,
+        first_env.now(),
+    );
+    p.recipients.push(Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: second.identity().custodian_key.into(),
+    });
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    let mut request = creator.request(
+        &p,
+        IngestOrigin::Import,
+        first.identity().custodian_key,
+        value.len(),
+        first_env.now(),
+    );
+    request.declared_entropy_bits = Some(128);
+    request.recipients.push(CustodianRecipient {
+        principal: principal(3),
+        device: DeviceId::from_bytes([3; 16]),
+        custodian_key: second.identity().custodian_key,
+    });
+    assert!(matches!(
+        source
+            .put(
+                &creator.context(),
+                request,
+                zeroize::Zeroizing::new(value.as_bytes().to_vec())
+            )
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirmation = creator.confirm(&device, p.handle, p.generation, first_env.now());
+    let payload = sealed(
+        source
+            .activate(
+                &creator.context(),
+                p.handle,
+                &confirmation,
+                &device.verifying_key(),
+            )
+            .await,
+    );
+    first
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    second
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    let mut cells = Vec::new();
+    for (index, custodian) in [&first, &second].into_iter().enumerate() {
+        let key =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Session);
+        let (id, attestation) = custodian
+            .register_cell(
+                rtk_custodian::CellKind::Execution,
+                principal(if index == 0 { AGENT } else { 3 }),
+                key.verifying_key(),
+                first_env
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_mins(60)),
+                0,
+            )
+            .await
+            .unwrap();
+        let cell = Cell {
+            key,
+            id,
+            attestation,
+        };
+        cells.push(cell);
+    }
+    let start = Arc::new(tokio::sync::Barrier::new(13));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (member, custodian) in [&first, &second].into_iter().enumerate() {
+        for i in 0..6 {
+            let prefix = format!("{member}-{i}");
+            let call = cells[member].call(
+                &creator,
+                &p,
+                &clause.name,
+                &params(&[("prefix", text(&prefix))]),
+                UseEffect::Internal,
+                None,
+                first_env.now(),
+            );
+            let custodian = custodian.clone();
+            let start = start.clone();
+            tasks.spawn(async move {
+                start.wait().await;
+                custodian.use_secret(call).await
+            });
+        }
+    }
+    start.wait().await;
+    let mut successes = 0;
+    while let Some(answer) = tasks.join_next().await {
+        match answer.unwrap().result {
+            rtk_proto::UseResult::Done { .. } => successes += 1,
+            // Concurrent releases in one cell are serialized by its durable barrier.
+            rtk_proto::UseResult::Refused(rtk_types::Outcome::SecretUseDenied { .. }) => {}
+            result => panic!("ordinary shared-head contention must not fence: {result:?}"),
+        }
+    }
+    assert!(successes >= 2);
+    assert_eq!(fake.seen().len(), successes);
+    let mut prefixes = std::collections::BTreeSet::new();
+    for seen in fake.seen() {
+        assert!(
+            prefixes.insert((seen.path, seen.body)),
+            "a request was re-executed"
+        );
+    }
+    for (member, custodian) in [&first, &second].into_iter().enumerate() {
+        assert_eq!(custodian.halted().await, None);
+        // No open barrier may survive the calls: the next sequential use succeeds.
+        done(
+            &custodian
+                .use_secret(cells[member].call(
+                    &creator,
+                    &p,
+                    &clause.name,
+                    &params(&[("prefix", text("followup"))]),
+                    UseEffect::Internal,
+                    None,
+                    first_env.now(),
+                ))
+                .await,
+        );
+        assert!(
+            custodian.explain(p.handle).await.unwrap().spent_bits
+                >= (successes + member + 1) as f64
+        );
+    }
+    assert_eq!(fake.seen().len(), successes + 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_members_serve_twelve_concurrent_uses_without_fencing_or_stale_barriers() {
+    concurrent_uses(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_members_serve_twelve_concurrent_uses_without_fencing_or_stale_barriers() {
+    let cluster = rtk_testkit::PgCluster::start()
+        .await
+        .expect("PostgreSQL available");
+    let db = cluster.create_database().await;
+    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+        cluster.config(&db),
+        tokio_postgres::NoTls,
+    ))
+    .max_size(4)
+    .runtime(deadpool_postgres::Runtime::Tokio1)
+    .build()
+    .unwrap();
+    concurrent_uses(Some(StoreConfig::Postgres(pool))).await;
+}

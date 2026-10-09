@@ -2966,7 +2966,15 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
             assert_eq!(output.status, 303);
             assert_eq!(output.body, b"redirect response");
         }
-        let mut retry = cell.call(&creator, &p, &clause.name, &content_params(&content, &[]), call.passport.statement.effect, Some(&content), env.now());
+        let mut retry = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            call.passport.statement.effect,
+            Some(&content),
+            env.now(),
+        );
         retry.facts.grant = call.facts.grant;
         let replay = custodian.use_secret(retry).await;
         assert_eq!(replay.result, answer.result);

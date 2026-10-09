@@ -202,7 +202,7 @@ impl Custodian {
                     .unwrap_or_default(),
                 stamp: None,
                 at: self.now(),
-                outcome: Some(outcome),
+                outcome: Some(outcome.clone()),
                 reveal_equivalent: clause
                     .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
                 echo_detected: false,

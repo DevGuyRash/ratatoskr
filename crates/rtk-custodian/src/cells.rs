@@ -137,7 +137,7 @@ impl Custodian {
                     kind,
                     principal,
                     key,
-                    attestation: bytes,
+                    attestation: bytes.clone(),
                     valid_until,
                     fence: 1,
                     destroyed: false,
@@ -263,14 +263,39 @@ impl Custodian {
                 Ok((admission, fence))
             })
             .await?;
-        rtk_env::failpoint!("custodian.release.after_reserve")?;
-        let symbol = match admission {
-            Admission::Compute | Admission::Adopt => compute.await,
-            Admission::Sealed => 0,
-        };
-        self.commit_release(release, fence, symbol).await?;
-        rtk_env::failpoint!("custodian.release.after_commit")?;
-        self.emit_release(release, fence, &channel).await
+        let result = async {
+            rtk_env::failpoint!("custodian.release.after_reserve")?;
+            let symbol = match admission {
+                Admission::Compute | Admission::Adopt => compute.await,
+                Admission::Sealed => 0,
+            };
+            self.commit_release(release, fence, symbol).await?;
+            rtk_env::failpoint!("custodian.release.after_commit")?;
+            self.emit_release(release, fence, &channel).await
+        }
+        .await;
+        if result.is_err() {
+            // Resolve only this call's reservation, never another live member's.
+            // An uncommitted observation becomes sealed with its charge retained.
+            self.settle_release(release, fence, &channel).await?;
+        }
+        result
+    }
+
+    async fn settle_release(
+        &self,
+        release: ReleaseId,
+        fence: u64,
+        channel: &Channel,
+    ) -> Result<()> {
+        let committed = self
+            .read(|state, _| Ok(state.releases.stored(release).is_some()))
+            .await?;
+        if !committed {
+            self.commit_release(release, fence, 0).await?;
+        }
+        self.emit_release(release, fence, channel).await?;
+        Ok(())
     }
 
     /// Commit the debit and the observable for `release` in one anchored write.
@@ -348,21 +373,8 @@ impl Custodian {
             })
             .await?;
         for (release, record) in open {
-            let committed = self
-                .read(|state, _| Ok(state.releases.stored(release).is_some()))
+            self.settle_release(release, record.fence, &record.channel)
                 .await?;
-            if !committed {
-                self.commit_release(release, record.fence, 0).await?;
-            }
-            let _ = self
-                .emit_release(release, record.fence, &record.channel)
-                .await;
-            let _ = self
-                .transact(|txn, _| {
-                    txn.remove_open_release(release);
-                    Ok(())
-                })
-                .await;
         }
         Ok(())
     }

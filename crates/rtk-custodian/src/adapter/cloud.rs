@@ -249,11 +249,11 @@ impl Custodian {
             txn.issuance_mut().book.start(
                 Intent {
                     instance: id,
-                    issuer,
+                    issuer: issuer.clone(),
                     idempotency_key: None,
                     lineage: record.lineage,
                 },
-                protocol,
+                protocol.clone(),
                 admitted,
                 &confinement,
                 digest,
@@ -347,7 +347,7 @@ impl Custodian {
                 state.pending.insert(
                     handle,
                     IssuedSecret {
-                        payload,
+                        payload: payload.clone(),
                         parent: record.bundle.policy.handle,
                         parent_policy: digest,
                         creator_root: record.creator_root,

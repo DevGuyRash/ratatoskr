@@ -87,6 +87,22 @@ pub(crate) async fn migrate(pool: &deadpool_postgres::Pool) -> Result<()> {
     session.commit().await
 }
 
+pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRecord>> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|_| Error::failed("custodian store pool"))?;
+    client
+        .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
+        .await
+        .map_err(pg("read custodian head"))?
+        .map(|row| {
+            rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
+                .map_err(|_| Error::malformed("custodian head"))
+        })
+        .transpose()
+}
+
 pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
     let session = Session::begin(pool, "REPEATABLE READ READ ONLY").await?;
     let client = session.client()?;
@@ -146,7 +162,7 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
         None => None,
     };
     if current != expected {
-        return Err(Error::new(Outcome::Fenced, "anchored head moved"));
+        return Err(Error::new(Outcome::Fenced, crate::store::HEAD_MOVED));
     }
     let head = rtk_codec::to_vec(&write.head)?;
     let sequence = signed(write.head.anchored.sequence.0)?;
@@ -162,7 +178,7 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
         .map_err(pg("write custodian head"))?;
     if written != 1 {
         // Another custodian initialized the head between our read and our insert.
-        return Err(Error::new(Outcome::Fenced, "anchored head moved"));
+        return Err(Error::new(Outcome::Fenced, crate::store::HEAD_MOVED));
     }
     for (key, sealed) in &write.puts {
         client

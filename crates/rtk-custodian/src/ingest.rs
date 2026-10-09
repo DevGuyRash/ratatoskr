@@ -249,7 +249,7 @@ impl Custodian {
                 let _ = self
                     .transact(|txn, _| {
                         if let Some(b) = txn.attempt_mut(&spec.ext_key.0) {
-                            b.stage = stage;
+                            b.stage = stage.clone();
                         }
                         Ok(())
                     })
@@ -307,7 +307,7 @@ impl Custodian {
                     IngestAnswer::Sealed { payload, .. } => {
                         if let Some(scope) = twin_scope {
                             self.transact(|txn, _| {
-                                txn.put_issuer_scope(twin_version, scope);
+                                txn.put_issuer_scope(twin_version, scope.clone());
                                 Ok(())
                             })
                             .await?;
@@ -322,7 +322,7 @@ impl Custodian {
         if let (Some(scope), IngestAnswer::Sealed { payload, .. }) = (issuer_scope, &answer) {
             let policy = PolicyBundle::decode(&payload.policy)?.policy;
             self.transact(|txn, _| {
-                txn.put_issuer_scope(version_id(policy.handle, policy.generation), scope);
+                txn.put_issuer_scope(version_id(policy.handle, policy.generation), scope.clone());
                 Ok(())
             })
             .await?;
@@ -347,7 +347,7 @@ impl Custodian {
         self.transact(|txn, _| {
             if let Some(b) = txn.attempt_mut(&spec.ext_key.0) {
                 b.stage = crate::state::AttemptStage::Done {
-                    output,
+                    output: output.clone(),
                     echo_detected: false,
                 };
             }

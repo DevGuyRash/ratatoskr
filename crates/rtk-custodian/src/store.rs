@@ -60,6 +60,8 @@ fn store_error(reason: &'static str) -> impl Fn(rusqlite::Error) -> Error {
     }
 }
 
+pub(crate) const HEAD_MOVED: &str = "anchored head moved";
+
 const SQLITE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS custodian_records (key TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS custodian_head (
@@ -86,6 +88,30 @@ impl Store {
                 crate::store_pg::migrate(&pool).await?;
                 Ok(Self::Postgres(pool))
             }
+        }
+    }
+
+    /// Probe only the anchor. Full record verification is needed only when it changes.
+    pub(crate) async fn head(&self) -> Result<Option<HeadRecord>> {
+        match self {
+            Self::Sqlite(conn) => {
+                let conn = conn.clone();
+                tokio::task::spawn_blocking(move || {
+                    let conn = conn
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    optional_blob(&conn, "SELECT head FROM custodian_head WHERE id = 1")?
+                        .map(|bytes| {
+                            rtk_codec::from_slice(&bytes)
+                                .map_err(|_| Error::malformed("custodian head"))
+                        })
+                        .transpose()
+                })
+                .await
+                .map_err(|_| Error::failed("store task"))?
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => crate::store_pg::head(pool).await,
         }
     }
 
@@ -215,7 +241,7 @@ fn commit_sqlite(conn: &mut rusqlite::Connection, write: Write) -> Result<()> {
         })
         .map_err(store_error("read custodian head"))?;
     if current != write.expected {
-        return Err(Error::new(Outcome::Fenced, "anchored head moved"));
+        return Err(Error::new(Outcome::Fenced, HEAD_MOVED));
     }
     let head = rtk_codec::to_vec(&write.head)?;
     tx.execute(
