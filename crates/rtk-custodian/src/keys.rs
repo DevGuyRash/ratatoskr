@@ -22,6 +22,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 const WRAP_KEY_NAME: &str = "rtk-custodian.wrap";
+// Memory key stores may be shared by several members. Their get/put pair must
+// not replace the wrapping key while a concurrent initial store commit uses it.
+// File key stores already hold an exclusive process lock for their lifetime.
+static KEY_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The exact words a user signs to opt in to backing up custodian keys (§7.11 "Backups").
 pub const BACKUP_DECLARATION: &str = "I opt in to backing up this custodian's keys under my recovery key. Anyone who holds the recovery key can open every secret sealed to this custodian. Budget slices are never backed up.";
@@ -106,6 +110,9 @@ fn derive(seed: &[u8; 32], label: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn wrap_key(store: &dyn KeyStore, rng: &mut dyn Rng) -> Result<AeadKey> {
+    let _creation = KEY_CREATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let wrap = match store.agreement_key(WRAP_KEY_NAME)? {
         Some(key) => key,
         None => {
@@ -191,6 +198,9 @@ impl CustodianKeys {
     /// A deployment shares only its register, fingerprint and anchoring material.
     /// Envelope and statement keys remain in each member's own platform key store.
     pub(crate) fn member(mut self, store: &dyn KeyStore, rng: &mut dyn Rng) -> Result<Self> {
+        let _creation = KEY_CREATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = match store.agreement_key("rtk-custodian.identity")? {
             Some(key) => key,
             None => {

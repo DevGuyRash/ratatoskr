@@ -315,3 +315,28 @@ async fn a_postgres_registration_committed_before_a_child_crash_cannot_mint_agai
     )))
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn racing_deployment_bootstraps_leave_one_readable_authority() {
+    let a = Env::new();
+    let b = Env::new();
+    let deployment = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let config = |env: &Env| {
+        let mut config = env.config();
+        config.store = StoreConfig::Sqlite(a.db());
+        config.deployment_keys = Some(deployment.clone());
+        config
+    };
+    let (first, second) = tokio::join!(Custodian::open(config(&a)), Custodian::open(config(&b)));
+    assert!(first.is_ok() || second.is_ok());
+    drop(first);
+    drop(second);
+    let first = Custodian::open(config(&a)).await.unwrap();
+    let second = Custodian::open(config(&b)).await.unwrap();
+    assert_ne!(
+        first.identity().custodian_key,
+        second.identity().custodian_key
+    );
+    assert_eq!(first.halted().await, None);
+    assert_eq!(second.halted().await, None);
+}
