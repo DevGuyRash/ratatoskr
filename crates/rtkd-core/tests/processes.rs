@@ -1,0 +1,888 @@
+//! Real binary entry, re-exec, kernel and IPC paths. Expectations come from PRD §17.5/§12.6.
+#![forbid(unsafe_code)]
+#[cfg(target_os = "linux")]
+use rtk_types::{CustodianClass, DelegateClass, EnforcementClass};
+use rtk_types::{HasOutcome, Outcome};
+#[cfg(unix)]
+use rtkd_core::{Result, process::ProcessRole, supervisor::*};
+use rtkd_core::{platform::*, sandbox::*};
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+    time::Duration,
+};
+#[cfg(target_os = "linux")]
+#[path = "support/service_identity.rs"]
+mod service_identity;
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| a.to_string_lossy().ends_with("stall-setup"))
+    {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    match reexec_entry() {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => {}
+        Err(e) => panic!("reexec: {e}"),
+    }
+    #[cfg(unix)]
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if service_identity::dispatch(&args) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "sandbox-parent") {
+        let gate = std::os::unix::net::UnixStream::connect(&args[1]).unwrap();
+        let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
+        let mut child =
+            std::thread::spawn(move || launcher.launch(SandboxRequest::new("/usr/bin/cat"), gate))
+                .join()
+                .unwrap()
+                .unwrap();
+        child.evidence().unwrap();
+        println!("{}", child.id());
+        std::io::stdout().flush().unwrap();
+        let mut stop = [0];
+        let _ = std::io::stdin().read_exact(&mut stop);
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "agent") {
+        agent(&args[1..]);
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(layer) = args.first().and_then(|a| a.strip_prefix("deny-")) {
+        denied_layer(layer);
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "verifier") {
+        wrong_token_child();
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "authority") {
+        impostor_parent();
+        return;
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a == "impostor") {
+        let bootstrap = read_child_bootstrap(ProcessRole::Authority).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(run_child(bootstrap, child_body)).is_err());
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(role) = ProcessRole::parse(&args) {
+        let bootstrap = read_child_bootstrap(role).expect("bootstrap");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(run_child(bootstrap, child_body))
+            .expect("role body");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        kernel_confinement();
+        service_identity::run();
+        setup_failures_keep_their_outcomes();
+        for layer in ["user", "landlock", "seccomp"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("deny-{layer}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{layer} fail-closed child: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let host = probe_host(&SandboxLauncher::new(std::env::current_exe().unwrap())).unwrap();
+        assert!(!host.sandbox.complete_construction);
+        assert_eq!(
+            classify(&host, ClassContext::default())
+                .require_x2()
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        println!("native sandbox unavailable: capability-absent asserted");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                supervisor_lifecycle().await;
+                supervisor_recovers_its_budget_after_a_stable_incarnation().await;
+                supervisor_deadlines_and_start_failures_are_visible().await;
+                rejected_children_never_become_ready().await;
+                bounded_calls_and_shutdown().await;
+            })
+            .await
+            .expect("bounded process test");
+        });
+    }
+    println!("processes: supported runtime paths and unsupported-construction refusals passed");
+}
+
+#[cfg(unix)]
+async fn child_body(mut context: RoleContext) -> Result<()> {
+    assert!(
+        std::env::var_os("HOME").is_none(),
+        "parent environment must not cross role boundary"
+    );
+    if context.role == ProcessRole::Witness {
+        return Ok(());
+    }
+    if context.role == ProcessRole::ExtHost {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let key_store = tempfile::tempdir()?;
+    assert_eq!(
+        ServiceSeparation::observe(&context.channel, key_store.path())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent,
+        "same-user process is never system SC-2"
+    );
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let target = std::fs::read_link(entry?.path())?;
+        assert!(
+            !target.to_string_lossy().contains("role-key-marker"),
+            "role inherited an endpoint key descriptor"
+        );
+    }
+    assert!(
+        context.tokens.is_active(context.channel.token_id()),
+        "WASM-compatible role registry must authenticate its own stream"
+    );
+    context.ready()?;
+    loop {
+        // Cancellation discards the role's application stream, so partial frames are not reused.
+        let command = tokio::select! {_=context.cancellation.cancelled()=>return Ok(()),r=context.channel.recv()=>r?};
+        match command.as_slice() {
+            b"identity" => {
+                context
+                    .channel
+                    .send(format!("{}:{}", std::process::id(), context.role.name()).as_bytes())
+                    .await?
+            }
+            b"crash" => std::process::exit(23),
+            b"clean-exit" => return Ok(()),
+            b"slow" => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                context.channel.send(b"completed").await?;
+            }
+            b"wait-for-stop" => {
+                context.cancellation.cancelled().await;
+                return Ok(());
+            }
+            _ => context.channel.send(&command).await?,
+        }
+    }
+}
+#[cfg(unix)]
+async fn supervisor_lifecycle() {
+    #[cfg(target_os = "linux")]
+    let (_key_directory, _key_file) = {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("role-key-marker");
+        std::fs::write(&path, b"private-marker").unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        nix::fcntl::fcntl(
+            &file,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .unwrap();
+        (directory, file)
+    };
+    let executable = std::env::current_exe().unwrap();
+    let plan = SupervisorPlan {
+        executable,
+        children: vec![
+            ChildSpec {
+                role: ProcessRole::Custodian,
+                required: true,
+            },
+            ChildSpec {
+                role: ProcessRole::Broker,
+                required: false,
+            },
+        ],
+    };
+    let restart = RestartPolicy {
+        max_restarts: 2,
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(100),
+        ..Default::default()
+    };
+    assert_eq!(restart.delay(0), Duration::from_millis(50));
+    assert_eq!(restart.delay(10), Duration::from_millis(100));
+    let supervisor = Supervisor::start(plan, restart, Arc::new(rtk_env::SystemClock)).unwrap();
+    let mut custodian = supervisor.role(ProcessRole::Custodian).unwrap();
+    let mut broker = supervisor.role(ProcessRole::Broker).unwrap();
+    let initial = custodian.wait_running().await.unwrap();
+    broker.wait_running().await.unwrap();
+    supervisor.require_peers().unwrap();
+    let identity = custodian.call(b"identity".to_vec()).await.unwrap();
+    let first_pid = std::str::from_utf8(&identity)
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    assert_ne!(first_pid, std::process::id());
+    assert!(
+        std::str::from_utf8(&identity)
+            .unwrap()
+            .ends_with(":custodian")
+    );
+    assert_ne!(identity, broker.call(b"identity".to_vec()).await.unwrap());
+    assert_eq!(
+        custodian.call(b"application-frame".to_vec()).await.unwrap(),
+        b"application-frame"
+    );
+    for incarnation in 1..=2 {
+        assert_eq!(
+            custodian
+                .call(b"crash".to_vec())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+        let restarted = custodian.wait_running().await.unwrap();
+        assert!(matches!(restarted,RoleState::Running {incarnation:n,..} if n==incarnation));
+        assert_ne!(initial, restarted);
+        assert_eq!(
+            custodian.call(b"re-authenticated".to_vec()).await.unwrap(),
+            b"re-authenticated"
+        );
+    }
+    assert!(custodian.call(b"crash".to_vec()).await.is_err());
+    assert_eq!(
+        custodian.wait_running().await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    assert!(supervisor.require_peers().is_err());
+    #[cfg(target_os = "linux")]
+    let broker_pid = match broker.state() {
+        RoleState::Running { pid, .. } => pid,
+        s => panic!("expected running broker: {s:?}"),
+    };
+    supervisor.shutdown().await.unwrap();
+    assert!(matches!(broker.state(), RoleState::Stopped));
+    #[cfg(target_os = "linux")]
+    assert!(
+        !std::path::Path::new(&format!("/proc/{broker_pid}")).exists(),
+        "shutdown returns only after reaping child"
+    );
+    assert!(broker.call(b"after-shutdown".to_vec()).await.is_err());
+}
+
+#[cfg(unix)]
+async fn supervisor_recovers_its_budget_after_a_stable_incarnation() {
+    let clock = Arc::new(rtk_env::ManualClock::default());
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    for generation in 1..=3 {
+        // Only the injected clock establishes stable uptime; no scheduling delay resets it.
+        if generation > 1 {
+            clock.advance(rtk_types::DurationMs::from_millis(50));
+        }
+        assert_eq!(
+            role.call(b"crash".to_vec()).await.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+        assert!(
+            matches!(role.wait_running().await.unwrap(), RoleState::Running { incarnation, .. } if incarnation == generation)
+        );
+    }
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    supervisor.shutdown().await.unwrap();
+
+    // A duration below the clock's millisecond resolution must not round down to zero uptime
+    // and give a rapidly crashing role an unlimited restart budget.
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 1,
+            initial_backoff: Duration::from_micros(1),
+            max_backoff: Duration::from_micros(500),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::ManualClock::default()),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    role.wait_running().await.unwrap();
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    supervisor.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+async fn supervisor_deadlines_and_start_failures_are_visible() {
+    let plan = SupervisorPlan {
+        executable: std::env::current_exe().unwrap(),
+        children: vec![ChildSpec {
+            role: ProcessRole::ExtHost,
+            required: true,
+        }],
+    };
+    for (start_timeout, expected) in [
+        (Duration::from_millis(20), Some(Outcome::TimedOut)),
+        (Duration::from_secs(2), None),
+    ] {
+        let supervisor = Supervisor::start(
+            plan.clone(),
+            RestartPolicy {
+                max_restarts: 0,
+                start_timeout,
+                call_timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap();
+        let mut role = supervisor.role(ProcessRole::ExtHost).unwrap();
+        if let Some(outcome) = expected {
+            assert_eq!(role.wait_running().await.unwrap_err().outcome(), outcome);
+            assert_eq!(role.state(), RoleState::Failed(outcome));
+        } else {
+            role.wait_running().await.unwrap();
+            assert_eq!(role.call(b"slow".to_vec()).await.unwrap(), b"completed");
+        }
+        supervisor.shutdown().await.unwrap();
+    }
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 0,
+            call_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    assert_eq!(
+        role.call(b"slow".to_vec())
+            .await
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "timed-out (state unknown)"
+    );
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::TimedOut
+    );
+    supervisor.shutdown().await.unwrap();
+
+    let missing = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(missing.path().join("missing-executable")),
+        RestartPolicy {
+            max_restarts: 0,
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::Failed
+    );
+    assert_eq!(role.state(), RoleState::Failed(Outcome::Failed));
+    supervisor.shutdown().await.unwrap();
+    for policy in [
+        RestartPolicy {
+            start_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        RestartPolicy {
+            call_timeout: Duration::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(Supervisor::start(plan.clone(), policy, Arc::new(rtk_env::SystemClock)).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_confinement() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
+    let host = probe_host(&launcher).expect("actual syscall probes");
+    println!("host probe: {}", serde_json::to_string(&host).unwrap());
+    let ordinary = classify(&host, ClassContext::default());
+    assert_eq!(ordinary.sc.class, CustodianClass::Sc3);
+    assert_eq!(ordinary.x.class, EnforcementClass::X1);
+    assert_eq!(ordinary.delegate.class, DelegateClass::D2);
+    assert_eq!(
+        ordinary.require_s2().unwrap_err().outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("custodian-key-marker");
+    std::fs::write(&marker, b"private-marker").unwrap();
+    let inherited = std::fs::File::open(&marker).unwrap();
+    nix::fcntl::fcntl(
+        &inherited,
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut request = SandboxRequest::new(std::env::current_exe().unwrap());
+    request.args = vec![
+        "agent".into(),
+        marker.to_string_lossy().into(),
+        inherited.as_raw_fd().to_string(),
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    request.workspace = Some(workspace.path().to_owned());
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let launch = launcher.launch(request, inside);
+    if !host.sandbox.complete_construction {
+        let error = match launch {
+            Err(e) => e,
+            Ok(_) => panic!("probe/launch disagreement"),
+        };
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(ordinary.x2_unavailable.is_some());
+        println!(
+            "X2 unavailable, explicitly asserted: {}",
+            host.sandbox
+                .failed_layer
+                .as_deref()
+                .unwrap_or("construction")
+        );
+        return;
+    }
+    let mut child =
+        launch.unwrap_or_else(|e| panic!("complete probe passed but launch failed: {e}"));
+    let report = classify(
+        &host,
+        ClassContext {
+            agent: AgentPlacement::Confined(child.evidence().unwrap()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.x.class, EnforcementClass::X2);
+    assert_eq!(report.delegate.class, DelegateClass::D1);
+    assert_eq!(
+        report.sc.class,
+        if host.container_detected {
+            CustodianClass::Sc3
+        } else {
+            CustodianClass::Sc2
+        }
+    );
+    let mut data = [0; 2];
+    gate.read_exact(&mut data).unwrap();
+    assert_eq!(data, *b"OK");
+    assert_eq!(
+        std::fs::read(workspace.path().join("result")).unwrap(),
+        b"workspace write"
+    );
+    gate.write_all(b"q").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(child.evidence().unwrap_err().outcome(), Outcome::Failed);
+    // A setup failure never starts the target. Missing binaries are a definite I/O error before
+    // any sandbox is claimed, while unavailable kernel layers use capability-absent.
+    let (unused, gate) = UnixStream::pair().unwrap();
+    assert!(
+        launcher
+            .launch(SandboxRequest::new("/no/such/executable"), gate)
+            .is_err()
+    );
+    drop(unused);
+    // Exercise drop/termination while PID 1 is waiting: parent reaps the keeper only after it has
+    // reaped PID 1, whose exit destroys the whole namespace.
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut request = SandboxRequest::new(std::env::current_exe().unwrap());
+    request.args = vec![
+        "agent".into(),
+        marker.to_string_lossy().into(),
+        inherited.as_raw_fd().to_string(),
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    request.workspace = Some(workspace.path().to_owned());
+    let mut child = launcher.launch(request, inside).unwrap();
+    gate.read_exact(&mut data).unwrap();
+    let pid = child.id();
+    child.terminate().unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    sandbox_lifetime_follows_the_process(&launcher);
+    println!(
+        "active confined report: {}",
+        serde_json::to_string(&report).unwrap()
+    );
+}
+#[cfg(target_os = "linux")]
+fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
+    use std::{
+        io::BufRead,
+        os::unix::net::{UnixListener, UnixStream},
+        process::{Command, Stdio},
+    };
+    let (mut gate, inside) = UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let launcher = launcher.clone();
+    let mut child =
+        std::thread::spawn(move || launcher.launch(SandboxRequest::new("/usr/bin/cat"), inside))
+            .join()
+            .unwrap()
+            .unwrap();
+    // join proves the launching thread has exited; a live echo proves the agent survived it.
+    gate.write_all(b"alive").unwrap();
+    let mut echoed = [0; 5];
+    gate.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"alive");
+    child.evidence().unwrap();
+    child.terminate().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gate");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Adopt and reap the keeper after killing its supervisor, leaving no orphan test process.
+    nix::sys::prctl::set_child_subreaper(true).unwrap();
+    let mut parent = Command::new(std::env::current_exe().unwrap())
+        .arg("sandbox-parent")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut gate, _) = listener.accept().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(parent.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let keeper = nix::unistd::Pid::from_raw(ready.trim().parse().unwrap());
+    gate.write_all(b"alive").unwrap();
+    gate.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"alive");
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    assert_eq!(
+        gate.read(&mut echoed).unwrap(),
+        0,
+        "parent death must close every namespace gate descriptor"
+    );
+    nix::sys::wait::waitpid(keeper, None).unwrap();
+    nix::sys::prctl::set_child_subreaper(false).unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{keeper}")).exists());
+}
+
+#[cfg(target_os = "linux")]
+fn setup_failures_keep_their_outcomes() {
+    let directory = tempfile::tempdir().unwrap();
+    let stalled = directory.path().join("stall-setup");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &stalled).unwrap();
+    assert_eq!(
+        SandboxLauncher::new(stalled).probe().unwrap_err().outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(
+        SandboxLauncher::new("/usr/bin/true")
+            .probe()
+            .unwrap_err()
+            .outcome(),
+        Outcome::Failed
+    );
+}
+#[cfg(target_os = "linux")]
+fn agent(args: &[String]) {
+    use nix::{
+        sys::{
+            ptrace,
+            uio::{RemoteIoVec, process_vm_readv, process_vm_writev},
+        },
+        unistd::Pid,
+    };
+    use std::io::{IoSlice, IoSliceMut};
+    assert_eq!(std::process::id(), 1, "target must be PID 1");
+    assert_ne!(
+        std::fs::read_link("/proc/self/ns/ipc")
+            .unwrap()
+            .to_string_lossy(),
+        args[2],
+        "host IPC must not bypass the gate"
+    );
+    assert_eq!(
+        nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_CORE).unwrap(),
+        (0, 0)
+    );
+    assert!(
+        !std::path::Path::new(&args[0]).exists(),
+        "custodian path must be absent from mount view"
+    );
+    assert!(
+        !std::path::Path::new("/.old").exists(),
+        "old host root must be detached"
+    );
+    assert!(std::fs::write("/usr/rtkd-forbidden-test", b"x").is_err());
+    assert!(
+        std::fs::write("/proc/1/oom_score_adj", b"1").is_err(),
+        "Landlock denies proc writes"
+    );
+    // Loopback can host Part B's unchanged-tool proxy, but there is no host/external route.
+    let local_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_client = std::net::TcpStream::connect(local_proxy.local_addr().unwrap()).unwrap();
+    let (_accepted, _) = local_proxy.accept().unwrap();
+    drop(proxy_client);
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &"192.0.2.1:443".parse().unwrap(),
+            Duration::from_secs(1)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::os::unix::net::UnixStream::connect("/workspace/host.sock")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(nix::libc::EPERM),
+        "new UNIX sockets must not bypass the inherited gate"
+    );
+    assert_eq!(ptrace::traceme(), Err(nix::errno::Errno::EPERM));
+    let mut bytes = [0u8; 1];
+    let mut local = [IoSliceMut::new(&mut bytes)];
+    assert_eq!(
+        process_vm_readv(
+            Pid::from_raw(1),
+            &mut local,
+            &[RemoteIoVec { base: 0, len: 1 }]
+        ),
+        Err(nix::errno::Errno::EPERM)
+    );
+    assert_eq!(
+        process_vm_writev(
+            Pid::from_raw(1),
+            &[IoSlice::new(b"x")],
+            &[RemoteIoVec { base: 0, len: 1 }]
+        ),
+        Err(nix::errno::Errno::EPERM)
+    );
+    assert_eq!(
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWUSER),
+        Err(nix::errno::Errno::EPERM)
+    );
+    let route = std::fs::read_to_string("/proc/net/route").unwrap();
+    assert_eq!(route.lines().count(), 1, "no default route or veth");
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let link = std::fs::read_link(entry.unwrap().path()).unwrap();
+        assert!(
+            !link.to_string_lossy().contains("custodian-key-marker"),
+            "inherited file bypass"
+        );
+    }
+    std::fs::write("/tmp/scratch", b"temporary").unwrap();
+    std::fs::write("/workspace/result", b"workspace write").unwrap();
+    std::io::stdout().write_all(b"OK").unwrap();
+    std::io::stdout().flush().unwrap();
+    let mut command = [0];
+    std::io::stdin().read_exact(&mut command).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn denied_layer(layer: &str) {
+    use seccompiler::{SeccompAction, SeccompFilter};
+    let syscall = match layer {
+        "user" => nix::libc::SYS_unshare,
+        "landlock" => nix::libc::SYS_landlock_restrict_self,
+        "seccomp" => nix::libc::SYS_seccomp,
+        _ => panic!("unknown test layer"),
+    };
+    let filter = SeccompFilter::new(
+        [(syscall, vec![])].into_iter().collect(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(nix::libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap();
+    let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+    seccompiler::apply_filter(&program).unwrap();
+    let launcher = SandboxLauncher::new(std::env::current_exe().unwrap());
+    let host = probe_host(&launcher).unwrap();
+    assert!(
+        !host.sandbox.complete_construction,
+        "a denied layer must never earn X2"
+    );
+    assert_eq!(host.sandbox.refusal, Some(Outcome::CapabilityAbsent));
+    let (_outside, gate) = std::os::unix::net::UnixStream::pair().unwrap();
+    let error = match launcher.launch(SandboxRequest::new("/usr/bin/true"), gate) {
+        Err(e) => e,
+        Ok(_) => panic!("sandbox launched despite denied {layer}"),
+    };
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    let report = classify(&host, ClassContext::default());
+    assert_eq!(report.sc.class, CustodianClass::Sc3);
+    assert_eq!(report.delegate.class, DelegateClass::D2);
+    assert_eq!(
+        report.require_x2().unwrap_err().outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+#[cfg(unix)]
+fn raw_bootstrap() -> zeroize::Zeroizing<Vec<u8>> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    std::io::stdin().take(8192).read_to_end(&mut bytes).unwrap();
+    assert!(bytes.len() >= 36);
+    bytes
+}
+#[cfg(unix)]
+fn wrong_token_child() {
+    let bytes = raw_bootstrap();
+    let metadata: serde_json::Value = serde_json::from_slice(&bytes[36..]).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let token = rtk_ipc::TokenRegistry::new()
+            .mint(&mut rand_core::OsRng)
+            .unwrap();
+        let result = rtk_ipc::connect_unix_with_server_uid(
+            metadata["socket"].as_str().unwrap(),
+            &token,
+            metadata["supervisor_uid"].as_u64().unwrap() as u32,
+        )
+        .await;
+        assert!(matches!(result, Err(rtk_ipc::IpcError::TokenRejected)));
+    });
+}
+#[cfg(unix)]
+fn impostor_parent() {
+    let bytes = raw_bootstrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("impostor")
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+#[cfg(unix)]
+async fn rejected_children_never_become_ready() {
+    // Wrong per-client token, a correct-token same-UID grandchild with the wrong kernel PID,
+    // and an authenticated role that exits before readiness are all fail-closed.
+    for role in [
+        ProcessRole::Verifier,
+        ProcessRole::Authority,
+        ProcessRole::Witness,
+    ] {
+        let supervisor = Supervisor::start(
+            SupervisorPlan {
+                executable: std::env::current_exe().unwrap(),
+                children: vec![ChildSpec {
+                    role,
+                    required: true,
+                }],
+            },
+            RestartPolicy {
+                max_restarts: 0,
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap();
+        let mut handle = supervisor.role(role).unwrap();
+        let cause = handle.wait_running().await.unwrap_err().outcome();
+        // Either the process exit or the truncated readiness frame can be observed first.
+        assert!(
+            matches!(cause, Outcome::TargetUnavailable | Outcome::Malformed),
+            "{role:?}: {cause}"
+        );
+        assert_eq!(handle.state(), RoleState::Failed(cause));
+        assert_eq!(
+            supervisor.require_peers().unwrap_err().outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert!(handle.call(b"must not execute".to_vec()).await.is_err());
+        supervisor.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn bounded_calls_and_shutdown() {
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy::default(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let mut handle = supervisor.role(ProcessRole::Custodian).unwrap();
+    handle.wait_running().await.unwrap();
+    let mut callers = tokio::task::JoinSet::new();
+    // All admitted requests block until cancellation. A finite request queue must reject excess
+    // work instead of admitting unlimited waiting callers; no timer establishes this ordering.
+    for _ in 0..32 {
+        let caller = handle.clone();
+        callers.spawn(async move { caller.call(b"wait-for-stop".to_vec()).await });
+    }
+    let first = callers.join_next().await.unwrap().unwrap().unwrap_err();
+    assert_eq!(first.outcome(), Outcome::Overloaded);
+    supervisor.shutdown().await.unwrap();
+    while let Some(result) = callers.join_next().await {
+        assert!(result.unwrap().is_err());
+    }
+    assert!(matches!(handle.state(), RoleState::Stopped));
+}
