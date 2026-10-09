@@ -1,0 +1,196 @@
+//! Real daemon and custodian fixture for the ops-a families. The daemon on this base has no
+//! embedded broker/client assembly; these tests exercise its available local/offline paths.
+#![allow(dead_code)]
+
+#[path = "../../../rtk-testkit/src/bin.rs"]
+mod binaries;
+
+use rtk_api::{
+    Operation,
+    dto::{Reply, Response},
+};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub struct Daemon {
+    pub state: tempfile::TempDir,
+    pub client: rtk_api::LocalClient,
+    child: Option<Child>,
+    binary: PathBuf,
+}
+
+impl Daemon {
+    pub async fn start() -> Self {
+        let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
+            .await
+            .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (child, client) = Self::launch(&binary, state.path());
+        let mut fixture = Self {
+            state,
+            client,
+            child: Some(child),
+            binary,
+        };
+        fixture.ready().await;
+        fixture
+    }
+
+    fn launch(binary: &std::path::Path, state: &std::path::Path) -> (Child, rtk_api::LocalClient) {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+        let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+        let mut child = Command::new(binary)
+            .args(["run", "--state-dir"])
+            .arg(state)
+            .arg("--token-stdin")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&*seed).unwrap();
+        let mut client =
+            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
+        client.set_token(token.authorization_header());
+        (child, client)
+    }
+
+    async fn ready(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let child = self.child.as_mut().unwrap();
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut error = String::new();
+                child
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut error)
+                    .unwrap();
+                panic!("daemon exited: {status}: {error}");
+            }
+            if let Ok(response) = self
+                .client
+                .call::<rtk_api::ops::DaemonStatus>(&rtk_api::dto::Empty {}, Duration::from_secs(2))
+                .await
+            {
+                let status = completed(response);
+                assert!(
+                    status
+                        .running
+                        .contains(&rtk_api::dto::DaemonRole::Custodian)
+                );
+                assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon startup timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
+        self.client
+            .call::<O>(input, Duration::from_secs(60))
+            .await
+            .unwrap()
+    }
+
+    pub async fn up(&self) -> rtk_api::dto::UpResult {
+        completed(
+            self.call::<rtk_api::ops::Up>(&rtk_api::dto::UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+        )
+    }
+
+    pub async fn restart(&mut self) {
+        self.stop();
+        let (child, client) = Self::launch(&self.binary, self.state.path());
+        self.child = Some(child);
+        self.client = client;
+        self.ready().await;
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child.wait().unwrap();
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+    match response.reply {
+        Reply::Completed { result } => result,
+        reply => panic!("expected completed, got {reply:?}"),
+    }
+}
+
+pub fn outcome<T: std::fmt::Debug>(response: Response<T>, expected: rtk_types::Outcome) {
+    match response.reply {
+        Reply::Reported {
+            outcome,
+            result,
+            proposal_id,
+            ..
+        } => {
+            assert_eq!(outcome, expected);
+            assert!(result.is_none());
+            assert!(proposal_id.is_none());
+        }
+        reply => panic!("expected {expected}, got {reply:?}"),
+    }
+}
+
+pub fn page(space: Option<rtk_types::SpaceId>, limit: u32) -> rtk_api::dto::PageRequest {
+    rtk_api::dto::PageRequest {
+        space,
+        cursor: None,
+        limit,
+    }
+}
+
+pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
+    rtk_api::dto::SpaceCreateRequest {
+        name: "template.solo".into(),
+        template: "template.solo".parse().unwrap(),
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        required_capabilities: Vec::new(),
+        retention: None,
+        policy: None,
+        profile: rtk_api::dto::CryptoProfile::Standard,
+        history_policy: rtk_api::dto::HistoryPolicy::ReShare,
+        archive_custodians: Vec::new(),
+        witnesses: None,
+        kt_max_staleness: None,
+    }
+}
