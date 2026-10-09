@@ -19,7 +19,6 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
-opus-pure = { version = "=0.2.2", default-features = false }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }
@@ -123,6 +122,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-
 bhttp = { version = "0.8", default-features = false }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "aws-lc-rs", "rustls-native-certs"] }
 ohttp = { version = "0.8", default-features = false, features = ["rust-hpke", "server", "client"] }
+opus-pure = { version = "=0.2.2", default-features = false }
 str0m = { version = "0.24", default-features = false, features = ["aws-lc-rs"] }
 sframe = { version = "2", default-features = false, features = ["rust-crypto"] }
 mdns-sd = { version = "0.13", default-features = false }
