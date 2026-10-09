@@ -903,6 +903,7 @@ async fn exchange_pair(
         now,
     );
     twin.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    twin.expires = now.saturating_add(rtk_types::DurationMs::from_mins(10));
     let twin_version = rtk_custodian::ingest::version_id(twin.handle, Generation(1));
     let primary = policy(
         &world.creator,
@@ -1976,27 +1977,37 @@ async fn twin_failures_resolve_and_duplicates_keep_quarantine_on_postgres() {
     .await;
 }
 #[tokio::test]
-async fn twin_is_checked_for_current_revocation_before_either_credential_is_sent() {
-    let world = World::start(true).await;
-    let (primary, twin) = exchanged_pair(&world).await;
-    world.custodian.revoke(twin.handle).await.unwrap();
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
-    let before = world.fake.seen().len();
-    let answer = world
-        .custodian
-        .use_secret(cell.call(
-            &world.creator,
-            &primary,
-            "bound:acme-http:get_order",
-            &params(&[("order", text("o1"))]),
-            UseEffect::Internal,
-            None,
-            world.env.now(),
-        ))
-        .await;
-    assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
-    assert_eq!(world.fake.seen().len(), before);
+async fn twin_revocation_and_expiry_are_checked_before_either_credential_is_sent() {
+    for revoke in [true, false] {
+        let world = World::start(true).await;
+        let (primary, twin) = exchanged_pair(&world).await;
+        if revoke {
+            world.custodian.revoke(twin.handle).await.unwrap();
+        } else {
+            world
+                .env
+                .clock
+                .advance(rtk_types::DurationMs::from_mins(11));
+        }
+        let cell = Cell::register(&world.custodian, world.env.now()).await;
+        let before = world.fake.seen().len();
+        let answer = world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &primary,
+                "bound:acme-http:get_order",
+                &params(&[("order", text("o1"))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            ))
+            .await;
+        assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
+        assert_eq!(world.fake.seen().len(), before);
+    }
 }
+
 #[tokio::test]
 async fn twin_scope_requires_authenticated_subject_and_scope_equality() {
     for missing_subject in [false, true] {
@@ -2076,6 +2087,7 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
     let valid = serde_json::to_vec(&json!({"access_token":value,"expires_in":60,
         "refresh_token":data_encoding::HEXLOWER.encode(&random32()), "unknown":{"credential":value}})).unwrap();
     let invalid = vec![
+        serde_json::to_vec(&json!({"access_token":value,"token_type":"unsupported"})).unwrap(),
         br#"{"access_token":"escaped\u0041credential","expires_in":60}"#.to_vec(),
         serde_json::to_vec(&json!({"access_token":value,"expires_in":value})).unwrap(),
         serde_json::to_vec(&json!({"access_token":"x".repeat(16385),"refresh_token":value}))

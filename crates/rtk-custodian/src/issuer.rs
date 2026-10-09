@@ -9,6 +9,7 @@ pub(crate) struct Token<'a> {
     pub value: &'a str,
     pub token_type: Option<&'a str>,
     pub expires_in: Option<u64>,
+    #[cfg_attr(not(feature = "adapter-cloud"), allow(dead_code))]
     pub ext_expires_in: Option<u64>,
     pub scope: Option<&'a str>,
     pub subject: Option<&'a str>,
