@@ -255,10 +255,10 @@ where
     let mut pending = futures::stream::FuturesUnordered::new();
     for &session in sessions {
         pending.push(probe(shared, session));
-        if pending.len() == 16 {
-            if let Some(result) = pending.next().await {
-                probes.push(result?);
-            }
+        if pending.len() == 16
+            && let Some(result) = pending.next().await
+        {
+            probes.push(result?);
         }
     }
     while let Some(result) = pending.next().await {

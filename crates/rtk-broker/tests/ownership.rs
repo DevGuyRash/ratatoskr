@@ -49,6 +49,16 @@ async fn idle_ownership_is_batched_and_transient_renewals_do_not_disconnect() {
     clock.advance(DurationMs::from_millis(2600));
     tokio::time::sleep(Duration::from_millis(600)).await;
     rtk_env::failpoints::remove("broker.before_session_renew");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while commits.count() == initial + 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        commits.count() - initial,
+        2,
+        "two batches per lease period for ten idle sessions"
+    );
     for client in &mut clients {
         create_space(client).await;
     }
