@@ -14,9 +14,7 @@ use rtk_proto::{
     DisclosedObject, DisclosurePath, RecipientClass, SealedBody, Signed, SignedAnnotation,
     SignedHeader, Statement,
 };
-use rtk_types::{
-    DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp,
-};
+use rtk_types::{DeviceId, DurationMs, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -665,10 +663,7 @@ impl ExternalSystem for ArchiveSystem {
                 status: Some(200),
                 body,
             }),
-            Err(error) => CallResult::Refused(ExternalResponse {
-                status: Some(403),
-                body: error.outcome().to_string().into_bytes(),
-            }),
+            Err(error) => CallResult::local_error(error),
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {

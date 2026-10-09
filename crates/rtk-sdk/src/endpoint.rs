@@ -130,8 +130,6 @@ pub(crate) struct Ctx<'a> {
     pub tx: &'a Tx<'a>,
     pub now: Timestamp,
     pub rng: &'a mut dyn Rng,
-    /// The generation this transaction advanced to, for the key store's counter to follow.
-    pub advanced: std::cell::Cell<Option<u64>>,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
 }
@@ -163,7 +161,6 @@ impl Ctx<'_> {
             .checked_add(1)
             .ok_or(SdkError::Invalid("generation overflow"))?;
         self.tx.put(kind::SINGLETON, LOCAL, &local)?;
-        self.advanced.set(Some(local.generation));
         Ok(local.generation)
     }
 
@@ -379,8 +376,8 @@ impl Endpoint {
         }
     }
 
-    /// Run `apply` in one endpoint transaction on the compute pool. Any error rolls everything
-    /// back, MLS state included.
+    /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;
+    /// storage uncertainty must be resolved from durable state, never treated as rollback.
     pub(crate) async fn run<T, F>(&self, apply: F) -> Result<T>
     where
         F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
@@ -707,7 +704,7 @@ impl Inner {
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
         let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
-        let advanced = std::cell::Cell::new(None);
+        let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {
             let mut ctx = Ctx {
@@ -715,24 +712,46 @@ impl Inner {
                 tx,
                 now,
                 rng: &mut **rng,
-                advanced: std::cell::Cell::new(None),
                 startup_change: std::cell::Cell::new(None),
             };
             let value = apply(&mut ctx);
-            advanced.set(ctx.advanced.get());
+            // Also catch up a generation committed by an earlier transaction whose reply was
+            // lost. Reading it does not retry that transaction's mutation.
+            if value.is_ok() {
+                durable_generation.set(
+                    tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?
+                        .map(|v| v.generation),
+                );
+            }
             startup_change.set(ctx.startup_change.get());
             value
         });
         drop(rng);
-        if result.is_ok()
-            && let Some(generation) = advanced.get()
-        {
-            catch_up_counter(self.keystore.as_ref(), generation)?;
+        let committed = result.is_ok()
+            || matches!(
+                &result,
+                Err(SdkError::Store(
+                    rtk_store::StoreError::CommittedCheckpointPending
+                ))
+            );
+        if committed && let Some(generation) = durable_generation.get() {
+            catch_up_counter(self.keystore.as_ref(), generation).map_err(|_| {
+                // The database already committed; a keystore failure cannot undo the write.
+                SdkError::Outcome(Outcome::OutcomeUnknown { reason: None })
+            })?;
         }
-        if result.is_ok()
-            && let Some(state) = startup_change.get()
-        {
+        if committed && let Some(state) = startup_change.get() {
             *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        } else if startup_change.get().is_some()
+            && matches!(
+                &result,
+                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
+            )
+        {
+            // A lost commit reply cannot authorize using a possibly restored ratchet. A new
+            // authenticated startup comparison recovers the durable state.
+            *self.startup.lock().unwrap_or_else(PoisonError::into_inner) =
+                StartupState::Synchronizing;
         }
         result
     }
@@ -743,6 +762,10 @@ impl Inner {
 /// commits first; a crash before the counter catches up leaves the counter behind, which is
 /// not mistaken for a restore.
 pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Result<()> {
+    // Several handles can observe the same committed generation after an uncertain reply.
+    // Serialize this short read/increment sequence so they cannot overshoot that generation.
+    static COUNTERS: Mutex<()> = Mutex::new(());
+    let _counter = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
     while keystore.state_counter() < generation {
         keystore.advance_state_counter()?;
     }

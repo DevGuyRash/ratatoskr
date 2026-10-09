@@ -13,7 +13,8 @@ pub enum SdkError {
     /// A typed refusal or uncertainty, reported exactly as the PRD names it.
     #[error("{0}")]
     Outcome(Outcome),
-    /// Endpoint storage failed; the transaction rolled back.
+    /// Endpoint storage failed. `outcome-unknown` may have committed; the checkpoint-pending
+    /// variant proves the write committed and only its WAL cleanup remains.
     #[error("endpoint storage: {0}")]
     Store(#[from] rtk_store::StoreError),
     /// An MLS refusal; the caller's transaction rolled back and the group state was reloaded.

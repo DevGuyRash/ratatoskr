@@ -141,7 +141,6 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         .max(ctx.inner.keystore.state_counter())
         .saturating_add(1);
     ctx.tx.put(kind::SINGLETON, LOCAL, &local)?;
-    ctx.advanced.set(Some(local.generation));
     ctx.tx.put(
         kind::SINGLETON,
         REJOIN,

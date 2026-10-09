@@ -13,8 +13,8 @@ use rtk_proto::{
     HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed, Statement,
 };
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId,
-    ThreadId, Timestamp,
+    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId, ThreadId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -428,10 +428,7 @@ impl ExternalSystem for ExportSystem {
                 status: Some(200),
                 body: rtk_codec::to_vec(&id).unwrap_or_default(),
             }),
-            Err(error) => CallResult::Refused(ExternalResponse {
-                status: Some(403),
-                body: error.outcome().to_string().into_bytes(),
-            }),
+            Err(error) => CallResult::local_error(error),
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {

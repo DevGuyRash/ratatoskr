@@ -11,7 +11,7 @@ use rtk_types::{BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Outc
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-async fn backups<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+async fn backups<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, fault: bool)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -91,6 +91,11 @@ where
         .unwrap()
         .with_passphrase(passphrase)
         .with_prf(AeadKey::from_bytes(Zeroizing::new([29; 32])));
+    let system = UncertainBackup {
+        inner: system,
+        fault,
+        lookups: std::sync::atomic::AtomicU64::new(0),
+    };
     let capability = alice
         .endpoint
         .grant_capability(
@@ -134,6 +139,13 @@ where
             .windows(b"user backup history canary".len())
             .any(|b| b == b"user backup history canary")
     );
+    if fault {
+        assert_eq!(
+            system.lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an uncertain local export is recovered by its original external key"
+        );
+    }
     let envelope: BackupEnvelope = rtk_codec::from_slice(&response.body).unwrap();
     let restored = alice
         .endpoint
@@ -176,13 +188,64 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_sqlite() {
     let pki = common::system_pki();
-    backups(&pki, &pki.sqlite_broker()).await;
+    let _serial = FAILPOINTS.lock().await;
+    backups(&pki, &pki.sqlite_broker(), false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
     let pki = common::system_pki();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    backups(&pki, &broker).await;
+    backups(&pki, &broker, false).await;
+}
+
+static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct UncertainBackup {
+    inner: rtk_sdk::BackupSystem,
+    fault: bool,
+    lookups: std::sync::atomic::AtomicU64,
+}
+impl rtk_sdk::ExternalSystem for UncertainBackup {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        self.inner.declaration()
+    }
+    fn target(&self) -> &str {
+        self.inner.target()
+    }
+    fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+        self.inner.disclosure()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        if self.fault {
+            rtk_env::failpoints::set("endpoint.after_commit", rtk_env::failpoints::Action::Error);
+        }
+        let result = self.inner.call(permit, op, args).await;
+        if self.fault {
+            rtk_env::failpoints::remove("endpoint.after_commit");
+            assert!(
+                matches!(result, rtk_sdk::CallResult::Ambiguous(_)),
+                "a committed backup must not be recorded as failed-definite"
+            );
+        }
+        result
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.lookup(permit).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_with_a_lost_commit_reply_is_recovered_by_lookup() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    backups(&pki, &pki.sqlite_broker(), true).await;
 }

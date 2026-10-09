@@ -101,6 +101,23 @@ pub enum CallResult {
     Ambiguous(ExternalResponse),
 }
 
+impl CallResult {
+    /// Local export adapters persist their result under ext_key. An uncertain transaction
+    /// cannot become a definite refusal; the E2 runner must look up that same key.
+    pub(crate) fn local_error(error: SdkError) -> Self {
+        let outcome = rtk_types::HasOutcome::outcome(&error);
+        let body = outcome.to_string().into_bytes();
+        if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+            Self::Ambiguous(ExternalResponse { status: None, body })
+        } else {
+            Self::Refused(ExternalResponse {
+                status: Some(403),
+                body,
+            })
+        }
+    }
+}
+
 /// What an outcome lookup by `ext_key` found (E2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LookupAnswer {

@@ -237,3 +237,62 @@ async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
     assert_eq!(text_of(&bob, sent[1]).await, "second");
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_with_a_lost_local_commit_reply_is_loaded_from_durable_state() {
+    use rtk_crypto::KeyStore;
+    use rtk_types::{HasOutcome, Outcome};
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        broker,
+        alice,
+        bob,
+        a,
+        space,
+        ..
+    } = pair(7581).await;
+    let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "committed despite the lost reply".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let delivery = items_after(&broker, space, cursor).await.remove(0);
+    failpoints::set("endpoint.after_commit", Action::Error);
+    let result = bob.endpoint.process_delivery(delivery.clone()).await;
+    failpoints::remove("endpoint.after_commit");
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let observed = futures::future::join_all((0..8).map(|_| bob.endpoint.device_state())).await;
+    let generation = observed[0].as_ref().unwrap().statement.generation;
+    assert!(
+        observed
+            .iter()
+            .all(|state| state.as_ref().unwrap().statement.generation == generation)
+    );
+    assert_eq!(
+        bob.keystore.state_counter(),
+        generation,
+        "successful reads reconcile a committed generation without replaying or overshooting it"
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        message.seq
+    );
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_some());
+    let retried = bob.endpoint.process_delivery(delivery).await.unwrap();
+    assert!(
+        retried.is_empty(),
+        "the committed ratchet and delivery are never applied twice"
+    );
+    assert_eq!(
+        text_of(&bob, message).await,
+        "committed despite the lost reply"
+    );
+    a.close().await;
+}

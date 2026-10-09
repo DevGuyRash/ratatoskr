@@ -157,8 +157,9 @@ impl Db {
         Ok(db)
     }
 
-    /// Run `apply` in one immediate transaction. Any error rolls everything back, MLS state
-    /// included, and is returned unchanged.
+    /// Run `apply` in one immediate transaction. A closure error rolls everything back, MLS
+    /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
+    /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
         // not that post-commit checkpoint against another independently opened handle.

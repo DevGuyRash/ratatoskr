@@ -9,7 +9,7 @@ use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, Passphrase, PassphraseWrapped, X25519Public, X25519Secret,
 };
 use rtk_proto::{DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody};
-use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
+use rtk_types::{DurationMs, MessageRef, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -377,10 +377,7 @@ impl ExternalSystem for BackupSystem {
                 status: Some(200),
                 body,
             }),
-            Err(error) => CallResult::Refused(ExternalResponse {
-                status: Some(403),
-                body: error.outcome().to_string().into_bytes(),
-            }),
+            Err(error) => CallResult::local_error(error),
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
