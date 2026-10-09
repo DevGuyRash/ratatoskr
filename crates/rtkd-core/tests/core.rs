@@ -393,7 +393,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
 }
 
 #[test]
-fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
+fn systemd_generation_stages_text_and_installation_requires_root_before_mutation() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
     let roles = vec![
@@ -419,7 +419,11 @@ fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
     for result in [install.apply(&root), install.uninstall(&root)] {
         assert_eq!(
             result.unwrap_err().outcome().to_string(),
-            "capability-absent"
+            if cfg!(target_os = "linux") {
+                "policy-denied"
+            } else {
+                "capability-absent"
+            }
         );
     }
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
