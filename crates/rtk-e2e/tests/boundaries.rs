@@ -45,9 +45,18 @@ async fn secret_ingest_requires_a_completed_direct_custodian_handoff() {
         serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
     let mut metadata = fixtures["secret.put"]["metadata"].clone();
     metadata["space"] = serde_json::json!(up.solo.space);
-    metadata["display_name"] = "e2e bound credential".into();
+    metadata["display_name"] = "e2e contained credential".into();
     metadata["origin"] = "import".into();
     metadata["value_len"] = canary.value().len().into();
+    metadata["declared_entropy_bits"] = 256.into();
+    // PRD §7.11: an actual permitted use, bounded rate and explicit pass-through acknowledgment.
+    metadata["policy"]["contained_uses"] = serde_json::json!([{
+        "form": {"kind": "http-header", "name": "authorization"},
+        "destination": {"kind": "origin", "origin": "https://example.org", "method": "GET", "path_prefix": "/resource"},
+        "rate": {"uses": 1, "per": 60_000}
+    }]);
+    metadata["policy"]["acknowledgments"] = serde_json::json!(["acknowledged: reveal-equivalent"]);
+    metadata["policy"]["require_charged"] = false.into();
     metadata["recipients"] = serde_json::json!([up.principal]);
     metadata["policy"]["budget"]["slices"][0]["recipient"] = serde_json::json!(up.principal);
     metadata["policy"]["expiry"] = serde_json::json!(

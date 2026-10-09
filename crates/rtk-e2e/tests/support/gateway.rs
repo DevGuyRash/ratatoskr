@@ -19,15 +19,15 @@ async fn gateway_management(backend: Backend) {
     support::binary("rtk-gateway", "rtk-gateway").await;
     let mut env = Env::new(backend).await.expect("PostgreSQL is required");
     let mut pki = sdk::system_pki();
-    let mut signing_seed = [0; 32];
+    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
     rtk_crypto::hkdf_sha256(
         b"ratatoskr.broker.keys/1",
         &env.seed,
         b"ratatoskr.broker.signing",
-        &mut signing_seed,
+        &mut *signing_seed,
     )
     .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(signing_seed), KeyClass::Broker);
+    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
     let anchor = rtk_broker::TrustAnchor {
         org: pki.org,
         root: pki.root.verifying_key(),
