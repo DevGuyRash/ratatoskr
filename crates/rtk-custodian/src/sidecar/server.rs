@@ -240,8 +240,8 @@ impl EgressProxy {
                 () = &mut shutdown => break,
                 () = &mut expiry => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = self.listener.accept(), if tasks.len() < MAX_CONNECTIONS => {
-                    let (stream, _) = accepted.map_err(|_| Error::failed("proxy accept"))?;
+                accepted = crate::serve::accept_tcp(&self.listener), if tasks.len() < MAX_CONNECTIONS => {
+                    let (stream, _) = accepted;
                     let session = self.session.clone();
                     tasks.spawn(async move { let _ = connect(stream, session).await; });
                 }

@@ -510,6 +510,7 @@ async fn proxy_get(
         .header("x-placeholder", placeholder)
         .body(http_body_util::Full::new(bytes::Bytes::new()))
         .unwrap();
+    sender.ready().await.unwrap();
     let response = sender.send_request(request).await.unwrap();
     let status = response.status().as_u16();
     let headers = response
@@ -686,7 +687,9 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     ));
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let mut tasks = tokio::task::JoinSet::new();
+    let (start_proxy, started_proxy) = tokio::sync::oneshot::channel();
     tasks.spawn(async move {
+        let _ = started_proxy.await;
         proxy
             .serve(async {
                 let _ = shutdown.await;
@@ -731,6 +734,35 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
             let _ = job.completed.await;
         }
     });
+    if std::env::var_os("RTK_FIX2_ACCEPT_PRESSURE").is_some() {
+        // This test runs alone in a child; retain an incoming connection in the
+        // listener backlog, then exhaust descriptors before the server accepts it.
+        let queued = std::net::TcpStream::connect(info.address).unwrap();
+        assert!(
+            tokio::process::Command::new("/usr/bin/prlimit")
+                .args(["--pid", &std::process::id().to_string(), "--nofile=64:"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let mut descriptors = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => descriptors.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(24));
+                    break;
+                }
+            }
+        }
+        start_proxy.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(descriptors);
+        drop(queued);
+    } else {
+        start_proxy.send(()).unwrap();
+    }
     let mut client = proxy_client(&info, &fake.origin, &mut tasks).await;
     for path in ["/api/start", "/api/final"] {
         let (status, headers, body) =
@@ -760,6 +792,7 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         .header("cookie", "session=tool-owned")
         .body(http_body_util::Full::new(bytes::Bytes::new()))
         .unwrap();
+    public_client.ready().await.unwrap();
     assert_eq!(public_client.send_request(own).await.unwrap().status(), 200);
     let mut refused_connect = tokio::net::TcpStream::connect(info.address).await.unwrap();
     refused_connect
@@ -3141,30 +3174,95 @@ async fn a_bad_verifier_is_a_non_vote_and_cannot_veto_an_honest_quorum() {
         let mut fakes = Vec::new();
         let mut endpoints = Vec::new();
         for i in 0..3 {
-            let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Verifier);
+            let key = rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::OsRng,
+                rtk_crypto::KeyClass::Verifier,
+            );
             let public = key.verifying_key();
             let fake = Fake::start(&ca, move |seen| {
-                if i == 0 && bad_reply == 0 { return Reply::Raw(200, vec![], b"invalid vote".to_vec()); }
-                let mut request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
-                if i == 0 && bad_reply == 1 { request.statement.id = rtk_secrets::AuthorizationId(random16()); }
-                let mut vote = Signed::sign(AuthorizeVote { verifier: principal(7+i), request: request.statement }, &key).unwrap();
+                if i == 0 && bad_reply == 0 {
+                    return Reply::Raw(200, vec![], b"invalid vote".to_vec());
+                }
+                let mut request: Signed<AuthorizeRequest> =
+                    rtk_codec::from_slice(&seen.body).unwrap();
+                if i == 0 && bad_reply == 1 {
+                    request.statement.id = rtk_secrets::AuthorizationId(random16());
+                }
+                let mut vote = Signed::sign(
+                    AuthorizeVote {
+                        verifier: principal(7 + i),
+                        request: request.statement,
+                    },
+                    &key,
+                )
+                .unwrap();
                 if i == 0 && bad_reply == 2 {
                     vote = Signed::sign(vote.statement, &device_key()).unwrap();
                 }
                 let reply = Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap());
-                if i == 0 { reply } else { Reply::Delayed(50, Box::new(reply)) }
-            }).await;
+                if i == 0 {
+                    reply
+                } else {
+                    Reply::Delayed(50, Box::new(reply))
+                }
+            })
+            .await;
             let config = network(&ca, &[&fake.origin], env.clock.clone());
             let tls = rtk_net::tls::ClientTls::new(config.roots, None, None, config.clock).unwrap();
-            endpoints.push(VerifierEndpoint { principal: principal(7+i), key: public, url: rtk_net::Destination::parse(&fake.origin).unwrap(), network: rtk_net::Network::new(config.policy, config.dns, tls) });
+            endpoints.push(VerifierEndpoint {
+                principal: principal(7 + i),
+                key: public,
+                url: rtk_net::Destination::parse(&fake.origin).unwrap(),
+                network: rtk_net::Network::new(config.policy, config.dns, tls),
+            });
             fakes.push(fake);
         }
         let client = VClient::new(endpoints, env.compute.clone()).unwrap();
-        let mut state = VerifierState::new(VerifierSet { id: rtk_secrets::ConfigId(random32()), members: BTreeSet::from([principal(7),principal(8),principal(9)]), independent: BTreeSet::from([principal(7),principal(8),principal(9)]), threshold: 2, bootstrap: false }).unwrap();
+        let mut state = VerifierState::new(VerifierSet {
+            id: rtk_secrets::ConfigId(random32()),
+            members: BTreeSet::from([principal(7), principal(8), principal(9)]),
+            independent: BTreeSet::from([principal(7), principal(8), principal(9)]),
+            threshold: 2,
+            bootstrap: false,
+        })
+        .unwrap();
         let custodian = env.open().await;
-        let request = AuthorizeRequest { custodian: custodian.identity().custodian_key, id: rtk_secrets::AuthorizationId(random16()), epoch: state.epoch(), command: random32(), release: None, anchor: None };
-        let (authorization, proof) = client.authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state).await.unwrap();
-        assert_eq!(proof.signers, BTreeSet::from([principal(8),principal(9)]));
-        state.redeem(&authorization, request.command, Some(&proof)).unwrap();
+        let request = AuthorizeRequest {
+            custodian: custodian.identity().custodian_key,
+            id: rtk_secrets::AuthorizationId(random16()),
+            epoch: state.epoch(),
+            command: random32(),
+            release: None,
+            anchor: None,
+        };
+        let (authorization, proof) = client
+            .authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(proof.signers, BTreeSet::from([principal(8), principal(9)]));
+        state
+            .redeem(&authorization, request.command, Some(&proof))
+            .unwrap();
     }
+}
+
+#[tokio::test]
+async fn transient_accept_pressure_does_not_end_the_proxy() {
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_session",
+            "--nocapture",
+        ])
+        .env("RTK_FIX2_ACCEPT_PRESSURE", "1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

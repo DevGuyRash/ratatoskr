@@ -369,3 +369,17 @@ pub async fn gate(socket: &Path, token: &ClientToken, request: &GateCall) -> Res
     let mut stream = rtk_ipc::connect_unix(socket, token).await?;
     call(&mut stream, &rtk_codec::to_vec(request)?).await
 }
+
+/// Listener resource pressure and aborted handshakes do not end the service.
+/// The enclosing server selects this future against shutdown, including during backoff.
+#[cfg(any(feature = "egress-proxy", feature = "remote-custodian"))]
+pub(crate) async fn accept_tcp(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}

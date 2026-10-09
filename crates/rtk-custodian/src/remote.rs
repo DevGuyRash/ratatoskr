@@ -125,8 +125,8 @@ pub async fn serve_remote(
         tokio::select! {
             () = &mut shutdown => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = listener.accept(), if tasks.len() < crate::serve::MAX_CONNECTIONS => {
-                let (stream, _) = accepted.map_err(|_| Error::failed("remote custodian listener"))?;
+            accepted = crate::serve::accept_tcp(&listener), if tasks.len() < crate::serve::MAX_CONNECTIONS => {
+                let (stream, _) = accepted;
                 let (acceptor, custodian, pins) = (acceptor.clone(), custodian.clone(), client_pins.clone());
                 tasks.spawn(async move {
                     let _ = tokio::time::timeout(DEADLINE, async {
