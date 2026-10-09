@@ -1,22 +1,13 @@
 use super::*;
 
-/// Link serving is owned by the broker/gateway link service. The minimal `rtkd run` assembly
-/// deliberately has no link store or broker session, so link mutations/readers report the
-/// optional capability as absent rather than claiming a completed link operation.
-fn link_capability_absent(operation: OperationId) -> Result<Value> {
-    crate::api::reported(
-        operation,
-        Outcome::CapabilityAbsent,
-        None,
-        Some("link service assembly"),
-    )
-}
-
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    if request.operation() != operation {
+        return Err(Error::malformed("link operation mismatch"));
+    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::Locate, Request::Locate(input)) => {
@@ -27,8 +18,12 @@ pub async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                config
-                    .broker_endpoint()
+                let origin = match config.broker_endpoint() {
+                    Some(origin) => Some(origin.to_owned()),
+                    None => endpoint.embedded_broker_origin().await?,
+                };
+                origin
+                    .as_deref()
                     .map(|origin| {
                         let web_origin = origin
                             .strip_prefix("wss://")
@@ -133,7 +128,10 @@ pub async fn dispatch(
             | OperationId::LinkRevoke
             | OperationId::Paste,
             _,
-        ) => link_capability_absent(operation),
+        ) => unavailable(
+            operation,
+            "broker link service is not connected to the local API",
+        ),
         _ => unavailable(operation, "link operation mismatch"),
     }
 }

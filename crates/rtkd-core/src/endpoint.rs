@@ -10,6 +10,7 @@ use rtk_crypto::{
     ComputePool, FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, OsRng, SeededRng,
     SigningKey, Unlock,
 };
+use rtk_env::Clock;
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
@@ -22,7 +23,12 @@ use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
 use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
-use std::{num::NonZeroUsize, path::Path, sync::Arc};
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::Mutex;
 
 const ROOT_KEY: &str = "daemon-org-root";
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
@@ -36,6 +42,23 @@ pub struct EndpointRuntime {
     principal: PrincipalId,
     device: DeviceId,
     release: SigningKey,
+    state_dir: PathBuf,
+    root: rtk_crypto::VerifyingKey,
+    broker: Arc<Mutex<Option<BrokerSession>>>,
+}
+
+/// The session and child have the same owner. A failed startup, cancelled `up`, or the last
+/// endpoint handle going away closes the driver and reaps the separate broker process.
+struct BrokerSession {
+    client: Arc<rtk_sdk::BrokerClient>,
+    child: std::process::Child,
+    port: u16,
+}
+impl Drop for BrokerSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl EndpointRuntime {
@@ -68,12 +91,7 @@ impl EndpointRuntime {
         )?;
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
-        let now = Timestamp::from_millis(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| Error::malformed("system clock before epoch"))?
-                .as_millis() as u64,
-        );
+        let now = rtk_env::SystemClock.now();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
         let pool = Arc::new(
             ComputePool::new(
@@ -96,7 +114,7 @@ impl EndpointRuntime {
         let trust = TrustAnchors {
             kt: local_kt_trust(),
             org_roots: vec![OrgRoot::new(org, root.verifying_key())],
-            broker: authority.verifying_key(),
+            broker: rtk_sdk::local_broker::key(&state_dir.join("broker")).map_err(domain)?,
             release_signers: vec![release.verifying_key()],
         };
         let profiles = approved_profiles(&release)?;
@@ -132,7 +150,7 @@ impl EndpointRuntime {
                 Some(principal),
                 EnrollmentMode::AgentTicket,
                 now,
-                &mut SeededRng::from_u64(u64::from(endpoint.device().as_bytes()[0]) + 17),
+                &mut OsRng,
             )
             .map_err(domain)?;
             let proof = endpoint.enrollment_proof(&ticket, &token).map_err(domain)?;
@@ -180,6 +198,9 @@ impl EndpointRuntime {
             device: identity.certificate.statement.device,
             endpoint,
             release,
+            state_dir: state_dir.to_owned(),
+            root: root.verifying_key(),
+            broker: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -192,27 +213,140 @@ impl EndpointRuntime {
     pub fn device(&self) -> DeviceId {
         self.device
     }
+
+    /// Public local enrollment trust for a broker role; no endpoint key material is shared.
+    pub async fn broker_anchor(&self) -> Result<rtk_sdk::local_broker::TrustAnchor> {
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        Ok(rtk_sdk::local_broker::TrustAnchor {
+            org: identity.credential.statement.org,
+            root: self.root,
+            authorities: vec![identity.authority],
+            namespace: None,
+            probationary: false,
+        })
+    }
+
+    /// Public HTTPS origin of the live embedded sequencer, for its static locator pages.
+    pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
+        let mut broker = self.broker.lock().await;
+        if let Some(session) = broker.as_mut()
+            && session.child.try_wait()?.is_none()
+        {
+            return Ok(Some(format!("https://127.0.0.1:{}", session.port)));
+        }
+        Ok(None)
+    }
+
+    /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
+    /// still use the SDK's authorization and journal protocol for every operation.
+    pub async fn sequencer(&self) -> Result<Arc<rtk_sdk::BrokerClient>> {
+        let mut broker = self.broker.lock().await;
+        let session = broker.as_mut().ok_or_else(|| {
+            Error::refused(
+                rtk_types::Outcome::TargetUnavailable,
+                "sequencer is not running",
+            )
+        })?;
+        if session.child.try_wait()?.is_some() {
+            return Err(Error::refused(
+                rtk_types::Outcome::TargetUnavailable,
+                "sequencer exited",
+            ));
+        }
+        Ok(session.client.clone())
+    }
     pub fn release_template(&self, template: SpaceTemplate) -> Result<TemplateDocument> {
         TemplateDocument::builtin(template)
             .sign(&self.release)
             .map_err(domain)
     }
 
+    /// Start the normal broker role as a separate child and establish its authenticated SDK
+    /// session before reporting readiness. A requested remote broker needs provisioned trust;
+    /// merely naming a URL cannot replace the endpoint's pinned authority.
+    pub async fn start_embedded_broker(&self) -> Result<()> {
+        let mut slot = self.broker.lock().await;
+        if let Some(session) = slot.as_mut() {
+            if session.child.try_wait()?.is_none() {
+                return session
+                    .client
+                    .connected(std::time::Duration::from_secs(10))
+                    .await
+                    .map_err(domain);
+            }
+            *slot = None;
+        }
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        let directory = self.state_dir.join("broker");
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        rtk_sdk::local_broker::prepare(
+            &directory,
+            rtk_sdk::local_broker::TrustAnchor {
+                org: identity.credential.statement.org,
+                root: self.root,
+                authorities: vec![identity.authority.clone()],
+                namespace: None,
+                probationary: false,
+            },
+            port,
+        )
+        .map_err(domain)?;
+        rtk_sdk::local_broker::provision_identity(&directory, &identity)
+            .await
+            .map_err(domain)?;
+        let connector =
+            rtk_sdk::local_broker::connector(&directory, port, Arc::new(rtk_env::SystemClock))
+                .map_err(domain)?;
+        drop(listener);
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .arg("broker")
+            .arg("--config")
+            .arg(directory.join("broker.toml"))
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()?;
+        let mut session = BrokerSession {
+            child,
+            port,
+            client: Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
+                self.endpoint.clone(),
+                connector,
+            )),
+        };
+        session
+            .client
+            .connected(std::time::Duration::from_secs(15))
+            .await
+            .map_err(domain)?;
+        if session.child.try_wait()?.is_some() {
+            return Err(Error::refused(
+                rtk_types::Outcome::TargetUnavailable,
+                "embedded broker exited",
+            ));
+        }
+        for space in self.endpoint.spaces().await.map_err(domain)? {
+            self.endpoint
+                .publish_space(&session.client, space)
+                .await
+                .map_err(domain)?;
+        }
+        session.client.flush();
+        *slot = Some(session);
+        Ok(())
+    }
+
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
     /// first successful bootstrap.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
-        if let Some(space) = self
-            .endpoint
-            .spaces()
-            .await
-            .map_err(domain)?
-            .into_iter()
-            .next()
-        {
-            return Ok((
-                space,
-                self.endpoint.space_info(space).await.map_err(domain)?,
-            ));
+        for space in self.endpoint.spaces().await.map_err(domain)? {
+            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            if info.kind == SpaceKind::Solo {
+                return Ok((space, info));
+            }
         }
         let space = self
             .endpoint
@@ -239,16 +373,32 @@ fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<Sign
 }
 
 fn load_org(path: &Path) -> Result<OrgId> {
-    if let Ok(bytes) = std::fs::read(path) {
-        if bytes.len() == 16 {
+    match std::fs::read(path) {
+        Ok(bytes) => {
             return Ok(OrgId::from_bytes(
-                bytes.try_into().map_err(|_| Error::malformed("org id"))?,
+                bytes
+                    .try_into()
+                    .map_err(|_| Error::malformed("org id file"))?,
             ));
         }
-        return Err(Error::malformed("org id file"));
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    let org = OrgId::from_bytes([0x52; 16]);
-    std::fs::write(path, org.as_bytes())?;
+    use rand_core::RngCore;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut bytes = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "org identity entropy"))?;
+    let org = OrgId::from_bytes(bytes);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(org.as_bytes())?;
+    file.sync_all()?;
     Ok(org)
 }
 

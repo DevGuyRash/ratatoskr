@@ -1,0 +1,167 @@
+#![cfg(unix)]
+#[path = "support/ops_daemon.rs"]
+mod support;
+
+use rtk_api::{dto::*, ops};
+use rtk_types::{Outcome, RequestId};
+use std::time::Duration;
+use support::{Daemon, completed, outcome};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    assert!(up.embedded_broker);
+    assert_eq!(up.solo.label, rtk_types::ConfidentialityLabel::Sealed);
+    let proposal: rtk_proto::Proposal = completed(
+        daemon
+            .call::<ops::ProposalGet>(&ProposalRequest {
+                proposal: up.recovery_proposal,
+            })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    assert_eq!(proposal.id, up.recovery_proposal);
+    assert_eq!(proposal.principal, up.principal);
+    assert_eq!(
+        proposal.class,
+        rtk_proto::CeremonyClass::FirstDeviceEnrollment
+    );
+    assert!(matches!(
+        rtk_codec::from_slice::<rtk_sdk::TypedDecision>(&proposal.decision).unwrap(),
+        rtk_sdk::TypedDecision::RecoverySetup { .. }
+    ));
+    let again = daemon.up().await;
+    assert_eq!(again.recovery_proposal, up.recovery_proposal);
+    assert_eq!(again.solo.space, up.solo.space);
+    assert!(daemon.state.path().join("broker/authority.db").is_file());
+    assert!(daemon.state.path().join("broker/evidence.db").is_file());
+    assert!(daemon.state.path().join("broker/primary.db").is_file());
+
+    outcome(
+        daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space: up.solo.space,
+                thread: None,
+                text: "bootstrap delivery proof".into(),
+                idempotency_key: RequestId::from_bytes([94; 16]),
+                reply_to: None,
+                quote: None,
+                mentions: vec![],
+                refs: vec![],
+                attachments: vec![],
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let search = SearchRequest {
+        space: Some(up.solo.space),
+        query: "bootstrap delivery proof".into(),
+        page: support::page(Some(up.solo.space), 10),
+    };
+    let delivered = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = completed(daemon.call::<ops::MessageSearch>(&search).await);
+            if let Some(message) = result.items.into_iter().next() {
+                break message;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the embedded sequencer delivers the local API send");
+
+    let located = completed(
+        daemon
+            .call::<ops::Locate>(&LocateRequest {
+                target: rtk_proto::LocatorTarget {
+                    space: delivered.message.space,
+                    kind: rtk_proto::LocatorKind::Message,
+                    seq: delivered.message.seq,
+                    header_digest: delivered.message.header_digest,
+                },
+                web: true,
+            })
+            .await,
+    );
+    assert!(
+        located
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://127.0.0.1:"))
+    );
+    let resolved = completed(
+        daemon
+            .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                locator: located.locator,
+            })
+            .await,
+    );
+    assert_eq!(resolved.message, delivered.message);
+    assert_eq!(resolved.text.as_deref(), Some("bootstrap delivery proof"));
+
+    daemon.restart().await;
+    let reopened = daemon.up().await;
+    assert!(reopened.embedded_broker);
+    assert_eq!(reopened.principal, up.principal);
+    assert_eq!(reopened.recovery_proposal, up.recovery_proposal);
+    assert_eq!(reopened.solo.space, up.solo.space);
+    let persisted = completed(
+        daemon
+            .call::<ops::ProposalGet>(&ProposalRequest {
+                proposal: up.recovery_proposal,
+            })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    assert_eq!(proposal, persisted);
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_never_silently_ignores_a_requested_remote_broker() {
+    let mut daemon = Daemon::start().await;
+    outcome(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some("wss://broker.example/v1/ws".into()),
+                display_name: None,
+            })
+            .await,
+        Outcome::TargetUnavailable,
+    );
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn solo_bootstrap_does_not_reuse_an_unrelated_direct_space() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(directory.path())
+        .await
+        .unwrap();
+    let group = runtime
+        .endpoint()
+        .create_space(
+            runtime
+                .release_template(rtk_policy::SpaceTemplate::Direct)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Direct {
+                peer: rtk_types::PrincipalId::from_bytes([96; 16]),
+            },
+        )
+        .await
+        .unwrap();
+    let (solo, info) = runtime.ensure_solo().await.unwrap();
+    assert_ne!(group, solo);
+    assert_eq!(info.kind, rtk_sdk::SpaceKind::Solo);
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, solo);
+}
