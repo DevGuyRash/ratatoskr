@@ -1,0 +1,260 @@
+//! Normal-launcher L3 handlers, through a TLS/PoP session on each primary backend.
+#![cfg(all(feature = "gateway-links", feature = "postgres"))]
+mod common;
+use common::*;
+use rtk_links::{LinkLevel, LinkVerb, RetrievalMode, machine::*};
+use rtk_proto::{EvidenceEvent, Frame, LedgerId, Scope, Signed};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
+use rtk_types::{DurationMs, Generation, LinkId, Outcome, Seq};
+use std::collections::BTreeSet;
+
+async fn seed<P, J>(
+    primary: P,
+    authority: J,
+    evidence: J,
+    space: rtk_types::SpaceId,
+    id: &Identity,
+    broker: &TestBroker,
+) -> (Declaration, Signed<rtk_links::wire::CreateRequest>)
+where
+    P: PrimaryStore + JournalApplier,
+    J: JournalStore,
+{
+    let now = common::now();
+    let spec = CreateSpec {
+        id: LinkId::from_bytes(random16()),
+        creator: id.principal,
+        device: id.device,
+        space,
+        ledger: LedgerId::from_bytes(random16()),
+        level: LinkLevel::L3,
+        verb: LinkVerb::View,
+        mode: Some(RetrievalMode::Repeatable),
+        expiry: Some(now.saturating_add(DurationMs::from_mins(5))),
+        uses: None,
+        sources: Vec::new(),
+        gateway: Some(NamedGateway {
+            principal: id.principal,
+            origin: "https://gateway.example".into(),
+            declaration: rtk_policy::GatewayDeclaration {
+                operator: Some("test operator".into()),
+                infrastructure: Some("test infrastructure".into()),
+                host_independent: false,
+            },
+        }),
+        shortener: None,
+        approve_on_redeem: false,
+        join_target: None,
+        guest_threads: BTreeSet::new(),
+        enrollment_org: None,
+        receiver: None,
+        reader: rtk_types::ReachClass::R1,
+        admission_key: None,
+    };
+    let rights = ["link:create:L3", "declassify"]
+        .into_iter()
+        .map(|r| rtk_policy::Right::new(r).unwrap())
+        .collect();
+    let plan = prepare(
+        spec,
+        &CreationAuthority {
+            rights,
+            level_enabled: true,
+            creator_active: true,
+            creator_revocation_ids: vec![vec![1]],
+            source_label: rtk_types::ConfidentialityLabel::Sealed,
+            ceiling_at: None,
+            locked: false,
+            gateway_accepted: true,
+            approval_required: false,
+            approved_scope: None,
+            confirmed_scope: None,
+        },
+        now,
+        &rtk_policy::OperationRegistry::core(),
+    )
+    .unwrap();
+    let declaration = plan.declaration().clone();
+    let key = rtk_crypto::EffectKey::generate(&mut rtk_crypto::OsRng);
+    let attempt = rtk_proto::AttemptRecord {
+        attempt_id: rtk_types::AttemptId::from_bytes(random16()),
+        effect_id: rtk_types::EffectId::from_bytes([4; 32]),
+        request_id: rtk_types::RequestId::from_bytes(random16()),
+        claim_generation: Generation(1),
+        effect_class: rtk_types::EffectClass::E1,
+        executor: id.device,
+        time: now,
+        disclosure_ref: None,
+        args_commitment: rtk_proto::ArgsCommitment([0; 32]),
+    };
+    let event = plan.disclosure_event(attempt, &key, &id.key).unwrap();
+    let journal_event = EvidenceEvent::Attempt(Box::new(event.clone()));
+    let scope = Scope::Space(space);
+    evidence
+        .advance_generation(scope, Generation(1), broker.id)
+        .await
+        .unwrap();
+    let head = evidence.head(scope).await.unwrap();
+    evidence
+        .append_cas(
+            scope,
+            head.position + 1,
+            SequencerLease::new(Generation(1), broker.id),
+            head.hash,
+            journal_event.dedup_key().unwrap(),
+            journal_event.to_body().unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut ledger = rtk_labels::DisclosureLedger::new(space);
+    ledger
+        .replay(
+            journal_event,
+            Seq(head.position + 1),
+            &mut rtk_labels::LabelHistory::new(),
+        )
+        .unwrap();
+    let credential = GatewayCredential::generate(&mut rtk_crypto::OsRng);
+    let row = NewLink::new(
+        plan.activate(&ledger, &key, now).unwrap(),
+        None,
+        Some(credential.verifier()),
+    )
+    .unwrap();
+    let request = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
+    let _ = (
+        primary,
+        authority,
+        SequencerLease::new(Generation(1), broker.id),
+    );
+    (declaration, request)
+}
+async fn scenario(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let identity = env.org.identity();
+    let mut client = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &identity,
+        &["link.l3".parse().unwrap()],
+    )
+    .await;
+    let space = create_space(&mut client).await;
+    let stores = Stores::main(&env);
+    let (declaration, creation) = match env.backend {
+        Backend::Sqlite => {
+            seed(
+                rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap(),
+                space,
+                &identity,
+                &broker,
+            )
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 8))
+                    .await
+                    .unwrap();
+            let authority = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.authority, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.evidence, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            seed(primary, authority, evidence, space, &identity, &broker).await
+        }
+    };
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::CREATE.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&creation).unwrap(),
+    });
+    let created = client.call_frame(frame).await;
+    assert!(
+        !created.is::<rtk_proto::Refused>(),
+        "{:?}",
+        created.open::<rtk_proto::Refused>()
+    );
+    assert_eq!(
+        rtk_codec::from_slice::<LinkId>(&created.body).unwrap(),
+        declaration.link
+    );
+    let request = rtk_links::gateway::ReadRequest {
+        link: declaration.link,
+        space,
+        scope_digest: declaration.scope.digest().unwrap(),
+        ledger: LedgerId::from_bytes(random16()),
+        expiry: declaration.expiry,
+        method: rtk_links::serving::Method::Get,
+        ip: IpClass::Public,
+    };
+    let signed = Signed::sign(request.clone(), &identity.key).unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::READ.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&signed).unwrap(),
+    });
+    let answer = client.call_frame(frame.clone()).await;
+    assert!(
+        !answer.is::<rtk_proto::Refused>(),
+        "{:?}",
+        answer.open::<rtk_proto::Refused>()
+    );
+    let permit: Signed<rtk_links::gateway::ReadPermit> =
+        rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(permit.verify(&broker.key).unwrap().request, request);
+    let replay = client.corr_frame(frame);
+    assert_eq!(
+        client
+            .call_frame(replay)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    broker
+        .running
+        .authority()
+        .end_link(space, declaration.link, rtk_proto::LinkEnd::Revoked)
+        .await
+        .unwrap();
+    let signed = Signed::sign(
+        rtk_links::gateway::ReadRequest {
+            ledger: LedgerId::from_bytes(random16()),
+            ..request
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::READ.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&signed).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    drop(client);
+    broker.stop().await;
+}
+on_both! { l3_normal_handlers => scenario; }

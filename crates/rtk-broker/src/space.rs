@@ -456,7 +456,7 @@ struct ClaimRecord {
     closed_at: Option<Timestamp>,
 }
 
-fn roster_key() -> rtk_proto::DedupKey {
+pub(crate) fn roster_key() -> rtk_proto::DedupKey {
     state_key("roster", &[])
 }
 
