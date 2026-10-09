@@ -326,37 +326,26 @@ where
             continue;
         }
         let stop = matches!(command, Command::LeaseLost);
-        let interrupted = match command {
+        match command {
             Command::Session { session, command } => {
                 if let Some(reason) = session.ended(shared.now()) {
                     refuse(*command, BrokerError::refused(reason));
                     continue;
                 }
-                let remaining = std::time::Duration::from_millis(
-                    session.expires.saturating_since(shared.now()).as_millis(),
-                );
-                tokio::select! {
-                    biased;
-                    () = session.closer.closed() => true,
-                    () = tokio::time::sleep(remaining) => { session.closer.close(Outcome::TimedOut); true }
-                    () = actor.handle(*command) => false,
-                }
+                // The actor owns admitted work through durable commit, fan-out and wakes.
+                // A caller disappearing may discard its response, never the operation.
+                actor.handle(*command).await;
             }
-            command => {
-                actor.handle(command).await;
-                false
-            }
-        };
-        // An interrupted operation may have updated derived in-memory state. Reload the
-        // next actor from committed storage before any remaining request executes.
-        if interrupted || stop || actor.deposed {
+            command => actor.handle(command).await,
+        }
+        if stop || actor.deposed {
             break;
         }
     }
     rx.close();
     let deposed = actor.deposed;
     actor.stop().await;
-    let mut leftovers = Vec::new();
+    let mut leftovers: Vec<_> = pending.into_iter().collect();
     while let Some(command) = rx.recv().await {
         leftovers.push(command);
     }
@@ -1289,6 +1278,7 @@ where
         txn.commit().await?;
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
+        tokio::task::yield_now().await;
         self.state = next;
         self.backlog.push_back(StoredAcceptance {
             key,
