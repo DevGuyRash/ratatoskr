@@ -337,6 +337,8 @@ fn unlinked_accounts_have_no_operation_or_approval_authority() {
         operation: None,
         trust: rtk_bridges::ingest::Trust::BridgeAsserted,
         attachment_urls: vec![],
+        attachment_refusals: vec![],
+        mentions: vec![],
     };
     assert_eq!(
         message.rights(),
