@@ -1383,7 +1383,7 @@ where
 
 /// A peer's authority event and its route, waiting for this broker to apply it.
 enum ForeignEvent {
-    Change(Box<Signed<PrincipalCredential>>, AuthorityEvent, Route),
+    Change(Box<Signed<PrincipalCredential>>, Box<AuthorityEvent>, Route),
     Synced,
 }
 
@@ -1451,7 +1451,7 @@ where
                 () = worker_reset.cancelled() => None,
             };
             let (credential, event, route) = match next {
-                Some(ForeignEvent::Change(credential, event, route)) => (credential, event, route),
+                Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
                 Some(ForeignEvent::Synced) => {
                     worker_ready.incoming.store(true, Ordering::Release);
                     if worker_priority
@@ -1863,7 +1863,7 @@ where
                 return true;
             }
             return authority
-                .try_send(ForeignEvent::Change(credential, *event, route))
+                .try_send(ForeignEvent::Change(credential, event, route))
                 .is_ok();
         }
         PeerMessage::Lookup { id, identifier } => {
