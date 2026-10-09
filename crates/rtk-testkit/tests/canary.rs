@@ -108,6 +108,39 @@ struct Pieces<'a> {
 }
 
 #[test]
+fn matches_the_shared_harness_reference_vectors() {
+    // Python stdlib base64/urllib reference outputs; also consumed by rtk-harness.
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("canary-vectors.json")).unwrap();
+    for case in cases {
+        let value = data_encoding::HEXLOWER
+            .decode(case["value_hex"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let scanner = CanaryScanner::new([Canary::new(value).unwrap()]).unwrap();
+        for capture in case["captures"].as_array().unwrap() {
+            let bytes = data_encoding::HEXLOWER
+                .decode(capture["hex"].as_str().unwrap().as_bytes())
+                .unwrap();
+            assert!(
+                !scanner.scan(&bytes).is_empty(),
+                "reference {} capture was missed",
+                capture["encoding"]
+            );
+            assert_eq!(
+                scanner
+                    .scan_reader(Pieces {
+                        bytes: &bytes,
+                        size: 1
+                    })
+                    .unwrap(),
+                scanner.scan(&bytes)
+            );
+        }
+        assert!(scanner.scan(b"only a secret handle is captured").is_empty());
+    }
+}
+
+#[test]
 fn directory_scans_include_nested_storage_and_wal_without_joining_files() {
     let scanner = CanaryScanner::new([Canary::new(b"planted-canary".to_vec()).unwrap()]).unwrap();
     let dir = tempfile::tempdir().unwrap();

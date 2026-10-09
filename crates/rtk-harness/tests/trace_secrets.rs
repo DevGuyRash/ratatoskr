@@ -294,24 +294,34 @@ fn oversized_trace_fields_are_refused_before_digest_or_decode() {
 }
 #[test]
 fn canary_scan_detects_raw_and_encoded_leaks_without_echoing_them() {
-    let value = b"rehearsal-value-that-must-not-leak".to_vec();
-    let canary = Canary::from_bytes(value.clone()).unwrap();
-    for bytes in [
-        value.clone(),
-        data_encoding::BASE64.encode(&value).into_bytes(),
-        data_encoding::HEXLOWER.encode(&value).into_bytes(),
-        data_encoding::HEXUPPER.encode(&value).into_bytes(),
-        value
-            .iter()
-            .map(|b| format!("%{b:02X}"))
-            .collect::<String>()
-            .into_bytes(),
-    ] {
-        assert!(canary.scan(&bytes).is_err());
+    // Independent Python stdlib reference outputs shared with the canonical scanner.
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../rtk-testkit/tests/canary-vectors.json")).unwrap();
+    for case in cases {
+        let value = data_encoding::HEXLOWER
+            .decode(case["value_hex"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let canary = Canary::from_bytes(value).unwrap();
+        for capture in case["captures"].as_array().unwrap() {
+            let bytes = data_encoding::HEXLOWER
+                .decode(capture["hex"].as_str().unwrap().as_bytes())
+                .unwrap();
+            assert!(
+                canary.scan(&bytes).is_err(),
+                "reference {} capture was missed",
+                capture["encoding"]
+            );
+        }
+        canary.scan(b"only a secret handle is captured").unwrap();
     }
-    canary.scan(b"only a secret handle is captured").unwrap();
 }
 proptest! {
+    #[test]
+    fn canary_scan_accepts_arbitrary_capture_bytes(value in prop::collection::vec(any::<u8>(),16..80), bytes in prop::collection::vec(any::<u8>(),0..1024)) {
+        let canary = Canary::from_bytes(value).unwrap();
+        let _ = canary.scan(&bytes);
+    }
+
     #[test]
     fn hostile_replay_input_never_panics(bytes in prop::collection::vec(any::<u8>(),0..4096)) {
         let record=TraceRecord::new("delivery.effect",bytes,vec![],Timestamp::UNIX_EPOCH);
