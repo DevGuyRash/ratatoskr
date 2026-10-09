@@ -214,6 +214,38 @@ impl Endpoint {
     }
 }
 const DONE: &str = "backup-effect";
+const EXPIRY: &str = "backup-expiry";
+
+pub(crate) fn purge_expired(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    let mut changed = false;
+    for (at, (expires, key)) in ctx
+        .tx
+        .scan_after::<(Timestamp, Vec<u8>)>(EXPIRY, &[], None, 64)?
+    {
+        if expires > ctx.now {
+            break;
+        }
+        ctx.tx.delete(DONE, &key)?;
+        ctx.tx.delete(EXPIRY, &at)?;
+        changed = true;
+    }
+    if changed {
+        ctx.next_generation()?;
+    }
+    Ok(())
+}
+
+fn cached(ctx: &crate::endpoint::Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
+        return Ok(None);
+    };
+    let envelope: BackupEnvelope = rtk_codec::from_slice(&bytes)?;
+    if envelope.plan.expires <= ctx.now {
+        ctx.tx.delete(DONE, key)?;
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
 impl ExternalSystem for BackupSystem {
     fn declaration(&self) -> ExternalDeclaration {
         ExternalDeclaration {
@@ -260,7 +292,7 @@ impl ExternalSystem for BackupSystem {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if let Some(value) = ctx.tx.get::<Vec<u8>>(DONE, &permit.ext_key.0)? {
+                if let Some(value) = cached(ctx, &permit.ext_key.0)? {
                     return Ok(value);
                 }
                 let record = crate::space::load(ctx.tx, plan.space)?;
@@ -369,6 +401,16 @@ impl ExternalSystem for BackupSystem {
                 };
                 let bytes = rtk_codec::to_vec(&envelope)?;
                 ctx.tx.put(DONE, &permit.ext_key.0, &bytes)?;
+                let expiry_key = [
+                    &envelope.plan.expires.as_millis().to_be_bytes()[..],
+                    &permit.ext_key.0,
+                ]
+                .concat();
+                ctx.tx.put(
+                    EXPIRY,
+                    &expiry_key,
+                    &(envelope.plan.expires, permit.ext_key.0.to_vec()),
+                )?;
                 Ok(bytes)
             })
             .await;
@@ -382,11 +424,7 @@ impl ExternalSystem for BackupSystem {
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
         let key = permit.ext_key;
-        match self
-            .endpoint
-            .run(move |ctx| ctx.tx.get::<Vec<u8>>(DONE, &key.0))
-            .await
-        {
+        match self.endpoint.run(move |ctx| cached(ctx, &key.0)).await {
             Ok(Some(body)) => LookupAnswer::Found(ExternalResponse {
                 status: Some(200),
                 body,

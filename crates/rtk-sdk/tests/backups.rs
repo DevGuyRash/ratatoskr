@@ -5,14 +5,18 @@ use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, HeaderBurnClass, Payload, PrincipalKind, SecretPayload, TextPayload};
 use rtk_sdk::{
     BACKUP_OPERATION, BackupEnvelope, BackupPlan, BrokerClient, Compose, EffectOutcome,
-    EffectRunner, RequestSpec, SpaceKind,
+    EffectRunner, ExternalSystem, RequestSpec, SpaceKind,
 };
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
-async fn backups<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, fault: bool)
-where
+async fn backups<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    fault: bool,
+    clock: Option<&rtk_env::ManualClock>,
+) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -94,6 +98,7 @@ where
     let system = UncertainBackup {
         inner: system,
         fault,
+        permit: std::sync::Mutex::new(None),
         lookups: std::sync::atomic::AtomicU64::new(0),
     };
     let capability = alice
@@ -166,7 +171,10 @@ where
     assert_eq!(by_passphrase.messages(), vec![retained]);
     let by_prf = alice
         .endpoint
-        .open_backup_with_prf(envelope, AeadKey::from_bytes(Zeroizing::new([29; 32])))
+        .open_backup_with_prf(
+            envelope.clone(),
+            AeadKey::from_bytes(Zeroizing::new([29; 32])),
+        )
         .await
         .unwrap();
     assert_eq!(by_prf.messages(), vec![retained]);
@@ -183,13 +191,34 @@ where
         restored.body(excluded, pki.now()).unwrap_err().outcome(),
         Outcome::NotFound
     );
+    if let Some(clock) = clock {
+        let permit = system.permit.lock().unwrap().unwrap();
+        assert!(matches!(
+            system.lookup(&permit).await,
+            rtk_sdk::LookupAnswer::Found(_)
+        ));
+        clock.set(plan.expires);
+        // Ordinary endpoint activity purges the expired cache even without asking for it.
+        alice.endpoint.space_info(space).await.unwrap();
+        assert_eq!(
+            system.lookup(&permit).await,
+            rtk_sdk::LookupAnswer::NotFound
+        );
+        assert!(
+            !alice
+                .snapshot()
+                .windows(envelope.ciphertext.len())
+                .any(|bytes| bytes == envelope.ciphertext),
+            "expired backup ciphertext is absent from caches and execution history"
+        );
+    }
     a.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_sqlite() {
     let pki = common::system_pki();
     let _serial = FAILPOINTS.lock().await;
-    backups(&pki, &pki.sqlite_broker(), false).await;
+    backups(&pki, &pki.sqlite_broker(), false, None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_on_postgresql() {
@@ -198,13 +227,14 @@ async fn backups_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    backups(&pki, &broker, false).await;
+    backups(&pki, &broker, false, None).await;
 }
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct UncertainBackup {
     inner: rtk_sdk::BackupSystem,
     fault: bool,
+    permit: std::sync::Mutex<Option<rtk_sdk::EffectPermit>>,
     lookups: std::sync::atomic::AtomicU64,
 }
 impl rtk_sdk::ExternalSystem for UncertainBackup {
@@ -223,6 +253,7 @@ impl rtk_sdk::ExternalSystem for UncertainBackup {
         op: &str,
         args: &[u8],
     ) -> rtk_sdk::CallResult {
+        *self.permit.lock().unwrap() = Some(*permit);
         if self.fault {
             rtk_env::failpoints::set("endpoint.after_commit", rtk_env::failpoints::Action::Error);
         }
@@ -247,5 +278,14 @@ impl rtk_sdk::ExternalSystem for UncertainBackup {
 async fn a_backup_with_a_lost_commit_reply_is_recovered_by_lookup() {
     let _serial = FAILPOINTS.lock().await;
     let pki = common::system_pki();
-    backups(&pki, &pki.sqlite_broker(), true).await;
+    backups(&pki, &pki.sqlite_broker(), true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_backup_is_purged_from_idempotency_and_execution_history() {
+    use rtk_env::Clock;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    backups(&pki, &pki.sqlite_broker(), false, Some(&clock)).await;
 }

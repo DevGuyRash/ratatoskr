@@ -714,6 +714,9 @@ impl Inner {
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
             };
+            // Bounded cleanup participates in ordinary endpoint activity, including reads
+            // after an offline interval. No expired backup remains an idempotency response.
+            crate::backup::purge_expired(&mut ctx)?;
             let value = apply(&mut ctx);
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
