@@ -220,6 +220,12 @@ async fn absent_attachment_and_composed_quote_transports_refuse_before_queueing(
         Outcome::TargetUnavailable,
     );
     request.quote = None;
+    request.retention = Some(Default::default());
+    outcome(
+        daemon.call::<MessageSend>(&request).await,
+        Outcome::TargetUnavailable,
+    );
+    request.retention = None;
     outcome(
         daemon.call::<MessageSend>(&request).await,
         Outcome::DurablyQueued,

@@ -1,13 +1,11 @@
 use super::*;
 
-/// Dispatch registrations through the daemon's assembled integration surfaces.
+/// Dispatch requests that need broker-owned integration services.
 ///
-/// The lower-level webhook, bridge and call crates deliberately do not own endpoint persistence,
-/// authority or registration journals. Until those services are assembled by the daemon, a
-/// mutation is a typed capability refusal. Directory search is still meaningful locally: the
-/// directory lists only deliberately published cards, and this endpoint has no published-card
-/// index, so an authorized search returns an empty page rather than inventing a card or reporting a
-/// transport failure.
+/// The endpoint does not own the authority journal, broker directory, bridge store, or gateway
+/// process. A request cannot be reported as completed until the corresponding service is present.
+/// Gateway and delegate operations are the explicit reach-class gate from PRD §17.4 and therefore
+/// retain the typed `capability-absent` refusal with the required evidence label.
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -18,20 +16,15 @@ pub async fn dispatch(
     }
 
     match request {
-        Request::DirectorySearch(_request) => {
+        Request::DirectorySearch(request) => {
             if operation != OperationId::DirectorySearch {
                 return Err(Error::malformed("integration operation mismatch"));
             }
             context.endpoint()?;
-            // Published directory cards are an explicit opt-in. No card index is assembled in
-            // this daemon, so the only truthful result is the empty authorized page.
-            crate::api::completed(
-                operation,
-                rtk_api::dto::Page::<rtk_api::dto::CardResult> {
-                    items: Vec::new(),
-                    next_cursor: None,
-                },
-            )
+            // Validate the presentation cursor even though the broker-backed directory is not
+            // assembled here. A malformed cursor must not silently become a first-page read.
+            super::thread::offset(&request.page)?;
+            unavailable(operation, "directory service assembly")
         }
         Request::WebhookRegister(_)
         | Request::WebhookGet(_)
@@ -53,30 +46,38 @@ pub async fn dispatch(
         | Request::NotifyAdd(_)
         | Request::NotifyRemove(_)
         | Request::NotifyList(_) => {
-            let reason = match operation {
+            let (outcome, reason) = match operation {
                 OperationId::WebhookRegister
                 | OperationId::WebhookGet
                 | OperationId::WebhookList
                 | OperationId::WebhookRemove
                 | OperationId::WebhookVerify
                 | OperationId::WebhookRotate
-                | OperationId::WebhookRedrive => "webhook registration service",
+                | OperationId::WebhookRedrive => (
+                    Outcome::TargetUnavailable,
+                    "webhook registration service assembly",
+                ),
                 OperationId::BridgeAttach
                 | OperationId::BridgeDetach
                 | OperationId::BridgeList
                 | OperationId::BridgeLink
-                | OperationId::BridgeConfirm => "bridge service",
+                | OperationId::BridgeConfirm => {
+                    (Outcome::TargetUnavailable, "bridge service assembly")
+                }
                 OperationId::GatewayStart
                 | OperationId::GatewayStatus
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
-                | OperationId::DelegateRevoke => "reference gateway service",
-                OperationId::NotifyAdd | OperationId::NotifyRemove | OperationId::NotifyList => {
-                    "notification bridge service"
+                | OperationId::DelegateRevoke => {
+                    (Outcome::CapabilityAbsent, "unproven in this build")
                 }
+                OperationId::NotifyAdd | OperationId::NotifyRemove | OperationId::NotifyList => (
+                    Outcome::TargetUnavailable,
+                    "notification bridge service assembly",
+                ),
                 _ => return Err(Error::malformed("integration operation mismatch")),
             };
-            crate::api::reported(operation, Outcome::CapabilityAbsent, None, Some(reason))
+            crate::api::reported(operation, outcome, None, Some(reason))
         }
         _ => Err(Error::malformed("integration operation mismatch")),
     }

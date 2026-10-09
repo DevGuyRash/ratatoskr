@@ -7,6 +7,9 @@ pub async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    if request.operation() != operation {
+        return Err(Error::malformed("message operation mismatch"));
+    }
     if matches!(
         operation,
         OperationId::NoticePost

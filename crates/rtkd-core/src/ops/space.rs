@@ -7,6 +7,9 @@ pub async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    if request.operation() != operation {
+        return Err(Error::malformed("space operation mismatch"));
+    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::SpaceList, Request::SpaceList(input)) => {

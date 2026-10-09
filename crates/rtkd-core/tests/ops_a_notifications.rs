@@ -53,6 +53,16 @@ async fn notices_and_subscription_offers_queue_and_unknown_principals_are_refuse
         first.call::<NoticePost>(&notice).await,
         Outcome::DurablyQueued,
     );
+    let mut superseding = notice.clone();
+    superseding.notice.supersedes = Some(rtk_types::MessageRef {
+        space: owner.solo.space,
+        seq: rtk_types::Seq(99),
+        header_digest: rtk_types::HeaderDigest::from_bytes([99; 32]),
+    });
+    outcome(
+        first.call::<NoticePost>(&superseding).await,
+        Outcome::TargetUnavailable,
+    );
     // Unsequenced drafts cannot masquerade as active notices in the SDK projection.
     assert!(
         completed(first.call::<NoticeList>(&page(None, 10)).await)

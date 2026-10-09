@@ -143,7 +143,7 @@ impl Drop for Daemon {
 }
 
 #[tokio::test]
-async fn directory_search_is_an_authorized_empty_page_and_webhook_is_typed_absent() {
+async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
 
@@ -162,15 +162,93 @@ async fn directory_search_is_an_authorized_empty_page_and_webhook_is_typed_absen
         )
         .await
         .unwrap();
-    let Reply::Completed { result } = response.reply else {
-        panic!("directory search should return the empty published-card page");
-    };
-    assert!(result.items.is_empty());
-    assert_eq!(result.next_cursor, None);
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            result: None,
+            proposal_id: None,
+            reason: Some(reason),
+            ..
+        } if reason == "directory service assembly"
+    ));
+
+    let response = daemon
+        .client
+        .call::<ops::DirectorySearch>(
+            &DirectorySearchRequest {
+                query: "published".into(),
+                page: PageRequest {
+                    space: None,
+                    cursor: Some("not-a-position".into()),
+                    limit: 10,
+                },
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::Malformed,
+            result: None,
+            proposal_id: None,
+            ..
+        }
+    ));
 
     let response = daemon
         .client
         .call::<ops::WebhookList>(&PageRequest::default(), DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            result: None,
+            proposal_id: None,
+            reason: Some(reason),
+            ..
+        } if reason == "webhook registration service assembly"
+    ));
+
+    let response = daemon
+        .client
+        .call::<ops::BridgeList>(&PageRequest::default(), DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            result: None,
+            proposal_id: None,
+            reason: Some(reason),
+            ..
+        } if reason == "bridge service assembly"
+    ));
+
+    let response = daemon
+        .client
+        .call::<ops::NotifyList>(&PageRequest::default(), DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            result: None,
+            proposal_id: None,
+            reason: Some(reason),
+            ..
+        } if reason == "notification bridge service assembly"
+    ));
+
+    let response = daemon
+        .client
+        .call::<ops::GatewayStatus>(&Empty {}, DEADLINE)
         .await
         .unwrap();
     assert!(matches!(
@@ -181,7 +259,7 @@ async fn directory_search_is_an_authorized_empty_page_and_webhook_is_typed_absen
             proposal_id: None,
             reason: Some(reason),
             ..
-        } if reason == "webhook registration service"
+        } if reason == "unproven in this build"
     ));
 
     let response = daemon
