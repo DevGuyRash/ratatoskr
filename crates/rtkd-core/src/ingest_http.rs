@@ -1,0 +1,211 @@
+//! Direct creator-to-custodian HTTP ingestion (§17.5). This listener exists only in the
+//! custodian child. The endpoint and its HTTP server never proxy or buffer this request body.
+use crate::{Error, Result};
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, Request, State},
+    response::{IntoResponse, Response},
+    routing::{post, put},
+};
+use futures::StreamExt;
+use http::{StatusCode, header};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use rtk_custodian::{
+    Custodian,
+    protocol::{CreatorContext, IngestAnswer},
+};
+use rtk_ipc::{TokenRegistry, UnixPeerListener};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+const PLANS: usize = 32;
+const CONNECTIONS: usize = 8;
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// Non-value-bearing import metadata, sent directly to the custodian with its creator token.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpImport {
+    pub creator: CreatorContext,
+    pub request: rtk_proto::IngestRequest,
+}
+#[derive(Serialize, Deserialize)]
+pub struct HttpImportPlan {
+    pub request: RequestId,
+}
+struct Shared {
+    custodian: Custodian,
+    tokens: TokenRegistry,
+    principal: PrincipalId,
+    plans: Mutex<BTreeMap<RequestId, HttpImport>>,
+    stop: CancellationToken,
+}
+pub(crate) struct HttpIngest {
+    listener: UnixPeerListener,
+    shared: Arc<Shared>,
+}
+impl HttpIngest {
+    pub(crate) async fn bind(
+        socket: &FsPath,
+        uid: u32,
+        tokens: TokenRegistry,
+        principal: PrincipalId,
+        custodian: Custodian,
+        stop: CancellationToken,
+    ) -> Result<Self> {
+        Ok(Self {
+            listener: UnixPeerListener::bind(socket, uid).await?,
+            shared: Arc::new(Shared {
+                custodian,
+                tokens,
+                principal,
+                plans: Mutex::new(BTreeMap::new()),
+                stop,
+            }),
+        })
+    }
+    pub(crate) async fn run(self, lease: Duration) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        let router = Router::new()
+            .route("/v1/imports", post(prepare))
+            .route("/v1/imports/{request}", put(upload))
+            .with_state(self.shared.clone());
+        let expires = tokio::time::sleep(lease);
+        tokio::pin!(expires);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.shared.stop.cancelled() => break,
+                _ = &mut expires => break,
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { tasks.shutdown().await; return Err(Error::refused(Outcome::Failed, "custodian HTTP connection")); } },
+                accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
+                    if let Ok((stream, _)) = accepted {
+                        let router = router.clone();
+                        let stop = self.shared.stop.clone();
+                        tasks.spawn(async move {
+                            let mut builder = hyper::server::conn::http1::Builder::new();
+                            builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_buf_size(32 * 1024);
+                            let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
+                            tokio::pin!(connection);
+                            // Connection cancellation discards all partially consumed HTTP state.
+                            tokio::select! { _ = stop.cancelled() => {}, _ = tokio::time::timeout(DEADLINE, &mut connection) => {} }
+                        });
+                    }
+                }
+            }
+        }
+        tasks.shutdown().await;
+        Ok(())
+    }
+}
+fn authorized(shared: &Shared, request: &Request) -> bool {
+    let headers = request.headers();
+    headers.get_all(header::AUTHORIZATION).iter().count() == 1
+        && !headers.contains_key(header::ORIGIN)
+        && headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| shared.tokens.verify_authorization(h).is_ok())
+}
+fn json(value: impl Serialize) -> Response {
+    match serde_json::to_vec(&value) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+fn answer(answer: IngestAnswer) -> Response {
+    json(answer)
+}
+fn refused(outcome: Outcome) -> Response {
+    answer(IngestAnswer::Refused(outcome))
+}
+async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let bytes =
+        match axum::body::to_bytes(request.into_body(), rtk_custodian::protocol::MAX_CALL_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => return refused(Outcome::Malformed),
+        };
+    let import: HttpImport = match serde_json::from_slice(&bytes) {
+        Ok(import) => import,
+        Err(_) => return refused(Outcome::Malformed),
+    };
+    if import.creator.principal != shared.principal {
+        return refused(Outcome::PolicyDenied);
+    }
+    if import.request.origin != rtk_proto::IngestOrigin::Import
+        || import.request.value_len == 0
+        || import.request.value_len > rtk_custodian::serve::MAX_VALUE_BYTES
+    {
+        return refused(Outcome::Malformed);
+    }
+    let mut plans = shared.plans.lock().await;
+    if plans.len() >= PLANS {
+        return refused(Outcome::Overloaded);
+    }
+    let mut id = [0; 16];
+    if rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut id).is_err() {
+        return refused(Outcome::Failed);
+    }
+    let id = RequestId::from_bytes(id);
+    if plans.contains_key(&id) {
+        return refused(Outcome::Overloaded);
+    }
+    plans.insert(id, import);
+    json(HttpImportPlan { request: id })
+}
+async fn upload(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(id) = id.parse::<RequestId>() else {
+        return refused(Outcome::Malformed);
+    };
+    let Some(import) = shared.plans.lock().await.remove(&id) else {
+        return refused(Outcome::NotFound);
+    };
+    let expected = import.request.value_len as usize;
+    let value = match value_body(request.into_body(), expected).await {
+        Ok(value) => value,
+        Err(error) => return refused(error.outcome()),
+    };
+    // Only this custodian task has value bytes. put applies the existing signed policy,
+    // registration, custody floor and independent activation rules without a second evaluator.
+    answer(
+        shared
+            .custodian
+            .put(&import.creator, import.request, value)
+            .await,
+    )
+}
+async fn value_body(body: Body, expected: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut value = Zeroizing::new(Vec::with_capacity(expected));
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| Error::refused(Outcome::Malformed, "import body"))?;
+        if chunk.len() > expected.saturating_sub(value.len()) {
+            return Err(Error::refused(Outcome::Malformed, "import length"));
+        }
+        value.extend_from_slice(&chunk);
+    }
+    if value.len() != expected {
+        return Err(Error::refused(Outcome::Malformed, "import length"));
+    }
+    Ok(value)
+}

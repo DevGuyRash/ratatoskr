@@ -780,3 +780,11 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Features:** `default-features = false`. Optional under `adapter-postgres`.
 
 The workspace declaration of `rtk-broker` disables its default features so embedding surfaces choose PostgreSQL and Raft explicitly. The broker package itself keeps its own default features. `rtkd` enables its optional broker process by default and forwards PostgreSQL/Raft explicitly; its minimal build omits the broker and bound-adapter surfaces. Before the SDK is made an unconditional daemon dependency, `rtk-identity` must gate its currently unconditional OpenPGP verifier dependency to preserve the minimal-build contract.
+
+### `memchr`
+
+- **Version · license:** 2.8.3 · `MIT OR Unlicense`
+- **Why:** test-only bounded byte searches in the daemon's process-memory canary proof. Reuses the locked transitive version; no shipped daemon code or new parser is added.
+- **Alternatives considered:** `slice::windows` (correct, but a complete debug-build memory scan held the custodian upload for roughly 28 seconds); shell searches would copy secret bytes into additional processes.
+- **Attack surface:** test harness only; searches bounded read buffers without interpreting their contents. SIMD internals remain in the adopted crate; no first-party unsafe code is added. Publisher and maintainer: BurntSushi and contributors; actively maintained.
+- **Features:** `default-features = false`, `std` for runtime CPU dispatch.

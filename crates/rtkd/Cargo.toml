@@ -46,6 +46,7 @@ adapter-llm = ["rtkd-core/adapter-llm"]
 nix.workspace = true
 
 [dev-dependencies]
+memchr.workspace = true
 rtk-testkit.workspace = true
 rtk-net.workspace = true
 rtk-kt.workspace = true

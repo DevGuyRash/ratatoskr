@@ -19,6 +19,7 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+memchr = { version = "2.8.3", default-features = false, features = ["std"] }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }

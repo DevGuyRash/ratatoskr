@@ -33,6 +33,7 @@ enum Command {
     Describe,
     Gate(Box<GateCall>),
     Creator(PrincipalId),
+    HttpCreator(PrincipalId),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
@@ -92,12 +93,28 @@ impl CustodianPeer {
     /// gate-only method; the HTTP layer must resolve the principal from its own enrollment.
     /// A distinct registry per creator lease avoids shared agent credentials or token import.
     pub async fn creator(&self, principal: PrincipalId) -> Result<CreatorConnection> {
+        self.creator_channel(principal, false).await
+    }
+    /// A direct HTTP ingestion lease served by the custodian child. The returned credential
+    /// authenticates only this principal's metadata and upload requests; it grants no gate use.
+    pub async fn http_creator(&self, principal: PrincipalId) -> Result<CreatorConnection> {
+        self.creator_channel(principal, true).await
+    }
+    async fn creator_channel(
+        &self,
+        principal: PrincipalId,
+        http: bool,
+    ) -> Result<CreatorConnection> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
             .try_fill_bytes(&mut *seed)
             .map_err(|_| Error::refused(Outcome::Failed, "creator token entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
-        let mut bytes = encode(&Command::Creator(principal))?;
+        let mut bytes = encode(&if http {
+            Command::HttpCreator(principal)
+        } else {
+            Command::Creator(principal)
+        })?;
         bytes.extend_from_slice(&*seed);
         match decode(&self.0.call(bytes).await?)? {
             Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
@@ -260,8 +277,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     _ => {
                         // The credential seed is a raw suffix, deliberately outside serialized DTOs.
                         let split = bytes.len().saturating_sub(32);
-                        match decode::<Command>(&bytes[..split]) {
-                            Ok(Command::Creator(principal))
+                        let command = decode::<Command>(&bytes[..split]);
+                        let http = matches!(&command, Ok(Command::HttpCreator(_)));
+                        match command {
+                            Ok(Command::Creator(principal) | Command::HttpCreator(principal))
                                 if bytes.len() >= 32 && creators.len() < MAX_CREATORS =>
                             {
                                 let mut seed = Zeroizing::new([0; 32]);
@@ -271,6 +290,29 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                                     .prefix("creator-")
                                     .tempdir_in(&context.runtime_directory)?;
                                 let socket = directory.path().join("ingest.sock");
+                                if http {
+                                    let cancel = context.cancellation.child_token();
+                                    let server = crate::ingest_http::HttpIngest::bind(
+                                        &socket,
+                                        context.supervisor_uid,
+                                        tokens,
+                                        principal,
+                                        custodian.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await?;
+                                    creators.spawn(async move {
+                                        let result = server.run(CREATOR_LEASE).await;
+                                        cancel.cancel();
+                                        drop(directory);
+                                        result
+                                    });
+                                    context
+                                        .channel
+                                        .send(&encode(&Answer::Creator(socket))?)
+                                        .await?;
+                                    continue;
+                                }
                                 let internal_gate = directory.path().join("gate.sock");
                                 let bindings = CreatorTokens::default();
                                 bindings.bind(token.id(), principal);
@@ -301,7 +343,9 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                                 })?;
                                 Answer::Creator(socket)
                             }
-                            Ok(Command::Creator(_)) => Answer::Refused(Outcome::Overloaded),
+                            Ok(Command::Creator(_) | Command::HttpCreator(_)) => {
+                                Answer::Refused(Outcome::Overloaded)
+                            }
                             _ => Answer::Refused(Outcome::Malformed),
                         }
                     }
@@ -314,6 +358,6 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         tokio::select! { result = &mut work => result, result = &mut serve => result.map_err(domain) }
     };
     context.cancellation.cancel();
-    creators.shutdown().await;
+    while creators.join_next().await.is_some() {}
     result
 }

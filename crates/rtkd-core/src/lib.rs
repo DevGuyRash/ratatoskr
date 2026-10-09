@@ -23,3 +23,6 @@ pub mod sandbox;
 pub mod service;
 pub mod supervisor;
 pub use error::{Error, Result};
+
+#[cfg(unix)]
+pub mod ingest_http;
