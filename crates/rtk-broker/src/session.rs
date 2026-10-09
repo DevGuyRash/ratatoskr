@@ -826,7 +826,8 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        if let Err(error) = self.current(shared, false).await {
+        let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
+        if let Err(error) = self.current(shared, recovery).await {
             if error.outcome() == Outcome::JournalUnavailable {
                 // Keep the authenticated connection available for recovery reads/retries,
                 // but release no queued content while standing cannot be established.
@@ -1100,7 +1101,14 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        while self.ready.len() < max {
+        // A broker starts in one serving mode. In fail-closed mode only stored cursor
+        // catch-up is allowed; unsolicited live frames are never an alternate dispatch path.
+        if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+            while live.try_recv().is_ok() {}
+        }
+        while shared.journals.mode() != crate::journal::ServingMode::FailClosed
+            && self.ready.len() < max
+        {
             match live.try_recv() {
                 Ok(live) => self.absorb(live),
                 Err(_) => break,
@@ -1162,6 +1170,11 @@ impl Outbox {
         };
         if sub.burns.since(then, seq) == crate::hub::Burned::Yes {
             return Ok(true);
+        }
+        if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
+            // Like CursorRead, recovery reads return the surviving stored log without
+            // recording a delivery decision or requiring a writable sequencer lease (§19).
+            return Ok(false);
         }
         Ok(!delivery_allowed(shared, space, seq, sub.recipient).await?)
     }
