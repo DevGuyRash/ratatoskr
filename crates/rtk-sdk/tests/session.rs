@@ -58,7 +58,6 @@ async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agen
     );
     compose.wake = WakeLevel::Normal;
     compose.wake_targets = BTreeSet::from([bob.principal]);
-    let started = Instant::now();
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
 
@@ -74,8 +73,11 @@ async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agen
     })
     .await
     .unwrap();
-    // W1: a Tier-A wake reaches the agent well within a second.
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // This two-endpoint test proves the Tier-A wake and receipt protocol. PRD §15.3 W1
+    // is p99 across 300 active / 5,000 dormant agents and 200 spaces on named reference
+    // hardware, with the build/configuration published. It is not a per-message debug
+    // deadline. OS scheduling and native crypto are outside the deterministic domain
+    // (§15.4); a busy test host cannot certify W1. WAIT is only this test's hang watchdog.
     assert_eq!(dispatched.level, WakeLevel::Normal);
     assert_eq!(dispatched.sender, alice.principal);
     match dispatched.message_value.payload() {

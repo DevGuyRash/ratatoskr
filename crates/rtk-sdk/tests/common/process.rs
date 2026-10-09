@@ -102,8 +102,21 @@ pub async fn child(test: &str, dir: &Path, failpoint: &str) -> std::process::Out
         .env("RTK_SDK_PROCESS_FIXTURE", dir)
         .env("RTK_SDK_PROCESS_FAILPOINT", failpoint)
         .kill_on_drop(true);
-    tokio::time::timeout(WAIT, command.output())
+    // Process startup includes the real Argon2 keystore unlock and competes with all
+    // parallel test processes. It is not a network-response deadline. Keep a bounded,
+    // configurable process watchdog while preserving kill-on-drop on every timeout.
+    let timeout = std::env::var("RTK_TEST_CHILD_TIMEOUT_SECS")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("positive child timeout seconds")
+        })
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(WAIT.saturating_mul(15));
+    assert!(!timeout.is_zero(), "child timeout must be positive");
+    tokio::time::timeout(timeout, command.output())
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap_or_else(|_| panic!("child {test} did not exit within {timeout:?}"))
+        .unwrap_or_else(|error| panic!("could not run child {test}: {error}"))
 }
