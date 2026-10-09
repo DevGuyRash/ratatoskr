@@ -1260,7 +1260,10 @@ fn foreign_delivery(
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()
                 && header.statement.policy_generation <= record.policy.generation
-                && matches!(crate::budget::check(ctx, record, &header.statement), Err(SdkError::Outcome(Outcome::PolicyInputStale))) =>
+                && matches!(
+                    crate::budget::check(ctx, record, &header.statement),
+                    Err(SdkError::Outcome(Outcome::PolicyInputStale))
+                ) =>
         {
             return Ok(Processed::Wait);
         }
