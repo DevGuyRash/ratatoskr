@@ -1,5 +1,6 @@
 //! PRD W2 targets 50 messages/s × 300 members = 15,000 deliveries/s into one space.
 //! This is a durable-write amplification regression, not a claim to meet W2 on this host.
+#![cfg(feature = "postgres")]
 mod common;
 #[path = "common/wal.rs"]
 mod wal;

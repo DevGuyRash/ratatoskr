@@ -1,4 +1,5 @@
 //! Device ownership costs are bounded by the lease period; transient failures retain validity.
+#![cfg(feature = "postgres")]
 mod common;
 #[path = "common/wal.rs"]
 mod wal;

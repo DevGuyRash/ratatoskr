@@ -1544,7 +1544,7 @@ where
                     () = reset.cancelled() => break,
                 };
                 if !handled {
-                    tracing::warn!(?peer, "peer authority events backed up; link reset");
+                    tracing::warn!(?peer, "peer protocol refused; link reset");
                     break;
                 }
             }

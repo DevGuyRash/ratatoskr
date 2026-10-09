@@ -366,7 +366,7 @@ where
 
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
 /// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
-/// with the principal's credential: what a peer whose link just came up is sent again.
+/// with the principal's credential, resuming each scope after the receiver's applied checkpoint.
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
