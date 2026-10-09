@@ -359,7 +359,9 @@ where
                 }
                 // The actor owns admitted work through durable commit, fan-out and wakes.
                 // A caller disappearing may discard its response, never the operation.
+                actor.command_session = Some((session.closer.clone(), session.expires));
                 actor.handle(*command).await;
+                actor.command_session = None;
             }
             command => actor.handle(command).await,
         }
@@ -464,6 +466,7 @@ fn holder_device(lease: SequencerLease) -> DeviceId {
 }
 
 struct Actor<P, J> {
+    command_session: Option<(Arc<crate::hub::Closer>, Timestamp)>,
     shared: Arc<Shared<P, J>>,
     space: SpaceId,
     lease: Option<SequencerLease>,
@@ -533,6 +536,7 @@ where
         ));
         let window = DurationMs::from_millis(limits.wake_budget_window_ms);
         let mut actor = Self {
+            command_session: None,
             space,
             lease: None,
             state,
@@ -664,6 +668,41 @@ where
         Ok(lease)
     }
 
+    /// The cancellation boundary is fence acquisition, before any transaction writes.
+    /// Once acquired, the actor owns the operation through publication even if its caller ends.
+    async fn begin(&mut self, lease: SequencerLease) -> BrokerResult<P::Txn> {
+        let primary = self.shared.journals.primary.clone();
+        let Some((closer, expires)) = self.command_session.take() else {
+            return Ok(primary.sequenced(self.space, lease).await?);
+        };
+        let remaining =
+            std::time::Duration::from_millis(expires.saturating_since(self.now()).as_millis());
+        let tx = tokio::select! {
+            biased;
+            () = closer.closed() => return Err(BrokerError::refused(closer.reason().unwrap_or(Outcome::TimedOut))),
+            () = tokio::time::sleep(remaining) => { closer.close(Outcome::TimedOut); return Err(BrokerError::refused(Outcome::TimedOut)); }
+            tx = primary.sequenced(self.space, lease) => tx?,
+        };
+        if let Some(reason) = crate::session::ended(&closer, expires, self.now()) {
+            return Err(BrokerError::refused(reason));
+        }
+        Ok(tx)
+    }
+
+    /// Journal-only commands recheck the session under their apply fence, before the append.
+    fn session_validation(
+        &mut self,
+    ) -> impl FnOnce() -> rtk_store::StoreResult<()> + Send + 'static {
+        let session = self.command_session.take();
+        let clock = self.shared.clock.clone();
+        move || match session
+            .and_then(|(closer, expires)| crate::session::ended(&closer, expires, clock.now()))
+        {
+            Some(reason) => Err(rtk_store::StoreError::Refused(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// After a `fenced` refusal, stop when it came from the storage fence: this broker no longer
     /// sequences here. A decision's own `fenced` (a losing claim contender, a stale claim
     /// generation) leaves the sequencer in place, so the fence is probed before deposing.
@@ -720,12 +759,15 @@ where
                 | Command::Exists { .. }
                 | Command::LeaseLost
         );
-        if !reads
-            && self.shared.journals.needs_repair(Scope::Space(self.space))
-            && let Err(error) = self.refresh().await
-        {
-            refuse(command, error);
-            return;
+        if !reads && self.shared.journals.needs_repair(Scope::Space(self.space)) {
+            // Repair already committed work independently of the new caller's lifetime.
+            let session = self.command_session.take();
+            let repaired = self.refresh().await;
+            self.command_session = session;
+            if let Err(error) = repaired {
+                refuse(command, error);
+                return;
+            }
         }
         match command {
             Command::SecretRevocation {
@@ -912,10 +954,11 @@ where
             return Err(BrokerError::not_found());
         }
         let lease = self.writable().await?;
+        let validate = self.session_validation();
         let outcome = self
             .shared
             .journals
-            .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
             .await?;
         Ok(ack(&outcome))
     }
@@ -1090,9 +1133,10 @@ where
             generation: policy.generation,
             policy: encode(&policy)?,
         };
+        let validate = self.session_validation();
         shared
             .journals
-            .commit_authority(lease, &event, |_| Box::pin(async { Ok(()) }))
+            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
             .await?;
         self.finish_create(caller, SpaceCreate { policy, ..create }, lease)
             .await
@@ -1108,7 +1152,7 @@ where
     ) -> BrokerResult<SpaceCreated> {
         let shared = self.shared.clone();
         let policy = create.policy;
-        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut txn = self.begin(lease).await?;
         let stored: Option<SpaceState> = txn
             .get(StateTable::Registers, space_state_key())
             .await?
@@ -1178,7 +1222,7 @@ where
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let now = self.now();
-        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
         let key = SendKey {
@@ -1335,7 +1379,7 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         let before_state = encode(&state)?;
         let before_ledger = tx
@@ -1993,12 +2037,7 @@ where
     /// Count each member's undelivered pointers (after its stored cursor).
     async fn count_pending(&mut self) -> BrokerResult<()> {
         let lease = self.writable().await?;
-        let mut txn = self
-            .shared
-            .journals
-            .primary
-            .sequenced(self.space, lease)
-            .await?;
+        let mut txn = self.begin(lease).await?;
         let devices: Vec<DeviceId> = self.roster.members.keys().copied().collect();
         for device in devices {
             let cursor = txn.get_cursor(device).await?.unwrap_or_default();
@@ -2063,7 +2102,7 @@ where
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
-        let mut txn = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         self.member(&caller)?;
         let key = SendKey {
@@ -2282,12 +2321,7 @@ where
             .then_some(())
             .ok_or(BrokerError::refused(Outcome::SignatureInvalid))?;
         let lease = self.writable().await?;
-        let mut txn = self
-            .shared
-            .journals
-            .primary
-            .sequenced(self.space, lease)
-            .await?;
+        let mut txn = self.begin(lease).await?;
         let state = self.sync(&mut txn).await?;
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
@@ -2393,10 +2427,12 @@ where
         };
         let expected = current.generation;
         let budget_slices = policy.budgets.clone();
+        let validate = self.session_validation();
         let outcome = shared
             .journals
             .commit_authority(lease, &event, move |tx| {
                 Box::pin(async move {
+                    validate()?;
                     let stored = rtk_store::ApplyTxn::get(tx, policy_key()).await?;
                     let generation = stored
                         .map(|bytes| rtk_codec::from_slice::<SpacePolicy>(&bytes))
@@ -2426,7 +2462,7 @@ where
         self.shared.journals.require_not_fail_closed()?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
-        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut tx = self.begin(lease).await?;
         let mut results = Vec::with_capacity(requests.len());
         let mut dirty = false;
         for &(recipient, seq) in requests {
@@ -2573,7 +2609,7 @@ where
         };
         let seq = notice.seq;
         let history_key = crate::delivery_outcome::key(seq);
-        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut tx = self.begin(lease).await?;
         let prior = tx.get(StateTable::Registers, history_key).await?;
         let mut history = prior
             .as_ref()
@@ -2737,10 +2773,12 @@ where
             }
             _ => Vec::new(),
         };
+        let validate = self.session_validation();
         let outcome = shared
             .journals
             .commit_evidence(self.space, lease, &event, move |tx| {
                 Box::pin(async move {
+                    validate()?;
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
@@ -2842,12 +2880,7 @@ where
     ) -> BrokerResult<Vec<Seq>> {
         let lease = self.writable().await?;
         let now = self.now();
-        let mut txn = self
-            .shared
-            .journals
-            .primary
-            .sequenced(self.space, lease)
-            .await?;
+        let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
         for (key, notice) in notices {
