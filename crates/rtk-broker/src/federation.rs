@@ -58,7 +58,7 @@ use rtk_proto::{
     AuthorityEvent, BrokerId, DeviceCertificate, Frame, PrincipalCredential, SessionId, Signed,
     Statement,
 };
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, DurationMs, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -436,8 +436,6 @@ pub(crate) struct Federation {
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
-    // Reconnect checkpoints only: a process restart replays from its durable journals.
-    replayed: Mutex<BTreeMap<BrokerId, BTreeMap<rtk_proto::Scope, u64>>>,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
@@ -557,7 +555,6 @@ impl Federation {
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
-            replayed: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1408,6 +1405,31 @@ where
     let Some(federation) = shared.federation.clone() else {
         return;
     };
+    let checkpoint_key = rtk_proto::DedupKey(message_id(
+        "ratatoskr.federation.replay-checkpoint",
+        &[shared.broker_id().as_bytes(), peer.as_bytes()],
+    ));
+    let loaded = async {
+        shared
+            .journals
+            .primary
+            .state(
+                JournalKind::Authority,
+                rtk_proto::Scope::Deployment,
+                checkpoint_key,
+            )
+            .await?
+            .map(|bytes| crate::wire::decode::<BTreeMap<rtk_proto::Scope, u64>>(&bytes))
+            .transpose()
+    }
+    .await;
+    let mut positions = match loaded {
+        Ok(positions) => positions.unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(%error, ?peer, "peer replay checkpoint unavailable");
+            return;
+        }
+    };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
     let epoch = federation.link_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1428,15 +1450,10 @@ where
             },
         );
     tracing::info!(?peer, "peer link up");
-    let positions = federation
-        .replayed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&peer)
-        .cloned()
-        .unwrap_or_default();
     if priority
-        .send(PeerMessage::AuthorityResume { positions })
+        .send(PeerMessage::AuthorityResume {
+            positions: positions.clone(),
+        })
         .await
         .is_err()
     {
@@ -1483,13 +1500,26 @@ where
             let (credential, event, route) = match next {
                 Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
                 Some(ForeignEvent::Position(scope, position)) => {
-                    worker_federation
-                        .replayed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .entry(peer)
-                        .or_default()
-                        .insert(scope, position);
+                    positions.insert(scope, position);
+                    // The checkpoint follows every preceding durable application. Losing a
+                    // checkpoint may replay a batch; it can never skip an unapplied event.
+                    let persisted: BrokerResult<()> = async {
+                        let mut tx = worker
+                            .journals
+                            .primary
+                            .begin_apply(JournalKind::Authority, rtk_proto::Scope::Deployment, None)
+                            .await?;
+                        tx.put(checkpoint_key, crate::wire::encode(&positions)?)
+                            .await?;
+                        tx.commit().await?;
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(error) = persisted {
+                        tracing::warn!(%error, ?peer, "peer replay checkpoint failed; link reset");
+                        worker_reset.cancel();
+                        break;
+                    }
                     continue;
                 }
                 Some(ForeignEvent::Synced) => {

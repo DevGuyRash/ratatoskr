@@ -2483,7 +2483,7 @@ async fn large_snapshot(env: Env) {
     let broker = site
         .start(
             &env,
-            vec![peer],
+            vec![peer.clone()],
             Start {
                 trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
                 ..Start::default()
@@ -2535,6 +2535,17 @@ async fn large_snapshot(env: Env) {
         1050
     );
     drop(fake);
+    broker.stop().await;
+    let broker = site
+        .start(
+            &env,
+            vec![peer],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
     let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
     assert!(fake.recv(Duration::from_millis(100)).await.is_none());
     assert_eq!(fake.resumed.get(&scope), Some(&1050));
