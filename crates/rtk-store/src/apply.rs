@@ -49,6 +49,25 @@ pub trait ApplyTxn: Send {
         seq: rtk_types::Seq,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
+    /// Apply a journaled E1 record at its assigned sequence, with its acknowledgement
+    /// and unacknowledged recipient pointers. The scope fence is already held. Domain state
+    /// and approval consumption written through this transaction commit with the record.
+    /// A conflicting position or deduplication result is refused; identical replay is inert.
+    /// Restoring an earlier record never regresses the sequence high-water mark.
+    fn apply_sequenced(
+        &mut self,
+        item: crate::SequencedItem,
+        recipients: Vec<rtk_types::DeviceId>,
+        acknowledgement: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        let _ = (item, recipients, acknowledgement);
+        async {
+            Err(StoreError::Invalid(
+                "journaled messages are unsupported".into(),
+            ))
+        }
+    }
+
     /// Actual progress read under the primary's scope lock, including the recorded hash.
     fn head(&self) -> JournalHead;
     fn claim(

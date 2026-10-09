@@ -49,6 +49,7 @@ mod context;
 mod delivery_outcome;
 mod device_sessions;
 mod directory;
+mod e1;
 mod error;
 pub mod federation;
 mod feed;

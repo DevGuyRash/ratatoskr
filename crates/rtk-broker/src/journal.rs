@@ -497,6 +497,69 @@ where
         }
     }
 
+    /// Settle any durable E1 append before another writer can use its sequence or ledger state.
+    pub(crate) async fn repair_evidence(&self, space: SpaceId) -> BrokerResult<()> {
+        replay_journal(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            Scope::Space(space),
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)
+    }
+
+    pub(crate) async fn commit_e1(
+        &self,
+        lease: SequencerLease,
+        record: crate::e1::Record,
+        before_state: Vec<u8>,
+        before_ledger: Option<Vec<u8>>,
+    ) -> BrokerResult<AppendOutcome> {
+        self.require_not_fail_closed()?;
+        let scope = Scope::Space(record.operation.space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        let state_key = record.state_key;
+        let ledger_key = crate::budget::key(&record.operation.ledger);
+        let approvals = record.approvals.clone();
+        let key = crate::e1::key(record.item.dedup_key);
+        let body = encode(&crate::e1::Envelope { e1: record })?;
+        rtk_store::commit_journal_first(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            lease,
+            (scope, key, body),
+            move |tx| {
+                Box::pin(async move {
+                    if tx.get_sequenced(StateTable::Registers, state_key).await?
+                        != Some(before_state)
+                        || tx
+                            .get_sequenced(StateTable::LedgerSlices, ledger_key)
+                            .await?
+                            != before_ledger
+                    {
+                        return Err(StoreError::Fenced);
+                    }
+                    for approval in approvals {
+                        if tx
+                            .get(crate::wire::state_key("approval", &approval.0))
+                            .await?
+                            .is_some()
+                        {
+                            return Err(StoreError::Refused(Outcome::PolicyDenied));
+                        }
+                    }
+                    Ok(())
+                })
+            },
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)
+    }
+
     /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
     /// its append is durable, and only then acknowledged. New attempts are refused unless the
     /// broker is fully serving.
@@ -1038,6 +1101,9 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
+        if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
+            return crate::e1::apply(tx, envelope.e1).await;
+        }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
         match &event {
             EvidenceEvent::Attempt(attempt) => {

@@ -10,6 +10,8 @@ use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 on_both! {
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
     approval_consumption_survives_a_crash_before_apply => crash_consumption;
+    e1_settlement_and_consumption_have_one_winner => e1_contention;
+    e1_settlement_and_consumption_survive_each_real_crash_boundary => e1_crashes;
 }
 
 fn approved(
@@ -123,4 +125,194 @@ async fn crash_consumption(env: Env) {
     );
     client.close().await;
     process.stop().await;
+}
+
+async fn funded(client: &mut Client, id: &Identity) -> SpaceId {
+    let space = create_space(client).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    policy.budgets.insert(
+        "compute".into(),
+        rtk_broker::budget::BudgetSlice {
+            ceiling: 1000,
+            concurrency: 64,
+        },
+    );
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+        &client
+            .call(&rtk_broker::wire::PolicyChange { space, policy })
+            .await,
+    )
+    .unwrap();
+    space
+}
+async fn reserve(client: &mut Client, id: &Identity, space: SpaceId) -> RequestId {
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let header = altered_header(id, space, &spec, b"reservation", |h| {
+        h.budget_claim = Some(rtk_proto::BudgetClaim {
+            ledger: "compute".into(),
+            amount: 6,
+        });
+    });
+    let message = message_with(header, space, 0, b"reservation");
+    open_or_refusal::<SendAccepted>(&client.call(&message).await).unwrap();
+    spec.request
+}
+fn e1_settle(
+    space: SpaceId,
+    request: RequestId,
+    approval: ApprovalDigest,
+) -> rtk_broker::wire::ApprovedBudgetSettle {
+    rtk_broker::wire::ApprovedBudgetSettle {
+        operation: rtk_broker::wire::BudgetSettle {
+            space,
+            ledger: "compute".into(),
+            request,
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 1 },
+            idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        },
+        approvals: [approval].into(),
+    }
+}
+async fn e1_contention(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let digest = ApprovalDigest(rtk_crypto::sha256(b"single-use E1 authorization"));
+    let mut operations = Vec::new();
+    for _ in 0..8 {
+        operations.push(e1_settle(
+            space,
+            reserve(&mut client, &id, space).await,
+            digest,
+        ));
+    }
+    client.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&id).await.unwrap();
+    let replies = futures::future::join_all(operations.iter().enumerate().map(|(n, operation)| {
+        let https = &https;
+        async move {
+            https
+                .frames(vec![Frame::wrap(n as u64 + 1, operation).unwrap()])
+                .await
+                .remove(0)
+        }
+    }))
+    .await;
+    let winners: Vec<_> = replies
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.open::<BudgetSettled>().is_ok())
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(winners.len(), 1);
+    let result = replies[winners[0]].open::<BudgetSettled>().unwrap();
+    assert_eq!(
+        (result.reserved, result.settled, result.disputed),
+        (42, 1, 0)
+    );
+    for (n, r) in replies.iter().enumerate() {
+        if n != winners[0] {
+            assert_eq!(refused(r), Outcome::PolicyDenied);
+        }
+    }
+    let reply = https
+        .frames(vec![Frame::wrap(20, &operations[winners[0]]).unwrap()])
+        .await;
+    assert!(reply[0].open::<BudgetSettled>().unwrap().deduplicated);
+    assert_eq!(
+        env.query_count(Db::Evidence, "SELECT count(*) FROM journal_entries", &[])
+            .await,
+        1
+    );
+    // A failed operation consumes no approval: a fresh digest survives an invalid usage report.
+    let fresh = ApprovalDigest(rtk_crypto::sha256(b"still unused after invalid operation"));
+    let request = operations[(winners[0] + 1) % operations.len()]
+        .operation
+        .request;
+    let mut invalid = e1_settle(space, request, fresh);
+    invalid.operation.settlement = rtk_broker::budget::Settlement::Usage { actual: 7 };
+    let reply = https.frames(vec![Frame::wrap(21, &invalid).unwrap()]).await;
+    assert_eq!(refused(&reply[0]), Outcome::BudgetDenied);
+    let valid = e1_settle(space, request, fresh);
+    let reply = https.frames(vec![Frame::wrap(22, &valid).unwrap()]).await;
+    assert!(reply[0].open::<BudgetSettled>().is_ok());
+    broker.stop().await;
+}
+async fn e1_crashes(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let config = write_config(&env, &env.path("broker"), "");
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    client.close().await;
+    process.stop().await;
+    for (index, boundary) in [
+        "journal.before_append",
+        "journal.after_append",
+        "journal.after_domain_write",
+        "journal.after_apply",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let process = Process::spawn(&config, None, false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        let request = reserve(&mut client, &id, space).await;
+        let other_request = reserve(&mut client, &id, space).await;
+        let digest = ApprovalDigest(rtk_crypto::sha256(boundary.as_bytes()));
+        let operation = e1_settle(space, request, digest);
+        let other = e1_settle(space, other_request, digest);
+        client.close().await;
+        process.stop().await;
+        let failpoint = format!("{boundary}=crash");
+        let mut process = Process::spawn(&config, Some(&failpoint), false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        assert!(client.try_call(&operation).await.is_none(), "{boundary}");
+        assert!(
+            !process.exit().await.success(),
+            "the process really crashed at {boundary}"
+        );
+        drop(client);
+        let process = Process::spawn(&config, None, false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        if index == 0 {
+            // Before append neither side commits. The approval can still settle another row.
+            assert!(
+                !open_or_refusal::<BudgetSettled>(&client.call(&other).await)
+                    .unwrap()
+                    .deduplicated
+            );
+            assert_eq!(
+                refused(&client.call(&operation).await),
+                Outcome::PolicyDenied
+            );
+        } else {
+            let result = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+            assert!(
+                result.deduplicated,
+                "operation and consumption both replay at {boundary}"
+            );
+            assert_eq!(
+                refused(&client.call(&other).await),
+                Outcome::PolicyDenied,
+                "consumption survives {boundary}"
+            );
+        }
+        assert_eq!(
+            env.query_count(Db::Evidence, "SELECT count(*) FROM journal_entries", &[])
+                .await,
+            index as i64 + 1,
+            "one append contains both the operation and its consumption"
+        );
+        client.close().await;
+        process.stop().await;
+    }
 }

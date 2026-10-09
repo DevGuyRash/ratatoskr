@@ -361,8 +361,8 @@ pub trait SequencedTxn: Sized + Send {
     fn commit(self) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 }
 
-/// One ciphertext in the sequenced space log.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One ciphertext or public notice in the sequenced space log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequencedItem {
     /// The space.
     pub space: SpaceId,

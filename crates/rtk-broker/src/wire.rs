@@ -93,6 +93,7 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
 }
@@ -221,6 +222,15 @@ pub struct BudgetSettle {
     pub request: rtk_types::RequestId,
     pub settlement: crate::budget::Settlement,
     pub idempotency_key: rtk_proto::IdempotencyKey,
+}
+
+/// Commit an E1 ledger settlement together with the endpoint-verified approval digests.
+/// Approvals satisfy an additional requirement; the caller still needs its spending right
+/// and ownership of the reservation. Consumption and settlement have one durable journal append.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedBudgetSettle {
+    pub operation: BudgetSettle,
+    pub approvals: std::collections::BTreeSet<rtk_proto::ApprovalDigest>,
 }
 
 /// The durable settlement and the slice's resulting totals in ledger units.
@@ -434,6 +444,11 @@ frame_body!(WelcomeDeliver, caps::SIGNATURE_BINDING, ops::WELCOME);
 frame_body!(NoticeDeliver, caps::SIGNATURE_BINDING, ops::NOTICE);
 frame_body!(PolicyChange, caps::SIGNATURE_BINDING, ops::POLICY);
 frame_body!(BudgetSettle, caps::SIGNATURE_BINDING, ops::BUDGET_SETTLE);
+frame_body!(
+    ApprovedBudgetSettle,
+    caps::SIGNATURE_BINDING,
+    ops::APPROVED_BUDGET_SETTLE
+);
 frame_body!(BudgetSettled, caps::SIGNATURE_BINDING, ops::BUDGET_SETTLED);
 frame_body!(
     JoinRequestSubmit,

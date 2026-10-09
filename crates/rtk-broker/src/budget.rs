@@ -99,7 +99,7 @@ fn ledger(slice: &BudgetSlice, rows: &[Row]) -> BrokerResult<BudgetLedger> {
     .restore_reservations(reservations)?)
 }
 
-fn key(name: &str) -> DedupKey {
+pub(crate) fn key(name: &str) -> DedupKey {
     state_key("budget-slice", name.as_bytes())
 }
 

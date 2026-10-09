@@ -71,6 +71,7 @@ pub(crate) enum Command {
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
+        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
         reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
     },
     /// A session owns this request even while it waits in the actor mailbox.
@@ -379,6 +380,20 @@ struct RequestRecord {
     requester: DeviceId,
 }
 
+/// Evidence replay cannot roll back membership/policy progress already restored from authority.
+pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> BrokerResult<Vec<u8>> {
+    let mut restored: SpaceState = decode(&restored)?;
+    if let Some(current) = current {
+        let current: SpaceState = decode(&current)?;
+        restored.next_seq = restored.next_seq.max(current.next_seq);
+        restored.epoch = restored.epoch.max(current.epoch);
+        restored.roster_version = restored.roster_version.max(current.roster_version);
+        restored.policy_generation = restored.policy_generation.max(current.policy_generation);
+        restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+    }
+    encode(&restored)
+}
+
 /// A request's claim state under the space's fence (§14.2).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ClaimRecord {
@@ -587,6 +602,7 @@ where
 
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
+        self.shared.journals.repair_evidence(self.space).await?;
         if let Some(lease) = self.lease {
             if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
                 return Err(BrokerError::refused(Outcome::Fenced));
@@ -687,9 +703,10 @@ where
             Command::BudgetSettle {
                 caller,
                 settle,
+                approvals,
                 reply,
             } => {
-                let result = self.settle_budget(caller, settle).await;
+                let result = self.settle_budget(caller, settle, approvals).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1252,13 +1269,24 @@ where
         &mut self,
         caller: Caller,
         settle: crate::wire::BudgetSettle,
+        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
     ) -> BrokerResult<crate::wire::BudgetSettled> {
+        if approvals
+            .as_ref()
+            .is_some_and(|a| a.is_empty() || a.len() > 4096)
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
         let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
         let mut state = self.sync(&mut tx).await?;
+        let before_state = encode(&state)?;
+        let before_ledger = tx
+            .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
+            .await?;
         self.member(&caller)?;
         let role_rights = self.policy.rights_of(caller.principal);
         authorize(
@@ -1280,8 +1308,40 @@ where
             if prior != digest {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
+            drop(tx);
+            if let Some(expected) = &approvals {
+                let prior = shared
+                    .journals
+                    .primary
+                    .state(
+                        JournalKind::Evidence,
+                        Scope::Space(self.space),
+                        crate::e1::approvals_key(key),
+                    )
+                    .await?;
+                if prior != Some(encode(expected)?) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+            }
             result.deduplicated = true;
             return Ok(result);
+        }
+        if let Some(approvals) = &approvals {
+            for approval in approvals {
+                if shared
+                    .journals
+                    .primary
+                    .state(
+                        JournalKind::Evidence,
+                        Scope::Space(self.space),
+                        state_key("approval", &approval.0),
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+            }
         }
         let slice = self
             .policy
@@ -1302,8 +1362,8 @@ where
             epoch: state.epoch,
             notice: Notice::BudgetSettled {
                 request: settle.request,
-                ledger: settle.ledger,
-                settlement: settle.settlement,
+                ledger: settle.ledger.clone(),
+                settlement: settle.settlement.clone(),
             },
         });
         let item = tx.append_ciphertext(key, record.encode()?).await?;
@@ -1320,7 +1380,41 @@ where
         tx.put_dedup(key, encode(&(digest, &result))?).await?;
         self.queue_pointers(&mut tx, &record, item.seq, caller.device)
             .await?;
-        tx.commit().await?;
+        let ledger = tx
+            .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let mut recipients = Vec::new();
+        for device in self.roster.members.keys() {
+            if tx.queue(*device).await?.contains(&item.seq) {
+                recipients.push(*device);
+            }
+        }
+        // Preparation is rolled back. Re-read its inputs under the journal apply fence before
+        // appending; only that append commits the operation and its approval consumptions.
+        drop(tx);
+        let committed = shared
+            .journals
+            .commit_e1(
+                lease,
+                crate::e1::Record {
+                    operation: settle,
+                    item: item.clone(),
+                    acknowledgement: encode(&(digest, &result))?,
+                    recipients,
+                    state_key: space_state_key(),
+                    state: encode(&state)?,
+                    ledger,
+                    approvals: approvals.unwrap_or_default(),
+                    at: now,
+                },
+                before_state,
+                before_ledger,
+            )
+            .await;
+        let refreshed = self.count_pending().await;
+        committed?;
+        refreshed?;
         self.state = state;
         self.publish(item.seq, item.generation, record).await;
         Ok(result)

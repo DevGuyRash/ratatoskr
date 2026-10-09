@@ -33,6 +33,7 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     journal: &J,
     claim: SeqClaim,
 ) {
+    messages(primary, journal).await;
     let space = SpaceId::from_bytes([124; 16]);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([124; 32]));
     let recipient = DeviceId::from_bytes([124; 16]);
@@ -179,4 +180,150 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     .unwrap_err();
     assert_eq!(denied.outcome(), Outcome::PolicyDenied);
     assert_eq!(journal.head(Scope::Space(space)).await.unwrap(), head);
+}
+
+fn message_item() -> SequencedItem {
+    SequencedItem {
+        space: SpaceId::from_bytes([125; 16]),
+        seq: Seq(1),
+        generation: Generation(1),
+        dedup_key: DedupKey([125; 32]),
+        ciphertext: b"E1 completion notice".to_vec(),
+    }
+}
+fn apply_sequenced<'a, T: ApplyTxn>(tx: &'a mut T, _entry: &'a JournalEntry) -> ApplyFuture<'a> {
+    Box::pin(async move {
+        tx.apply_sequenced(
+            message_item(),
+            vec![DeviceId::from_bytes([125; 16])],
+            b"accepted".to_vec(),
+        )
+        .await?;
+        tx.put(DedupKey([126; 32]), b"consumed".to_vec()).await
+    })
+}
+async fn messages<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
+    let item = message_item();
+    let scope = Scope::Space(item.space);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([125; 32]));
+    primary
+        .advance_generation(item.space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, Some(lease))
+        .await
+        .unwrap();
+    tx.apply_sequenced(
+        item.clone(),
+        vec![DeviceId::from_bytes([125; 16])],
+        b"accepted".to_vec(),
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    assert!(
+        primary
+            .read_space_from(item.space, Seq(0), 8)
+            .await
+            .unwrap()
+            .is_empty(),
+        "preparation rolls back"
+    );
+    commit_journal_first(
+        primary,
+        journal,
+        JournalKind::Evidence,
+        lease,
+        (
+            scope,
+            DedupKey([127; 32]),
+            b"operation plus consumption".to_vec(),
+        ),
+        |_| Box::pin(async { Ok(()) }),
+        &apply_sequenced,
+    )
+    .await
+    .unwrap();
+    replay_journal(
+        primary,
+        journal,
+        JournalKind::Evidence,
+        scope,
+        &apply_sequenced,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        primary
+            .read_space_from(item.space, Seq(0), 8)
+            .await
+            .unwrap(),
+        vec![item.clone()]
+    );
+    assert_eq!(
+        primary
+            .state(JournalKind::Evidence, scope, DedupKey([126; 32]))
+            .await
+            .unwrap(),
+        Some(b"consumed".to_vec())
+    );
+    let mut tx = primary.sequenced(item.space, lease).await.unwrap();
+    let recipient = DeviceId::from_bytes([125; 16]);
+    assert_eq!(tx.queue(recipient).await.unwrap(), vec![Seq(1)]);
+    assert_eq!(
+        tx.get_dedup(item.dedup_key).await.unwrap(),
+        Some(b"accepted".to_vec())
+    );
+    tx.set_cursor(recipient, Seq(1)).await.unwrap();
+    tx.prune_acknowledged(recipient).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, Some(lease))
+        .await
+        .unwrap();
+    tx.apply_sequenced(item.clone(), vec![recipient], b"accepted".to_vec())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = primary.sequenced(item.space, lease).await.unwrap();
+    assert!(
+        tx.queue(recipient).await.unwrap().is_empty(),
+        "replay never resurrects acknowledged pointers"
+    );
+    drop(tx);
+    for wrong in [
+        SequencedItem {
+            ciphertext: b"conflict".to_vec(),
+            ..item.clone()
+        },
+        SequencedItem {
+            space: SpaceId::from_bytes([126; 16]),
+            ..item.clone()
+        },
+    ] {
+        let mut tx = primary
+            .begin_apply(JournalKind::Evidence, scope, Some(lease))
+            .await
+            .unwrap();
+        assert!(
+            tx.apply_sequenced(wrong, vec![], b"accepted".to_vec())
+                .await
+                .is_err()
+        );
+    }
+    primary
+        .advance_generation(item.space, Generation(2), lease.holder)
+        .await
+        .unwrap();
+    assert!(matches!(
+        primary
+            .begin_apply(JournalKind::Evidence, scope, Some(lease))
+            .await,
+        Err(StoreError::Fenced)
+    ));
 }

@@ -1507,6 +1507,19 @@ where
             let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
                 caller,
                 settle,
+                approvals: None,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
+            let approved: wire::ApprovedBudgetSettle = frame.open()?;
+            let space = handle(shared, approved.operation.space);
+            let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
+                caller,
+                settle: approved.operation,
+                approvals: Some(approved.approvals),
                 reply,
             })
             .await?;
@@ -1920,6 +1933,13 @@ where
         return None;
     }
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
+            frame
+                .open::<wire::ApprovedBudgetSettle>()
+                .ok()?
+                .operation
+                .space
+        }
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
             frame.open::<SendMessage>().ok()?.header.statement.space
         }
