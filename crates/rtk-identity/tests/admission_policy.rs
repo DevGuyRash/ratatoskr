@@ -95,7 +95,7 @@ fn platform_only_user_has_no_leaf_in_an_unlinked_bridged_pair() {
     };
     assert!(request.lock.permits(bridge));
     assert!(request.lock.permits(counterpart));
-    assert!(!request.lock.permits(PrincipalId::from_bytes([99;16])));
+    assert!(!request.lock.permits(PrincipalId::from_bytes([99; 16])));
     assert!(validate_add_commit(&request, &policy, Timestamp::from_millis(3)).is_ok());
     for lock in [
         MembershipLock::UnlinkedBridgedPair {
