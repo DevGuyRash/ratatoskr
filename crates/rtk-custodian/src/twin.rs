@@ -38,11 +38,11 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
                     },
                 }
             }
-            // No reviewed collision entropy: the conservative bound p_f = 1/2 is shown.
+            // Without reviewed collision evidence only the trivial bound is justified.
             FieldRuleSpec::Compared { .. } => FieldRule::Compared {
                 bound: CollisionBound::Probability {
                     numerator: 1,
-                    denominator: 2,
+                    denominator: 1,
                 },
             },
             FieldRuleSpec::Volatile => FieldRule::Volatile,

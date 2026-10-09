@@ -169,7 +169,7 @@ pub enum FieldType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldRuleSpec {
     /// Released only when it matched byte for byte; `near_uniform_bits` > 0 claims the 2^−m
-    /// headline, otherwise the field's p_f bound is 1/2 (shown on the handle).
+    /// headline, otherwise only the trivial p_f bound of 1 is justified.
     Compared {
         /// Reviewed collision entropy H2 of the field, or 0.
         near_uniform_bits: u32,

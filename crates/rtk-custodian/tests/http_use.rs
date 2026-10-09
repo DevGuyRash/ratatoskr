@@ -973,6 +973,13 @@ async fn twin_gated_reads_release_only_matching_fields_and_are_uncharged() {
     assert_eq!(keys.len(), 2);
     let explanation = world.custodian.explain(primary.handle).await.unwrap();
     assert_eq!(explanation.spent_bits, 0.0);
+    assert!(
+        explanation
+            .handle
+            .labels()
+            .iter()
+            .any(|label| { label == "worst admissible compared field p_f = 1" })
+    );
 }
 
 /// APX-G-TWIN-GATED-READ (AT-G7): a destination that reflects the credential makes the pair
