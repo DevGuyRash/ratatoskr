@@ -5791,6 +5791,7 @@ version = "0.1.0"
 dependencies = [
  "biscuit-auth",
  "proptest",
+ "rtk-codec",
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",

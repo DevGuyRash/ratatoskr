@@ -338,7 +338,7 @@ fn transported_filter_binds_projection_and_authenticated_context() {
     )
     .unwrap();
     let wire = filter.to_wire();
-    let decoded = wire;
+    let decoded: rtk_proto::BrokerConsentFilter = rtk_codec::from_slice(&rtk_codec::to_vec(&wire).unwrap()).unwrap();
     let import = |wire: &rtk_proto::BrokerConsentFilter| {
         BrokerConsentFilter::from_wire(wire, decoded.manifest.principal, "broker", decoded.holder)
     };
@@ -456,4 +456,32 @@ fn imported_bridge_and_derivative_rules_are_refused_like_issuance() {
         let wire = signed_projection(ConsentManifest { rules: vec![rule], ..base.clone() });
         assert!(BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder).is_err());
     }
+}
+
+#[test]
+fn imports_validate_attenuated_windows_rights_and_lapsed_lifetimes() {
+    let rules = vec![rule(ConsentSubject::Anyone, ConsentDecision::Deny, ConsentAction::Dispatch, None),
+        rule(ConsentSubject::Anyone, ConsentDecision::Deny, ConsentAction::Wake, None)];
+    let opt = rules.iter().map(RuleRef::from_rule).collect();
+    let wire = issue(rules, opt, Some((10, rtk_types::DurationMs::from_secs(60)))).unwrap().to_wire();
+    let attenuate = |attenuation: Attenuation| {
+        let mut child = wire.clone();
+        child.token = CapabilityToken::from_bytes(wire.token.clone()).unwrap().attenuate_to(
+            CapabilityRoot::from_bytes(wire.root),
+            &biscuit_auth::PrivateKey::from_bytes(&[2;32], biscuit_auth::builder::Algorithm::Ed25519).unwrap(),
+            wire.holder, &attenuation, &mut SeededRng::from_u64(9)).unwrap().to_bytes();
+        child
+    };
+    let second_window = attenuate(Attenuation { constraints: [Constraint::RateLimit {
+        maximum: 20, window: rtk_types::DurationMs::from_secs(120),
+    }].into(), ..Attenuation::default() });
+    assert!(BrokerConsentFilter::from_wire(&second_window, wire.manifest.principal, "broker", wire.holder).is_err());
+    let missing_right = attenuate(Attenuation { rights: Some([Right::new("consent:wake").unwrap()].into()),
+        ..Attenuation::default() });
+    assert!(BrokerConsentFilter::from_wire(&missing_right, wire.manifest.principal, "broker", wire.holder).is_err());
+    let now = Timestamp::from_millis(61 * 60_000);
+    let lapsed = BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder).unwrap();
+    assert!(!lapsed.applies_at(now, ConsentAction::Dispatch));
+    assert!(lapsed.permits(now, ConsentAction::Dispatch, WakeLevel::None,
+        &ConsentWorld::default(), &[], now).unwrap());
 }
