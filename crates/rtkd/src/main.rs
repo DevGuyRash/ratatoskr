@@ -326,6 +326,7 @@ async fn run(
             },
         );
         let classes = rtk_api::dto::ClassReport {
+            construction_id: Some(report.construction_id.to_owned()),
             enforcement: report.x.class,
             custodian: report.sc.class,
             controller: report.cc.class,

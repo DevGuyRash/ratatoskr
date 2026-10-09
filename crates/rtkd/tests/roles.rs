@@ -285,6 +285,7 @@ async fn run_serves_typed_http_with_a_real_custodian_and_sigterm_reaps_it() {
                         .contains(&rtk_api::dto::DaemonRole::Custodian)
                 );
                 assert_eq!(result.classes.custodian, rtk_types::CustodianClass::Sc3);
+                assert_eq!(result.classes.construction_id.as_deref(), Some("none"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

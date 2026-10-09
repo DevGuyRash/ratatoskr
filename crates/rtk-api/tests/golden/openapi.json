@@ -1136,6 +1136,13 @@
           "basis": {
             "$ref": "#/components/schemas/ClassBasis"
           },
+          "construction_id": {
+            "description": "Stable identifier from the daemon classifier. None means a legacy peer did not report\nthe construction; it must never be interpreted as evidence for a stronger class.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "controller": {
             "$ref": "#/components/schemas/ControllerSeparation"
           },

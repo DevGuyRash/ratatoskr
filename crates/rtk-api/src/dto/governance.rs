@@ -29,6 +29,10 @@ pub struct UpResult {
 /// Earned classes and their basis, computed only by the daemon platform classifier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClassReport {
+    /// Stable identifier from the daemon classifier. None means a legacy peer did not report
+    /// the construction; it must never be interpreted as evidence for a stronger class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construction_id: Option<String>,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
     #[schemars(with = "Via<CustodianClass>")]
