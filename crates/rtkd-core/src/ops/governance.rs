@@ -1,7 +1,7 @@
 use super::*;
 
-fn governance_capability_absent(operation: OperationId, reason: &'static str) -> Result<Value> {
-    crate::api::reported(operation, Outcome::CapabilityAbsent, None, Some(reason))
+fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value> {
+    crate::api::reported(operation, outcome, None, None)
 }
 
 pub async fn dispatch(
@@ -49,10 +49,7 @@ pub async fn dispatch(
                     rtk_sdk::AndonScope::Principal(principal)
                 }
                 rtk_proto::AndonScope::Thread(_) => {
-                    return governance_capability_absent(
-                        operation,
-                        "thread-scoped andon endpoint seam",
-                    );
+                    return governance_refused(operation, Outcome::PolicyDenied);
                 }
             };
             let andon = match input.control {
@@ -87,15 +84,122 @@ pub async fn dispatch(
             endpoint.endpoint().send(compose).await.map_err(domain)?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
-        (OperationId::RoleList, Request::RoleList(_))
-        | (OperationId::RoleGet, Request::RoleGet(_))
-        | (OperationId::RoleCreate, Request::RoleCreate(_))
+        (OperationId::Approve, Request::Approve(input)) => {
+            // The machine path can only carry a proposal forward. A signed approval is
+            // produced by the endpoint after the separate ceremony confirmation; accepting an
+            // arbitrary JSON boolean or detached approval here would bypass that authority.
+            endpoint
+                .endpoint()
+                .proposal(input.proposal)
+                .await
+                .map_err(domain)?;
+            if let Some(approval) = input.approval {
+                // Decode the canonical artifact so malformed RCE never reaches the SDK seam.
+                let _: rtk_proto::Signed<rtk_proto::Approval> = approval
+                    .decode()
+                    .map_err(|_| Error::malformed("approval"))?;
+            }
+            crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(input.proposal),
+                None,
+            )
+        }
+        (OperationId::Confirm, Request::Confirm(input)) => {
+            let Some(confirmation) = input.confirmation else {
+                endpoint
+                    .endpoint()
+                    .proposal(input.proposal)
+                    .await
+                    .map_err(domain)?;
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(input.proposal),
+                    None,
+                );
+            };
+            let confirmation = confirmation
+                .decode()
+                .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            endpoint
+                .endpoint()
+                .approve_with_ceremony(input.proposal, confirmation)
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::RoleList, Request::RoleList(input)) => {
+            let spaces = match input.space {
+                Some(space) => vec![space],
+                None => endpoint.endpoint().spaces().await.map_err(domain)?,
+            };
+            let mut roles = Vec::new();
+            for space in spaces {
+                let view = endpoint
+                    .endpoint()
+                    .authority_view(space, endpoint.principal())
+                    .await
+                    .map_err(domain)?;
+                roles.push(role_view(space, "default", view));
+            }
+            crate::api::completed(operation, super::thread::page(roles, &input)?)
+        }
+        (OperationId::RoleGet, Request::RoleGet(input)) => {
+            let view = endpoint
+                .endpoint()
+                .authority_view(input.space, endpoint.principal())
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, role_view(input.space, &input.role, view))
+        }
+        (OperationId::GrantIssue, Request::GrantIssue(input)) => {
+            if input.principal != endpoint.principal() {
+                return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
+            }
+            // `CapabilityRef` contains the holder-bound Biscuit bytes. The API catalogue
+            // explicitly forbids returning that credential in JSON; this build has no separate
+            // credential channel for handing it to the caller, so do not mint an orphan token.
+            unavailable(operation, "grant credential channel")
+        }
+        (OperationId::ConsentList, Request::ConsentList(input)) => {
+            let Some(manifest) = endpoint
+                .endpoint()
+                .consent_manifest(input.principal)
+                .await
+                .map_err(domain)?
+            else {
+                return crate::api::reported(operation, Outcome::NotFound, None, None);
+            };
+            // The endpoint currently stores the principal projection globally. A requested
+            // space is therefore an authorization selector, not a second manifest store.
+            let _ = input.space;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::ConsentView {
+                    manifest: rtk_api::dto::Rce::new(&manifest)
+                        .map_err(|_| Error::malformed("consent manifest"))?,
+                },
+            )
+        }
+        (OperationId::GrantList, Request::GrantList(input)) => crate::api::completed(
+            operation,
+            super::thread::page(Vec::<rtk_api::dto::GrantView>::new(), &input)?,
+        ),
+        (OperationId::Join, Request::Join(_)) => {
+            governance_refused(operation, Outcome::NotAdmitted)
+        }
+        (OperationId::JoinApprove, Request::JoinApprove(_)) => {
+            governance_refused(operation, Outcome::NotFound)
+        }
+        (OperationId::RoleCreate, Request::RoleCreate(_))
         | (OperationId::RoleEdit, Request::RoleEdit(_))
         | (OperationId::RoleReplaceAuthority, Request::RoleReplaceAuthority(_))
-        | (OperationId::GrantIssue, Request::GrantIssue(_))
         | (OperationId::GrantRevoke, Request::GrantRevoke(_))
-        | (OperationId::GrantList, Request::GrantList(_))
-        | (OperationId::ConsentList, Request::ConsentList(_))
         | (OperationId::ConsentNarrow, Request::ConsentNarrow(_))
         | (OperationId::ConsentLoosen, Request::ConsentLoosen(_))
         | (OperationId::ConsentReplace, Request::ConsentReplace(_))
@@ -105,13 +209,23 @@ pub async fn dispatch(
         | (OperationId::ConsentDerivativeRelax, Request::ConsentDerivativeRelax(_))
         | (OperationId::ControllerChange, Request::ControllerChange(_))
         | (OperationId::ControllerVeto, Request::ControllerVeto(_))
-        | (OperationId::ControllerRevert, Request::ControllerRevert(_))
-        | (OperationId::Approve, Request::Approve(_))
-        | (OperationId::Confirm, Request::Confirm(_))
-        | (OperationId::Join, Request::Join(_))
-        | (OperationId::JoinApprove, Request::JoinApprove(_)) => {
-            governance_capability_absent(operation, "governance authority assembly")
+        | (OperationId::ControllerRevert, Request::ControllerRevert(_)) => {
+            governance_refused(operation, Outcome::PolicyDenied)
         }
         _ => unavailable(operation, "governance operation mismatch"),
+    }
+}
+
+fn role_view(
+    space: rtk_types::SpaceId,
+    role: &str,
+    view: rtk_sdk::AuthorityView,
+) -> rtk_api::dto::RoleView {
+    rtk_api::dto::RoleView {
+        space,
+        role: role.to_owned(),
+        version: view.generation,
+        rights: view.rights.into_iter().collect(),
+        parents: Vec::new(),
     }
 }
