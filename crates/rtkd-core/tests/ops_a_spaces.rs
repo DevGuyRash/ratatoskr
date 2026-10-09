@@ -129,6 +129,14 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
         daemon.call::<SpaceCreate>(&create).await,
         Outcome::TargetUnavailable,
     );
+    let mut apply = solo();
+    apply.required_capabilities = vec!["rtk.cap.unsupported-space-option/1".parse().unwrap()];
+    outcome(
+        daemon
+            .call::<TemplateApply>(&TemplateApplyRequest { create: apply })
+            .await,
+        Outcome::TargetUnavailable,
+    );
     assert_eq!(
         completed(daemon.call::<SpaceList>(&page(None, 10)).await)
             .items
