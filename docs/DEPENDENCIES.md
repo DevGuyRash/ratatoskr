@@ -780,3 +780,11 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Alternatives considered:** handwritten Unicode tables or omitting normalization would break real PostgreSQL credentials.
 - **Attack surface:** bounded in-custodian password text; no I/O, logging or serialization. The normalized result is immediately held in a zeroizing buffer. Maintained within the rust-postgres ecosystem, already transitive through postgres-protocol.
 - **Features:** `default-features = false`. Optional under `adapter-postgres`.
+
+### `sha1`
+
+- **Version · license:** 0.11 · `MIT OR Apache-2.0`.
+- **Why:** Twilio's specified HMAC-SHA1 request-signature verifier inside the custodian; the existing workspace `hmac` supplies HMAC. SHA-1 is not used for signatures, object identities, password storage or any new protocol.
+- **Alternatives considered:** reimplementing the provider's MAC or substituting SHA-256 would violate the provider protocol. The selected RustCrypto version is already in Cargo.lock through adopted SSH dependencies.
+- **Attack surface:** bounded webhook URL/form bytes and a custodian-owned secret. Only the verification verdict leaves custody; no raw MAC oracle is exposed.
+- **Features:** `default-features = false`; optional under `rtk-custodian/adapter-platform-twilio`.

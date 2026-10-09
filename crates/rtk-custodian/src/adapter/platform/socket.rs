@@ -1,0 +1,296 @@
+use super::*;
+use rtk_net::{Limits, SendProgress, WebSocket, WebSocketMessage};
+use serde_json::{Value, json};
+
+pub(super) struct Session {
+    events: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    acknowledgments: tokio::sync::mpsc::Sender<String>,
+    pending: Option<(String, Vec<u8>)>,
+    tasks: tokio::task::JoinSet<()>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.tasks.abort_all();
+    }
+}
+struct Connected {
+    socket: WebSocket,
+    cursor: Option<Cursor>,
+    heartbeat: Option<tokio::time::Interval>,
+    awaiting_heartbeat: bool,
+}
+async fn send(socket: &mut WebSocket, value: &Value) -> Result<()> {
+    let text = serde_json::to_string(value).map_err(|_| fixed_error())?;
+    socket
+        .send(WebSocketMessage::Text(text.into()), SendProgress::default())
+        .await?;
+    Ok(())
+}
+async fn receive(socket: &mut WebSocket) -> Result<Value> {
+    for _ in 0..16 {
+        match socket.receive().await? {
+            Some(WebSocketMessage::Text(s)) => {
+                return serde_json::from_str(&s).map_err(|_| fixed_error());
+            }
+            Some(WebSocketMessage::Binary(s)) => {
+                return serde_json::from_slice(&s).map_err(|_| fixed_error());
+            }
+            Some(WebSocketMessage::Ping(bytes)) => {
+                socket
+                    .send(WebSocketMessage::Pong(bytes), SendProgress::default())
+                    .await?
+            }
+            Some(WebSocketMessage::Pong(_)) => {}
+            _ => return Err(fixed_error()),
+        }
+    }
+    Err(fixed_error())
+}
+impl Custodian {
+    pub(super) async fn platform_socket(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        session: Option<super::Session>,
+    ) -> Result<(super::Session, Vec<u8>)> {
+        let Request::Socket {
+            acknowledge,
+            resume,
+        } = &plan.request
+        else {
+            return Err(outside());
+        };
+        let mut session = match session {
+            Some(super::Session::Socket(s)) => s,
+            _ => self.socket_open(plan, dest, value, resume.as_ref()).await?,
+        };
+        if let Some((id, body)) = &session.pending {
+            if acknowledge.as_ref() != Some(id) {
+                let body = body.clone();
+                return Ok((super::Session::Socket(session), body));
+            }
+            session
+                .acknowledgments
+                .try_send(id.clone())
+                .map_err(|_| fixed_error())?;
+            session.pending = None;
+        }
+        let body = session.events.recv().await.ok_or_else(fixed_error)??;
+        if plan.platform == "slack" {
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
+            let id = json
+                .get("acknowledge")
+                .and_then(Value::as_str)
+                .ok_or_else(fixed_error)?;
+            session.pending = Some((id.into(), body.clone()));
+        }
+        Ok((super::Session::Socket(session), body))
+    }
+    async fn socket_open(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        resume: Option<&Cursor>,
+    ) -> Result<Session> {
+        let gateway = rtk_net::Destination::parse(&plan.gateway)?;
+        if gateway.protocol() != rtk_net::Protocol::Wss {
+            return Err(outside());
+        }
+        let url = if plan.platform == "slack" {
+            let (status, body) = self
+                .platform_http(
+                    plan,
+                    dest,
+                    value,
+                    "POST",
+                    "/api/apps.connections.open",
+                    "application/x-www-form-urlencoded",
+                    Vec::new(),
+                )
+                .await?;
+            if status != 200 {
+                return Err(fixed_error());
+            }
+            let reply: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
+            if reply.get("ok") != Some(&Value::Bool(true)) {
+                return Err(fixed_error());
+            }
+            let url = reply
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(fixed_error)?;
+            let actual = rtk_net::Destination::parse(url)?;
+            if actual.origin() != gateway.origin() || actual.protocol() != rtk_net::Protocol::Wss {
+                return Err(outside());
+            }
+            url.to_owned()
+        } else {
+            plan.gateway.clone()
+        };
+        let network = self
+            .network(Some(plan.gateway_pin))
+            .ok_or(Error::from(Outcome::CapabilityAbsent))?;
+        let mut socket = network
+            .connect_websocket(
+                rtk_net::Destination::parse(&url)?,
+                Limits {
+                    absolute: rtk_types::DurationMs::from_mins(3),
+                    request_bytes: 16 * 1024,
+                    response_bytes: 256 * 1024,
+                    ..Default::default()
+                },
+                SendProgress::default(),
+            )
+            .await?;
+        let mut heartbeat = None;
+        if plan.platform == "discord" {
+            let hello = receive(&mut socket).await?;
+            if hello.get("op").and_then(Value::as_u64) != Some(10) {
+                return Err(fixed_error());
+            }
+            let ms = hello
+                .pointer("/d/heartbeat_interval")
+                .and_then(Value::as_u64)
+                .filter(|ms| (100..=120_000).contains(ms))
+                .ok_or_else(fixed_error)?;
+            let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+            let identify = if let Some(cursor) = resume {
+                json!({"op":6,"d":{"token":token,"session_id":cursor.session,"seq":cursor.sequence}})
+            } else {
+                json!({"op":2,"d":{"token":token,"intents":37377,"properties":{"os":"linux","browser":"ratatoskr","device":"ratatoskr"}}})
+            };
+            send(&mut socket, &identify).await?;
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            heartbeat = Some(interval);
+        }
+        let resume_cursor = resume.cloned();
+        let (events_tx, events) = tokio::sync::mpsc::channel(4);
+        let (acknowledgments, acknowledgments_rx) = tokio::sync::mpsc::channel(4);
+        let mut tasks = tokio::task::JoinSet::new();
+        let slack = plan.platform == "slack";
+        let scrubber = crate::scrub::Scrubber::new(value.expose());
+        tasks.spawn(async move {
+            let connected = Connected {
+                socket,
+                cursor: resume_cursor,
+                heartbeat,
+                awaiting_heartbeat: false,
+            };
+            if let Err(error) =
+                drive(connected, slack, &events_tx, acknowledgments_rx, scrubber).await
+            {
+                let _ = events_tx.try_send(Err(error));
+            }
+        });
+        Ok(Session {
+            events,
+            acknowledgments,
+            pending: None,
+            tasks,
+        })
+    }
+}
+
+// The session owns this task. Heartbeats continue while its client seals an event or uploads
+// an attachment. Full queues close the session; the caller resumes from its committed cursor.
+async fn drive(
+    mut state: Connected,
+    slack: bool,
+    events: &tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
+    mut acks: tokio::sync::mpsc::Receiver<String>,
+    scrubber: crate::scrub::Scrubber,
+) -> Result<()> {
+    let mut outstanding = std::collections::BTreeSet::new();
+    loop {
+        let json = tokio::select! {
+            acknowledgment=acks.recv() => {
+                let id=acknowledgment.ok_or_else(fixed_error)?;
+                if !outstanding.remove(&id) {return Err(fixed_error());}
+                send(&mut state.socket,&json!({"envelope_id":id})).await?;
+                continue;
+            }
+            event=receive(&mut state.socket) => event?,
+            _=async {match &mut state.heartbeat {Some(tick)=>{tick.tick().await;},None=>std::future::pending::<()>().await}} => {
+                if state.awaiting_heartbeat {return Err(fixed_error());}
+                send(&mut state.socket,&json!({"op":1,"d":state.cursor.as_ref().map(|c|c.sequence)})).await?;
+                state.awaiting_heartbeat=true;
+                continue;
+            }
+        };
+        let body = if slack {
+            match json.get("type").and_then(Value::as_str) {
+                Some("hello") => continue,
+                Some("events_api" | "slash_commands" | "interactive") => {}
+                _ => return Err(fixed_error()),
+            }
+            let id = json
+                .get("envelope_id")
+                .and_then(Value::as_str)
+                .ok_or_else(fixed_error)?;
+            atom(id, 256)?;
+            if outstanding.len() >= 4 {
+                return Err(Outcome::Overloaded.into());
+            }
+            outstanding.insert(id.to_owned());
+            serde_json::to_vec(&json!({"event":json.get("payload").ok_or_else(fixed_error)?,"acknowledge":id,"cursor":null})).map_err(|_|fixed_error())?
+        } else {
+            match json.get("op").and_then(Value::as_u64) {
+                Some(11) => {
+                    state.awaiting_heartbeat = false;
+                    continue;
+                }
+                Some(1) => {
+                    send(
+                        &mut state.socket,
+                        &json!({"op":1,"d":state.cursor.as_ref().map(|c|c.sequence)}),
+                    )
+                    .await?;
+                    continue;
+                }
+                Some(0) => {
+                    let sequence = json
+                        .get("s")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(fixed_error)?;
+                    let kind = json
+                        .get("t")
+                        .and_then(Value::as_str)
+                        .ok_or_else(fixed_error)?;
+                    if kind == "READY" {
+                        let id = json
+                            .pointer("/d/session_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(fixed_error)?;
+                        atom(id, 256)?;
+                        state.cursor = Some(Cursor {
+                            session: id.into(),
+                            sequence,
+                        });
+                    } else if let Some(cursor) = &mut state.cursor {
+                        if sequence <= cursor.sequence {
+                            return Err(fixed_error());
+                        }
+                        cursor.sequence = sequence;
+                    } else {
+                        return Err(fixed_error());
+                    }
+                    if !matches!(kind, "MESSAGE_CREATE" | "INTERACTION_CREATE") {
+                        continue;
+                    }
+                    serde_json::to_vec(
+                        &json!({"event":json,"acknowledge":null,"cursor":state.cursor}),
+                    )
+                    .map_err(|_| fixed_error())?
+                }
+                _ => return Err(fixed_error()),
+            }
+        };
+        let (body, _) = scrubber.scrub(&body, b"[redacted]");
+        events
+            .try_send(Ok(body))
+            .map_err(|_| Error::from(Outcome::Overloaded))?;
+    }
+}

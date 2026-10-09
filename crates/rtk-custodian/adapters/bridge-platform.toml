@@ -1,0 +1,94 @@
+id = "bridge-platform"
+domain = "bridge-platform"
+kind = "protocol"
+feature = "adapter-platform"
+review = "unreviewed"
+queue = 0
+placement = { kind = "sasl" }
+reflection = "Authentication is performed only in custody. No session URL, credential, SASL transcript or authorization header is returned; event and transfer bodies are scrubbed before projection."
+leaks = "The selected platform message, file, delivery verdict and timing."
+max_response_bytes = 786432
+
+[[operations]]
+name = "send"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+content = { max = 786432 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]
+
+[[operations]]
+name = "receive"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+content = { max = 786432 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]
+
+[[operations]]
+name = "download"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+content = { max = 786432 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]
+
+[[operations]]
+name = "upload"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+content = { max = 786432 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]
+
+[[operations]]
+name = "verify"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+content = { max = 786432 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]
+
+[[operations]]
+name = "notify"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+content = { max = 2048 }
+params = [
+    { name = "platform", type = "enum", values = ["email", "slack", "discord", "github", "sms", "teams", "twilio", "matrix", "telegram"], fixed = true },
+    { name = "account", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "gateway", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "gateway_pin", type = "text", max = 64, charset = "hex", fixed = true },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }, { name = "body", type = "text", max = 1048576, rule = "compared" }]

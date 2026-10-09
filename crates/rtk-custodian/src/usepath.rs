@@ -799,6 +799,12 @@ impl Custodian {
                         false,
                     ));
                 }
+                #[cfg(feature = "adapter-platform")]
+                let repeatable = binding.attempt != bound.attempt
+                    && binding.release.is_none()
+                    && matches!(&prepared.plan,Some(Plan::Platform(p)) if p.duplicate_tolerant());
+                #[cfg(not(feature = "adapter-platform"))]
+                let repeatable = false;
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
                     // An interrupted charged call never recomputes an observation. Startup
@@ -813,6 +819,13 @@ impl Custodian {
                     };
                 }
                 let answer = match &binding.stage {
+                    AttemptStage::OutcomeUnknown | AttemptStage::Calling if repeatable => {
+                        // Only a distinct, journaled endpoint attempt can repeat an explicitly
+                        // duplicate-tolerant bridge/notify use. The delivery crate owns its
+                        // stance and the SDK counts duplicates; this is not an adapter retry.
+                        binding.stage = AttemptStage::RetryReady;
+                        None
+                    }
                     AttemptStage::Done {
                         output,
                         echo_detected,
@@ -1287,6 +1300,12 @@ impl Custodian {
         let mut plan = prepared.plan.clone().ok_or_else(outside)?;
         for _ in 0..3 {
             let finish = match &plan {
+                #[cfg(feature = "adapter-platform")]
+                Plan::Platform(plan) => {
+                    return self
+                        .execute_platform(plan, &prepared.clause.destination, value, request.handle)
+                        .await;
+                }
                 #[cfg(feature = "adapter-cloud")]
                 Plan::Assertion(_) => return Err(outside()),
                 #[cfg(feature = "adapter-postgres")]
