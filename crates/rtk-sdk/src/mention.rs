@@ -12,6 +12,8 @@ pub(crate) const CONTROL: &str = "rtk-sdk.role-membership";
 const ROLE: &str = "mention-role";
 const CURRENT: &str = "mention-role-current";
 const PULL: &str = "mention-pull";
+const PULL_GENERATION: &str = "mention-pull-generation";
+const PULL_APPROVAL: &str = "mention-pull-approval";
 const APPEARED: &str = "thread-participant";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
@@ -92,10 +94,19 @@ pub(crate) fn apply(
     )?;
     ctx.tx.put(CURRENT, &current, &value.epoch)
 }
-pub(crate) fn may_pull(tx: &Tx<'_>, space: SpaceId, sender: PrincipalId) -> Result<bool> {
-    Ok(tx
-        .get::<bool>(PULL, &rtk_codec::to_vec(&(space, sender))?)?
-        .unwrap_or(false))
+pub(crate) fn may_pull(
+    tx: &Tx<'_>,
+    now: rtk_types::Timestamp,
+    space: SpaceId,
+    sender: PrincipalId,
+) -> Result<bool> {
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    let approval: Option<(
+        rtk_types::Timestamp,
+        rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+    )> = tx.get(PULL_APPROVAL, &key)?;
+    Ok(tx.get::<bool>(PULL, &key)?.unwrap_or(false)
+        && approval.is_some_and(|(expires, _)| now < expires))
 }
 impl Endpoint {
     /// Publish a role epoch. Group mentions use `ALL_MEMBERS_ROLE`, need `mention:all`, and
@@ -205,9 +216,88 @@ impl Endpoint {
         sender: PrincipalId,
         allow: bool,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            let key = rtk_codec::to_vec(&(space, sender))?;
+            let generation = ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0);
+            if allow {
+                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                    return Ok(Ok(()));
+                }
+                let decision = crate::TypedDecision::MentionPull {
+                    space,
+                    sender,
+                    generation,
+                    expires: ctx.now.saturating_add(rtk_types::DurationMs::from_days(30)),
+                };
+                return Ok(Err(crate::ceremony::require(
+                    ctx,
+                    decision,
+                    rtk_types::DurationMs::from_mins(10),
+                )?));
+            }
+            ctx.tx.put(PULL, &key, &false)?;
+            ctx.tx.delete(PULL_APPROVAL, &key)?;
+            ctx.tx.put(
+                PULL_GENERATION,
+                &key,
+                &generation
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            )?;
+            Ok(Ok(()))
+        })
+        .await?
+    }
+
+    /// Complete the exact rendered pull allowance. Agent devices cannot sign a loosening;
+    /// their controller's manifest must authorize it (§12.9). Human devices require CC-1/2.
+    pub async fn confirm_mention_pull(
+        &self,
+        confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let proposal = crate::ceremony::pending(ctx.tx, confirmation.statement.proposal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let crate::TypedDecision::MentionPull {
+                space,
+                sender,
+                generation,
+                expires,
+            } = crate::ceremony::decision(&proposal)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            let key = rtk_codec::to_vec(&(space, sender))?;
+            if generation != ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0)
+                || expires <= ctx.now
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            crate::ceremony::complete(
+                &proposal,
+                &confirmation,
+                &facts.device_set(ctx.now)?,
+                crate::ceremony::Separation::Required,
+                ctx.now,
+            )?;
+            ctx.tx.put(PULL, &key, &true)?;
+            ctx.tx.put(PULL_APPROVAL, &key, &(expires, confirmation))?;
+            ctx.tx.put(
+                PULL_GENERATION,
+                &key,
+                &generation
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            )?;
             ctx.tx
-                .put(PULL, &rtk_codec::to_vec(&(space, sender))?, &allow)
+                .delete(crate::store::kind::PROPOSAL, proposal.id.as_bytes())
         })
         .await
     }

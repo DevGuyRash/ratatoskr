@@ -128,10 +128,60 @@ where
         MentionResult::Unresolved
     );
     // Pull needs explicit target permission and still applies only to an expanded audience.
-    bob.endpoint
+    let rtk_sdk::SdkError::CeremonyRequired(proposal) = bob
+        .endpoint
         .allow_mention_pull(space, alice.principal, true)
         .await
+        .unwrap_err()
+    else {
+        panic!("pull loosening needs a ceremony")
+    };
+    bob.endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
         .unwrap();
+    let rendered = bob.endpoint.proposal(proposal).await.unwrap();
+    let denied = bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal.clone(),
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SharedShell,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .confirm_mention_pull(denied)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    let confirmation = bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    bob.endpoint
+        .confirm_mention_pull(confirmation.clone())
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .confirm_mention_pull(confirmation)
+            .await
+            .is_err(),
+        "a confirmation cannot be replayed"
+    );
     let id = bob
         .endpoint
         .set_subscription(space, thread, false)
@@ -177,6 +227,32 @@ where
         rtk_types::WakeLevel::None,
         "a role mention has no claimant and cannot create a multicast wake"
     );
+    let agent = Member::enroll(pki, 4803, PrincipalKind::Agent).await;
+    introduce(&alice, &agent).await;
+    introduce(&bob, &agent).await;
+    let agent_space = agent
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    assert_eq!(
+        agent
+            .endpoint
+            .allow_mention_pull(agent_space, alice.principal, true)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    agent
+        .endpoint
+        .allow_mention_pull(agent_space, alice.principal, false)
+        .await
+        .unwrap();
+    bob.endpoint
+        .allow_mention_pull(space, alice.principal, false)
+        .await
+        .unwrap();
     a.close().await;
     b.close().await;
 }

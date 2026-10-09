@@ -33,6 +33,13 @@ use crate::store::{Tx, kind};
 /// fields are ever rendered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypedDecision {
+    /// CER-2a: a bounded target-side mention-pull allowance.
+    MentionPull {
+        space: SpaceId,
+        sender: PrincipalId,
+        generation: u64,
+        expires: Timestamp,
+    },
     /// CER-4: an approval whose registry entry requires a human.
     HumanApproval(HumanApprovalDecision),
     /// CER-6b: sending into a membership that grew under `expansion: hold`.
@@ -51,6 +58,7 @@ pub enum TypedDecision {
 impl TypedDecision {
     fn class(&self) -> CeremonyClass {
         match self {
+            TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
@@ -181,6 +189,14 @@ fn hex(bytes: &[u8]) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        TypedDecision::MentionPull {
+            space,
+            sender,
+            generation,
+            expires,
+        } => {
+            text.push_str(&format!("Allow principal {sender} to pull you into threads in space {space} until {} (milliseconds since the epoch), from consent generation {generation}? Ordinary mention and wake restrictions still apply.\n", expires.as_millis()));
+        }
         TypedDecision::HumanApproval(value) => {
             let approval = &value.approval;
             let verb = match approval.decision {

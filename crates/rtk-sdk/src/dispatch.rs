@@ -330,7 +330,7 @@ fn mention_flag(
         in_roster: true,
         subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
         // Default mention consent: allowed within the space, no pull (§6.8).
-        pull_allowed: crate::mention::may_pull(ctx.tx, record.space, sender)?,
+        pull_allowed: crate::mention::may_pull(ctx.tx, ctx.now, record.space, sender)?,
         max_level,
         policy_allows: consent.is_allow(),
     };
