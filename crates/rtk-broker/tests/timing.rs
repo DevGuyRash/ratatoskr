@@ -1,10 +1,8 @@
-//! Uniform not-found timing (LINK-13.4-UNIFORM-NOTFOUND, §13.9): what exists but may not be
-//! seen and what does not exist cannot be told apart by their timing. A two-sample
-//! Kolmogorov-Smirnov test over interleaved probes does not separate them at the 0.1% level:
-//! a private space's refusal against an unknown space's (each a fresh ID, as a scan would
-//! name), and an expired link (whose lookup takes the link service a while) against an
-//! unknown one. The test binary holds this one test, which measures SQLite and then
-//! PostgreSQL, so nothing else loads the machine while it samples.
+//! Uniform not-found timing (LINK-13.4-UNIFORM-NOTFOUND, §13.9): private and unknown cursor
+//! reads retain the interleaved two-sample KS probe. HTTPS lookups use completion barriers and
+//! controlled Tokio time: an expired lookup costs five milliseconds, an unknown lookup none,
+//! yet neither reply may escape before the same response boundary. Real TLS, storage and I/O
+//! are still exercised; host scheduling and TLS handshakes do not affect the controlled clock.
 
 mod common;
 
@@ -55,7 +53,11 @@ fn inseparable(what: &str, a: &[Duration], b: &[Duration]) {
 }
 
 /// A link service whose expired link costs a lookup before it answers nothing.
-struct Expiring;
+#[derive(Default)]
+struct Expiring {
+    entered: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
+}
 
 impl LinkService for Expiring {
     fn serve(
@@ -63,18 +65,21 @@ impl LinkService for Expiring {
         request: LinkRequest,
     ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
         Box::pin(async move {
+            self.entered.notify_one();
             if request.id == "expired" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            self.finished.notify_one();
             None
         })
     }
 }
 
 async fn measure(env: Env) {
+    let service = Arc::new(Expiring::default());
     let broker = env
         .start(Start {
-            links: Some(Arc::new(Expiring)),
+            links: Some(service.clone()),
             rates: RateLimits {
                 link_fetches: Rate {
                     count: 10_000,
@@ -113,24 +118,56 @@ async fn measure(env: Env) {
     inseparable("a cursor read", &wss[0], &wss[1]);
 
     let https = Https::new(broker.addr, &env.ca);
-    let mut links = [Vec::new(), Vec::new()];
-    for _ in 0..SAMPLES {
-        let unknown = format!("/l/{}", data_encoding::HEXLOWER.encode(&random16()));
-        for (class, path) in ["/l/expired", unknown.as_str()].into_iter().enumerate() {
-            let started = Instant::now();
-            let reply = https.request("GET", path, Vec::new(), &[]).await;
-            links[class].push(started.elapsed());
-            assert_eq!(reply.status, 404);
+    rtk_testkit::with_paused_time(async {
+        let mut links = [Vec::new(), Vec::new()];
+        for _ in 0..SAMPLES {
+            let unknown = format!("/l/{}", data_encoding::HEXLOWER.encode(&random16()));
+            for (class, path) in ["/l/expired", unknown.as_str()].into_iter().enumerate() {
+                let started = tokio::time::Instant::now();
+                let reply = https.request("GET", path, Vec::new(), &[]);
+                tokio::pin!(reply);
+                // Arrival is observed inside the real server's link service, after TLS and
+                // routing. No time advances until the lookup has actually started.
+                tokio::select! {
+                    _ = service.entered.notified() => {},
+                    _ = &mut reply => panic!("reply bypassed the link service"),
+                }
+                tokio::time::advance(Duration::from_millis(6)).await;
+                tokio::select! {
+                    _ = service.finished.notified() => {},
+                    _ = &mut reply => panic!("not-found escaped before padding"),
+                }
+                // A successful request gives the real TLS/HTTP drivers an I/O round trip
+                // while time stays frozen, so a missing delay cannot hide behind scheduling.
+                assert_eq!(
+                    https.request("GET", "/r", Vec::new(), &[]).await.status,
+                    200
+                );
+                rtk_testkit::assert_pending(&mut reply).await;
+                tokio::time::advance(Duration::from_millis(18)).await;
+                assert_eq!(
+                    https.request("GET", "/r", Vec::new(), &[]).await.status,
+                    200
+                );
+                rtk_testkit::assert_pending(&mut reply).await;
+                tokio::time::advance(Duration::from_millis(2)).await;
+                let reply = reply.await;
+                links[class].push(started.elapsed());
+                assert_eq!(reply.status, 404);
+                assert_eq!(reply.body, b"not-found");
+                assert_eq!(started.elapsed(), Duration::from_millis(26));
+            }
         }
-    }
-    inseparable("a link fetch", &links[0], &links[1]);
+        inseparable("a link fetch", &links[0], &links[1]);
+    })
+    .await;
 
     owner.close().await;
     prober.close().await;
     broker.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn private_and_unknown_identifiers_take_the_same_time() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
         if let Some(env) = Env::new(backend).await {
