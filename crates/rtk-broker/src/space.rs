@@ -602,14 +602,24 @@ where
 
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
-        self.shared.journals.repair_evidence(self.space).await?;
         if let Some(lease) = self.lease {
+            self.shared
+                .journals
+                .repair_evidence(self.space, false)
+                .await?;
             if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
                 return Err(BrokerError::refused(Outcome::Fenced));
             }
             return Ok(lease);
         }
         let lease = acquire_space_lease(&self.shared, self.space).await?;
+        self.shared
+            .journals
+            .repair_evidence(self.space, true)
+            .await?;
+        if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
         self.lease = Some(lease);
         Ok(lease)
     }
@@ -1380,6 +1390,12 @@ where
         tx.put_dedup(key, encode(&(digest, &result))?).await?;
         self.queue_pointers(&mut tx, &record, item.seq, caller.device)
             .await?;
+        if approvals.is_none() {
+            tx.commit().await?;
+            self.state = state;
+            self.publish(item.seq, item.generation, record).await;
+            return Ok(result);
+        }
         let ledger = tx
             .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
             .await?

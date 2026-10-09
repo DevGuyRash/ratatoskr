@@ -530,9 +530,92 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
     a.stop().await;
 }
 
+async fn pending_e1_blocks_stale_writes(env: Env) {
+    use rtk_broker::budget::{BudgetSlice, Settlement};
+    use rtk_broker::wire::{ApprovedBudgetSettle, BudgetSettle, BudgetSettled};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    let mut policy = SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    policy.budgets.insert(
+        "compute".into(),
+        BudgetSlice {
+            ceiling: 10,
+            concurrency: 2,
+        },
+    );
+    open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
+    let reserve = |amount| {
+        let spec = Spec {
+            policy_generation: Generation(2),
+            ..Spec::text()
+        };
+        let header = altered_header(&id, space, &spec, b"reservation", |h| {
+            h.budget_claim = Some(rtk_proto::BudgetClaim {
+                ledger: "compute".into(),
+                amount,
+            });
+        });
+        message_with(header, space, 0, b"reservation")
+    };
+    let first = reserve(6);
+    open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
+    let operation = ApprovedBudgetSettle {
+        operation: BudgetSettle {
+            space,
+            ledger: "compute".into(),
+            request: first.header.statement.request_id,
+            settlement: Settlement::Usage { actual: 1 },
+            idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        },
+        approvals: [rtk_proto::ApprovalDigest(rtk_crypto::sha256(
+            b"pending E1 approval",
+        ))]
+        .into(),
+    };
+    failpoints::set("journal.after_domain_write", Action::Error);
+    assert_eq!(
+        refused(&client.call(&operation).await),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    let next = reserve(9);
+    assert_eq!(
+        refused(&client.call(&next).await),
+        Outcome::JournalUnavailable,
+        "an unapplied E1 blocks every following write"
+    );
+    failpoints::remove("journal.after_domain_write");
+    open_or_refusal::<SendAccepted>(&client.call(&next).await).unwrap();
+    let retry = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!((retry.reserved, retry.settled, retry.disputed), (0, 1, 0));
+    failpoints::set("journal.before_append", Action::Error);
+    let ordinary = BudgetSettle {
+        space,
+        ledger: "compute".into(),
+        request: next.header.statement.request_id,
+        settlement: Settlement::Usage { actual: 1 },
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+    };
+    let done = open_or_refusal::<BudgetSettled>(&client.call(&ordinary).await).unwrap();
+    assert_eq!(
+        (done.reserved, done.settled, done.disputed),
+        (0, 2, 0),
+        "an ordinary E1 settlement does not need approval-journal availability"
+    );
+    failpoints::remove("journal.before_append");
+    client.close().await;
+    broker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
+        if let Some(env) = Env::new(backend).await {
+            pending_e1_blocks_stale_writes(env).await;
+        }
         if let Some(env) = Env::new(backend).await {
             revoked_session_after_interrupted_close(env).await;
         }

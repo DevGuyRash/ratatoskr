@@ -175,6 +175,9 @@ pub(crate) struct Journals<P, J> {
     /// its append might have landed, and replay could not settle it): nothing reads their
     /// derived state until a replay succeeds.
     unrepaired: std::sync::Mutex<BTreeSet<Scope>>,
+    /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
+    /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
+    pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
 }
 
 impl<P, J> Journals<P, J> {
@@ -210,6 +213,7 @@ where
             mode: RwLock::new(ServingMode::FailClosed),
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
             unrepaired: std::sync::Mutex::new(BTreeSet::new()),
+            pending_e1: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -498,7 +502,16 @@ where
     }
 
     /// Settle any durable E1 append before another writer can use its sequence or ledger state.
-    pub(crate) async fn repair_evidence(&self, space: SpaceId) -> BrokerResult<()> {
+    pub(crate) async fn repair_evidence(&self, space: SpaceId, acquired: bool) -> BrokerResult<()> {
+        if !acquired
+            && !self
+                .pending_e1
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&space)
+        {
+            return Ok(());
+        }
         replay_journal(
             &self.primary,
             &self.evidence,
@@ -507,7 +520,12 @@ where
             &apply_evidence::<P::ApplyTxn>,
         )
         .await
-        .map_err(journal_error)
+        .map_err(journal_error)?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
+        Ok(())
     }
 
     pub(crate) async fn commit_e1(
@@ -517,13 +535,10 @@ where
         before_state: Vec<u8>,
         before_ledger: Option<Vec<u8>>,
     ) -> BrokerResult<AppendOutcome> {
-        if record.approvals.is_empty() {
-            self.require_not_fail_closed()?;
-        } else {
-            // A backup without independent evidence cannot prove an approval still unused.
-            self.require_serving()?;
-        }
-        let scope = Scope::Space(record.operation.space);
+        // A backup without independent evidence cannot prove an approval still unused.
+        self.require_serving()?;
+        let space = record.operation.space;
+        let scope = Scope::Space(space);
         self.ensure_registered(JournalKind::Evidence, scope).await?;
         let state_key = record.state_key;
         let ledger_key = crate::budget::key(&record.operation.ledger);
@@ -532,6 +547,10 @@ where
         let expected_operation = record.operation.clone();
         let expected_approvals = record.approvals.clone();
         let body = encode(&crate::e1::Envelope { e1: record })?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(space);
         let outcome = rtk_store::commit_journal_first(
             &self.primary,
             &self.evidence,
@@ -565,6 +584,10 @@ where
         )
         .await
         .map_err(journal_error)?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
         if let AppendOutcome::Deduplicated(entry) = &outcome {
             let prior: crate::e1::Envelope = decode(entry.body())?;
             if prior.e1.operation != expected_operation || prior.e1.approvals != expected_approvals
