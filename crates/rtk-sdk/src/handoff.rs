@@ -33,6 +33,21 @@ impl Statement for IngestEvent {
         StatementClass::new("ratatoskr.sdk.verified-ingest", KeyClass::Device)
     }
 }
+/// The verifier authenticates both the data event and the exact encrypted attachment
+/// metadata. Keys stay in `PreparedAttachment` and enter only the sealed message body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestAttachments {
+    pub event: IngestEvent,
+    pub attachments: Vec<crate::AttachmentInfo>,
+}
+impl Statement for IngestAttachments {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.sdk.verified-ingest-attachments",
+            KeyClass::Device,
+        )
+    }
+}
 /// A verified secret message for the local custodian. This carries opaque HPKE ciphertext and
 /// its creator policy, never a value or decryption key. The custodian independently verifies
 /// its policy/envelope binding before installation.
@@ -60,6 +75,53 @@ impl VerifiedSecret {
     }
 }
 impl Endpoint {
+    /// Check a previously authenticated event's committed receipt before fetching its files
+    /// again. The verifier must first reject conflicting provider bytes for this event ID.
+    pub async fn ingest_receipt(
+        &self,
+        registration: RegistrationId,
+        event_id: String,
+    ) -> Result<Option<OutboxId>> {
+        self.run(move |ctx| {
+            let key = rtk_codec::to_vec(&(registration, event_id))?;
+            Ok(ctx
+                .tx
+                .get::<([u8; 32], OutboxId)>(EVENT, &key)?
+                .map(|(_, id)| id))
+        })
+        .await
+    }
+
+    /// Commit the deduplication record and a data-only message with native STREAM attachments
+    /// atomically. Transfer must finish before this call; partial uploads cannot expose a key.
+    pub async fn ingest_attachments(
+        &self,
+        signed: Signed<IngestAttachments>,
+        attachments: Vec<crate::PreparedAttachment>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let value = &signed.statement.event;
+            let route: IngestRoute = ctx
+                .tx
+                .get(ROUTE, value.registration.as_bytes())?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            signed.verify(&route.verifier)?;
+            if attachments.len() > 16
+                || attachments.iter().any(|a| a.space != route.space)
+                || attachments
+                    .iter()
+                    .map(crate::PreparedAttachment::info)
+                    .collect::<Vec<_>>()
+                    != signed.statement.attachments
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let digest =
+                rtk_proto::tagged_digest("ratatoskr.sdk.ingest-attachments", &signed.statement)?;
+            queue_ingest(ctx, route, value, digest, attachments)
+        })
+        .await
+    }
     /// Configure the narrow input seam from a provider-verifying service. Registration needs
     /// current authority and space administration; a host-confidential space refuses a
     /// host-operated verifier. Production webhook registration is owned by rtk-webhooks.
@@ -95,37 +157,8 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             event.verify(&route.verifier)?;
             let value = &event.statement;
-            if value.event_id.is_empty()
-                || value.event_id.len() > 512
-                || value.content.len() > rtk_proto::MAX_FRAME_LEN / 2
-                || value.received_at > ctx.now
-            {
-                return Err(Outcome::Malformed.into());
-            }
-            let key = rtk_codec::to_vec(&(value.registration, &value.event_id))?;
             let digest = rtk_proto::tagged_digest("ratatoskr.sdk.ingest-event", value)?;
-            if let Some((prior, id)) = ctx.tx.get::<([u8; 32], OutboxId)>(EVENT, &key)? {
-                return if prior == digest {
-                    Ok(id)
-                } else {
-                    Err(Outcome::TargetMismatch.into())
-                };
-            }
-            let id = crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    route.space,
-                    route.thread,
-                    Payload::External(ExternalPayload {
-                        source: route.source,
-                        event_id: value.event_id.clone(),
-                        content: value.content.clone(),
-                        received_at: value.received_at,
-                    }),
-                ),
-            )?;
-            ctx.tx.put(EVENT, &key, &(digest, id))?;
-            Ok(id)
+            queue_ingest(ctx, route, value, digest, Vec::new())
         })
         .await
     }
@@ -152,6 +185,43 @@ impl Endpoint {
         }
         Ok(secret)
     }
+}
+fn queue_ingest(
+    ctx: &mut Ctx<'_>,
+    route: IngestRoute,
+    value: &IngestEvent,
+    digest: [u8; 32],
+    attachments: Vec<crate::PreparedAttachment>,
+) -> Result<OutboxId> {
+    if value.event_id.is_empty()
+        || value.event_id.len() > 512
+        || value.content.len() > rtk_proto::MAX_FRAME_LEN / 2
+        || value.received_at > ctx.now
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    let key = rtk_codec::to_vec(&(value.registration, &value.event_id))?;
+    if let Some((prior, id)) = ctx.tx.get::<([u8; 32], OutboxId)>(EVENT, &key)? {
+        return if prior == digest {
+            Ok(id)
+        } else {
+            Err(Outcome::TargetMismatch.into())
+        };
+    }
+    let mut compose = Compose::new(
+        route.space,
+        route.thread,
+        Payload::External(ExternalPayload {
+            source: route.source,
+            event_id: value.event_id.clone(),
+            content: value.content.clone(),
+            received_at: value.received_at,
+        }),
+    );
+    compose.attachments = attachments;
+    let id = crate::outbox::queue(ctx, compose)?;
+    ctx.tx.put(EVENT, &key, &(digest, id))?;
+    Ok(id)
 }
 fn secret(
     ctx: &Ctx<'_>,
