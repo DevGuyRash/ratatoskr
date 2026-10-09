@@ -1359,7 +1359,6 @@ where
         txn.commit().await?;
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
-        tokio::task::yield_now().await;
         self.state = next;
         self.backlog.push_back(StoredAcceptance {
             key,
