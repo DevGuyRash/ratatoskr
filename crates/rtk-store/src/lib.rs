@@ -304,14 +304,7 @@ pub trait SequencedTxn: Sized + Send {
     fn prune_acknowledged(
         &mut self,
         recipient: DeviceId,
-    ) -> impl Future<Output = StoreResult<u64>> + Send {
-        let _ = recipient;
-        async {
-            Err(StoreError::Invalid(
-                "queue reclamation is unsupported".into(),
-            ))
-        }
-    }
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Reads the current claim under the sequencer lock.
     fn get_claim(
         &mut self,

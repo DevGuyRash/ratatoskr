@@ -59,14 +59,7 @@ pub trait ApplyTxn: Send {
         item: crate::SequencedItem,
         recipients: Vec<rtk_types::DeviceId>,
         acknowledgement: Vec<u8>,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        let _ = (item, recipients, acknowledgement);
-        async {
-            Err(StoreError::Invalid(
-                "journaled messages are unsupported".into(),
-            ))
-        }
-    }
+    ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Actual progress read under the primary's scope lock, including the recorded hash.
     fn head(&self) -> JournalHead;
