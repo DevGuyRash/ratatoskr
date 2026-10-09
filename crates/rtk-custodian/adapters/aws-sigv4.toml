@@ -1,0 +1,25 @@
+id = "aws-sigv4"
+domain = "aws-sigv4"
+kind = "protocol"
+feature = "adapter-aws"
+review = "unreviewed"
+queue = 1
+placement = { kind = "signer", scheme = "aws-sigv4" }
+reflection = "Modeled AWS re-signing is unrestricted MRA-4, with advisory scrubbing and no opacity claim. Credential-issuing operations are refused."
+leaks = "The modeled service response and timing. Contained but reveal-equivalent."
+max_response_bytes = 524288
+
+[[operations]]
+name = "request"
+effect = "E3"
+class = "MRA-4"
+safe_idempotent = false
+content = { max = 524288 }
+params = [
+    { name = "region", type = "text", max = 64, charset = "id", fixed = true },
+    { name = "service", type = "enum", values = ["s3"], fixed = true },
+]
+projection = [
+    { name = "status", type = "integer", min = 100, max = 599, rule = "compared" },
+    { name = "body_base64", type = "text", max = 700000, rule = "compared" },
+]

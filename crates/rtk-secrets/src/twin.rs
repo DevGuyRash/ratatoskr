@@ -323,6 +323,11 @@ impl TwinGate {
     pub fn fallback(&self) -> bool {
         self.quarantined
     }
+    /// Fields dropped for this secret by a persistent mismatch. They are never released again,
+    /// including by the MRA-3 fallback the quarantine leaves the operation at.
+    pub fn dropped(&self) -> &BTreeSet<String> {
+        &self.dropped
+    }
     /// Reserve the worst declared identifier capacity and the one-bit mismatch alarm
     /// before either request. A match refunds the unobserved alarm; a mismatch refunds
     /// identifiers that never leave the custodian. Persist this before issuing the pair.
@@ -402,6 +407,32 @@ impl TwinGate {
         self.reissued = false;
         self.completed.insert(release);
         Ok(())
+    }
+    /// Recover an interrupted call with no proof of non-observation. Retain every
+    /// charge, tombstone the release, and permit a fresh call. Never recompute it.
+    pub fn recover_pending(
+        &mut self,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<bool> {
+        let Some((release, capacity)) = self.pending else {
+            return Ok(false);
+        };
+        let mut next = ledgers.clone();
+        for id in [self.pair.primary, self.pair.twin] {
+            next.get_mut(&id)
+                .ok_or_else(|| Error::denied("missing twin lineage"))?
+                .consume(alarm_id(release))?;
+        }
+        if capacity.factor() > 1 {
+            next.get_mut(&self.pair.primary)
+                .ok_or_else(|| Error::denied("missing primary"))?
+                .consume(release)?;
+        }
+        *ledgers = next;
+        self.pending = None;
+        self.reissued = false;
+        self.completed.insert(release);
+        Ok(true)
     }
     /// The driver runs both requests concurrently, in injected random order on independent
     /// connections. Call only after reserving any declared identifier capacity; a successful

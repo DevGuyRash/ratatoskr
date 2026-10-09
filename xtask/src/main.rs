@@ -33,6 +33,7 @@ const ALL_FEATURES_PACKAGES: &[&str] = &[
     "rtk-adapters",
     "rtk-calls",
     "rtk-crypto",
+    "rtk-custodian",
     "rtk-net",
     "rtk-store",
     "rtk-wasm",

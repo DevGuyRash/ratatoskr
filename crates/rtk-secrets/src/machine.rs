@@ -186,10 +186,23 @@ impl AdmittedUse {
     }
 }
 
+struct AdmissionPlan {
+    class: UseClass,
+    charged: bool,
+    credential: CredentialAction,
+    write_residual: bool,
+    candidate: bool,
+    output: Option<crate::custody::OutputDisposition>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UseState {
     handle: SecretHandleId,
     generation: Generation,
+    /// The newest generation this custodian has been handed, applied or not. A newer
+    /// generation that could not be applied leaves the handle unusable: custodians use the
+    /// newest generation they hold, so the older one is never admitted again.
+    held: Generation,
     revoked: bool,
     burned: bool,
     counts: CountBudget,
@@ -213,6 +226,7 @@ impl UseState {
         Ok(Self {
             handle: policy.handle,
             generation: policy.generation,
+            held: policy.generation,
             revoked: false,
             write_residual: false,
             burned: false,
@@ -285,38 +299,53 @@ impl UseState {
     pub fn burn(&mut self) {
         self.burned = true;
     }
-    /// Count carry applies the new signed budget minus prior spending. Budget-mode
-    /// changes and reassigned slices require a reset. Sequenced carry is refused because
-    /// this custodian cannot rebind the authoritative spend register to a new policy.
-    pub fn rotate_policy(
-        &mut self,
-        policy: &UsePolicy,
-        carry_counts: bool,
-        now: Timestamp,
-    ) -> Result<()> {
+    /// The newest generation handed to this custodian. When it is newer than
+    /// [`UseState::generation`], a rotation was refused and every use is refused with
+    /// `epoch-stale` until the creator signs a newer generation that applies.
+    pub fn held_generation(&self) -> Generation {
+        self.held
+    }
+    /// The generation whose policy admits uses.
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+    /// Rotate to a newer creator-signed generation. Pass only a policy whose creator
+    /// signature and envelope binding the driver has verified: a refused rotation of an
+    /// authentic newer generation still records it as held, which makes the handle unusable
+    /// (`epoch-stale`) until a newer generation applies; the counts stay unchanged.
+    ///
+    /// Whether counts carry is the signed `budget.carry` field, never a caller flag. A carry
+    /// applies the new signed budget minus the recorded spending (see `BudgetPolicy::carry`).
+    /// Budget-mode changes, reassigned slices and spending beyond the signed basis are
+    /// refused with `policy-denied`; sequenced carry never validates because this custodian
+    /// cannot rebind the authoritative spend register to a new policy digest.
+    pub fn rotate_policy(&mut self, policy: &UsePolicy, now: Timestamp) -> Result<()> {
+        if policy.handle != self.handle || policy.generation <= self.held {
+            return Err(Outcome::EpochStale.into());
+        }
+        let result = self.apply_rotation(policy, now);
+        if result.is_err() {
+            self.held = policy.generation;
+        }
+        result
+    }
+    fn apply_rotation(&mut self, policy: &UsePolicy, now: Timestamp) -> Result<()> {
         policy.validate(now)?;
         if self.revoked || self.burned {
             return Err(Error::denied("revoked or burned handle cannot rotate"));
         }
-        if policy.handle != self.handle || policy.generation <= self.generation {
-            return Err(Outcome::EpochStale.into());
-        }
-        let replacement = if carry_counts {
-            self.counts.carry_into(
-                &policy.budget,
-                policy.recipients.iter().map(|r| r.custodian).collect(),
-            )?
+        let recipients = policy.recipients.iter().map(|r| r.custodian).collect();
+        let replacement = if policy.budget.carry.is_some() {
+            self.counts.carry_into(&policy.budget, recipients)?
         } else {
-            CountBudget::new(
-                &policy.budget,
-                policy.recipients.iter().map(|r| r.custodian).collect(),
-            )?
+            CountBudget::new(&policy.budget, recipients)?
         };
         self.counts = replacement;
         self.sequenced_remaining = (policy.budget.mode == BudgetMode::Sequenced)
             .then_some(policy.budget.count)
             .flatten();
         self.generation = policy.generation;
+        self.held = policy.generation;
         self.write_residual = false;
         self.rotate_at_source |= policy
             .uses
@@ -326,8 +355,13 @@ impl UseState {
         self.revealed_agents.clear();
         Ok(())
     }
-    fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
-        if policy.handle != self.handle || policy.generation != self.generation {
+    /// Check current generation, revocation, expiry, burn and feed freshness without spending.
+    /// Used for a secondary twin credential before its envelope is opened.
+    pub fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
+        if policy.handle != self.handle
+            || policy.generation != self.generation
+            || self.held != self.generation
+        {
             return Err(Outcome::EpochStale.into());
         }
         if self.revoked || self.burned || now >= policy.expires {
@@ -335,20 +369,30 @@ impl UseState {
         }
         check_freshness(as_of, now, policy.revocation_freshness)
     }
-    /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
-    /// For sequenced budgets, first call with `register: None`; only
-    /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
-    /// Then call again with the same verified passport and the durable winner. A winner
-    /// already spent at the external register is never refunded by a local refusal.
-    /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
-    pub fn admit(
-        &mut self,
+    /// Revalidate an already-spent effect before replay or resumption. The driver proves
+    /// the durable binding (caller, policy digest, parameters, and external key) first.
+    /// Every admission check before rates/count/leakage spending is shared with `admit`.
+    /// This does not authorize a new use or consume a second allowance.
+    pub fn check_retry(
+        &self,
         policy: &VerifiedPolicy<'_>,
         passport: &VerifiedPassport<'_>,
         context: &UseContext<'_>,
-        ledger: &mut LeakageLedger,
+        ledger: &LeakageLedger,
         now: Timestamp,
-    ) -> Result<AdmittedUse> {
+    ) -> Result<()> {
+        self.preflight(policy, passport, context, ledger, now)
+            .map(|_| ())
+    }
+
+    fn preflight(
+        &self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmissionPlan> {
         let p = policy.policy();
         let request = passport.request();
         let nonce = (request.cell_key.to_bytes(), request.nonce);
@@ -474,7 +518,7 @@ impl UseState {
                     ));
                 }
                 class = a.effective_class(clause, p.lineage, p.creator);
-                if p.high_value && !a.key_bound {
+                if p.high_value && class != UseClass::Mediated(MraClass::Mra1) {
                     if a.safe_idempotent_read
                         && a.issuer_can_mint_twin
                         && !a.twin.is_some_and(|g| g.fallback())
@@ -522,7 +566,11 @@ impl UseState {
                         "fallback requires reviewed-not-tested acknowledgment",
                     ));
                 }
-                if a.key_bound && !p.require_charged && !clause.charged {
+                if a.key_bound
+                    && class == UseClass::Mediated(MraClass::Mra1)
+                    && !p.require_charged
+                    && !clause.charged
+                {
                     charged = false;
                 }
             }
@@ -614,6 +662,47 @@ impl UseState {
             ) if context.journal_acknowledged => {}
             _ => return Err(Outcome::JournalUnavailable.into()),
         }
+        Ok(AdmissionPlan {
+            class,
+            charged,
+            credential,
+            write_residual,
+            candidate,
+            output,
+        })
+    }
+
+    /// All validation precedes local mutation. Refusal leaves this state and ledger unchanged.
+    /// For sequenced budgets, first call with `register: None`; only
+    /// `secret-budget-unreachable` permits the driver to reserve at the spend register.
+    /// Then call again with the same verified passport and the durable winner. A winner
+    /// already spent at the external register is never refunded by a local refusal.
+    /// Exact failure outcomes should also be recorded in the sealed use ledger by the driver.
+    pub fn admit(
+        &mut self,
+        policy: &VerifiedPolicy<'_>,
+        passport: &VerifiedPassport<'_>,
+        context: &UseContext<'_>,
+        ledger: &mut LeakageLedger,
+        now: Timestamp,
+    ) -> Result<AdmittedUse> {
+        let AdmissionPlan {
+            class,
+            charged,
+            credential,
+            write_residual,
+            candidate,
+            output,
+        } = self.preflight(policy, passport, context, ledger, now)?;
+        let p = policy.policy();
+        let request = passport.request();
+        let nonce = (request.cell_key.to_bytes(), request.nonce);
+        let clause = p.clause(&request.use_name)?;
+        let recipient = p
+            .recipients
+            .iter()
+            .find(|r| r.principal == passport.caller() && r.custodian == context.custodian)
+            .ok_or_else(|| Error::denied("wrong recipient custodian"))?;
         let mut counts = self.counts.clone();
         let mut new_ledger = ledger.clone();
         let mut window = self

@@ -147,6 +147,7 @@ fn tier_l_and_zero_budget_refusals() {
 fn counted(mode: BudgetMode) -> CountBudget {
     CountBudget::new(
         &BudgetPolicy {
+            carry: None,
             mode,
             count: Some(4),
             slices: if mode == BudgetMode::Partitioned {
@@ -202,6 +203,7 @@ fn partitioned_transfer_exact_decrements_and_restore() {
 fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
+        carry: None,
         mode: BudgetMode::Sequenced,
         count: Some(4),
         slices: vec![],

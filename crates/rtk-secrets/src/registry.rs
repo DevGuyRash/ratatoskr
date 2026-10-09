@@ -112,6 +112,66 @@ impl LineageRegistry {
     pub fn version(&self, id: VersionId) -> Option<&VersionRecord> {
         self.versions.get(&id)
     }
+    /// Receipt registers the actual value before a delivered envelope is usable.
+    pub fn receipt_command(
+        &self,
+        r: &Registration,
+        fp: &Fingerprint,
+        epoch: Epoch,
+    ) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest(
+            "ratatoskr.secret.receipt-registration",
+            &(r, fp.0.as_ref(), epoch),
+        )
+        .map_err(|_| Error::malformed("receipt registration encoding"))
+    }
+    pub fn receive(
+        &mut self,
+        r: Registration,
+        fp: &Fingerprint,
+        v: &mut VerifierState,
+        authorization: &Authorization,
+        proof: Option<&QuorumEvidence>,
+        now: Timestamp,
+    ) -> Result<LineageId> {
+        if !r.creator_authenticated {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        let command = self.receipt_command(&r, fp, v.epoch())?;
+        let mut next = self.clone();
+        if let Some(record) = next.versions.get(&r.version) {
+            let key = (
+                (record.entropy < self.margin).then_some(record.principal),
+                *fp.0,
+            );
+            if record.slot != r.slot
+                || record.principal != r.principal
+                || record.lineage != r.proposed_lineage
+                || next.fingerprints.get(&key) != Some(&record.lineage)
+            {
+                return Err(Error::policy("receipt disagrees with registered value"));
+            }
+            if !record.active {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+        } else {
+            next.register_inner(r.clone(), fp, v.epoch(), now)?;
+            let record = next
+                .versions
+                .get_mut(&r.version)
+                .ok_or_else(|| Error::denied("receipt registration missing"))?;
+            if record.lineage != r.proposed_lineage {
+                return Err(Error::policy("receipt must join the registered lineage"));
+            }
+            // A delivered, authenticated creator policy authorizes this recipient;
+            // imports originating on this device still use the separate ceremony.
+            record.active = true;
+            next.pending.remove(&r.version);
+        }
+        v.redeem(authorization, command, proof)?;
+        *self = next;
+        Ok(r.proposed_lineage)
+    }
     pub fn set_import_limit(&mut self, n: u64) -> Result<()> {
         Param::NImport.check(defaults::Value::Count(n))?;
         if n > self.n_import {
@@ -246,7 +306,24 @@ impl LineageRegistry {
         {
             return Err(Error::denied("replacement must name the current lineage"));
         }
-        let found = self.fingerprints.get(&key).copied();
+        let isolated = self.fingerprints.get(&(Some(r.principal), *fp.0)).copied();
+        let global = self.fingerprints.get(&(None, *fp.0)).copied();
+        let found = if h >= self.margin {
+            if isolated.is_some() && global.is_some() && isolated != global {
+                return Err(Error::policy("conflicting prior fingerprint lineages"));
+            }
+            isolated.or(global)
+        } else {
+            // Tier L never probes another principal's register, but changing a
+            // declaration cannot reset this principal's already-recorded spending.
+            isolated.or_else(|| {
+                global.filter(|lineage| {
+                    self.versions
+                        .values()
+                        .any(|v| v.principal == r.principal && v.lineage == *lineage)
+                })
+            })
+        };
         if r.independent && old.is_some() && found.is_some() {
             return Err(Error::denied("replacement fingerprint already registered"));
         }

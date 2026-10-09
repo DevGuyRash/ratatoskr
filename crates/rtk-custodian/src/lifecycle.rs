@@ -1,0 +1,257 @@
+//! Revoke, burn, the handle panel and `rtk explain secret` (§7.11 "revoke / burn", §20,
+//! Appendix G handle strings). Neither revocation nor burning un-discloses: when the secret ever
+//! allowed a contained use to an agent, reached an echoing destination, recorded a scrubbing
+//! match or was ever readable (S3), the creator is told to rotate the credential at its source,
+//! in those words.
+use crate::adapter::registry::review_label;
+use crate::cells::TCellStatus;
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::state::{HandleRecord, LedgerEvent, UseLedgerEntry};
+use rtk_proto::Signed;
+use rtk_secrets::custody::CarryMode;
+use rtk_secrets::epoch::{OperatorGuarantee, operator_guarantee};
+use rtk_secrets::labels::{HandleEvidence, handle_panel};
+use rtk_secrets::policy::UseForm;
+use rtk_types::{
+    CustodianClass, EnforcementClass, EvidenceStatus, Outcome, SecretHandle, SecretHandleId,
+};
+use serde::{Deserialize, Serialize};
+
+/// The rotate-at-source advice, in the PRD's words.
+pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
+
+/// What `rtk explain secret` shows. It never contains the value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Explanation {
+    /// The handle with its labels.
+    pub handle: SecretHandle,
+    /// This custodian's class.
+    pub custody: CustodianClass,
+    /// Whether that class is attested or declared.
+    pub attested: bool,
+    /// S2's evidence status in this build.
+    pub evidence: EvidenceStatus,
+    /// Bits of the lineage's charged-channel budget spent here.
+    pub spent_bits: f64,
+    /// Bits remaining here.
+    pub remaining_bits: f64,
+    /// The lineage cap Q_L.
+    pub cap: u32,
+    /// Revoked here.
+    pub revoked: bool,
+    /// Burned here (the envelope is deleted).
+    pub burned: bool,
+    /// Advice for the creator.
+    pub advice: Vec<String>,
+    /// The named residual trust assumptions that apply.
+    pub residuals: Vec<String>,
+    /// Veiled-use availability on this host.
+    pub t_cell: TCellStatus,
+    /// The use ledger of this secret, signed by this custodian.
+    pub ledger: Vec<Signed<UseLedgerEntry>>,
+}
+
+impl Custodian {
+    /// Revoke: this custodian performs no further use (within the revocation feed's bound
+    /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed.
+    pub async fn revoke(&self, handle: SecretHandleId) -> Result<()> {
+        self.lifecycle(handle, LedgerEvent::Revocation).await
+    }
+
+    /// Burn: delete this custodian's envelope; the value can never be opened here again.
+    pub async fn burn(&self, handle: SecretHandleId) -> Result<()> {
+        self.lifecycle(handle, LedgerEvent::Burn).await
+    }
+
+    async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
+        let now = self.now();
+        let keys = &self.inner.keys;
+        self.transact(|txn, _| {
+            let record = txn
+                .handle_mut(&handle)
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            match event {
+                LedgerEvent::Burn => {
+                    record.state.burn();
+                    record.envelope = None;
+                }
+                _ => {
+                    record.state.revoke();
+                    record.revoked = true;
+                }
+            }
+            txn.record(
+                keys,
+                UseLedgerEntry {
+                    seq: 0,
+                    handle,
+                    event: event.clone(),
+                    use_name: String::new(),
+                    destination: String::new(),
+                    stamp: None,
+                    at: now,
+                    outcome: None,
+                    reveal_equivalent: false,
+                    echo_detected: false,
+                    attempt: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The handle as this custodian shows it now.
+    pub(crate) async fn render(&self, record: &HandleRecord) -> Result<SecretHandle> {
+        Ok(self.panel(record).await?.handle)
+    }
+
+    async fn panel(&self, record: &HandleRecord) -> Result<rtk_secrets::labels::HandlePanel> {
+        let custody = self.custody();
+        let restored = self
+            .read(|state, _| Ok(state.meta.restored_at.is_some()))
+            .await?;
+        self.read(|state, durable| {
+            let ledger = state
+                .registry
+                .ledgers()
+                .get(&record.lineage)
+                .ok_or_else(|| Error::failed("lineage ledger"))?;
+            let operator = operator_guarantee(&durable.verifier, None, None);
+            let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
+                let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
+                let adapter = self.inner.adapters.get(adapter)?;
+                Some((clause.name.clone(), crate::adapter::admission_metadata(
+                    adapter.manifest(), clause, self.inner.adapters.reviewed(adapter.manifest()),
+                    &state.reflection, state.twins.get(&record.bundle.policy.handle),
+                )))
+            }).collect();
+            let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
+            let mut observed_policy = record.bundle.policy.clone();
+            observed_policy.evidence = self.observed_capabilities(&record.bundle.policy);
+            let mut panel = handle_panel(
+                record.display_name.clone(),
+                &observed_policy,
+                &record.state,
+                ledger,
+                if record.bundle.policy.uses.iter().any(|u| matches!(u.form, UseForm::Contained { .. })) {
+                    CarryMode::S2Contained
+                } else {
+                    CarryMode::S2Bound
+                },
+                custody,
+                EnforcementClass::X1,
+                &operator,
+                false,
+                &HandleEvidence {
+                    adapters: Some(&adapters),
+                    recovery: Some(&recovery),
+                    custodian: Some(self.inner.keys.custodian_id()),
+                    version: state.registry.version(record.version),
+                    ..HandleEvidence::default()
+                },
+            );
+            let mut labels = panel.handle.labels().to_vec();
+            for u in &record.bundle.policy.uses {
+                if let UseForm::Bound { adapter, .. } = &u.form
+                    && let Some(a) = self.inner.adapters.get(adapter)
+                {
+                    labels.push(format!(
+                        "{}: adapter {}",
+                        u.name,
+                        review_label(self.inner.adapters.review_state(a.manifest()))
+                    ));
+                }
+            }
+            labels.push(crate::ingest::creation_label(record.origin, record.importer));
+            if let OperatorGuarantee::Unavailable(_) = operator {
+                labels.push("T-ROOT: one operator-run V; rollback resistance and Q_L against the operator are not enforced".to_owned());
+            }
+            if restored {
+                labels.push("Unavailable: this custodian was restored from an earlier state; its slices were discarded and its leakage ledger cannot be shown complete".to_owned());
+            }
+            labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
+            panel.handle = SecretHandle::new(
+                panel.handle.id(),
+                panel.handle.display_name().to_owned(),
+                panel.handle.kind(),
+                panel.handle.uses().to_vec(),
+                panel.handle.budget_remaining(),
+                panel.handle.expiry(),
+                labels,
+            );
+            Ok(panel)
+        })
+        .await
+    }
+
+    /// `rtk explain secret`.
+    pub async fn explain(&self, handle: SecretHandleId) -> Result<Explanation> {
+        let record = self
+            .read(|state, _| {
+                state
+                    .handles
+                    .get(&handle)
+                    .cloned()
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))
+            })
+            .await?;
+        let panel = self.panel(&record).await?;
+        let custody = self.custody();
+        let ledger = self.ledger(handle, 0).await?;
+        let mut advice = Vec::new();
+        if record.state.rotate_at_source() || record.echoes > 0 {
+            advice.push(format!(
+                "{ROTATE_AT_SOURCE}: revoking or burning does not un-disclose a value that was ever usable in a contained use by an agent, reached an echoing destination, matched in scrubbing, or was readable"
+            ));
+        }
+        let mut residuals = vec![
+            "T-ROOT: the attestation root, the hardware vendor and V".to_owned(),
+            "T-CODE: correctness of the measured custodian code".to_owned(),
+            "T-SIDE: side channels are not ledgered".to_owned(),
+        ];
+        if record
+            .bundle
+            .policy
+            .uses
+            .iter()
+            .any(|u| u.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra3))
+        {
+            residuals
+                .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
+        }
+        Ok(Explanation {
+            handle: panel.handle,
+            custody: custody.class,
+            attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,
+            evidence: EvidenceStatus::Unreviewed,
+            spent_bits: panel.spent_bits,
+            remaining_bits: panel.remaining_bits,
+            cap: panel.cap,
+            revoked: record.revoked,
+            burned: record.envelope.is_none(),
+            advice,
+            residuals,
+            t_cell: self.inner.cells.status(),
+            ledger,
+        })
+    }
+
+    /// The signed use-ledger entries of a secret from sequence `after` on.
+    pub async fn ledger(
+        &self,
+        handle: SecretHandleId,
+        after: u64,
+    ) -> Result<Vec<Signed<UseLedgerEntry>>> {
+        self.read(|state, _| {
+            Ok(state
+                .ledger
+                .range(after..)
+                .filter(|(_, e)| e.statement.handle == handle)
+                .map(|(_, e)| e.clone())
+                .collect())
+        })
+        .await
+    }
+}

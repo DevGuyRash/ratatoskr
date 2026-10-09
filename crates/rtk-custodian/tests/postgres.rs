@@ -1,0 +1,130 @@
+//! The custodian's anchored state on PostgreSQL (feature `postgres`): the same commit protocol
+//! as SQLite, with the head row locked `FOR UPDATE` and compare-and-set on its sequence and
+//! fencing token.
+mod common;
+
+use common::*;
+use deadpool_postgres::{Manager, Pool, Runtime};
+use rtk_custodian::{Custodian, StoreConfig};
+use rtk_testkit::PgCluster;
+use rtk_types::{EffectClass, MraClass, Outcome, SecretKind};
+
+async fn pool(cluster: &PgCluster) -> Pool {
+    let db = cluster.create_database().await;
+    Pool::builder(Manager::new(cluster.config(&db), tokio_postgres::NoTls))
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap()
+}
+
+async fn open(env: &Env, pool: &Pool) -> Custodian {
+    let mut config = env.config();
+    config.store = StoreConfig::Postgres(pool.clone());
+    Custodian::open(config).await.unwrap()
+}
+
+fn token_policy(
+    creator: &Creator,
+    custodian: &Custodian,
+    now: rtk_types::Timestamp,
+) -> rtk_secrets::policy::UsePolicy {
+    policy(
+        creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![bound(
+            "acme-http",
+            "create_order",
+            "acme",
+            executable(),
+            MraClass::Mra3,
+            EffectClass::E3,
+        )],
+        Some(5),
+        now,
+    )
+}
+
+/// SEC-7.11-FENCING (PostgreSQL): two custodians on one database race; the one whose view of
+/// the anchored head is stale fails its compare-and-set and stops, and a takeover fences the
+/// previous holder.
+#[tokio::test]
+async fn racing_custodians_and_takeovers_are_fenced_on_postgres() {
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let first = open(&env, &pool).await;
+    let creator = Creator::new(1);
+    let policy = token_policy(&creator, &first, env.now());
+    let mut value = b"acme_".to_vec();
+    value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes());
+    import(&first, &creator, &policy, &value, env.now()).await;
+
+    // Both custodians load the same head; the first to commit wins.
+    let second = open(&env, &pool).await;
+    first.revoke(policy.handle).await.unwrap();
+    assert_eq!(
+        second.burn(policy.handle).await.unwrap_err().outcome,
+        Outcome::Fenced
+    );
+    assert_eq!(second.halted().await, Some(Outcome::Fenced));
+
+    // A third custodian takes the head over; the first is fenced from then on.
+    let third = open(&env, &pool).await;
+    let fencing = third.take_over().await.unwrap();
+    assert!(fencing >= 2);
+    assert_eq!(
+        first.burn(policy.handle).await.unwrap_err().outcome,
+        Outcome::Fenced
+    );
+    third.burn(policy.handle).await.unwrap();
+    let explanation = third.explain(policy.handle).await.unwrap();
+    assert!(explanation.revoked && explanation.burned);
+
+    // The state survives a restart and verifies against its anchored head.
+    drop((first, second, third));
+    let reopened = open(&env, &pool).await;
+    assert!(reopened.halted().await.is_none());
+    assert!(reopened.explain(policy.handle).await.unwrap().burned);
+}
+
+#[tokio::test]
+async fn takeover_rejects_a_consistent_postgres_rollback() {
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let custodian = open(&env, &pool).await;
+    let creator = Creator::new(1);
+    let policy = token_policy(&creator, &custodian, env.now());
+    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    let conn = pool.get().await.unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.batch_execute(&format!(
+            "CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}"
+        ))
+        .await
+        .unwrap();
+    }
+    custodian.revoke(policy.handle).await.unwrap();
+    conn.batch_execute("BEGIN").await.unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.batch_execute(&format!(
+            "DELETE FROM {table}; INSERT INTO {table} SELECT * FROM saved_{table}"
+        ))
+        .await
+        .unwrap();
+    }
+    conn.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(
+        custodian.take_over().await.unwrap_err().outcome,
+        Outcome::PolicyDenied
+    );
+    assert_eq!(custodian.halted().await, Some(Outcome::PolicyDenied));
+}

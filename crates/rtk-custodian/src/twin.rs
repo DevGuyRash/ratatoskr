@@ -1,0 +1,275 @@
+//! Twin-gated MRA-2 reads (§7.11, Appendix G "ordinary reads", "review miss").
+//!
+//! The custodian executes a safe, idempotent read under the primary and its twin concurrently,
+//! in random order, over independent connections, with no metadata saying which carries the
+//! primary, and compares the projections field by field (`rtk_secrets::twin::TwinGate`).
+//! Before either request it reserves the worst declared identifier capacity and the one-bit
+//! mismatch alarm against both lineages. A field reaches the agent only when it matched byte for
+//! byte (or conforms to a declared identifier scheme); a mismatch re-issues the pair once; a
+//! persistent mismatch quarantines the operation for this secret (it falls to MRA-3), charges
+//! one bit to each lineage, records `orp-reflection-suspected`, raises adapter review and tells
+//! the creator to rotate at the source.
+use crate::adapter::{FieldRuleSpec, OperationManifest};
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::scrub::Scrubber;
+use crate::state::HandleRecord;
+use crate::usepath::Prepared;
+use crate::value::SecretValue;
+use rtk_proto::UseRequest;
+use rtk_secrets::ledger::Charge;
+use rtk_secrets::machine::AdmittedUse;
+use rtk_secrets::twin::{
+    CollisionBound, FieldRule, IdentifierScheme, ProjectionSchema, TwinCharge, TwinDecision,
+    TwinGate, TwinMetadata,
+};
+use rtk_types::{PrincipalId, Timestamp};
+use std::collections::BTreeMap;
+
+/// The twin-gating schema an operation's generated projection declares.
+pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSchema> {
+    let mut fields = BTreeMap::new();
+    for field in op.projection {
+        let rule = match field.rule {
+            FieldRuleSpec::Compared { near_uniform_bits } if near_uniform_bits > 0 => {
+                FieldRule::Compared {
+                    bound: CollisionBound::NearUniform {
+                        bits: near_uniform_bits,
+                    },
+                }
+            }
+            // Without reviewed collision evidence only the trivial bound is justified.
+            FieldRuleSpec::Compared { .. } => FieldRule::Compared {
+                bound: CollisionBound::Probability {
+                    numerator: 1,
+                    denominator: 1,
+                },
+            },
+            FieldRuleSpec::Volatile => FieldRule::Volatile,
+            FieldRuleSpec::TwinVariant => FieldRule::TwinVariant,
+            FieldRuleSpec::SecretDerived => FieldRule::SecretDerived,
+            FieldRuleSpec::Identifier {
+                scheme,
+                capacity_bits,
+            } => FieldRule::Identifier {
+                scheme: match scheme {
+                    "uuid-v4" => IdentifierScheme::UuidV4,
+                    "recomputed" => IdentifierScheme::Recomputed,
+                    _ => IdentifierScheme::MonotonicInteger { maximum: u64::MAX },
+                },
+                capacity: Charge::bits(capacity_bits)?,
+            },
+        };
+        fields.insert(field.name.to_owned(), rule);
+    }
+    Ok(ProjectionSchema {
+        fields,
+        max_field_bytes: 64 * 1024,
+    })
+}
+
+/// Arm twin gating for a primary's MRA-2 operation (refused with `twin-not-distinct` or
+/// `twin-not-independent`; the use then falls to MRA-3 and no twin bound is claimed).
+pub(crate) fn arm(
+    primary: &HandleRecord,
+    twin: &HandleRecord,
+    owner: PrincipalId,
+    same_issuer_scope: bool,
+    adapter: &str,
+    op: &OperationManifest,
+) -> Result<TwinGate> {
+    let independent = |r: &HandleRecord| {
+        matches!(
+            r.origin,
+            rtk_proto::IngestOrigin::Generate | rtk_proto::IngestOrigin::Exchange
+        )
+    };
+    Ok(TwinGate::arm(
+        TwinMetadata {
+            primary: primary.lineage,
+            twin: twin.lineage,
+            twin_version: twin.version,
+            same_principal: primary.bundle.policy.creator == twin.bundle.policy.creator,
+            same_issuer_scope,
+            distinct_fingerprints: primary.lineage != twin.lineage,
+            independent_minting: independent(primary) && independent(twin),
+        },
+        adapter.to_owned(),
+        op.name.to_owned(),
+        owner,
+        projection_schema(op)?,
+    )?)
+}
+
+fn as_projection(fields: &BTreeMap<String, Vec<u8>>) -> rtk_secrets::twin::Projection<'_> {
+    rtk_secrets::twin::Projection {
+        fields: fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_slice()))
+            .collect(),
+    }
+}
+
+impl Custodian {
+    pub(crate) async fn settle_pending_twins(&self) -> Result<()> {
+        self.transact(|txn, _| {
+            for id in txn.handle_ids() {
+                if let Some(mut gate) = txn.twin(&id).cloned() {
+                    let (_, ledgers) = txn.releases_and_ledgers();
+                    if gate.recover_pending(ledgers)? {
+                        txn.put_twin(id, gate);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+    /// One twin-gated read. Returns the released projection (only matched fields) and whether
+    /// scrubbing found the value, or `sealed` after a persistent mismatch.
+    pub(crate) async fn twin_read(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        prepared: &Prepared,
+        admitted: &AdmittedUse,
+        value: SecretValue,
+        now: Timestamp,
+    ) -> Result<(Vec<u8>, bool)> {
+        let primary_id = request.handle;
+        let twin_id = record.twin.ok_or_else(|| Error::denied("no twin"))?;
+        let twin = self
+            .read(|state, _| {
+                state
+                    .handles
+                    .get(&twin_id)
+                    .cloned()
+                    .ok_or_else(|| Error::denied("twin missing"))
+            })
+            .await?;
+        let charge = TwinCharge {
+            release: admitted.release(),
+            primary_slice: record.leak_slice,
+            twin_slice: twin.leak_slice,
+            custodian: self.inner.keys.custodian_id(),
+        };
+        self.transact(|txn, _| {
+            let current = txn
+                .handle(&twin_id)
+                .ok_or_else(|| Error::denied("twin missing"))?;
+            current
+                .state
+                .live(&current.bundle.policy, now, prepared.revocation_as_of)?;
+            if current.version != twin.version {
+                return Err(rtk_types::Outcome::EpochStale.into());
+            }
+            if txn.registry().version(twin.version).is_some() {
+                txn.registry().usable(twin.version, now)?;
+            }
+            let mut gate = txn
+                .twin(&primary_id)
+                .cloned()
+                .ok_or_else(|| Error::denied("twin gate not armed"))?;
+            let (_, ledgers) = txn.releases_and_ledgers();
+            gate.prepare(&charge, ledgers)?;
+            txn.put_twin(primary_id, gate);
+            Ok(())
+        })
+        .await?;
+        let result = async {
+            rtk_env::failpoint!("custodian.twin.after_prepare")?;
+            let twin_value = self
+                .open_envelope(
+                    twin.envelope
+                        .clone()
+                        .ok_or_else(|| Error::denied("twin burned"))?,
+                    twin.bundle.policy.clone(),
+                )
+                .await?;
+            let adapter = prepared
+                .adapter
+                .clone()
+                .ok_or_else(|| Error::denied("adapter absent"))?;
+            for _ in 0..2 {
+                // Random order, independent connections, no role metadata.
+                let primary_first = self.random::<1>()[0] & 1 == 0;
+                let run_primary =
+                    self.execute(adapter.as_ref(), prepared, request, record, &value, now);
+                let run_twin =
+                    self.execute(adapter.as_ref(), prepared, request, &twin, &twin_value, now);
+                let (primary, twin_projection) = if primary_first {
+                    tokio::join!(run_primary, run_twin)
+                } else {
+                    let (t, p) = tokio::join!(run_twin, run_primary);
+                    (p, t)
+                };
+                let (primary, twin_projection) = match (primary, twin_projection) {
+                    (Ok(primary), Ok(twin)) => (primary, twin),
+                    (Err(error), _) | (_, Err(error)) => return Err(error),
+                };
+                let primary_fields = primary.canonical_fields();
+                let twin_fields = twin_projection.canonical_fields();
+                let decision = self
+                    .transact(|txn, _| {
+                        let mut gate = txn
+                            .twin(&primary_id)
+                            .cloned()
+                            .ok_or_else(|| Error::denied("twin gate not armed"))?;
+                        let mut reflection = txn.reflection().clone();
+                        let (_, ledgers) = txn.releases_and_ledgers();
+                        let decision = gate.compare(
+                            &as_projection(&primary_fields),
+                            &as_projection(&twin_fields),
+                            &BTreeMap::new(),
+                            &charge,
+                            ledgers,
+                            &mut reflection,
+                        )?;
+                        txn.put_twin(primary_id, gate);
+                        *txn.reflection_mut() = reflection;
+                        if matches!(decision, TwinDecision::Quarantined { .. })
+                            && let Some(r) = txn.handle_mut(&primary_id)
+                        {
+                            // Tell the creator to rotate at the source.
+                            r.state.record_echo();
+                        }
+                        Ok(decision)
+                    })
+                    .await?;
+                match decision {
+                    TwinDecision::Release { fields, .. } => {
+                        let output = primary.release(|name| fields.contains(name));
+                        let scrubber =
+                            Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
+                        return Ok(scrubber.scrub(&output, request.handle.to_string().as_bytes()));
+                    }
+                    TwinDecision::Reissue => continue,
+                    TwinDecision::Quarantined { .. } => break,
+                }
+            }
+            // A persistent mismatch: the agent receives `sealed`; the gate charged one bit to each
+            // lineage, dropped the field for this secret and recorded `orp-reflection-suspected`.
+            tracing::warn!(
+                adapter = adapter.manifest().id,
+                "twin mismatch persisted: orp-reflection-suspected"
+            );
+            Ok((crate::protocol::SEALED.to_vec(), false))
+        }
+        .await;
+        if result.is_err() {
+            // No output escaped: resolve pre-send, comparison, and execution failures alike.
+            self.transact(|txn, _| {
+                let mut gate = txn
+                    .twin(&primary_id)
+                    .cloned()
+                    .ok_or_else(|| Error::denied("twin gate missing"))?;
+                let (_, ledgers) = txn.releases_and_ledgers();
+                gate.abort_unobserved(ledgers)?;
+                txn.put_twin(primary_id, gate);
+                Ok(())
+            })
+            .await?;
+        }
+        result
+    }
+}

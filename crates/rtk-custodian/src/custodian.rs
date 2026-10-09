@@ -1,0 +1,681 @@
+//! The custodian service: keys, durable anchored state, the bootstrap V, adapters, cells and the
+//! network, behind the ingest and use APIs.
+//!
+//! Concurrency (§15.1): every decision runs against the committed state under one commit lock
+//! and commits before any external action, so the decrement of a partitioned slice is exact and
+//! a sequenced budget serializes at the space's register, not here. Everything slow — policy
+//! token and passport verification, envelope opening, adapter I/O, twin pairs — runs outside
+//! that lock, so uses of different handles proceed in parallel. CPU-bound cryptography runs on
+//! the injected `ComputePool`, never on the I/O executor.
+use crate::adapter::registry::Registry;
+use crate::cells::CellBackend;
+use crate::commit::{Changes, Durable, Txn};
+use crate::error::{Error, Result};
+use crate::keys::CustodianKeys;
+use crate::protocol::CustodianIdentity;
+use crate::state::State;
+use crate::store::{Store, StoreConfig};
+use rtk_crypto::{ComputePool, KeyStore, Rng};
+use rtk_env::Clock;
+use rtk_secrets::custody::Custody;
+use rtk_types::{DurationMs, Outcome, Timestamp, defaults};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// What the custodian needs from its process (`rtkd custodian` assembles it).
+pub struct CustodianConfig {
+    /// For a deployment with several custodians, every member uses the same `store`
+    /// and deployment key store. Its own `key_store` holds only its distinct identity
+    /// and known counter. None creates an independent, single-custodian deployment.
+    pub deployment_keys: Option<Arc<dyn KeyStore>>,
+    /// Online V-set selected at first open; None is the explicitly labeled local bootstrap.
+    pub verifier: Option<crate::verifier::VerifierConfig>,
+    /// Where the anchored state lives.
+    pub store: StoreConfig,
+    /// The platform key store holding the custodian's wrapping key (the §4.4 key file in
+    /// production).
+    pub key_store: Arc<dyn KeyStore>,
+    /// Time; decisions read it only through this.
+    pub clock: Arc<dyn Clock>,
+    /// The only outbound path (rtk-net): adapters, exchange, webhook delivery. `None` refuses
+    /// every use that needs the network with `capability-absent`.
+    pub network: Option<crate::net::NetworkConfig>,
+    /// The bounded pool for CPU-bound cryptography.
+    pub compute: Arc<ComputePool>,
+    /// The platform classifier's verified construction facts and this build's digest
+    /// (§17.5, §25 F2).
+    pub conformance: crate::conformance::ConformanceInput,
+    /// The veiled-use cell backend (T-CELL).
+    pub cells: CellBackend,
+    /// Randomness for keys, nonces, IDs and the twin request order.
+    pub rng: Box<dyn Rng + Send>,
+    /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
+    pub gate_minted_lifetime: DurationMs,
+    /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
+    /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
+    /// opaque.
+    pub reviewed_adapters: std::collections::BTreeSet<String>,
+}
+
+impl CustodianConfig {
+    /// The §3.9 default gate-minted lifetime.
+    pub const DEFAULT_GATE_MINTED_LIFETIME: DurationMs = defaults::GATE_MINTED_AUTHORITY_LIFETIME;
+}
+
+pub(crate) struct Inner {
+    pub verifier: Option<crate::verifier::VerifierConfig>,
+    pub keys: Arc<CustodianKeys>,
+    key_store: Arc<dyn KeyStore>,
+    pub store: Store,
+    pub durable: tokio::sync::Mutex<Durable>,
+    pub clock: Arc<dyn Clock>,
+    pub network: Option<crate::net::NetworkConfig>,
+    pub compute: Arc<ComputePool>,
+    pub conformance: crate::conformance::ConformanceInput,
+    pub cells: CellBackend,
+    pub adapters: Registry,
+    pub gate_minted_lifetime: DurationMs,
+    // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
+    pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
+    pub cell_uses:
+        Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    rng: Mutex<Box<dyn Rng + Send>>,
+}
+
+/// A running custodian. Cheap to clone; every clone is the same custodian.
+#[derive(Clone)]
+pub struct Custodian {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl Custodian {
+    /// Open or create the custodian's state, verify it against the anchored head, and detect
+    /// this custodian's own restoration (§4.6) before it serves anything: a database older than
+    /// the key store's monotonic counter discards every partitioned slice this custodian holds
+    /// and marks its leakage ledgers unverifiable. A charged release a crash left open is then
+    /// settled: committed as `sealed` if it never committed (its reservation stays charged) and
+    /// emitted from its stored bytes.
+    pub async fn open(config: CustodianConfig) -> Result<Self> {
+        let CustodianConfig {
+            deployment_keys,
+            verifier,
+            store,
+            key_store,
+            clock,
+            network,
+            compute,
+            conformance,
+            cells,
+            mut rng,
+            gate_minted_lifetime,
+            reviewed_adapters,
+        } = config;
+        rtk_types::Param::GateMintedAuthorityLifetime
+            .check(defaults::Value::Duration(gate_minted_lifetime))?;
+        let store = Store::open(store).await?;
+        let counter_store = deployment_keys.clone().unwrap_or_else(|| key_store.clone());
+        // A concurrent writer may advance the counter after our read snapshot starts.
+        let known_counter = counter_store.state_counter();
+        let loaded = store.load().await?;
+        let keys = match &loaded.seeds {
+            Some(wrapped) => {
+                let wrapped = rtk_codec::from_slice(wrapped)?;
+                let keys = CustodianKeys::unwrap(
+                    &wrapped,
+                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                    rng.as_mut(),
+                )?;
+                if deployment_keys.is_some() {
+                    keys.member(key_store.as_ref(), rng.as_mut())?
+                } else {
+                    keys
+                }
+            }
+            None if loaded.head.is_none() => {
+                let (keys, wrapped) = CustodianKeys::generate(
+                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                    rng.as_mut(),
+                )?;
+                let keys = if deployment_keys.is_some() {
+                    keys.member(key_store.as_ref(), rng.as_mut())?
+                } else {
+                    keys
+                };
+                let counter = counter_store.state_counter() + 1;
+                let (durable, head) =
+                    Durable::genesis(&keys, counter, verifier.as_ref().map(|v| v.set.clone()))?;
+                durable
+                    .init(&store, head, rtk_codec::to_vec(&wrapped)?)
+                    .await?;
+                advance_counter(counter_store.as_ref(), counter)?;
+                let inner = Arc::new(Inner {
+                    verifier,
+                    keys: Arc::new(keys),
+                    key_store: counter_store,
+                    store,
+                    durable: tokio::sync::Mutex::new(durable),
+                    clock,
+                    network,
+                    compute,
+                    conformance,
+                    cells,
+                    adapters: Registry::with_reviews(reviewed_adapters),
+                    gate_minted_lifetime,
+                    use_tasks: Mutex::new(tokio::task::JoinSet::new()),
+                    cell_uses: Mutex::new(std::collections::BTreeMap::new()),
+                    in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    rng: Mutex::new(rng),
+                });
+                tracing::info!("custodian created");
+                return Ok(Self { inner });
+            }
+            None => return Err(Error::malformed("custodian store has state but no keys")),
+        };
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("custodian store has keys but no head"))?;
+        let mut durable = Durable::load(
+            &keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("missing V state"))?,
+        )?;
+        let expected_set = match &verifier {
+            Some(v) => v.set.id,
+            None => crate::commit::verifier_set(&keys)?.id,
+        };
+        if durable.verifier.epoch().config != expected_set {
+            return Err(Outcome::EpochStale.into());
+        }
+        let restored = durable.counter < known_counter;
+        if restored && keys.shared_deployment() {
+            durable.halted = Some(Outcome::PolicyDenied);
+        }
+        let halted = durable.halted.is_some();
+        let inner = Arc::new(Inner {
+            verifier,
+            keys: Arc::new(keys),
+            key_store: counter_store,
+            store,
+            durable: tokio::sync::Mutex::new(durable),
+            clock,
+            network,
+            compute,
+            conformance,
+            cells,
+            adapters: Registry::with_reviews(reviewed_adapters),
+            gate_minted_lifetime,
+            use_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            cell_uses: Mutex::new(std::collections::BTreeMap::new()),
+            in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            rng: Mutex::new(rng),
+        });
+        let custodian = Self { inner };
+        if restored && !halted {
+            // The database is older than the key store's counter: it was restored from an
+            // earlier state. Every partitioned slice held here may already be spent.
+            tracing::warn!("custodian restored from an earlier state: discarding its slices");
+            let now = custodian.now();
+            let me = custodian.inner.keys.custodian_id();
+            custodian
+                .transact(|txn, _| {
+                    for id in txn.handle_ids() {
+                        if let Some(record) = txn.handle_mut(&id) {
+                            record.state.discard_restored_slices(me);
+                        }
+                    }
+                    txn.meta_mut().restored_at = Some(now);
+                    Ok(())
+                })
+                .await?;
+        }
+        if !halted {
+            // CI-4′: a release reserved before a crash is settled before anything else runs.
+            custodian.settle_open_releases().await?;
+            custodian.settle_pending_twins().await?;
+            Box::pin(custodian.recover_issued()).await?;
+        }
+        Ok(custodian)
+    }
+
+    /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
+    /// and envelope were committed together; quarantined/revoked results remain sealed.
+    pub(crate) async fn recover_issued(&self) -> Result<()> {
+        let pending = self
+            .read(|state, _| {
+                Ok(state
+                    .issuance
+                    .pending
+                    .values()
+                    .filter(|p| !p.aborted)
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for issued in pending {
+            let handle = issued.payload.handle.id();
+            let usable = self
+                .read(|state, _| {
+                    // A restored snapshot may predate acceptance and spending of this child.
+                    // Reaccepting it would create a fresh count slice; keep its sealed artifact
+                    // quarantined until authority recovery establishes an unspent allocation.
+                    Ok(state.meta.restored_at.is_none()
+                        && state.handles.get(&issued.parent).is_some_and(|p| {
+                            !p.revoked
+                                && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
+                        })
+                        && crate::PolicyBundle::decode(&issued.payload.policy)?
+                            .policy
+                            .expires
+                            > self.now())
+                })
+                .await?;
+            if !usable {
+                self.transact(|txn, _| {
+                    if let Some(p) = txn.issuance_mut().pending.get_mut(&handle) {
+                        p.aborted = true;
+                    }
+                    Ok(())
+                })
+                .await?;
+                continue;
+            }
+            self.accept(
+                issued.payload,
+                crate::protocol::AcceptFacts {
+                    creator_root: issued.creator_root,
+                    space: issued.space,
+                    sequencer: None,
+                    twin_of: None,
+                    origin: rtk_proto::IngestOrigin::Exchange,
+                    relay_signers: vec![],
+                    activation: None,
+                },
+            )
+            .await?;
+            self.transact(|txn, _| {
+                txn.issuance_mut().pending.remove(&handle);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The custodian's public identity.
+    pub fn identity(&self) -> CustodianIdentity {
+        CustodianIdentity {
+            custodian_key: self.inner.keys.custodian_key(),
+            statement_key: self.inner.keys.statement_key(),
+        }
+    }
+
+    /// The custodian keys' public parts and backup policy.
+    pub fn keys(&self) -> &CustodianKeys {
+        &self.inner.keys
+    }
+
+    /// The custody class and basis this custodian can honestly report now (§25 F2).
+    pub fn custody(&self) -> Custody {
+        self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Capability observations come from the whole admitted operation set, so selecting
+    /// another clause cannot hide a key's minting/decryption floor.
+    pub(crate) fn observed_capabilities(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+    ) -> rtk_secrets::custody::CapabilityEvidence {
+        let mut evidence = policy.evidence.clone();
+        for clause in &policy.uses {
+            if let rtk_secrets::policy::UseForm::Bound {
+                adapter, operation, ..
+            } = &clause.form
+            {
+                evidence.policy_mints |= adapter == "assertion-exchange";
+                evidence.policy_decrypts |= self
+                    .inner
+                    .adapters
+                    .get(adapter)
+                    .and_then(|a| a.manifest().operation(operation).ok())
+                    .is_some_and(|op| {
+                        matches!(
+                            op.output,
+                            Some(
+                                rtk_secrets::custody::CryptoOutput::Decryption
+                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
+                            )
+                        )
+                    });
+            }
+        }
+        evidence
+    }
+
+    /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
+    /// the label its uses carry.
+    pub fn adapters(&self) -> Vec<crate::adapter::AdapterEvidence> {
+        self.inner.adapters.evidence()
+    }
+
+    /// This custodian's signed conformance statement for its build (§25 F2).
+    pub fn statement(&self) -> Result<rtk_proto::Signed<crate::conformance::ConformanceStatement>> {
+        self.conformance_statement(&self.inner.conformance)
+    }
+
+    /// Whether this custodian stopped committing (fenced off, or its records do not match its
+    /// anchored head), with the typed outcome every operation then returns.
+    pub async fn halted(&self) -> Option<Outcome> {
+        self.inner.durable.lock().await.halted.clone()
+    }
+
+    /// Take over the anchored head from a previous holder: compare-and-set its fencing token to
+    /// the next value. After this, every commit the previous holder attempts is `fenced`.
+    pub async fn take_over(&self) -> Result<u64> {
+        let mut durable = self.inner.durable.lock().await;
+        // Re-read the head and records another holder may have written.
+        let loaded = self.inner.store.load().await?;
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("custodian store has no head"))?;
+        let known = durable.anchor.head();
+        if head.counter < durable.counter
+            || head.counter < self.inner.key_store.state_counter()
+            || head.anchored.sequence < known.sequence
+            || head.anchored.fencing < known.fencing
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "rollback or fork below known anchor",
+            ));
+        }
+        let mut fresh = Durable::load(
+            &self.inner.keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("missing V state"))?,
+        )?;
+        if let Some(outcome) = fresh.halted.clone() {
+            return Err(Error::new(
+                outcome,
+                "records do not match the anchored head",
+            ));
+        }
+        let counter = self.next_counter(&durable).max(fresh.counter + 1);
+        let prepared = {
+            let mut rng = self.rng();
+            fresh.prepare_takeover(&self.inner.keys, counter, rng.as_mut())?
+        };
+        fresh
+            .write(&self.inner.store, prepared.authorize(self).await?)
+            .await?;
+        self.advance_key_store(counter);
+        let fencing = fresh.anchor.head().fencing;
+        *durable = fresh;
+        Ok(fencing)
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    pub(crate) fn rng(&self) -> MutexGuard<'_, Box<dyn Rng + Send>> {
+        self.inner
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn random<const N: usize>(&self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.rng().fill_bytes(&mut out);
+        out
+    }
+
+    /// Commit staged changes against `durable` (the commit lock is held by the caller): the head
+    /// records the next counter value, and only after the store has it does the key store's
+    /// monotonic counter advance to it.
+    pub(crate) async fn commit_changes(
+        &self,
+        durable: &mut Durable,
+        changes: Changes,
+    ) -> Result<()> {
+        let counter = self.next_counter(durable);
+        let prepared = {
+            let mut rng = self.rng();
+            durable.prepare_commit(&self.inner.keys, changes, counter, rng.as_mut())?
+        };
+        let Some(prepared) = prepared else {
+            return Ok(());
+        };
+        if let Err(error) = durable
+            .write(&self.inner.store, prepared.authorize(self).await?)
+            .await
+        {
+            if error.reason == crate::store::HEAD_MOVED && !self.inner.keys.shared_deployment() {
+                durable.halted = Some(Outcome::Fenced);
+                return Err(Outcome::Fenced.into());
+            }
+            return Err(error);
+        }
+        self.advance_key_store(counter);
+        Ok(())
+    }
+
+    fn next_counter(&self, durable: &Durable) -> u64 {
+        durable.counter.max(self.inner.key_store.state_counter()) + 1
+    }
+
+    /// Advance the key store's counter to a value a committed head records. A failure here
+    /// leaves the key store behind the database, which is never mistaken for a restoration.
+    fn advance_key_store(&self, counter: u64) {
+        if let Err(e) = advance_counter(self.inner.key_store.as_ref(), counter) {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&e), "custodian key store counter not advanced");
+        }
+    }
+
+    /// Run `decide` against the committed state under the commit lock and commit what it
+    /// staged, whether it succeeded or refused: a refusal still persists what must survive it
+    /// (passport tombstones, use-ledger records of refused attempts).
+    pub(crate) async fn transact<T>(
+        &self,
+        mut decide: impl FnMut(&mut Txn<'_>, &Durable) -> Result<T>,
+    ) -> Result<T> {
+        let mut durable = self.inner.durable.lock().await;
+        for _ in 0..64 {
+            self.refresh_deployment(&mut durable).await?;
+            if let Some(outcome) = &durable.halted {
+                return Err(Error::new(outcome.clone(), "custodian halted"));
+            }
+            let (result, changes) = {
+                let mut txn = Txn::new(&durable.state);
+                let result = decide(&mut txn, &durable);
+                (result, txn.finish())
+            };
+            match self.commit_changes(&mut durable, changes).await {
+                Err(error) if self.retry_head(&mut durable, &error) => continue,
+                committed => {
+                    committed?;
+                    return result;
+                }
+            }
+        }
+        Err(Error::new(
+            Outcome::Overloaded,
+            "deployment write contention",
+        ))
+    }
+
+    /// Recompute V commands and decisions under the winning head after a CAS race.
+    pub(crate) async fn transact_v<T>(
+        &self,
+        mut commands: impl FnMut(
+            &State,
+            &rtk_secrets::epoch::VerifierState,
+        ) -> Result<Vec<([u8; 32], Option<rtk_secrets::ReleaseId>)>>,
+        mut decide: impl FnMut(
+            &mut Txn<'_>,
+            &Durable,
+            &mut std::collections::VecDeque<(
+                rtk_secrets::epoch::Authorization,
+                rtk_secrets::epoch::QuorumEvidence,
+            )>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let mut durable = self.inner.durable.lock().await;
+        for _ in 0..64 {
+            self.refresh_deployment(&mut durable).await?;
+            if let Some(outcome) = &durable.halted {
+                return Err(Error::new(outcome.clone(), "custodian halted"));
+            }
+            let commands = commands(&durable.state, &durable.verifier)?;
+            let mut verifier = durable.verifier.clone();
+            let mut grants = std::collections::VecDeque::new();
+            for (command, release) in commands {
+                grants.push_back(
+                    self.authorize_v(&mut verifier, command, release, None)
+                        .await?,
+                );
+            }
+            let (result, changes) = {
+                let mut txn = Txn::new(&durable.state);
+                txn.verifier = Some(verifier);
+                let result = decide(&mut txn, &durable, &mut grants);
+                (result, txn.finish())
+            };
+            match self.commit_changes(&mut durable, changes).await {
+                Err(error) if self.retry_head(&mut durable, &error) => continue,
+                committed => {
+                    committed?;
+                    return result;
+                }
+            }
+        }
+        Err(Error::new(
+            Outcome::Overloaded,
+            "deployment write contention",
+        ))
+    }
+
+    fn retry_head(&self, durable: &mut Durable, error: &Error) -> bool {
+        if error.reason == crate::store::HEAD_MOVED && self.inner.keys.shared_deployment() {
+            // Nothing was published. Refresh verifies the fence and rollback anchor
+            // before any retry; an actual takeover remains permanently fenced.
+            durable.halted = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read the committed state.
+    pub(crate) async fn read<T>(&self, f: impl FnOnce(&State, &Durable) -> Result<T>) -> Result<T> {
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        f(&durable.state, &durable)
+    }
+
+    /// All members read the single anchored deployment register before deciding.
+    /// A losing CAS published nothing and can be retried from the new head; a
+    /// takeover or rollback still fences/halts the member permanently.
+    async fn refresh_deployment(&self, durable: &mut Durable) -> Result<()> {
+        if !self.inner.keys.shared_deployment() {
+            return Ok(());
+        }
+        if durable
+            .halted
+            .as_ref()
+            .is_some_and(|o| *o != Outcome::Fenced)
+        {
+            return Err(Error::new(
+                durable.halted.clone().unwrap_or(Outcome::PolicyDenied),
+                "custodian halted",
+            ));
+        }
+        let counter = self.inner.key_store.state_counter();
+        let head = self
+            .inner
+            .store
+            .head()
+            .await?
+            .ok_or_else(|| Error::malformed("deployment head missing"))?;
+        let known = durable.anchor.head();
+        if head.counter < durable.counter
+            || head.counter < counter
+            || head.anchored.sequence < known.sequence
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "deployment register rollback",
+            ));
+        }
+        if head.anchored.fencing != known.fencing {
+            durable.halted = Some(Outcome::Fenced);
+            return Err(Outcome::Fenced.into());
+        }
+        if head.anchored == *known && head.counter == durable.counter {
+            return Ok(());
+        }
+        let loaded = self.inner.store.load().await?;
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("deployment head missing"))?;
+        // The snapshot may be newer than the head probe. Validate it independently.
+        if head.anchored.fencing != known.fencing {
+            durable.halted = Some(Outcome::Fenced);
+            return Err(Outcome::Fenced.into());
+        }
+        if head.counter < durable.counter
+            || head.counter < counter
+            || head.anchored.sequence < known.sequence
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::policy("deployment register rollback"));
+        }
+        let fresh = Durable::load(
+            &self.inner.keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("deployment V missing"))?,
+        )?;
+        if let Some(outcome) = fresh.halted.clone() {
+            durable.halted = Some(outcome.clone());
+            return Err(outcome.into());
+        }
+        *durable = fresh;
+        Ok(())
+    }
+
+    /// Run CPU-bound cryptography on the compute pool.
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        Ok(self.inner.compute.submit(job)?.await?)
+    }
+}
+
+/// Bring the key store's monotonic counter up to `target`.
+fn advance_counter(store: &dyn KeyStore, target: u64) -> Result<()> {
+    while store.state_counter() < target {
+        store.advance_state_counter()?;
+    }
+    Ok(())
+}

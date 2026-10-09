@@ -1,0 +1,27 @@
+# Standard Webhooks delivery signed with a symmetric HMAC-SHA256 key (`v1`, labeled
+# `compat-hmac`: the receiver holds the same key). Attached to the gate's own POST only.
+id = "webhook-v1"
+domain = "standard-webhooks-hmac"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "hmac-sha256" }
+reflection = "The sink's response is projected to its status code only."
+leaks = "Whether the sink accepted the delivery (its status code) and timing; the receiver holds the key."
+max_response_bytes = 65536
+
+[[operations]]
+name = "deliver"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+output = "mac"
+params = [
+    { name = "event", type = "text", max = 128, charset = "id", fixed = true },
+    { name = "subject", type = "text", max = 256, charset = "id" },
+    { name = "path", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "msg_id", type = "text", max = 128, charset = "id" },
+    { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }]

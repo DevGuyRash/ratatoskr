@@ -53,6 +53,25 @@ allow-wildcard-paths = true
 skip = [
     { crate = "rustc-hash@1.1.0", reason = "age 0.11.5 requires i18n-embed and fluent-bundle 0.15 with rustc-hash 1 beside the workspace's rustc-hash 2" },
     { crate = "toml@0.5.11", reason = "build-time only: age 0.11.5 requires i18n-embed's find-crate 0.6 with toml 0.5 beside the workspace's toml 0.9" },
+    # The adopted native SSH transport fixes a newer key-format/crypto generation.
+    { crate = "argon2@0.5.3", reason = "rtk-crypto and pgp 0.21 require argon2 0.5; russh 0.64 uses ssh-key 0.7 with argon2 0.6" },
+    { crate = "blake2@0.10.6", reason = "argon2 0.5 requires blake2 0.10; russh ssh-key 0.7 uses argon2 0.6 with blake2 0.11" },
+    { crate = "block-padding@0.3.3", reason = "pgp 0.21 requires block-padding 0.3; ssh-cipher 0.3 under russh uses 0.4" },
+    { crate = "blowfish@0.9.1", reason = "pgp 0.21 requires blowfish 0.9; bcrypt-pbkdf under russh ssh-key 0.7 requires 0.10" },
+    { crate = "ecdsa@0.16.9", reason = "the existing RustCrypto curve generation requires ecdsa 0.16; ssh-key 0.7 requires ecdsa 0.17" },
+    { crate = "ed25519@2.2.3", reason = "rtk-crypto ed25519-dalek 2 requires ed25519 2; russh ssh-key 0.7 uses ed25519-dalek 3" },
+    { crate = "ed25519-dalek@2.2.0", reason = "rtk-crypto fixes ed25519-dalek 2; russh 0.64 ssh-key 0.7 requires ed25519-dalek 3" },
+    { crate = "generic-array@0.14.7", reason = "existing digest 0.10 crates require generic-array 0.14; russh 0.64 requires generic-array 1.4" },
+    { crate = "nix@0.30.1", reason = "rtk-ipc peer credential APIs use nix 0.30; russh 0.64 requires nix 0.31" },
+    { crate = "num-bigint@0.4.8", reason = "asn1-rs and der-parser require num-bigint 0.4; russh 0.64 requires num-bigint 0.5" },
+    { crate = "pbkdf2@0.12.2", reason = "age 0.11 scrypt requires pbkdf2 0.12; custodian SCRAM and ssh-key 0.7 require pbkdf2 0.13" },
+    { crate = "pem-rfc7468@0.7.0", reason = "der 0.7 and ssh-key 0.6 require pem-rfc7468 0.7; ssh-key 0.7 requires 1.0" },
+    { crate = "rfc6979@0.4.0", reason = "ecdsa 0.16 requires rfc6979 0.4; ssh-key 0.7 ecdsa 0.17 requires rfc6979 0.6" },
+    { crate = "salsa20@0.10.2", reason = "age 0.11 scrypt requires salsa20 0.10; ssh-key 0.7 scrypt requires 0.11" },
+    { crate = "scrypt@0.11.0", reason = "age 0.11 requires scrypt 0.11; ssh-key 0.7 requires scrypt 0.12" },
+    { crate = "ssh-cipher@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-cipher 0.2; russh ssh-key 0.7 requires 0.3" },
+    { crate = "ssh-encoding@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-encoding 0.2; russh 0.64 and ssh-key 0.7 require 0.3" },
+    { crate = "ssh-key@0.6.7", reason = "rtk-crypto controller signature verification requires ssh-key 0.6; russh 0.64 requires 0.7.0-rc.11" },
     # str0m 0.24's dimpl 0.7 and sctp-proto 0.10 fix rand 0.9; the MLS provider
     # and the workspace's newer RustCrypto crates fix rand 0.10. Record only these
     # exact intermediate versions; the existing rand 0.8 exceptions stay separate.

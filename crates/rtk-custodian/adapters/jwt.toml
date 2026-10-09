@@ -1,0 +1,27 @@
+# EdDSA JWTs with issuer, audience and key ID fixed by the creator's policy, typed claims, and an
+# expiry no later than the policy's.
+id = "jwt"
+domain = "jwt"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "ed25519" }
+reflection = "Not a reflection surface: the gate builds the whole token from typed claims."
+leaks = "The signed token, a bearer assertion within the policy's issuer, audience and expiry."
+
+[[operations]]
+name = "sign_jwt"
+effect = "E1"
+class = "MRA-1"
+safe_idempotent = true
+output = "public-signature"
+params = [
+    { name = "iss", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "aud", type = "text", max = 256, charset = "printable", fixed = true },
+    { name = "kid", type = "text", max = 128, charset = "id", fixed = true },
+    { name = "sub", type = "text", max = 256, charset = "printable" },
+    { name = "scope", type = "text", max = 512, charset = "printable" },
+    { name = "lifetime_s", type = "integer", min = 1, max = 86400 },
+]
+projection = [{ name = "token", type = "text", max = 8192, rule = "compared" }]

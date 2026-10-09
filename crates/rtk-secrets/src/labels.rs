@@ -146,11 +146,19 @@ pub fn handle_panel(
     colluding: bool,
     evidence: &HandleEvidence<'_>,
 ) -> HandlePanel {
+    // The count claim follows the counts this custodian enforces, not whichever policy the
+    // caller renders: a refused rotation never shows the newer policy's claim.
     let mut labels = vec![
         carry_assurance(mode).into(),
         CHARGED_SCOPE.into(),
-        count_claim(p.budget.mode).into(),
+        count_claim(state.counts().mode()).into(),
     ];
+    if state.held_generation() != state.generation() {
+        labels.push(format!(
+            "Unavailable: generation {} could not be applied; uses are refused until the creator signs a newer generation",
+            state.held_generation().0
+        ));
+    }
     if let OperatorGuarantee::Unavailable(reason) = operator {
         labels.push((*reason).into());
     }

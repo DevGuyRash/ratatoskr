@@ -197,6 +197,12 @@ impl LeakageLedger {
     pub fn slice_cap(&self, id: SliceId) -> Option<u32> {
         self.slices.get(&id).map(|s| s.cap)
     }
+    /// Capacity not already assigned to a custodian. Re-import never reallocates
+    /// another custodian's lifetime allowance, including its recorded spending.
+    pub fn unallocated_bits(&self) -> u32 {
+        let allocated: u64 = self.slices.values().map(|s| u64::from(s.cap)).sum();
+        u64::from(self.cap).saturating_sub(allocated) as u32
+    }
     pub fn can_reserve(&self, slice: SliceId, owner: CustodianId, charge: Charge) -> Result<()> {
         self.ensure_active()?;
         let s = self

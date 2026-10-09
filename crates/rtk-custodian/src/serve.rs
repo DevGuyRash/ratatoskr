@@ -1,0 +1,385 @@
+//! The serve driver `rtkd custodian` runs (docs/ARCHITECTURE.md §6): the ingest socket for the
+//! local creator and the use socket for the gate, each over rtk-ipc (peer credentials checked by
+//! `SO_PEERCRED`/`getpeereid`, then a per-client token). One task per connection, owned by a
+//! `JoinSet` that is cancelled on shutdown, with a bounded number of connections. The client
+//! helpers below are what the CLI (`rtk secret put`) and the gate call.
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::protocol::{
+    CreatorContext, GateAnswer, GateCall, IngestAnswer, IngestCall, MAX_CALL_BYTES,
+};
+use rtk_ipc::{
+    AuthenticatedUnixStream, ClientToken, PeerAuthorization, TokenId, TokenRegistry,
+    UnauthenticatedUnixStream, UnixIpcListener,
+};
+use rtk_proto::IngestRequest;
+use rtk_types::{Outcome, PrincipalId};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use tokio::task::JoinSet;
+use zeroize::Zeroizing;
+
+/// Largest secret value the ingest socket accepts.
+pub const MAX_VALUE_BYTES: u64 = 1024 * 1024;
+/// Value frames of `rtk secret put` carry at most this many bytes.
+pub const VALUE_CHUNK: usize = 64 * 1024;
+/// Connections served at once on both sockets together.
+pub const MAX_CONNECTIONS: usize = 256;
+
+const CALL_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: MAX_CALL_BYTES,
+    max_depth: 48,
+    max_seq_len: 65536,
+};
+
+/// Which creating principal each ingest client token belongs to. The supervisor binds a token
+/// when it mints it; an ingest call naming another principal is refused.
+#[derive(Clone, Default)]
+pub struct CreatorTokens(Arc<RwLock<BTreeMap<TokenId, PrincipalId>>>);
+
+impl CreatorTokens {
+    /// Bind `token` to `principal`.
+    pub fn bind(&self, token: TokenId, principal: PrincipalId) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(token, principal);
+    }
+    /// Remove a binding.
+    pub fn unbind(&self, token: TokenId) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token);
+    }
+    fn principal(&self, token: TokenId) -> Option<PrincipalId> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&token)
+            .copied()
+    }
+}
+
+/// What the serve driver listens on.
+pub struct ServeConfig {
+    /// The ingest socket (local creator only).
+    pub ingest_socket: PathBuf,
+    /// The use socket (the gate only).
+    pub use_socket: PathBuf,
+    /// The OS user allowed on the ingest socket (the creator's).
+    pub ingest_uid: u32,
+    /// The ingest clients' tokens; a revoked token's connection is dropped at its next call.
+    pub ingest_tokens: TokenRegistry,
+    /// The OS user allowed on the use socket (the endpoint's).
+    pub gate_uid: u32,
+    /// The gate's tokens.
+    pub gate_tokens: TokenRegistry,
+    /// Ingest token bindings.
+    pub creators: CreatorTokens,
+}
+
+/// Serve both APIs until `shutdown` completes (`Custodian::open` already settled any release
+/// a crash left open).
+pub async fn serve(
+    custodian: Custodian,
+    config: ServeConfig,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let ingest = UnixIpcListener::bind(
+        &config.ingest_socket,
+        PeerAuthorization::new(config.ingest_uid, config.ingest_tokens.clone()),
+    )
+    .await?;
+    let gate = UnixIpcListener::bind(
+        &config.use_socket,
+        PeerAuthorization::new(config.gate_uid, config.gate_tokens.clone()),
+    )
+    .await?;
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    tokio::pin!(shutdown);
+    loop {
+        let room = tasks.len() < MAX_CONNECTIONS;
+        // Every branch is cancellation-safe: accept and join_next lose nothing when another
+        // branch wins.
+        tokio::select! {
+            () = &mut shutdown => break,
+            accepted = ingest.accept(), if room => {
+                if let Ok(connection) = accepted {
+                    tasks.spawn(serve_ingest(
+                        custodian.clone(),
+                        connection,
+                        config.ingest_tokens.clone(),
+                        config.creators.clone(),
+                    ));
+                }
+            }
+            accepted = gate.accept(), if room => {
+                if let Ok(connection) = accepted {
+                    tasks.spawn(serve_gate(custodian.clone(), connection, config.gate_tokens.clone()));
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    tasks.shutdown().await;
+    Ok(())
+}
+
+fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(frame: &[u8]) -> Result<T> {
+    rtk_codec::from_slice_with_limits(frame, CALL_LIMITS)
+        .map_err(|_| Error::malformed("call frame"))
+}
+
+async fn serve_ingest(
+    custodian: Custodian,
+    connection: UnauthenticatedUnixStream,
+    tokens: TokenRegistry,
+    creators: CreatorTokens,
+) {
+    let Ok(mut stream) = connection.authenticate().await else {
+        return;
+    };
+    while let Ok(frame) = stream.recv().await {
+        if !tokens.is_active(stream.token_id()) {
+            break;
+        }
+        let frame = Zeroizing::new(frame);
+        let (answer, keep) = match decode::<IngestCall>(&frame) {
+            Ok(call) => ingest_call(&custodian, &mut stream, &creators, call).await,
+            Err(e) => (IngestAnswer::Refused(e.outcome), false),
+        };
+        let Ok(bytes) = rtk_codec::to_vec(&answer) else {
+            break;
+        };
+        if stream.send(&bytes).await.is_err() || !keep {
+            break;
+        }
+    }
+}
+
+fn creator_of(call: &IngestCall) -> &CreatorContext {
+    match call {
+        IngestCall::Put { creator, .. }
+        | IngestCall::Generate { creator, .. }
+        | IngestCall::Exchange { creator, .. }
+        | IngestCall::Activate { creator, .. }
+        | IngestCall::Finalize { creator, .. } => creator,
+    }
+}
+
+/// One ingest call and whether the connection stays usable: a refused `put` closes it, since
+/// its value frames were not read.
+async fn ingest_call(
+    custodian: &Custodian,
+    stream: &mut AuthenticatedUnixStream,
+    creators: &CreatorTokens,
+    call: IngestCall,
+) -> (IngestAnswer, bool) {
+    if creators.principal(stream.token_id()) != Some(creator_of(&call).principal) {
+        return (IngestAnswer::Refused(Outcome::PolicyDenied), false);
+    }
+    let answer = match call {
+        IngestCall::Put { creator, request } => {
+            if request.value_len == 0 || request.value_len > MAX_VALUE_BYTES {
+                return (IngestAnswer::Refused(Outcome::Malformed), false);
+            }
+            let len = request.value_len as usize;
+            let mut value = Zeroizing::new(Vec::with_capacity(len));
+            while value.len() < len {
+                let Ok(chunk) = stream.recv_secret(len - value.len()).await else {
+                    return (IngestAnswer::Refused(Outcome::Malformed), false);
+                };
+                if chunk.is_empty() {
+                    return (IngestAnswer::Refused(Outcome::Malformed), false);
+                }
+                value.extend_from_slice(&chunk);
+            }
+            custodian.put(&creator, request, value).await
+        }
+        IngestCall::Generate {
+            creator,
+            request,
+            spec,
+        } => custodian.generate(&creator, request, spec).await,
+        IngestCall::Exchange {
+            creator,
+            request,
+            spec,
+        } => custodian.exchange(&creator, request, spec).await,
+        IngestCall::Activate {
+            creator,
+            handle,
+            confirmation,
+            device_key,
+        } => {
+            custodian
+                .activate(&creator, handle, &confirmation, &device_key)
+                .await
+        }
+        IngestCall::Finalize {
+            creator,
+            handle,
+            policy,
+        } => custodian.finalize(&creator, handle, &policy).await,
+    };
+    (answer, true)
+}
+
+async fn serve_gate(
+    custodian: Custodian,
+    connection: UnauthenticatedUnixStream,
+    tokens: TokenRegistry,
+) {
+    let Ok(mut stream) = connection.authenticate().await else {
+        return;
+    };
+    while let Ok(frame) = stream.recv().await {
+        if !tokens.is_active(stream.token_id()) {
+            break;
+        }
+        let answer = match decode::<GateCall>(&frame) {
+            Ok(call) => gate_call_answer(&custodian, call).await,
+            Err(e) => GateAnswer::Refused(e.outcome),
+        };
+        let Ok(bytes) = rtk_codec::to_vec(&answer) else {
+            break;
+        };
+        if stream.send(&bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+    let refused = |e: Error| GateAnswer::Refused(e.outcome);
+    match call {
+        GateCall::Accept { payload, facts } => custodian
+            .accept(payload, facts)
+            .await
+            .map_or_else(refused, GateAnswer::Accepted),
+        GateCall::RegisterCell {
+            kind,
+            principal,
+            key,
+            valid_until,
+            need_bits,
+        } => custodian
+            .register_cell(kind, principal, key, valid_until, need_bits)
+            .await
+            .map_or_else(refused, |(cell, attestation)| GateAnswer::Cell {
+                cell,
+                attestation,
+            }),
+        GateCall::DestroyCell { cell } => custodian
+            .destroy_cell(cell)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::RecordGrant(call) => custodian
+            .record_controller_grant(*call)
+            .await
+            .map_or_else(refused, GateAnswer::Grant),
+        GateCall::Relay(call) => {
+            custodian
+                .relay(*call)
+                .await
+                .map_or_else(refused, |(child, transferred, ledger)| {
+                    GateAnswer::Relayed {
+                        child,
+                        transferred,
+                        ledger,
+                    }
+                })
+        }
+        GateCall::Revoke { handle } => custodian
+            .revoke(handle)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::Burn { handle } => custodian
+            .burn(handle)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::Explain { handle } => custodian
+            .explain(handle)
+            .await
+            .map_or_else(refused, GateAnswer::Explained),
+        GateCall::Ledger { handle, after } => custodian
+            .ledger(handle, after)
+            .await
+            .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Conformance => custodian
+            .statement()
+            .map_or_else(refused, GateAnswer::Conformance),
+    }
+}
+
+async fn call<T: serde::de::DeserializeOwned + serde::Serialize>(
+    stream: &mut AuthenticatedUnixStream,
+    frame: &[u8],
+) -> Result<T> {
+    stream.send(frame).await?;
+    let answer = stream.recv().await?;
+    decode(&answer)
+}
+
+/// `rtk secret put`'s path: the metadata, then the value in chunks, straight to the ingest
+/// socket. The value lives only in this zeroizing buffer on the client side.
+pub async fn put_secret(
+    socket: &Path,
+    token: &ClientToken,
+    creator: CreatorContext,
+    request: IngestRequest,
+    value: Zeroizing<Vec<u8>>,
+) -> Result<IngestAnswer> {
+    if request.value_len != value.len() as u64 {
+        return Err(Error::malformed("value length"));
+    }
+    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    stream
+        .send(&rtk_codec::to_vec(&IngestCall::Put { creator, request })?)
+        .await?;
+    for chunk in value.chunks(VALUE_CHUNK) {
+        // A refusal closes the connection early; its answer is still read below.
+        if stream.send(chunk).await.is_err() {
+            break;
+        }
+    }
+    let answer = stream.recv().await?;
+    decode(&answer)
+}
+
+/// One other call on the ingest socket.
+pub async fn ingest(
+    socket: &Path,
+    token: &ClientToken,
+    request: IngestCall,
+) -> Result<IngestAnswer> {
+    if matches!(request, IngestCall::Put { .. }) {
+        return Err(Error::malformed("use put_secret for a value"));
+    }
+    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    call(&mut stream, &rtk_codec::to_vec(&request)?).await
+}
+
+/// One call on the use socket.
+pub async fn gate(socket: &Path, token: &ClientToken, request: &GateCall) -> Result<GateAnswer> {
+    let mut stream = rtk_ipc::connect_unix(socket, token).await?;
+    call(&mut stream, &rtk_codec::to_vec(request)?).await
+}
+
+/// Listener resource pressure and aborted handshakes do not end the service.
+/// The enclosing server selects this future against shutdown, including during backoff.
+#[cfg(any(feature = "egress-proxy", feature = "remote-custodian"))]
+pub(crate) async fn accept_tcp(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}

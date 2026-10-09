@@ -1,0 +1,226 @@
+//! The custodian state store on PostgreSQL (feature `postgres`). The same four tables as the
+//! SQLite store; every commit is one READ COMMITTED transaction that locks the head row with
+//! `SELECT … FOR UPDATE` and compare-and-sets its sequence and fencing token, so a custodian
+//! fenced off by a takeover writes nothing. Loads read one REPEATABLE READ snapshot.
+use crate::error::{Error, Result};
+use crate::store::{HeadRecord, Loaded, Write};
+use rtk_types::Outcome;
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS custodian_records (key TEXT PRIMARY KEY, sealed BYTEA NOT NULL);
+    CREATE TABLE IF NOT EXISTS custodian_head (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        sequence BIGINT NOT NULL,
+        fencing BIGINT NOT NULL,
+        head BYTEA NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS custodian_verifier (id SMALLINT PRIMARY KEY CHECK (id = 1), state BYTEA NOT NULL);
+    CREATE TABLE IF NOT EXISTS custodian_seeds (id SMALLINT PRIMARY KEY CHECK (id = 1), wrapped BYTEA NOT NULL);
+";
+
+/// Serializes concurrent schema creation by two custodian processes on one database.
+const MIGRATION_LOCK: i64 = 0x7274_6b63_7573_7401;
+
+fn pg(reason: &'static str) -> impl Fn(tokio_postgres::Error) -> Error {
+    move |e| {
+        tracing::warn!(code = ?e.code().map(|c| c.code()), "custodian store");
+        Error::failed(reason)
+    }
+}
+
+/// A pooled connection that holds an open transaction. Unless the transaction commits, the
+/// connection is discarded, never returned to the pool mid-transaction (cancellation included).
+struct Session(Option<deadpool_postgres::Client>);
+
+impl Session {
+    async fn begin(pool: &deadpool_postgres::Pool, isolation: &str) -> Result<Self> {
+        let client = pool
+            .get()
+            .await
+            .map_err(|_| Error::failed("custodian store pool"))?;
+        let session = Self(Some(client));
+        session
+            .client()?
+            .batch_execute(&format!("BEGIN ISOLATION LEVEL {isolation}"))
+            .await
+            .map_err(pg("begin custodian transaction"))?;
+        Ok(session)
+    }
+
+    fn client(&self) -> Result<&deadpool_postgres::Client> {
+        self.0
+            .as_ref()
+            .ok_or_else(|| Error::failed("custodian store session"))
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.client()?
+            .batch_execute("COMMIT")
+            .await
+            .map_err(pg("commit custodian state"))?;
+        // Only a committed session goes back to the pool.
+        drop(self.0.take());
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(deadpool_postgres::Client::take(client));
+        }
+    }
+}
+
+pub(crate) async fn migrate(pool: &deadpool_postgres::Pool) -> Result<()> {
+    let session = Session::begin(pool, "READ COMMITTED").await?;
+    session
+        .client()?
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .await
+        .map_err(pg("lock custodian schema"))?;
+    session
+        .client()?
+        .batch_execute(SCHEMA)
+        .await
+        .map_err(pg("custodian store schema"))?;
+    session.commit().await
+}
+
+pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRecord>> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|_| Error::failed("custodian store pool"))?;
+    client
+        .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
+        .await
+        .map_err(pg("read custodian head"))?
+        .map(|row| {
+            rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
+                .map_err(|_| Error::malformed("custodian head"))
+        })
+        .transpose()
+}
+
+pub(crate) async fn load(pool: &deadpool_postgres::Pool) -> Result<Loaded> {
+    let session = Session::begin(pool, "REPEATABLE READ READ ONLY").await?;
+    let client = session.client()?;
+    let head = client
+        .query_opt("SELECT head FROM custodian_head WHERE id = 1", &[])
+        .await
+        .map_err(pg("read custodian head"))?
+        .map(|row| rtk_codec::from_slice::<HeadRecord>(&row.get::<_, Vec<u8>>(0)))
+        .transpose()
+        .map_err(|_| Error::malformed("custodian head"))?;
+    let records = client
+        .query(
+            "SELECT key, sealed FROM custodian_records ORDER BY key",
+            &[],
+        )
+        .await
+        .map_err(pg("read custodian records"))?
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, Vec<u8>>(1)))
+        .collect();
+    let verifier = client
+        .query_opt("SELECT state FROM custodian_verifier WHERE id = 1", &[])
+        .await
+        .map_err(pg("read verifier state"))?
+        .map(|row| row.get::<_, Vec<u8>>(0));
+    let seeds = client
+        .query_opt("SELECT wrapped FROM custodian_seeds WHERE id = 1", &[])
+        .await
+        .map_err(pg("read custodian seeds"))?
+        .map(|row| row.get::<_, Vec<u8>>(0));
+    session.commit().await?;
+    Ok(Loaded {
+        head,
+        records,
+        verifier,
+        seeds,
+    })
+}
+
+fn signed(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Error::failed("custodian head out of range"))
+}
+
+pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Result<()> {
+    let session = Session::begin(pool, "READ COMMITTED").await?;
+    let client = session.client()?;
+    let current = client
+        .query_opt(
+            "SELECT sequence, fencing FROM custodian_head WHERE id = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .map_err(pg("read custodian head"))?
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)));
+    let expected = match write.expected {
+        Some((sequence, fencing)) => Some((signed(sequence)?, signed(fencing)?)),
+        None => None,
+    };
+    if current != expected {
+        return Err(
+            if current
+                .zip(expected)
+                .is_some_and(|(current, expected)| current.1 == expected.1)
+            {
+                Error::new(Outcome::Overloaded, crate::store::HEAD_MOVED)
+            } else {
+                Error::new(Outcome::Fenced, "anchored head superseded")
+            },
+        );
+    }
+    let head = rtk_codec::to_vec(&write.head)?;
+    let sequence = signed(write.head.anchored.sequence.0)?;
+    let fencing = signed(write.head.anchored.fencing)?;
+    let written = client
+        .execute(
+            "INSERT INTO custodian_head (id, sequence, fencing, head) VALUES (1, $1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET sequence = excluded.sequence, fencing = excluded.fencing, head = excluded.head
+             WHERE $4",
+            &[&sequence, &fencing, &head, &expected.is_some()],
+        )
+        .await
+        .map_err(pg("write custodian head"))?;
+    if written != 1 {
+        // Another custodian initialized the head between our read and our insert.
+        return Err(Error::new(Outcome::Fenced, crate::store::HEAD_MOVED));
+    }
+    for (key, sealed) in &write.puts {
+        client
+            .execute(
+                "INSERT INTO custodian_records (key, sealed) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET sealed = excluded.sealed",
+                &[key, sealed],
+            )
+            .await
+            .map_err(pg("write custodian record"))?;
+    }
+    for key in &write.deletes {
+        client
+            .execute("DELETE FROM custodian_records WHERE key = $1", &[key])
+            .await
+            .map_err(pg("delete custodian record"))?;
+    }
+    client
+        .execute(
+            "INSERT INTO custodian_verifier (id, state) VALUES (1, $1)
+             ON CONFLICT (id) DO UPDATE SET state = excluded.state",
+            &[&write.verifier],
+        )
+        .await
+        .map_err(pg("write verifier state"))?;
+    if let Some(seeds) = &write.seeds {
+        client
+            .execute(
+                "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, $1)",
+                &[seeds],
+            )
+            .await
+            .map_err(pg("write custodian seeds"))?;
+    }
+    session.commit().await
+}

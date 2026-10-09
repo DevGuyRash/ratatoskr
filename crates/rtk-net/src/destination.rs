@@ -14,6 +14,10 @@ pub enum Protocol {
     Imaps,
     Smtp,
     Imap,
+    /// Native SSH; the custodian's SSH client authenticates the pinned host key.
+    Ssh,
+    /// PostgreSQL SSLRequest followed by mandatory TLS 1.3.
+    Postgres,
 }
 
 impl Protocol {
@@ -25,6 +29,8 @@ impl Protocol {
             Self::Imaps => "imaps",
             Self::Smtp => "smtp",
             Self::Imap => "imap",
+            Self::Ssh => "ssh",
+            Self::Postgres => "postgresql",
         }
     }
     pub fn default_port(self) -> u16 {
@@ -34,6 +40,8 @@ impl Protocol {
             Self::Imaps => 993,
             Self::Smtp => 25,
             Self::Imap => 143,
+            Self::Ssh => 22,
+            Self::Postgres => 5432,
         }
     }
 }
@@ -101,6 +109,8 @@ impl Destination {
             "imaps" => Protocol::Imaps,
             "smtp" => Protocol::Smtp,
             "imap" => Protocol::Imap,
+            "ssh" => Protocol::Ssh,
+            "postgresql" => Protocol::Postgres,
             _ => return Err(Error::new(ErrorKind::InvalidDestination)),
         };
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
@@ -200,7 +210,12 @@ impl Destination {
         }
         if matches!(
             protocol,
-            Protocol::Smtps | Protocol::Imaps | Protocol::Smtp | Protocol::Imap
+            Protocol::Smtps
+                | Protocol::Imaps
+                | Protocol::Smtp
+                | Protocol::Imap
+                | Protocol::Ssh
+                | Protocol::Postgres
         ) && (url.query().is_some() || !matches!(url.path(), "" | "/"))
         {
             return Err(Error::new(ErrorKind::InvalidDestination));

@@ -1,0 +1,449 @@
+//! Cells (§7.11 T-CELL, CI-1′, CI-2, CI-4′, CI-5).
+//!
+//! An **E cell** runs an unchanged tool or the agent under the sandbox launcher, holding only
+//! placeholders; the launcher registers its passport key here and the custodian attests it. An
+//! **L cell** runs code that needs the value locally: one run, no network device, no persistent
+//! writes, one channel to the custodian (the value in, a declassification symbol out), destroyed
+//! at the end of its run budget and never reused across lineage sets.
+//!
+//! T-CELL needs a hardware-virtualized cell. This build has no hypervisor backend, so a host
+//! reports T-CELL unavailable and every veiled use is refused with `capability-absent`. The
+//! `cell-test-backend` feature adds an in-process stand-in that enforces the same channel
+//! contract for tests; it is not T-CELL and rtkd never enables it.
+//!
+//! Every value-dependent observation leaves through `Custodian::charged_release`: reserve the
+//! full worst-case charge against every lineage in Λ, persist the reservation and the delivery
+//! barrier, compute, commit the debit and the fixed-length observable under a one-shot V
+//! authorization, persist, and only then emit it at its scheduled bucket boundary.
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::state::{CellAttestationRecord, CellKind, CellRecord, OpenRelease};
+use crate::value::SecretValue;
+use rtk_crypto::VerifyingKey;
+use rtk_secrets::ledger::Charge;
+use rtk_secrets::machine::AdmittedUse;
+use rtk_secrets::release::{Admission, Channel, ChargeSource};
+use rtk_secrets::{CellId, CustodianId, ReleaseId, SliceId};
+use rtk_types::{LineageId, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+#[cfg(feature = "cell-test-backend")]
+use std::sync::Arc;
+
+/// A veiled program the test backend runs: the value and its argument list in, one symbol of
+/// the declared alphabet out. It is given nothing else.
+#[cfg(feature = "cell-test-backend")]
+pub type VeiledProgram = Arc<dyn Fn(&[u8], &[String]) -> u64 + Send + Sync>;
+
+/// The veiled-use cell backend.
+#[derive(Clone, Default)]
+pub enum CellBackend {
+    /// No supported hypervisor backend on this host (the only production state in this build).
+    #[default]
+    Unavailable,
+    /// The in-process test stand-in, with programs by executable digest.
+    #[cfg(feature = "cell-test-backend")]
+    Test(Arc<BTreeMap<[u8; 32], VeiledProgram>>),
+}
+
+/// Whether veiled use is available, as the custodian reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TCellStatus {
+    /// T-CELL is unavailable: veiled uses are refused with `capability-absent`.
+    Unavailable {
+        /// Why, in words.
+        reason: String,
+    },
+    /// The in-process test stand-in (not T-CELL).
+    TestBackend,
+}
+
+impl CellBackend {
+    /// What this host offers for veiled use.
+    pub fn status(&self) -> TCellStatus {
+        match self {
+            Self::Unavailable => TCellStatus::Unavailable {
+                reason: "T-CELL unavailable: no supported hypervisor backend on this host; veiled use is refused".to_owned(),
+            },
+            #[cfg(feature = "cell-test-backend")]
+            Self::Test(_) => TCellStatus::TestBackend,
+        }
+    }
+
+    pub(crate) fn veiled_available(&self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    /// Run one veiled computation. Every failure is the fixed error symbol 1.
+    #[cfg_attr(not(feature = "cell-test-backend"), allow(unused_variables))]
+    pub(crate) fn run(
+        &self,
+        digest: &[u8; 32],
+        value: &SecretValue,
+        args: &[String],
+        symbols: u64,
+    ) -> u64 {
+        match self {
+            Self::Unavailable => 1,
+            #[cfg(feature = "cell-test-backend")]
+            Self::Test(programs) => match programs.get(digest) {
+                Some(program) => {
+                    let symbol = program(value.expose(), args);
+                    if (2..symbols).contains(&symbol) {
+                        symbol
+                    } else {
+                        1
+                    }
+                }
+                None => 1,
+            },
+        }
+    }
+}
+
+/// The run budget of a veiled cell: its observable is emitted this long after admission.
+pub const VEILED_RUN_BUDGET_MS: u64 = 300;
+
+impl Custodian {
+    /// Register an E cell the launcher started, or an L cell, and attest its passport key.
+    pub async fn register_cell(
+        &self,
+        kind: CellKind,
+        principal: PrincipalId,
+        key: VerifyingKey,
+        valid_until: Timestamp,
+        need_bits: u32,
+    ) -> Result<(CellId, Vec<u8>)> {
+        let now = self.now();
+        if valid_until <= now {
+            return Err(Error::malformed("cell attestation already lapsed"));
+        }
+        let need = Charge::bits(need_bits)?;
+        let cell = CellId(self.random());
+        let attestation = rtk_codec::to_vec(&CellAttestationRecord {
+            cell,
+            kind,
+            principal,
+            key,
+            valid_until,
+            custodian: self.inner.keys.custodian_key(),
+        })?;
+        let bytes = attestation.clone();
+        self.transact(|txn, _| {
+            txn.releases_mut().create_cell(cell, need, 1)?;
+            txn.put_cell(
+                cell,
+                CellRecord {
+                    kind,
+                    principal,
+                    key,
+                    attestation: bytes.clone(),
+                    valid_until,
+                    fence: 1,
+                    destroyed: false,
+                },
+            );
+            Ok(())
+        })
+        .await?;
+        Ok((cell, attestation))
+    }
+
+    /// Destroy a cell at the end of its run budget; Λ clears only here (CI-2).
+    pub async fn destroy_cell(&self, cell: CellId) -> Result<()> {
+        self.transact(|txn, _| {
+            let fence = txn
+                .cell(&cell)
+                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown cell"))?
+                .fence;
+            txn.releases_mut().destroy(cell, fence)?;
+            if let Some(record) = txn.cell_mut(&cell) {
+                record.destroyed = true;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// A veiled use: a fresh L cell for exactly this run, the value delivered into it as Λ's
+    /// only lineage, one charged C1 symbol out, and the cell destroyed (CI-2).
+    pub(crate) async fn veiled_run<F>(
+        &self,
+        record: &crate::state::HandleRecord,
+        admitted: &AdmittedUse,
+        channel: Channel,
+        compute: F,
+    ) -> Result<[u8; 16]>
+    where
+        F: std::future::Future<Output = u64>,
+    {
+        let cell = CellId(self.random());
+        let lineage = record.lineage;
+        let owner = self.inner.keys.statement_key();
+        let me = self.inner.keys.custodian_id();
+        self.transact(|txn, _| {
+            // Its only release is the admitted one, already reserved: no further need.
+            txn.releases_mut().create_cell(cell, Charge::bits(0)?, 1)?;
+            let (releases, ledgers) = txn.releases_and_ledgers();
+            let sources = charge_sources(releases, cell, lineage, me)?;
+            releases.deliver(
+                cell,
+                1,
+                lineage,
+                rtk_secrets::release::Provenance::Veiled,
+                ledgers,
+                &sources,
+            )?;
+            txn.put_cell(
+                cell,
+                CellRecord {
+                    kind: CellKind::Veiled,
+                    principal: record.bundle.policy.creator,
+                    key: owner,
+                    attestation: Vec::new(),
+                    valid_until: channel.first_at,
+                    fence: 1,
+                    destroyed: false,
+                },
+            );
+            Ok(())
+        })
+        .await?;
+        let observable = self
+            .charged_release(cell, admitted, channel, lineage, compute)
+            .await;
+        self.destroy_cell(cell).await?;
+        observable
+    }
+
+    /// One CI-4′ charged release for an admitted charged use. `compute` runs only if every
+    /// lineage in Λ can bear the full charge; otherwise the constant `sealed` symbol (0) is
+    /// committed and emitted. Returns the fixed-length observable, emitted at its slot.
+    pub(crate) async fn charged_release<F>(
+        &self,
+        cell: CellId,
+        admitted: &AdmittedUse,
+        channel: Channel,
+        lineage: LineageId,
+        compute: F,
+    ) -> Result<[u8; 16]>
+    where
+        F: std::future::Future<Output = u64>,
+    {
+        let release = admitted.release();
+        let handle = admitted.handle();
+        let me = self.inner.keys.custodian_id();
+        let (admission, fence) = self
+            .transact(|txn, _| {
+                let fence = txn
+                    .cell(&cell)
+                    .ok_or_else(|| Error::new(Outcome::NotFound, "unknown cell"))?
+                    .fence;
+                let (releases, ledgers) = txn.releases_and_ledgers();
+                // The full charge is reserved against every lineage in the cell's label Λ and
+                // the use's own lineage, each from this custodian's slice.
+                let sources = charge_sources(releases, cell, lineage, me)?;
+                let admission = releases.reserve_use(
+                    cell,
+                    fence,
+                    admitted,
+                    channel.clone(),
+                    &sources,
+                    ledgers,
+                )?;
+                txn.put_open_release(
+                    release,
+                    OpenRelease {
+                        cell,
+                        fence,
+                        handle,
+                        channel: channel.clone(),
+                    },
+                );
+                Ok((admission, fence))
+            })
+            .await?;
+        let result = async {
+            rtk_env::failpoint!("custodian.release.after_reserve")?;
+            let symbol = match admission {
+                Admission::Compute | Admission::Adopt => compute.await,
+                Admission::Sealed => 0,
+            };
+            self.commit_release(release, fence, symbol).await?;
+            rtk_env::failpoint!("custodian.release.after_commit")?;
+            self.emit_release(release, fence, &channel).await
+        }
+        .await;
+        if result.is_err() {
+            // Resolve only this call's reservation, never another live member's.
+            // An uncommitted observation becomes sealed with its charge retained.
+            self.settle_release(release, fence, &channel).await?;
+        }
+        result
+    }
+
+    async fn settle_release(
+        &self,
+        release: ReleaseId,
+        fence: u64,
+        channel: &Channel,
+    ) -> Result<()> {
+        let committed = self
+            .read(|state, _| Ok(state.releases.stored(release).is_some()))
+            .await?;
+        if !committed {
+            self.commit_release(release, fence, 0).await?;
+        }
+        // A cell may be destroyed after the committed debit clears its barrier but before the
+        // scheduled bytes are emitted. Keep the charge and retire the open record even when
+        // its stored bytes can no longer be delivered.
+        let _ = self.emit_release(release, fence, channel).await;
+        self.transact(|txn, _| {
+            txn.remove_open_release(release);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Commit the debit and the observable for `release` in one anchored write.
+    pub(crate) async fn commit_release(
+        &self,
+        release: ReleaseId,
+        fence: u64,
+        symbol: u64,
+    ) -> Result<()> {
+        self.transact_v(
+            |state, _| {
+                Ok(vec![(
+                    state.releases.commit_command(release, symbol, 0)?,
+                    Some(release),
+                )])
+            },
+            |txn, durable, grants| {
+                let mut verifier = txn
+                    .verifier
+                    .take()
+                    .unwrap_or_else(|| durable.verifier.clone());
+                let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                let (releases, ledgers) = txn.releases_and_ledgers();
+                releases.commit(
+                    release,
+                    fence,
+                    symbol,
+                    0,
+                    ledgers,
+                    &mut verifier,
+                    &authorization,
+                    Some(&proof),
+                )?;
+                txn.verifier = Some(verifier);
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Wait for the scheduled bucket boundary, then hand out exactly the stored bytes.
+    pub(crate) async fn emit_release(
+        &self,
+        release: ReleaseId,
+        fence: u64,
+        channel: &Channel,
+    ) -> Result<[u8; 16]> {
+        let at = channel.emits_at(0)?;
+        let now = self.now();
+        if at > now {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                at.saturating_since(now).as_millis(),
+            ))
+            .await;
+        }
+        self.transact(|txn, _| {
+            let bytes = txn.releases_mut().emit(release, fence, at)?;
+            txn.remove_open_release(release);
+            Ok(bytes)
+        })
+        .await
+    }
+
+    /// After a restart, settle every release reserved before the crash: commit the constant
+    /// `sealed` symbol for one never committed (its reservation stays charged: over-charge,
+    /// never under-charge), then emit the stored bytes, so no cell keeps a stale barrier.
+    pub(crate) async fn settle_open_releases(&self) -> Result<()> {
+        let open: Vec<(ReleaseId, OpenRelease)> = self
+            .read(|state, _| {
+                Ok(state
+                    .open_releases
+                    .iter()
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect())
+            })
+            .await?;
+        for (release, record) in open {
+            self.settle_release(release, record.fence, &record.channel)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The release identity of a use: one per passport, stable across retries of that passport.
+pub(crate) fn release_id(cell_key: &VerifyingKey, nonce: &[u8; 32]) -> Result<ReleaseId> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.secret.release-id", &(cell_key, nonce))?;
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(ReleaseId(id))
+}
+
+/// This custodian's slice of a lineage's leakage budget.
+pub(crate) fn leak_slice(lineage: LineageId, custodian: CustodianId) -> SliceId {
+    let digest = rtk_proto::tagged_digest("ratatoskr.secret.leak-slice", &(lineage, custodian))
+        .unwrap_or([0; 32]);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    SliceId(id)
+}
+
+/// The charge sources of a release or delivery into `cell`: this custodian's slice of every
+/// lineage in the cell's label Λ and of `lineage`.
+pub(crate) fn charge_sources(
+    releases: &rtk_secrets::release::ReleaseBook,
+    cell: CellId,
+    lineage: LineageId,
+    me: CustodianId,
+) -> Result<BTreeMap<LineageId, ChargeSource>> {
+    Ok(releases
+        .lineages(cell)?
+        .iter()
+        .copied()
+        .chain([lineage])
+        .map(|l| {
+            (
+                l,
+                ChargeSource {
+                    slice: leak_slice(l, me),
+                    custodian: me,
+                },
+            )
+        })
+        .collect())
+}
+
+/// A channel of `symbols` values in one bucket, emitted `delay_ms` after `at`.
+pub(crate) fn channel(
+    class: rtk_secrets::release::ObservationClass,
+    symbols: u64,
+    at: Timestamp,
+    delay_ms: u64,
+) -> Result<Channel> {
+    let first_at = at
+        .checked_add(rtk_types::DurationMs::from_millis(delay_ms))
+        .ok_or_else(|| Error::malformed("release time"))?;
+    Ok(Channel {
+        class,
+        symbols,
+        buckets: 1,
+        first_at,
+        bucket_width: rtk_types::DurationMs::from_millis(1),
+    })
+}

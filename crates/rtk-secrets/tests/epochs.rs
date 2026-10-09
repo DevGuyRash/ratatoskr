@@ -361,3 +361,32 @@ fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
     assert_eq!(committed.cap(), 30);
     assert_eq!(committed.status(), LedgerStatus::Active);
 }
+
+#[test]
+fn a_partial_online_quorum_is_unreachable_and_does_not_consume_the_authorization() {
+    let members = BTreeSet::from([principal(1), principal(2), principal(3)]);
+    let mut v = VerifierState::new(VerifierSet {
+        id: ConfigId([7; 32]),
+        members: members.clone(),
+        independent: members,
+        threshold: 2,
+        bootstrap: false,
+    })
+    .unwrap();
+    let command = [8; 32];
+    let id = AuthorizationId([7; 16]);
+    let mut proof = QuorumEvidence {
+        epoch: v.epoch(),
+        command,
+        signers: BTreeSet::from([principal(1)]),
+    };
+    assert_eq!(
+        v.authorize(id, command, None, Some(&proof))
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    proof.signers.insert(principal(2));
+    let authorization = v.authorize(id, command, None, Some(&proof)).unwrap();
+    v.redeem(&authorization, command, Some(&proof)).unwrap();
+}

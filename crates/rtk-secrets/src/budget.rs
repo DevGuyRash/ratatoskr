@@ -24,6 +24,12 @@ pub struct BudgetPolicy {
     pub mode: BudgetMode,
     pub count: Option<u64>,
     pub slices: Vec<SliceGrant>,
+    /// Whether use counts carry over from the previous generation (§7.11: "use counts do not
+    /// carry over unless the new policy says so"). It is part of the signed policy digest, so
+    /// only the creator decides it. `None` resets the count. `Some(basis)` carries it and names,
+    /// for every slice of a partitioned budget, the spend (uses plus relayed allowance) the new
+    /// count accounts for; an uncounted carry names none. Sequenced counts never carry.
+    pub carry: Option<BTreeMap<SliceId, u64>>,
 }
 impl BudgetPolicy {
     pub fn validate(&self, custodians: &BTreeSet<CustodianId>) -> Result<()> {
@@ -31,8 +37,18 @@ impl BudgetPolicy {
             return Err(Error::policy("no recipient custodians"));
         }
         match self.mode {
-            BudgetMode::None if self.count.is_none() && self.slices.is_empty() => Ok(()),
-            BudgetMode::Sequenced if self.count.is_some() && self.slices.is_empty() => Ok(()),
+            BudgetMode::None
+                if self.count.is_none()
+                    && self.slices.is_empty()
+                    && self.carry.as_ref().is_none_or(BTreeMap::is_empty) =>
+            {
+                Ok(())
+            }
+            BudgetMode::Sequenced
+                if self.count.is_some() && self.slices.is_empty() && self.carry.is_none() =>
+            {
+                Ok(())
+            }
             BudgetMode::Partitioned => {
                 let count = self.count.ok_or_else(|| Error::policy("count required"))?;
                 let mut ids = BTreeSet::new();
@@ -45,9 +61,26 @@ impl BudgetPolicy {
                     {
                         return Err(Error::policy("duplicate slice or invalid custodian"));
                     }
+                    // A carried slice's lifetime is its new size, or its recorded spend if
+                    // that is larger: the signed count must cover both, in every custodian.
+                    let lifetime = match &self.carry {
+                        Some(basis) => {
+                            slice.size.max(*basis.get(&slice.id).ok_or_else(|| {
+                                Error::policy("carry basis must name every slice")
+                            })?)
+                        }
+                        None => slice.size,
+                    };
                     total = total
-                        .checked_add(slice.size)
+                        .checked_add(lifetime)
                         .ok_or_else(|| Error::policy("slice sum overflow"))?;
+                }
+                if self
+                    .carry
+                    .as_ref()
+                    .is_some_and(|basis| basis.keys().any(|id| !ids.contains(id)))
+                {
+                    return Err(Error::policy("carry basis names an unknown slice"));
                 }
                 if total > count || &owners != custodians {
                     return Err(Error::policy("slices must cover recipients within count"));
@@ -117,44 +150,51 @@ impl CountBudget {
     }
     /// Apply the new signed limits while carrying usage, transfer debits and ordinals.
     /// Changing slice identities or owners requires an explicit count reset.
+    ///
+    /// Each slice keeps its new size minus its recorded spend, and a slice whose recorded
+    /// spend exceeds both its new size and its signed basis refuses the carry: the creator
+    /// signed against less spending than happened. Validation makes the signed count cover
+    /// every slice's larger of size and basis, so when every custodian accepts, lifetime uses
+    /// stay within the signed count even though each custodian knows only its own spending.
     pub(crate) fn carry_into(
         &self,
         policy: &BudgetPolicy,
         recipients: BTreeSet<CustodianId>,
     ) -> Result<Self> {
+        let basis = policy
+            .carry
+            .as_ref()
+            .ok_or_else(|| Error::policy("the signed policy does not carry counts"))?;
         if self.mode != policy.mode || self.mode == BudgetMode::Sequenced {
             return Err(Error::policy(
                 "count carry requires the same local budget mode",
             ));
         }
         let mut next = Self::new(policy, recipients)?;
-        let committed = self
-            .slices
-            .values()
-            .fold(0u64, |n, slice| n.saturating_add(slice.committed()));
-        let mut available = policy.count.unwrap_or(0).saturating_sub(committed);
         for (id, slice) in &mut next.slices {
             let old = self
                 .slices
                 .get(id)
                 .filter(|old| old.owner == slice.owner)
                 .ok_or_else(|| Error::policy("count carry changes slice identity or owner"))?;
+            let signed = basis.get(id).copied().unwrap_or(0);
+            if old.committed() > slice.remaining.max(signed) {
+                return Err(Error::policy(
+                    "recorded spend exceeds the signed carry basis",
+                ));
+            }
             slice.remaining = if old.discarded {
                 0
             } else {
-                slice
-                    .remaining
-                    .saturating_sub(old.committed())
-                    .min(available)
+                slice.remaining.saturating_sub(old.committed())
             };
-            available -= slice.remaining;
             slice.next_ordinal = old.next_ordinal;
             slice.transferred = old.transferred;
             slice.discarded = old.discarded;
         }
         for (id, old) in &self.slices {
             if !next.slices.contains_key(id) {
-                if !old.discarded {
+                if !old.discarded || old.committed() != 0 {
                     return Err(Error::policy("count carry drops a slice"));
                 }
                 // Keep tombstones even when the new policy does not name them.

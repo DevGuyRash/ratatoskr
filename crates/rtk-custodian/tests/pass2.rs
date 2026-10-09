@@ -1,0 +1,3489 @@
+//! Pass-2 paths: real Unix IPC, HTTPS origins, CONNECT/TLS proxy sessions and mTLS remote
+//! custody. Expected results come from the AWS SigV4 algorithm, provider wire contracts,
+//! git's own object format, and the PRD's admission and crash/retry rules.
+mod common;
+use common::*;
+use rtk_custodian::{
+    Custodian,
+    protocol::{GateAnswer, GateCall, GrantFacts, UseAnswer, UseCall},
+};
+use rtk_proto::{ExtKey, ExternalClass, Signed, UseEffect, UseResult};
+use rtk_secrets::policy::{
+    ControllerGrant, ControllerGrantKind, Parameter, ParameterRule, UseClause, UsePolicy,
+};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+fn fixed(value: &str) -> ParameterRule {
+    ParameterRule::Enumeration(BTreeSet::from([value.to_owned()]))
+}
+fn effect() -> UseEffect {
+    UseEffect::Journaled {
+        class: ExternalClass::E3,
+        attempt_id: AttemptId::from_bytes(random16()),
+        ext_key: ExtKey(random32()),
+    }
+}
+fn content_params(
+    content: &[u8],
+    values: &[(&str, Parameter)],
+) -> rtk_custodian::adapter::ParamMap {
+    let mut p = params(values);
+    p.insert(
+        "content_sha256".into(),
+        text(&data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(content))),
+    );
+    p
+}
+fn content_rule(clause: &mut UseClause) {
+    clause.parameters.insert(
+        "content_sha256".into(),
+        ParameterRule::Text { max_bytes: 64 },
+    );
+}
+fn grant(
+    creator: &Creator,
+    policy: &UsePolicy,
+    clause: &UseClause,
+    now: rtk_types::Timestamp,
+) -> GrantFacts {
+    let key =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    GrantFacts {
+        grant: Signed::sign(
+            ControllerGrant {
+                kind: ControllerGrantKind::PassThrough,
+                creator: creator.principal,
+                handle: policy.handle,
+                generation: policy.generation,
+                recipient: principal(AGENT),
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: policy.expires,
+                acknowledgment: "acknowledged: reveal-equivalent".into(),
+            },
+            &key,
+        )
+        .unwrap(),
+        key: key.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: now < policy.expires,
+    }
+}
+fn no_value(answer: &UseAnswer, value: &[u8]) {
+    let wire = rtk_codec::to_vec(answer).unwrap();
+    assert!(!wire.windows(value.len()).any(|w| w == value));
+}
+
+struct Gate {
+    path: std::path::PathBuf,
+    token: rtk_ipc::ClientToken,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Gate {
+    async fn start(env: &Env, custodian: Custodian, creator: &Creator) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let token = tokens.mint(&mut rtk_crypto::OsRng).unwrap();
+        let ingest_tokens = rtk_ipc::TokenRegistry::new();
+        let ingest_token = ingest_tokens.mint(&mut rtk_crypto::OsRng).unwrap();
+        let creators = rtk_custodian::serve::CreatorTokens::default();
+        creators.bind(ingest_token.id(), creator.principal);
+        let path = env.dir.path().join("ipc/use.sock");
+        let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+        let config = rtk_custodian::serve::ServeConfig {
+            ingest_socket: env.dir.path().join("ipc/ingest.sock"),
+            use_socket: path.clone(),
+            ingest_uid: uid,
+            ingest_tokens,
+            gate_uid: uid,
+            gate_tokens: tokens,
+            creators,
+        };
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(rtk_custodian::serve::serve(custodian, config, async {
+            let _ = shutdown.await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if rtk_ipc::connect_unix(&path, &token).await.is_ok() {
+                    break;
+                }
+                assert!(
+                    !task.is_finished(),
+                    "custodian serve exited before authenticated readiness"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        Self {
+            path,
+            token,
+            stop: Some(stop),
+            task,
+        }
+    }
+    async fn call(&self, call: UseCall) -> UseAnswer {
+        match rtk_custodian::serve::gate(&self.path, &self.token, &GateCall::Use(Box::new(call)))
+            .await
+            .unwrap()
+        {
+            GateAnswer::Use(answer) => answer,
+            other => panic!("unexpected gate answer: {other:?}"),
+        }
+    }
+    async fn close(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        (&mut self.task).await.unwrap().unwrap();
+    }
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN, DEC-E1-AWS-TAXONOMY. The server independently derives
+/// the four HMAC keys and verifies the canonical request actually received over TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
+    let env = Env::new();
+    env.clock
+        .set(rtk_types::Timestamp::from_millis(1_369_353_600_000));
+    let access = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
+    let secret = ["wJalrXUtnFEMI", "/K7MDENG/bPxRfiCY", "EXAMPLEKEY"].concat();
+    let session_token = data_encoding::BASE64.encode(&random32());
+    let ca = rtk_testkit::TestCa::new();
+    let fake=Fake::start(&ca,{
+        let (access,secret,session_token)=(access.clone(),secret.clone(),session_token.clone());
+        move |seen| {
+            let headers:BTreeMap<_,_>=seen.headers.iter().cloned().collect();
+            assert_eq!(seen.method,"GET");assert_eq!(seen.path,"/examplebucket/test.txt");
+            assert_eq!(headers["x-amz-date"],"20130524T000000Z");
+            assert_eq!(headers["x-amz-security-token"],session_token);
+            let payload_hash=data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b""));
+            let canonical=format!("GET\n/examplebucket/test.txt\n\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:20130524T000000Z\nx-amz-security-token:{}\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-security-token\n{}",headers["host"],payload_hash,session_token,payload_hash);
+            let scope="20130524/us-east-1/s3/aws4_request";
+            let to_sign=format!("AWS4-HMAC-SHA256\n20130524T000000Z\n{scope}\n{}",data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(canonical.as_bytes())));
+            let date=rtk_crypto::hmac_sha256(format!("AWS4{secret}").as_bytes(),b"20130524");
+            let region=rtk_crypto::hmac_sha256(&date,b"us-east-1");let service=rtk_crypto::hmac_sha256(&region,b"s3");let key=rtk_crypto::hmac_sha256(&service,b"aws4_request");
+            let expected=format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature={}",data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&key,to_sign.as_bytes())));
+            assert_eq!(seen.authorization.as_deref(),Some(expected.as_str()));
+            Reply::Json(200,json!({"key_echo":secret,"session_echo":session_token,"ok":true}))
+        }
+    }).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("aws-sigv4"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "aws-sigv4",
+        "request",
+        "aws-sigv4",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("region".into(), fixed("us-east-1")),
+        ("service".into(), fixed("s3")),
+    ]);
+    content_rule(&mut clause);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(3),
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    let value = format!("{access}\n{secret}\n{session_token}").into_bytes();
+    import(&custodian, &creator, &p, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let gate = Gate::start(&env, custodian.clone(), &creator).await;
+    let request = rtk_custodian::adapter::aws::Request {
+        method: "GET".into(),
+        path: "/examplebucket/test.txt".into(),
+        headers: BTreeMap::new(),
+        body: vec![],
+    };
+    let body = rtk_codec::to_vec(&request).unwrap();
+    let args = content_params(
+        &body,
+        &[("region", text("us-east-1")), ("service", text("s3"))],
+    );
+    let make = || {
+        cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &args,
+            effect(),
+            Some(&body),
+            env.now(),
+        )
+    };
+    assert_eq!(refusal(&gate.call(make()).await), Outcome::CeremonyRequired);
+    let mut call = make();
+    call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+    let answer = gate.call(call.clone()).await;
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    no_value(&answer, session_token.as_bytes());
+    let decoded = data_encoding::BASE64
+        .decode(output["body_base64"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert!(
+        !decoded
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
+    );
+    no_value(&answer, &value);
+    assert!(matches!(
+        answer.result,
+        UseResult::Done {
+            echo_detected: true,
+            ..
+        }
+    ));
+    assert!(answer.ledger.unwrap().statement.reveal_equivalent);
+    let mut retry = make();
+    retry.facts.grant = call.facts.grant;
+    retry.passport = cell.passport(
+        p.handle,
+        &clause.name,
+        &args,
+        call.passport.statement.effect,
+    );
+    done(&gate.call(retry).await);
+    assert_eq!(fake.seen().len(), 1);
+    let mut token = request.clone();
+    token.path = "/examplebucket?session".into();
+    assert!(rtk_custodian::adapter::aws::operation(&token).is_err());
+    let mut unknown = request;
+    unknown.method = "PATCH".into();
+    assert_eq!(
+        rtk_custodian::adapter::aws::operation(&unknown)
+            .unwrap_err()
+            .outcome,
+        "secret-use-denied: outside adapter".parse().unwrap()
+    );
+    assert!(
+        !custodian
+            .adapters()
+            .into_iter()
+            .find(|a| a.id == "secret.adapter.aws-sigv4")
+            .unwrap()
+            .opacity_claim
+    );
+    gate.close().await;
+}
+
+/// SEC-14.3-CREDENTIAL-PROXY: both wire formats, actual provider usage settlement and
+/// an output cap smaller than the agent requested. The fake checks the placed credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
+    use rtk_custodian::adapter::llm::{Conversation, Message, ModelReservation, Role};
+    use rtk_delivery::{
+        BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, PriceTable,
+        defensible_maximum,
+    };
+    for provider in ["openai", "anthropic"] {
+        let env = Env::new();
+        let key = data_encoding::HEXLOWER.encode(&random32());
+        let ca = rtk_testkit::TestCa::new();
+        let fake=Fake::start(&ca,{
+            let key=key.clone();move |seen|{
+                let headers:BTreeMap<_,_>=seen.headers.iter().cloned().collect();
+                if provider=="openai" {assert_eq!(headers["authorization"],format!("Bearer {key}"));assert_eq!(seen.path,"/v1/chat/completions");}
+                else {assert_eq!(headers["x-api-key"],key);assert_eq!(headers["anthropic-version"],"2023-06-01");assert_eq!(seen.path,"/v1/messages");}
+                let request:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();assert_eq!(request["max_tokens"],12);assert_eq!(request["stream"],false);assert_eq!(request["messages"],json!([{"role":"user","content":"Say hello"}]));
+                if provider=="openai" {Reply::Json(200,json!({"choices":[{"message":{"content":"Hello\nworld"}}],"usage":{"prompt_tokens":7,"completion_tokens":9},"ignored":key}))}
+                else {Reply::Json(200,json!({"content":[{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
+            }
+        }).await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed(provider));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = bound(
+            provider,
+            "generate",
+            "llm",
+            fake.destination(),
+            MraClass::Mra3,
+            EffectClass::E3,
+        );
+        clause.parameters = BTreeMap::from([
+            ("model".into(), fixed("fixture-model")),
+            (
+                "max_tokens".into(),
+                ParameterRule::Integer { min: 1, max: 100 },
+            ),
+            (
+                "reservation_sha256".into(),
+                ParameterRule::Text { max_bytes: 64 },
+            ),
+        ]);
+        content_rule(&mut clause);
+        let p = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause.clone()],
+            None,
+            env.now(),
+        );
+        import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
+        let cell = Cell::register(&custodian, env.now()).await;
+        let gate = Gate::start(&env, custodian.clone(), &creator).await;
+        let content = rtk_codec::to_vec(&Conversation {
+            messages: vec![Message {
+                role: Role::User,
+                text: "Say hello".into(),
+            }],
+        })
+        .unwrap();
+        let prices = PriceTable {
+            version: rtk_types::Generation(1),
+            input_price: 2,
+            output_price: 3,
+        };
+        let maximum = defensible_maximum(
+            CostInput {
+                max_input: Some(20),
+                max_output: Some(12),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
+            Some(prices),
+            BudgetMode::Strict,
+        )
+        .unwrap()
+        .unwrap();
+        let mut budget = BudgetLedger::new(
+            BudgetId(random16()),
+            BudgetMode::Strict,
+            CredentialControl::Controlled,
+            100,
+            1,
+        );
+        let eff = effect();
+        let UseEffect::Journaled {
+            attempt_id,
+            ext_key,
+            ..
+        } = eff
+        else {
+            unreachable!()
+        };
+        let reservation = budget
+            .reserve(
+                attempt_id,
+                rtk_types::EffectId::from_bytes(random32()),
+                maximum,
+                Ok(()),
+                env.now(),
+            )
+            .unwrap();
+        let permit =
+            ModelReservation::from_reserved(&reservation, ext_key, rtk_crypto::sha256(&content))
+                .unwrap();
+        let args = content_params(
+            &content,
+            &[
+                ("model", text("fixture-model")),
+                ("max_tokens", Parameter::Integer(50)),
+                ("reservation_sha256", text(&permit.digest().unwrap())),
+            ],
+        );
+        let make = || {
+            cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &args,
+                eff,
+                Some(&content),
+                env.now(),
+            )
+        };
+        assert_eq!(refusal(&gate.call(make()).await), Outcome::BudgetDenied);
+        assert!(fake.seen().is_empty());
+        let mut call = make();
+        call.facts.model_reservation = Some(permit.clone());
+        let answer = gate.call(call).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
+            json!({"text":"Hello\nworld","input_tokens":7,"output_tokens":9})
+        );
+        no_value(&answer, key.as_bytes());
+        permit.settle(&mut budget, prices, &answer).unwrap();
+        assert_eq!(budget.totals(), (0, 41, 0));
+        assert_eq!(budget.headroom(), 59);
+        let mut retry = make();
+        retry.passport = cell.passport(
+            p.handle,
+            &clause.name,
+            &args,
+            UseEffect::Journaled {
+                class: ExternalClass::E3,
+                attempt_id: AttemptId::from_bytes(random16()),
+                ext_key,
+            },
+        );
+        retry.facts.model_reservation = Some(permit);
+        assert_eq!(done(&gate.call(retry).await), done(&answer));
+        assert_eq!(fake.seen().len(), 1);
+        gate.close().await;
+    }
+}
+
+type ProxySender = hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>;
+async fn proxy_client(
+    info: &rtk_custodian::sidecar::ProxyInfo,
+    origin: &str,
+    tasks: &mut tokio::task::JoinSet<()>,
+) -> ProxySender {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = origin.strip_prefix("https://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(info.address).await.unwrap();
+    stream
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        let mut b = [0];
+        stream.read_exact(&mut b).await.unwrap();
+        response.push(b[0]);
+        assert!(response.len() < 4096);
+    }
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(info.ca_der.clone()))
+        .unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            stream,
+        )
+        .await
+        .unwrap();
+    let (sender, driver) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+        .await
+        .unwrap();
+    tasks.spawn(async move {
+        let _ = driver.await;
+    });
+    sender
+}
+async fn proxy_get(
+    sender: &mut ProxySender,
+    origin: &str,
+    path: &str,
+    placeholder: &str,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use http_body_util::BodyExt;
+    let request = http::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", origin.strip_prefix("https://").unwrap())
+        .header("authorization", format!("Bearer {placeholder}"))
+        .header("x-placeholder", placeholder)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    sender.ready().await.unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .collect();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, headers, body)
+}
+
+/// SIDECAR, PASSTHROUGH and CRED-ROUTING: an unchanged HTTP client uses CONNECT and the
+/// per-session CA. Each request is journal-authorized, the credential is replaced only at the
+/// pinned origin, and a different origin gets an anonymous request with placeholders stripped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_session() {
+    use rtk_custodian::sidecar::{EgressProxy, ProxyPermit, authorization_channel};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    let env = Env::new();
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, {
+        let value = value.clone();
+        move |seen| {
+            assert_eq!(
+                seen.authorization.as_deref(),
+                Some(format!("Bearer {value}").as_str())
+            );
+            if seen.path == "/api/start" {
+                Reply::Raw(302, vec![("location", "/api/final".into())], vec![])
+            } else {
+                Reply::Raw(
+                    200,
+                    vec![("x-debug", value.clone())],
+                    format!(
+                        "raw {value} b64 {}",
+                        data_encoding::BASE64.encode(value.as_bytes())
+                    )
+                    .into_bytes(),
+                )
+            }
+        }
+    })
+    .await;
+    let public = Fake::start(&ca, |seen| {
+        if seen.path == "/own-auth" {
+            assert_eq!(
+                seen.authorization.as_deref(),
+                Some("Bearer tool-owned-credential")
+            );
+            assert!(
+                seen.headers
+                    .iter()
+                    .any(|(k, v)| k == "cookie" && v == "session=tool-owned")
+            );
+        } else {
+            assert!(seen.authorization.is_none());
+            assert!(!seen.headers.iter().any(|(k, _)| k == "x-placeholder"));
+        }
+        Reply::Raw(200, vec![], b"public document".to_vec())
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&fake.origin, &public.origin],
+        env.clock.clone(),
+    ));
+    struct PublicDns;
+    impl rtk_net::Dns for PublicDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(vec![
+                    if host == "unlisted.example" {
+                        "8.8.8.8"
+                    } else {
+                        "127.0.0.1"
+                    }
+                    .parse()
+                    .unwrap(),
+                ])
+            })
+        }
+    }
+    config.network.as_mut().unwrap().dns = Arc::new(PublicDns);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "none",
+        "none",
+        "none",
+        fake.destination(),
+        MraClass::Mra4,
+        EffectClass::E3,
+    );
+    clause.name = "http-header".into();
+    clause.form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/api/".into()),
+    };
+    content_rule(&mut clause);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(5),
+        env.now(),
+    );
+    p.acknowledgments.reveal_equivalent = true;
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let facts = grant(&creator, &p, &clause, env.now());
+    let mut granting = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    granting.facts.grant = Some(facts.clone());
+    let granted = custodian.record_controller_grant(granting).await.unwrap();
+    assert!(granted.statement.reveal_equivalent);
+    let explanation = custodian.explain(p.handle).await.unwrap();
+    assert!(
+        explanation
+            .handle
+            .labels()
+            .iter()
+            .any(|label| label.contains("revealed by equivalence"))
+    );
+    assert_eq!(explanation.handle.budget_remaining(), Some(5));
+    let (authorize, mut pending) = authorization_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = EgressProxy::new(
+        custodian.clone(),
+        listener,
+        p.handle,
+        clause.name.clone(),
+        cell.key.verifying_key(),
+        p.expires,
+        authorize,
+    )
+    .await
+    .unwrap();
+    let info = proxy.info().clone();
+    assert!(!info.placeholder.contains(&value));
+    let (_, certificate) = x509_parser::parse_x509_certificate(&info.ca_der).unwrap();
+    let constraints = certificate.name_constraints().unwrap().unwrap();
+    let names = constraints.value.permitted_subtrees.as_ref().unwrap();
+    assert_eq!(names.len(), 1);
+    assert!(matches!(
+        names[0].base,
+        x509_parser::extensions::GeneralName::DNSName("localhost")
+    ));
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let mut tasks = tokio::task::JoinSet::new();
+    let (start_proxy, started_proxy) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        let _ = started_proxy.await;
+        proxy
+            .serve(async {
+                let _ = shutdown.await;
+            })
+            .await
+            .unwrap();
+    });
+    let clock = env.clock.clone();
+    tasks.spawn(async move {
+        use rtk_env::Clock;
+        while let Some(job) = pending.recv().await {
+            let permit = if job.credential_required {
+                let content = job.request.encode().unwrap();
+                let arguments = content_params(&content, &[]);
+                let mut call = cell.call(
+                    &creator,
+                    &p,
+                    &clause.name,
+                    &arguments,
+                    effect(),
+                    Some(&content),
+                    clock.now(),
+                );
+                call.facts.grant = Some(facts.clone());
+                ProxyPermit::Credential(Box::new(call))
+            } else {
+                let UseEffect::Journaled {
+                    attempt_id,
+                    ext_key,
+                    ..
+                } = effect()
+                else {
+                    unreachable!()
+                };
+                ProxyPermit::Public(rtk_delivery::CallPermit {
+                    attempt_id,
+                    ext_key,
+                    claim_generation: rtk_types::Generation(1),
+                })
+            };
+            let _ = job.authorize.send(Ok(permit));
+            let _ = job.completed.await;
+        }
+    });
+    if std::env::var_os("RTK_FIX2_ACCEPT_PRESSURE").is_some() {
+        // This test runs alone in a child; retain an incoming connection in the
+        // listener backlog, then exhaust descriptors before the server accepts it.
+        let queued = std::net::TcpStream::connect(info.address).unwrap();
+        assert!(
+            tokio::process::Command::new("/usr/bin/prlimit")
+                .args(["--pid", &std::process::id().to_string(), "--nofile=64:"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let mut descriptors = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => descriptors.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(24));
+                    break;
+                }
+            }
+        }
+        start_proxy.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(descriptors);
+        drop(queued);
+    } else {
+        start_proxy.send(()).unwrap();
+    }
+    let mut client = proxy_client(&info, &fake.origin, &mut tasks).await;
+    for path in ["/api/start", "/api/final"] {
+        let (status, headers, body) =
+            proxy_get(&mut client, &fake.origin, path, &info.placeholder).await;
+        assert_eq!(status, 200);
+        assert!(!body.windows(value.len()).any(|w| w == value.as_bytes()));
+        assert!(String::from_utf8(body).unwrap().contains("secret:"));
+        assert!(!headers.iter().any(|(_, v)| v.contains(&value)));
+    }
+    assert_eq!(fake.seen().len(), 3);
+    let mut public_client = proxy_client(&info, &public.origin, &mut tasks).await;
+    let (status, _, body) = proxy_get(
+        &mut public_client,
+        &public.origin,
+        "/document",
+        &info.placeholder,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"public document");
+    assert_eq!(public.seen().len(), 1);
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let own = http::Request::builder()
+        .uri("/own-auth")
+        .header("host", public.origin.strip_prefix("https://").unwrap())
+        .header("authorization", "Bearer tool-owned-credential")
+        .header("cookie", "session=tool-owned")
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    public_client.ready().await.unwrap();
+    assert_eq!(public_client.send_request(own).await.unwrap().status(), 200);
+    let mut refused_connect = tokio::net::TcpStream::connect(info.address).await.unwrap();
+    refused_connect
+        .write_all(b"CONNECT unlisted.example:443 HTTP/1.1\r\nHost: unlisted.example:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut status = [0u8; 12];
+    refused_connect.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 403");
+    drop((client, public_client, refused_connect));
+    let _ = stop.send(());
+    tasks.shutdown().await;
+}
+
+fn client_identity() -> (
+    rtk_net::tls::TlsIdentity,
+    rustls::pki_types::CertificateDer<'static>,
+) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["gate.test".into()]).unwrap();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let certificate = params.self_signed(&key).unwrap();
+    let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+        vec![certificate.der().clone()],
+        zeroize::Zeroizing::new(key.serialize_der()),
+    )
+    .unwrap();
+    (identity, certificate.der().clone())
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
+/// statement precede each call. Only public key material and a typed JWT reach the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let env = Env::new();
+    let mut config = env.config();
+    config
+        .reviewed_adapters
+        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "jwt",
+        "sign_jwt",
+        "jwt",
+        executable(),
+        MraClass::Mra1,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("iss".into(), fixed("remote-issuer")),
+        ("aud".into(), fixed("remote-audience")),
+        ("kid".into(), fixed("remote-key")),
+        ("sub".into(), ParameterRule::Text { max_bytes: 256 }),
+        ("scope".into(), ParameterRule::Text { max_bytes: 512 }),
+        (
+            "lifetime_s".into(),
+            ParameterRule::Integer { min: 1, max: 60 },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    let request = creator.request(
+        &p,
+        rtk_proto::IngestOrigin::Generate,
+        custodian.identity().custodian_key,
+        0,
+        env.now(),
+    );
+    let rtk_custodian::protocol::IngestAnswer::Sealed {
+        payload,
+        public: Some(public),
+        ..
+    } = custodian
+        .generate(
+            &creator.context(),
+            request,
+            rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey,
+        )
+        .await
+    else {
+        panic!("generated public key")
+    };
+    custodian
+        .accept(payload, creator.facts(rtk_proto::IngestOrigin::Generate))
+        .await
+        .unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let ca = rtk_testkit::TestCa::new();
+    let server_cert = ca.issue_localhost();
+    let server_identity = TlsIdentity::from_pkcs8(
+        server_cert.chain(),
+        zeroize::Zeroizing::new(server_cert.key_der().secret_der().to_vec()),
+    )
+    .unwrap();
+    let server_pin = SpkiPin::from_certificate(&server_cert.chain()[0]).unwrap();
+    let (client_identity, client_cert) = client_identity();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = custodian.clone();
+    let task = tokio::spawn(serve_remote(
+        server,
+        listener,
+        server_identity,
+        TrustRoots::Private(vec![client_cert.clone()]),
+        vec![SpkiPin::from_certificate(&client_cert).unwrap()],
+        async {
+            let _ = shutdown.await;
+        },
+    ));
+    let pins = || SpkiPins::new(server_pin, vec![SpkiPin([23; 32])]).unwrap();
+    let client = RemoteClient::new(
+        network(&ca, &[&origin], env.clock.clone()),
+        &origin,
+        &client_identity,
+        pins(),
+        custodian.identity(),
+    )
+    .unwrap();
+    let statement = client.conformance().await.unwrap();
+    assert_eq!(statement.statement.earned, rtk_types::CustodianClass::Sc1);
+    assert!(!statement.statement.attested);
+    let args = params(&[
+        ("iss", text("remote-issuer")),
+        ("aud", text("remote-audience")),
+        ("kid", text("remote-key")),
+        ("sub", text("agent")),
+        ("scope", text("read")),
+        ("lifetime_s", Parameter::Integer(30)),
+    ]);
+    let make = || {
+        GateCall::Use(Box::new(cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &args,
+            UseEffect::Internal,
+            None,
+            env.now(),
+        )))
+    };
+    let GateAnswer::Use(answer) = client.call(&make()).await.unwrap() else {
+        panic!("typed use")
+    };
+    let result: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let token = result["token"].as_str().unwrap();
+    let parts = token.split('.').collect::<Vec<_>>();
+    assert_eq!(parts.len(), 3);
+    let signature = data_encoding::BASE64URL_NOPAD
+        .decode(parts[2].as_bytes())
+        .unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&public.try_into().unwrap())
+        .unwrap()
+        .verify_strict(
+            format!("{}.{}", parts[0], parts[1]).as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+    let mut wrong = custodian.identity();
+    wrong.statement_key = device_key().verifying_key();
+    let wrong = RemoteClient::new(
+        network(&ca, &[&origin], env.clock.clone()),
+        &origin,
+        &client_identity,
+        pins(),
+        wrong,
+    )
+    .unwrap();
+    assert!(wrong.call(&make()).await.is_err());
+    assert_eq!(
+        custodian
+            .explain(p.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(1)
+    );
+    // A charged operation deliberately takes a 20-second slot; the remote transport must
+    // allow the full slot instead of inheriting a short ordinary HTTP request deadline.
+    let mac = random32();
+    let mut verify = bound(
+        "webhook-verify",
+        "verify",
+        "standard-webhooks-hmac",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    verify.charged = true;
+    verify.response_alphabet = rtk_secrets::ledger::Charge::bits(2).unwrap();
+    verify.parameters = BTreeMap::from([
+        ("msg_id".into(), fixed("event1")),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+        ("signature".into(), ParameterRule::Text { max_bytes: 2048 }),
+    ]);
+    content_rule(&mut verify);
+    let p2 = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![verify.clone()],
+        Some(1),
+        env.now(),
+    );
+    import(&custodian, &creator, &p2, &mac, env.now()).await;
+    let signature = format!(
+        "v1,{}",
+        data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&mac, b"event1.1791000000.{}"))
+    );
+    let args = content_params(
+        b"{}",
+        &[
+            ("msg_id", text("event1")),
+            ("timestamp", Parameter::Integer(1791000000)),
+            ("signature", text(&signature)),
+        ],
+    );
+    let call = GateCall::Use(Box::new(cell.call(
+        &creator,
+        &p2,
+        &verify.name,
+        &args,
+        UseEffect::Internal,
+        Some(b"{}"),
+        env.now(),
+    )));
+    let GateAnswer::Use(answer) = client.call(&call).await.unwrap() else {
+        panic!("charged remote answer");
+    };
+    let projection = rtk_custodian::adapter::harness::compiled("webhook-verify")
+        .unwrap()
+        .manifest()
+        .operation("verify")
+        .unwrap()
+        .decode_charged(&done(&answer))
+        .unwrap();
+    assert_eq!(
+        projection.get("valid"),
+        Some(&rtk_custodian::adapter::ProjectedValue::Boolean(true))
+    );
+    no_value(&answer, &mac);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+
+/// The V client accepts only signatures over the exact current-epoch request and lets
+/// rtk-secrets decide quorum and one-shot authorization. No caller-supplied signer set is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verifier_client_checks_signed_votes_and_refuses_replayed_authorizations() {
+    use rtk_custodian::verifier::{AuthorizeRequest, AuthorizeVote, VClient, VerifierEndpoint};
+    use rtk_secrets::epoch::{VerifierSet, VerifierState};
+    let env = Env::new();
+    let device = device_key();
+    let device_public = device.verifying_key();
+    let ca = rtk_testkit::TestCa::new();
+    let verifier =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Verifier);
+    let verifier_public = verifier.verifying_key();
+    let fake = Fake::start(&ca, move |seen| {
+        let request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
+        let request = request.verify(&device_public).unwrap().clone();
+        let vote = Signed::sign(
+            AuthorizeVote {
+                verifier: principal(7),
+                request,
+            },
+            &verifier,
+        )
+        .unwrap();
+        Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap())
+    })
+    .await;
+    let config = network(&ca, &[&fake.origin], env.clock.clone());
+    let tls = rtk_net::tls::ClientTls::new(config.roots, None, None, config.clock).unwrap();
+    let net = rtk_net::Network::new(config.policy, config.dns, tls);
+    let client = VClient::new(
+        vec![VerifierEndpoint {
+            principal: principal(7),
+            key: verifier_public,
+            url: rtk_net::Destination::parse(&format!("{}/authorize", fake.origin)).unwrap(),
+            network: net,
+        }],
+        env.compute.clone(),
+    )
+    .unwrap();
+    let set = VerifierSet {
+        id: rtk_secrets::ConfigId(random32()),
+        members: BTreeSet::from([principal(7)]),
+        independent: BTreeSet::new(),
+        threshold: 1,
+        bootstrap: true,
+    };
+    let mut state = VerifierState::new(set).unwrap();
+    let custodian = env.open().await;
+    let request = AuthorizeRequest {
+        custodian: custodian.identity().custodian_key,
+        id: rtk_secrets::AuthorizationId(random16()),
+        epoch: state.epoch(),
+        command: random32(),
+        release: None,
+        anchor: None,
+    };
+    let signed = Signed::sign(request.clone(), &device).unwrap();
+    let (authorization, proof) = client.authorize(signed.clone(), &mut state).await.unwrap();
+    assert_eq!(proof.signers, BTreeSet::from([principal(7)]));
+    state
+        .redeem(&authorization, request.command, Some(&proof))
+        .unwrap();
+    assert!(client.authorize(signed, &mut state).await.is_err());
+    let stale = Signed::sign(
+        AuthorizeRequest {
+            epoch: rtk_secrets::epoch::Epoch {
+                counter: 1,
+                ..state.epoch()
+            },
+            ..request
+        },
+        &device,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .authorize(stale, &mut state)
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::EpochStale
+    );
+}
+
+/// Registry API contracts supply the expected paths and authentication placements. An
+/// install-only grant cannot publish, even though the installed adapter supports publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_install_is_authenticated_and_never_grants_publish() {
+    for adapter in ["npm", "pypi", "oci", "crates-io"] {
+        let env = Env::new();
+        let raw = data_encoding::HEXLOWER.encode(&random32());
+        let value = if adapter == "pypi" {
+            format!("reader:{raw}")
+        } else {
+            raw.clone()
+        };
+        let expected_auth = match adapter {
+            "pypi" => format!("Basic {}", data_encoding::BASE64.encode(value.as_bytes())),
+            "crates-io" => value.clone(),
+            _ => format!("Bearer {value}"),
+        };
+        let ca = rtk_testkit::TestCa::new();
+        let package = if adapter == "oci" {
+            "team/widget"
+        } else {
+            "widget"
+        };
+        let checksum = data_encoding::HEXLOWER.encode(&[7; 32]);
+        let expected_path = match adapter {
+            "npm" => "/widget/1.2.3",
+            "pypi" => "/pypi/widget/1.2.3/json",
+            "oci" => "/v2/team/widget/manifests/1.2.3",
+            _ => "/api/v1/crates/widget/1.2.3",
+        };
+        let fake=Fake::start(&ca,move |seen| {
+            assert_eq!(seen.path,expected_path);assert_eq!(seen.method,"GET");assert_eq!(seen.authorization.as_deref(),Some(expected_auth.as_str()));
+            let body=match adapter {
+                "npm"=>json!({"name":"widget","version":"1.2.3","dist":{"integrity":format!("sha256-{}",data_encoding::BASE64.encode(&[7;32]))}}),
+                "pypi"=>json!({"info":{"name":"widget","version":"1.2.3"},"urls":[{"digests":{"sha256":checksum}}]}),
+                "oci"=>json!({"schemaVersion":2,"config":{"digest":format!("sha256:{checksum}"),"size":10,"mediaType":"application/vnd.oci.image.config.v1+json"},"layers":[]}),
+                _=>json!({"version":{"crate":"widget","num":"1.2.3","checksum":checksum}}),
+            };Reply::Json(200,body)
+        }).await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed(adapter));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = bound(
+            adapter,
+            "install",
+            "registry",
+            fake.destination(),
+            MraClass::Mra3,
+            EffectClass::E1,
+        );
+        clause.parameters = BTreeMap::from([
+            ("package".into(), fixed(package)),
+            ("version".into(), ParameterRule::Text { max_bytes: 128 }),
+        ]);
+        let p = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            if adapter == "pypi" {
+                SecretKind::Login
+            } else {
+                SecretKind::Token
+            },
+            vec![clause.clone()],
+            Some(2),
+            env.now(),
+        );
+        import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+        let cell = Cell::register(&custodian, env.now()).await;
+        let gate = Gate::start(&env, custodian.clone(), &creator).await;
+        for version in [".", ".."] {
+            let answer = gate
+                .call(cell.call(
+                    &creator,
+                    &p,
+                    &clause.name,
+                    &params(&[("package", text(package)), ("version", text(version))]),
+                    UseEffect::Internal,
+                    None,
+                    env.now(),
+                ))
+                .await;
+            assert_eq!(
+                refusal(&answer),
+                rtk_custodian::adapter::schema::outside().outcome
+            );
+        }
+        assert!(fake.seen().is_empty());
+        let args = params(&[("package", text(package)), ("version", text("1.2.3"))]);
+        let answer = gate
+            .call(cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &args,
+                UseEffect::Internal,
+                None,
+                env.now(),
+            ))
+            .await;
+        no_value(&answer, value.as_bytes());
+        let result: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+        assert_eq!(result["package"], package);
+        assert_eq!(result["version"], "1.2.3");
+        assert!(!result["integrity"].as_str().unwrap().is_empty());
+        let denied = gate
+            .call(cell.call(
+                &creator,
+                &p,
+                &format!("bound:{adapter}:publish"),
+                &args,
+                effect(),
+                Some(b"archive"),
+                env.now(),
+            ))
+            .await;
+        assert!(matches!(refusal(&denied), Outcome::SecretUseDenied { .. }));
+        assert_eq!(fake.seen().len(), 1);
+        let panel = custodian.explain(p.handle).await.unwrap();
+        assert_eq!(
+            panel.handle.uses()[0].class,
+            rtk_types::UseClass::Mediated(MraClass::Mra3)
+        );
+        assert_eq!(panel.handle.budget_remaining(), Some(1));
+        gate.close().await;
+    }
+}
+
+mod hostile_parsers {
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn untrusted_models_and_git_frames_never_panic(bytes in proptest::collection::vec(any::<u8>(),0..4096),path in ".{0,512}",method in ".{0,24}") {
+            let _=rtk_custodian::adapter::git::packets(&bytes);
+            let request=rtk_custodian::adapter::aws::Request {method,path,headers:Default::default(),body:bytes};
+            let _=rtk_custodian::adapter::aws::operation(&request);
+        }
+        #[test]
+        fn charged_symbols_decode_only_inside_the_declared_schema(bytes in proptest::collection::vec(any::<u8>(),0..40)) {
+            let adapter=rtk_custodian::adapter::harness::compiled("webhook-v1a").unwrap();let operation=adapter.manifest().operation("deliver").unwrap();
+            prop_assert_eq!(operation.charged_alphabet().unwrap().factor(),502);
+            if let Ok(output)=operation.decode_charged(&bytes) {
+                let json:serde_json::Value=serde_json::from_slice(&output.release(|_|true)).unwrap();
+                prop_assert!((100..=599).contains(&json["status"].as_i64().unwrap()));
+            }
+        }
+    }
+}
+
+fn reference_git(dir: &std::path::Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git fixture command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+fn fixture_packet(data: &[u8]) -> Vec<u8> {
+    let mut v = format!("{:04x}", data.len() + 4).into_bytes();
+    v.extend_from_slice(data);
+    v
+}
+
+/// Git produces the reference object IDs and pack. The custodian authenticates to a real
+/// HTTPS service and returns the same canonical objects, independent of pack compression.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_smart_http_fetch_returns_verified_canonical_objects_without_the_login() {
+    let value = format!("git:{}", data_encoding::HEXLOWER.encode(&random32()));
+    let repository = tempfile::tempdir().unwrap();
+    reference_git(repository.path(), &["init", "--bare", "--quiet"], b"");
+    let blob = String::from_utf8(reference_git(
+        repository.path(),
+        &["hash-object", "-w", "--stdin"],
+        format!("fixture contents\n{value}").as_bytes(),
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let tree = String::from_utf8(reference_git(
+        repository.path(),
+        &["mktree"],
+        format!("100644 blob {blob}\tfile.txt\n").as_bytes(),
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let commit = String::from_utf8(reference_git(
+        repository.path(),
+        &["commit-tree", &tree, "-m", "fixture"],
+        b"",
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let pack = reference_git(
+        repository.path(),
+        &["pack-objects", "--stdout", "--revs"],
+        format!("{commit}\n").as_bytes(),
+    );
+    let mut advertisement = fixture_packet(b"# service=git-upload-pack\n");
+    advertisement.extend_from_slice(b"0000");
+    advertisement.extend(fixture_packet(
+        format!("{commit} HEAD\0side-band-64k ofs-delta\n").as_bytes(),
+    ));
+    advertisement.extend(fixture_packet(
+        format!("{commit} refs/heads/main\n").as_bytes(),
+    ));
+    advertisement.extend_from_slice(b"0000");
+    let mut fetched = fixture_packet(b"NAK\n");
+    let mut band = vec![1];
+    band.extend_from_slice(&pack);
+    fetched.extend(fixture_packet(&band));
+    fetched.extend_from_slice(b"0000");
+    let env = Env::new();
+    let expected = format!("Basic {}", data_encoding::BASE64.encode(value.as_bytes()));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, {
+        let commit = commit.clone();
+        move |seen| {
+            assert_eq!(seen.authorization.as_deref(), Some(expected.as_str()));
+            match seen.path.as_str() {
+                "/group/repo.git/info/refs?service=git-upload-pack" => {
+                    Reply::Raw(200, vec![], advertisement.clone())
+                }
+                "/group/repo.git/git-upload-pack" => {
+                    assert_eq!(seen.method, "POST");
+                    assert!(
+                        seen.body
+                            .windows(commit.len())
+                            .any(|w| w == commit.as_bytes())
+                    );
+                    Reply::Raw(200, vec![], fetched.clone())
+                }
+                "/group/repo.git/git-receive-pack" => {
+                    assert!(seen.body.windows(4).any(|w| w == b"PACK"));
+                    let mut response = fixture_packet(b"unpack ok\n");
+                    response.extend(fixture_packet(b"ok refs/heads/main\n"));
+                    response.extend_from_slice(b"0000");
+                    Reply::Raw(200, vec![], response)
+                }
+                _ => panic!("git adapter sent an unmodeled path"),
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("git-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut refs = bound(
+        "git-http",
+        "list_refs",
+        "git-http",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    refs.parameters
+        .insert("repository".into(), fixed("group/repo.git"));
+    let mut fetch = bound(
+        "git-http",
+        "fetch",
+        "git-http",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    fetch.parameters = refs.parameters.clone();
+    fetch
+        .parameters
+        .insert("want".into(), ParameterRule::Text { max_bytes: 64 });
+    let mut push = bound(
+        "git-http",
+        "push",
+        "git-http",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    push.parameters = refs.parameters.clone();
+    for key in ["old", "new"] {
+        push.parameters
+            .insert(key.into(), ParameterRule::Text { max_bytes: 64 });
+    }
+    push.parameters
+        .insert("branch".into(), ParameterRule::Text { max_bytes: 256 });
+    content_rule(&mut push);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Login,
+        vec![refs.clone(), fetch.clone(), push.clone()],
+        Some(3),
+        env.now(),
+    );
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let gate = Gate::start(&env, custodian.clone(), &creator).await;
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &p,
+            &refs.name,
+            &params(&[("repository", text("group/repo.git"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    no_value(&answer, value.as_bytes());
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    assert_eq!(
+        output["refs"],
+        format!("{commit} HEAD\n{commit} refs/heads/main\n")
+    );
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &p,
+            &fetch.name,
+            &params(&[
+                ("repository", text("group/repo.git")),
+                ("want", text(&commit)),
+            ]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    no_value(&answer, value.as_bytes());
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let objects = data_encoding::BASE64
+        .decode(output["objects_base64"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let objects: Vec<rtk_custodian::adapter::git::Object> =
+        rtk_codec::from_slice(&objects).unwrap();
+    assert_eq!(objects.len(), 3);
+    assert_eq!(
+        objects.iter().find(|o| o.id == blob).unwrap().data,
+        b"fixture contents\n[sealed credential]"
+    );
+    assert!(objects.windows(2).all(|w| w[0].id < w[1].id));
+    let args = content_params(
+        &pack,
+        &[
+            ("repository", text("group/repo.git")),
+            ("old", text(&"0".repeat(40))),
+            ("new", text(&commit)),
+            ("branch", text("main")),
+        ],
+    );
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &p,
+            &push.name,
+            &args,
+            effect(),
+            Some(&pack),
+            env.now(),
+        ))
+        .await;
+    no_value(&answer, value.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
+        json!({"status":"accepted"})
+    );
+    assert_eq!(fake.seen().len(), 3);
+    gate.close().await;
+}
+
+/// One effect key has one live caller. Cached replies still require current authority,
+/// and revocation stops both replay and resumption without another debit or HTTP call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_retries_do_not_call_twice_and_replays_recheck_current_policy() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::start(&ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            entered.notify_one();
+            Reply::Wait(
+                release.clone(),
+                Box::new(Reply::Json(201, json!({"outcome":"created","id":"one"}))),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("sku".into(), ParameterRule::Text { max_bytes: 32 }),
+        (
+            "quantity".into(),
+            ParameterRule::Integer { min: 1, max: 1000 },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[("sku", text("widget")), ("quantity", Parameter::Integer(1))]);
+    let eff = effect();
+    let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
+    let mut tasks = tokio::task::JoinSet::new();
+    let first = make();
+    let service = custodian.clone();
+    tasks.spawn(async move { service.use_secret(first).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&custodian.use_secret(make()).await),
+        Outcome::Overloaded
+    );
+    release.notify_one();
+    let first = tasks.join_next().await.unwrap().unwrap();
+    done(&first);
+    assert_eq!(fake.seen().len(), 1);
+    let mut stopped = make();
+    stopped.facts.andon_clear = false;
+    assert_eq!(
+        refusal(&custodian.use_secret(stopped).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(done(&custodian.use_secret(make()).await), done(&first));
+    assert_eq!(fake.seen().len(), 1);
+    custodian.revoke(p.handle).await.unwrap();
+    assert!(matches!(
+        refusal(&custodian.use_secret(make()).await),
+        Outcome::SecretUseDenied { .. }
+    ));
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(
+        custodian
+            .explain(p.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(1)
+    );
+}
+
+/// The 500 possible HTTP status codes plus sealed/error make a 502-symbol channel. A
+/// creator cannot sign a one-bit charge for it; the real response is committed before release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_bytes() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let key = random32();
+    let fake = Fake::start(&ca, move |seen| {
+        let headers: BTreeMap<_, _> = seen.headers.iter().cloned().collect();
+        let mut input = format!(
+            "{}.{}.",
+            headers["webhook-id"], headers["webhook-timestamp"]
+        )
+        .into_bytes();
+        input.extend_from_slice(&seen.body);
+        let tag = headers["webhook-signature"].strip_prefix("v1,").unwrap();
+        let tag = data_encoding::BASE64.decode(tag.as_bytes()).unwrap();
+        assert!(rtk_crypto::verify_hmac_sha256(&key, &input, &tag).is_ok());
+        Reply::Raw(202, vec![], b"accepted".to_vec())
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("webhook-v1"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "webhook-v1",
+        "deliver",
+        "standard-webhooks-hmac",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.charged = true;
+    clause.response_alphabet = rtk_secrets::ledger::Charge::alphabet(502, 1).unwrap();
+    clause.parameters = BTreeMap::from([
+        ("path".into(), fixed("/events")),
+        ("event".into(), fixed("order.created")),
+        ("subject".into(), ParameterRule::Text { max_bytes: 256 }),
+        ("msg_id".into(), ParameterRule::Text { max_bytes: 128 }),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    import(&custodian, &creator, &p, &key, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[
+        ("path", text("/events")),
+        ("event", text("order.created")),
+        ("subject", text("order-1")),
+        ("msg_id", text("event-1")),
+        (
+            "timestamp",
+            Parameter::Integer((env.now().as_millis() / 1000) as i64),
+        ),
+    ]);
+    let eff = effect();
+    let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
+    let answer = custodian.use_secret(make()).await;
+    let mut expected = [0u8; 16];
+    expected[..8].copy_from_slice(&104u64.to_be_bytes());
+    assert_eq!(done(&answer), expected);
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(done(&custodian.use_secret(make()).await), expected);
+    assert_eq!(fake.seen().len(), 1);
+    let panel = custodian.explain(p.handle).await.unwrap();
+    assert!((panel.spent_bits - 502f64.log2()).abs() < 1e-9);
+    assert_eq!(panel.handle.budget_remaining(), Some(1));
+    let mut too_small = p.clone();
+    too_small.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    too_small.lineage = rtk_types::LineageId::from_bytes(random16());
+    too_small.uses[0].response_alphabet = rtk_secrets::ledger::Charge::bits(1).unwrap();
+    let another = random32();
+    import(&custodian, &creator, &too_small, &another, env.now()).await;
+    let call = cell.call(
+        &creator,
+        &too_small,
+        &clause.name,
+        &args,
+        effect(),
+        None,
+        env.now(),
+    );
+    assert_eq!(
+        refusal(&custodian.use_secret(call).await),
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL
+        }
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
+/// D3 and CI-4′: policy-imposed charges use the same ordered cell channel as explicit charges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_value_same_cell_uses_queue_before_release_admission() {
+    let env = Env::new();
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let second_entered = Arc::new(tokio::sync::Notify::new());
+    let second_release = Arc::new(tokio::sync::Notify::new());
+    let request_count = Arc::new(Mutex::new(0usize));
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, {
+        let request_count = request_count.clone();
+        let first_entered = first_entered.clone();
+        let first_release = first_release.clone();
+        let second_entered = second_entered.clone();
+        let second_release = second_release.clone();
+        move |_| {
+            let index = {
+                let mut request_count = request_count.lock().unwrap();
+                let index = *request_count;
+                *request_count += 1;
+                index
+            };
+            let answer = Reply::Raw(202, vec![], b"accepted".to_vec());
+            match index {
+                0 => {
+                    first_entered.notify_one();
+                    Reply::Wait(first_release.clone(), Box::new(answer))
+                }
+                1 => {
+                    second_entered.notify_one();
+                    Reply::Wait(second_release.clone(), Box::new(answer))
+                }
+                _ => answer,
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("webhook-v1"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "webhook-v1",
+        "deliver",
+        "standard-webhooks-hmac",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.response_alphabet = rtk_secrets::ledger::Charge::alphabet(502, 1).unwrap();
+    clause.parameters = BTreeMap::from([
+        ("path".into(), fixed("/events")),
+        ("event".into(), fixed("order.created")),
+        ("subject".into(), ParameterRule::Text { max_bytes: 256 }),
+        ("msg_id".into(), ParameterRule::Text { max_bytes: 128 }),
+        (
+            "timestamp".into(),
+            ParameterRule::Integer {
+                min: 0,
+                max: 17179869184,
+            },
+        ),
+    ]);
+    let mut p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::MacKey,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    p.high_value = true;
+    let key = random32();
+    import(&custodian, &creator, &p, &key, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[
+        ("path", text("/events")),
+        ("event", text("order.created")),
+        ("subject", text("order-1")),
+        ("msg_id", text("event-1")),
+        (
+            "timestamp",
+            Parameter::Integer((env.now().as_millis() / 1000) as i64),
+        ),
+    ]);
+    let controller =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    let grant = || GrantFacts {
+        grant: Signed::sign(
+            ControllerGrant {
+                kind: ControllerGrantKind::HighValueWrite,
+                creator: creator.principal,
+                handle: p.handle,
+                generation: p.generation,
+                recipient: principal(AGENT),
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: p.expires,
+                acknowledgment: "write side effects: reviewed, not tested (T-ORP-CHANNEL)".into(),
+            },
+            &controller,
+        )
+        .unwrap(),
+        key: controller.verifying_key(),
+        human: true,
+        separation: rtk_types::ControllerSeparation::Cc1,
+        user_verified: true,
+        ceremony_completed: true,
+    };
+    let make = || {
+        let mut call = cell.call(&creator, &p, &clause.name, &args, effect(), None, env.now());
+        call.facts.grant = Some(grant());
+        call
+    };
+    let first_call = make();
+    let first_service = custodian.clone();
+    let first = tokio::spawn(async move { first_service.use_secret(first_call).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first high-value use reaches the destination");
+    env.clock.advance(rtk_types::DurationMs::from_secs(20));
+
+    let second_call = make();
+    let second_service = custodian.clone();
+    let mut second = tokio::spawn(async move { second_service.use_secret(second_call).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
+            .await
+            .is_err(),
+        "a same-cell high-value use must queue behind the open release"
+    );
+
+    first_release.notify_one();
+    let mut expected = [0u8; 16];
+    // Status 202 in [100, 599], preceded by the sealed and error symbols: 202 - 100 + 2.
+    expected[..8].copy_from_slice(&104u64.to_be_bytes());
+    assert_eq!(
+        done(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap()
+        ),
+        expected
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), second_entered.notified())
+        .await
+        .expect("queued high-value use reaches the destination");
+    env.clock.advance(rtk_types::DurationMs::from_secs(20));
+    second_release.notify_one();
+    assert_eq!(
+        done(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .unwrap()
+                .unwrap()
+        ),
+        expected
+    );
+    assert_eq!(fake.seen().len(), 2);
+    let panel = custodian.explain(p.handle).await.unwrap();
+    assert!((panel.spent_bits - 2.0 * 502f64.log2()).abs() < 1e-9);
+    assert_eq!(panel.handle.budget_remaining(), Some(0));
+}
+
+#[cfg(feature = "adapter-ssh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
+    use russh::{
+        ChannelId,
+        server::{Auth, Session},
+    };
+    use std::sync::Mutex;
+    struct Peer {
+        client: russh::keys::PublicKey,
+        echo: [u8; 32],
+        commands: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl russh::server::Handler for Peer {
+        type Error = russh::Error;
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: &russh::keys::PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            Ok(if user == "git" && key == &self.client {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            assert_eq!(data, b"git-upload-pack 'team/project.git'");
+            self.commands.lock().unwrap().push(data.to_vec());
+            session.channel_success(channel)?;
+            Ok(())
+        }
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.data(
+                channel,
+                [b"000eversion 2\n0000".as_slice(), &self.echo].concat(),
+            )?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+    fn key(seed: [u8; 32]) -> russh::keys::PrivateKey {
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed).into()
+    }
+    let value = random32();
+    let client = key(value).public_key().clone();
+    let host = key(random32());
+    let pin = rtk_crypto::sha256(&host.public_key().to_bytes().unwrap());
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host],
+        auth_rejection_time: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("ssh://localhost:{}", listener.local_addr().unwrap().port());
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let mut servers = tokio::task::JoinSet::new();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    servers.spawn({
+        let commands = commands.clone();
+        async move {
+            let mut sessions = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    accepted = listener.accept() => {
+                        let (tcp, _) = accepted.unwrap();
+                        let (config, client, commands) = (config.clone(), client.clone(), commands.clone());
+                        sessions.spawn(async move {
+                            if let Ok(session) = russh::server::run_stream(config, tcp, Peer { client, commands, echo: value }).await { let _ = session.await; }
+                        });
+                    }
+                    _ = sessions.join_next(), if !sessions.is_empty() => {}
+                }
+            }
+            sessions.shutdown().await;
+        }
+    });
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("ssh"));
+    let c = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let cell = Cell::register(&c, env.now()).await;
+    let mut clause = bound(
+        "ssh",
+        "git_upload_pack",
+        "ssh",
+        rtk_secrets::policy::Destination::Origin {
+            origin,
+            identity_pin: pin,
+        },
+        MraClass::Mra1,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("username".into(), fixed("git")),
+        ("repository".into(), fixed("team/project.git")),
+    ]);
+    content_rule(&mut clause);
+    let policy = policy(
+        &creator,
+        c.identity().custodian_key,
+        SecretKind::SshKey,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    import(&c, &creator, &policy, &value, env.now()).await;
+    let gate = Gate::start(&env, c.clone(), &creator).await;
+    let params = content_params(
+        b"0000",
+        &[
+            ("username", text("git")),
+            ("repository", text("team/project.git")),
+        ],
+    );
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &policy,
+            &clause.name,
+            &params,
+            UseEffect::Internal,
+            Some(b"0000"),
+            env.now(),
+        ))
+        .await;
+    let projection: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    assert_eq!(projection["status"], 0);
+    assert_eq!(
+        data_encoding::BASE64
+            .decode(projection["stdout_base64"].as_str().unwrap().as_bytes())
+            .unwrap(),
+        b"000eversion 2\n0000[sealed credential]"
+    );
+    no_value(&answer, &value);
+    for operation in [
+        "host_exec",
+        "agent_forward",
+        "tcpip_forward",
+        "x11_forward",
+        "shell",
+    ] {
+        let name = format!("bound:ssh:{operation}");
+        let answer = gate
+            .call(cell.call(&creator, &policy, &name, &params, effect(), None, env.now()))
+            .await;
+        assert!(matches!(answer.result, UseResult::Refused(_)));
+    }
+    // The supported private-key grammar is explicit: another valid SSH algorithm must
+    // return the capability refusal, never silently load an unreviewed signer.
+    let other_path = env.dir.path().join("unsupported-ssh-key");
+    assert!(
+        std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f"])
+            .arg(&other_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other_value = zeroize::Zeroizing::new(std::fs::read(&other_path).unwrap());
+    let mut other_policy = policy.clone();
+    other_policy.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    other_policy.lineage = rtk_types::LineageId::from_bytes(random16());
+    import(&c, &creator, &other_policy, &other_value, env.now()).await;
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &other_policy,
+            &clause.name,
+            &params,
+            UseEffect::Internal,
+            Some(b"0000"),
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    no_value(&answer, &other_value);
+    let mut wrong_pin = policy.clone();
+    wrong_pin.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    if let rtk_secrets::policy::Destination::Origin { identity_pin, .. } =
+        &mut wrong_pin.uses[0].destination
+    {
+        *identity_pin = random32();
+    }
+    import(&c, &creator, &wrong_pin, &value, env.now()).await;
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &wrong_pin,
+            &clause.name,
+            &params,
+            UseEffect::Internal,
+            Some(b"0000"),
+            env.now(),
+        ))
+        .await;
+    assert!(matches!(answer.result, UseResult::Refused(_)));
+    assert_eq!(commands.lock().unwrap().len(), 1);
+    gate.close().await;
+    stop.send(()).unwrap();
+    servers.join_next().await.unwrap().unwrap();
+}
+
+#[cfg(feature = "adapter-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_password() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
+    let password = data_encoding::HEXLOWER.encode(&random32());
+    pg.connect("postgres").await.batch_execute(&format!("SET password_encryption='scram-sha-256'; CREATE ROLE custodian_test LOGIN PASSWORD '{password}';")).await.unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+        .unwrap()
+        .0;
+    let data_dir = pg.primary().data_dir().to_path_buf();
+    std::fs::write(data_dir.join("custodian.crt"), cert.cert_pem()).unwrap();
+    std::fs::write(data_dir.join("custodian.key"), cert.key_pem()).unwrap();
+    std::fs::set_permissions(
+        data_dir.join("custodian.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let config_path = data_dir.join("postgresql.conf");
+    let mut config_text = std::fs::read_to_string(&config_path).unwrap();
+    config_text.push_str("\nssl=on\nssl_cert_file='custodian.crt'\nssl_key_file='custodian.key'\nssl_min_protocol_version='TLSv1.3'\n");
+    std::fs::write(config_path, config_text).unwrap();
+    let hba = data_dir.join("pg_hba.conf");
+    std::fs::write(
+        &hba,
+        format!(
+            "hostssl all custodian_test 127.0.0.1/32 scram-sha-256\n{}",
+            std::fs::read_to_string(&hba).unwrap()
+        ),
+    )
+    .unwrap();
+    pg.stop("primary").await;
+    pg.restart("primary").await;
+    let origin = format!("postgresql://localhost:{}", pg.primary().port());
+    let env = Env::new();
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("postgres"));
+    let c = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let cell = Cell::register(&c, env.now()).await;
+    let mut clause = bound(
+        "postgres",
+        "connect",
+        "postgres",
+        rtk_secrets::policy::Destination::Origin {
+            origin,
+            identity_pin: pin,
+        },
+        MraClass::Mra3,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("username".into(), fixed("custodian_test")),
+        ("database".into(), fixed("postgres")),
+    ]);
+    let policy = policy(
+        &creator,
+        c.identity().custodian_key,
+        SecretKind::Password,
+        vec![clause.clone()],
+        None,
+        env.now(),
+    );
+    import(&c, &creator, &policy, password.as_bytes(), env.now()).await;
+    let gate = Gate::start(&env, c, &creator).await;
+    let params = params(&[
+        ("username", text("custodian_test")),
+        ("database", text("postgres")),
+    ]);
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &policy,
+            &clause.name,
+            &params,
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
+        json!({"authenticated": true})
+    );
+    no_value(&answer, password.as_bytes());
+    gate.close().await;
+}
+
+#[cfg(feature = "adapter-postgres")]
+mod scram_parser {
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn arbitrary_server_first_messages_are_bounded(data in prop::collection::vec(any::<u8>(), 0..8192)) {
+            let _ = rtk_custodian::adapter::postgres::Challenge::parse(&data, "client-nonce");
+        }
+    }
+    #[test]
+    fn replayed_nonce_excessive_work_and_ambiguous_attributes_are_refused() {
+        use rtk_custodian::adapter::postgres::Challenge;
+        let salt = data_encoding::BASE64.encode(&[7; 16]);
+        assert!(
+            Challenge::parse(
+                format!("r=client-nonce-server,s={salt},i=4096").as_bytes(),
+                "client-nonce"
+            )
+            .is_ok()
+        );
+        for message in [
+            format!("r=client-nonce,s={salt},i=4096"),
+            format!("r=other-server,s={salt},i=4096"),
+            format!("r=client-nonce-server,s={salt},i=100001"),
+            format!("r=client-nonce-server,s={salt},i=4096,i=4096"),
+            format!("m=required,r=client-nonce-server,s={salt},i=4096"),
+        ] {
+            assert!(Challenge::parse(message.as_bytes(), "client-nonce").is_err());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_use() {
+    use rtk_custodian::verifier::{
+        AuthorizeRequest, AuthorizeVote, VerifierConfig, VerifierEndpoint,
+    };
+    use rtk_secrets::epoch::VerifierSet;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let verifier =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Verifier);
+    let verifier_public = verifier.verifying_key();
+    let device = Arc::new(Mutex::new(None));
+    let offline = Arc::new(AtomicBool::new(false));
+    let fake = Fake::start(&ca, {
+        let (device, offline) = (device.clone(), offline.clone());
+        move |seen| {
+            if offline.load(Ordering::SeqCst) {
+                return Reply::Json(503, json!({}));
+            }
+            let request: Signed<AuthorizeRequest> = rtk_codec::from_slice(&seen.body).unwrap();
+            let request = request
+                .verify(&device.lock().unwrap().unwrap())
+                .unwrap()
+                .clone();
+            let vote = Signed::sign(
+                AuthorizeVote {
+                    verifier: principal(7),
+                    request,
+                },
+                &verifier,
+            )
+            .unwrap();
+            Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap())
+        }
+    })
+    .await;
+    let set = VerifierSet {
+        id: rtk_secrets::ConfigId(random32()),
+        members: BTreeSet::from([principal(7)]),
+        independent: BTreeSet::new(),
+        threshold: 1,
+        bootstrap: true,
+    };
+    let make_config = || {
+        let mut config = env.config();
+        let net = network(&ca, &[&fake.origin], env.clock.clone());
+        let tls = rtk_net::tls::ClientTls::new(net.roots, None, None, net.clock).unwrap();
+        config.verifier = Some(
+            VerifierConfig::new(
+                set.clone(),
+                vec![VerifierEndpoint {
+                    principal: principal(7),
+                    key: verifier_public,
+                    url: rtk_net::Destination::parse(&format!("{}/authorize", fake.origin))
+                        .unwrap(),
+                    network: rtk_net::Network::new(net.policy, net.dns, tls),
+                }],
+                env.compute.clone(),
+            )
+            .unwrap(),
+        );
+        config.reviewed_adapters.insert(reviewed("jwt"));
+        config
+    };
+    let c = Custodian::open(make_config()).await.unwrap();
+    *device.lock().unwrap() = Some(c.identity().statement_key);
+    let creator = Creator::new(1);
+    let cell = Cell::register(&c, env.now()).await;
+    let mut clause = bound(
+        "jwt",
+        "sign_jwt",
+        "jwt",
+        executable(),
+        MraClass::Mra1,
+        EffectClass::E1,
+    );
+    clause.parameters = BTreeMap::from([
+        ("iss".into(), fixed("issuer")),
+        ("aud".into(), fixed("service")),
+        ("kid".into(), fixed("key1")),
+        ("sub".into(), fixed("worker")),
+        ("scope".into(), fixed("read")),
+        (
+            "lifetime_s".into(),
+            ParameterRule::Integer { min: 1, max: 60 },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        c.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![clause.clone()],
+        Some(1),
+        env.now(),
+    );
+    import(&c, &creator, &p, &random32(), env.now()).await;
+    assert!(
+        fake.seen().len() >= 6,
+        "registration, activation and their state commits all contact V"
+    );
+    let before = c.explain(p.handle).await.unwrap().handle.budget_remaining();
+    offline.store(true, Ordering::SeqCst);
+    let answer = c
+        .use_secret(cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params(&[
+                ("iss", text("issuer")),
+                ("aud", text("service")),
+                ("kid", text("key1")),
+                ("sub", text("worker")),
+                ("scope", text("read")),
+                ("lifetime_s", Parameter::Integer(60)),
+            ]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
+    assert_eq!(
+        c.explain(p.handle).await.unwrap().handle.budget_remaining(),
+        before
+    );
+    drop(c);
+    // A missing configuration cannot silently switch an existing remote V to local authority.
+    assert!(
+        matches!(Custodian::open(env.config()).await, Err(e) if e.outcome == Outcome::EpochStale)
+    );
+    offline.store(false, Ordering::SeqCst);
+    let reopened = Custodian::open(make_config()).await.unwrap();
+    assert_eq!(
+        reopened
+            .explain(p.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(1)
+    );
+}
+
+#[cfg(feature = "adapter-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_refuses_cleartext_md5_and_trust_without_a_password_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for code in [0u32, 3, 5] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let cert = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!(
+            "postgresql://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+            stream.write_all(b"S").await.unwrap();
+            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
+                .accept(stream)
+                .await
+                .unwrap();
+            let len = stream.read_u32().await.unwrap() as usize;
+            assert!(len < 4096);
+            let mut startup = vec![0; len - 4];
+            stream.read_exact(&mut startup).await.unwrap();
+            stream.write_all(b"R").await.unwrap();
+            stream
+                .write_u32(if code == 5 { 12 } else { 8 })
+                .await
+                .unwrap();
+            stream.write_u32(code).await.unwrap();
+            if code == 5 {
+                stream.write_all(&[1, 2, 3, 4]).await.unwrap();
+            }
+            stream.flush().await.unwrap();
+            assert!(
+                stream.read_u8().await.is_err(),
+                "no password response may follow weaker authentication"
+            );
+        });
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("postgres"));
+        let c = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let cell = Cell::register(&c, env.now()).await;
+        let mut clause = bound(
+            "postgres",
+            "connect",
+            "postgres",
+            rtk_secrets::policy::Destination::Origin {
+                origin,
+                identity_pin: pin,
+            },
+            MraClass::Mra3,
+            EffectClass::E1,
+        );
+        clause.parameters = BTreeMap::from([
+            ("username".into(), fixed("worker")),
+            ("database".into(), fixed("app")),
+        ]);
+        let p = policy(
+            &creator,
+            c.identity().custodian_key,
+            SecretKind::Password,
+            vec![clause.clone()],
+            None,
+            env.now(),
+        );
+        import(
+            &c,
+            &creator,
+            &p,
+            data_encoding::HEXLOWER.encode(&random32()).as_bytes(),
+            env.now(),
+        )
+        .await;
+        let answer = c
+            .use_secret(cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &params(&[("username", text("worker")), ("database", text("app"))]),
+                UseEffect::Internal,
+                None,
+                env.now(),
+            ))
+            .await;
+        assert!(matches!(answer.result, UseResult::Refused(_)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_registry_publication_grants_send_the_provider_wire_format() {
+    use rtk_custodian::adapter::packages::{CratePublication, Descriptor, OciManifest};
+    for adapter in ["npm", "pypi", "oci", "crates-io"] {
+        let env = Env::new();
+        let raw = data_encoding::HEXLOWER.encode(&random32());
+        let value = if adapter == "pypi" {
+            format!("publisher:{raw}")
+        } else {
+            raw
+        };
+        let auth = match adapter {
+            "pypi" => format!("Basic {}", data_encoding::BASE64.encode(value.as_bytes())),
+            "crates-io" => value.clone(),
+            _ => format!("Bearer {value}"),
+        };
+        let artifact = b"package archive from its author";
+        let content = match adapter {
+            "oci" => rtk_codec::to_vec(&OciManifest {
+                config: Descriptor {
+                    digest: format!(
+                        "sha256:{}",
+                        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(artifact))
+                    ),
+                    size: artifact.len() as u64,
+                    media_type: "application/vnd.oci.image.config.v1+json".into(),
+                },
+                layers: vec![],
+            })
+            .unwrap(),
+            "crates-io" => rtk_codec::to_vec(&CratePublication {
+                description: "Published by the author".into(),
+                license: Some("MIT".into()),
+                dependencies: vec![],
+                features: BTreeMap::new(),
+                archive: artifact.to_vec(),
+            })
+            .unwrap(),
+            _ => artifact.to_vec(),
+        };
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |seen| {
+            assert_eq!(seen.authorization.as_deref(), Some(auth.as_str()));
+            assert_eq!(seen.method, if adapter == "pypi" { "POST" } else { "PUT" });
+            match adapter {
+                "npm" => {
+                    assert_eq!(seen.path, "/widget");
+                    let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                    assert_eq!(body["versions"]["1.2.3"]["name"], "widget");
+                    assert_eq!(body["versions"]["1.2.3"]["version"], "1.2.3");
+                    assert_eq!(
+                        data_encoding::BASE64
+                            .decode(
+                                body["_attachments"]["widget-1.2.3.tgz"]["data"]
+                                    .as_str()
+                                    .unwrap()
+                                    .as_bytes()
+                            )
+                            .unwrap(),
+                        artifact
+                    );
+                }
+                "pypi" => {
+                    assert_eq!(seen.path, "/legacy/");
+                    let body = String::from_utf8(seen.body.clone()).unwrap();
+                    assert!(body.contains("name=\":action\"\r\n\r\nfile_upload"));
+                    assert!(body.contains("name=\"name\"\r\n\r\nwidget"));
+                    assert!(body.contains("filename=\"widget-1.2.3.tar.gz\""));
+                    assert!(seen.body.windows(artifact.len()).any(|w| w == artifact));
+                }
+                "oci" => {
+                    assert_eq!(seen.path, "/v2/widget/manifests/1.2.3");
+                    let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                    assert_eq!(body["schemaVersion"], 2);
+                    assert_eq!(body["config"]["size"], artifact.len());
+                }
+                _ => {
+                    assert_eq!(seen.path, "/api/v1/crates/new");
+                    let len = u32::from_le_bytes(seen.body[..4].try_into().unwrap()) as usize;
+                    let metadata: serde_json::Value =
+                        serde_json::from_slice(&seen.body[4..4 + len]).unwrap();
+                    assert_eq!(metadata["name"], "widget");
+                    assert_eq!(metadata["vers"], "1.2.3");
+                    assert_eq!(
+                        u32::from_le_bytes(seen.body[4 + len..8 + len].try_into().unwrap())
+                            as usize,
+                        artifact.len()
+                    );
+                    assert_eq!(&seen.body[8 + len..], artifact);
+                }
+            }
+            Reply::Json(201, json!({"ok":true}))
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed(adapter));
+        let c = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let cell = Cell::register(&c, env.now()).await;
+        let mut clause = bound(
+            adapter,
+            "publish",
+            "registry",
+            fake.destination(),
+            MraClass::Mra3,
+            EffectClass::E3,
+        );
+        clause.parameters = BTreeMap::from([
+            ("package".into(), fixed("widget")),
+            ("version".into(), ParameterRule::Text { max_bytes: 128 }),
+        ]);
+        content_rule(&mut clause);
+        let p = policy(
+            &creator,
+            c.identity().custodian_key,
+            if adapter == "pypi" {
+                SecretKind::Login
+            } else {
+                SecretKind::Token
+            },
+            vec![clause.clone()],
+            Some(1),
+            env.now(),
+        );
+        import(&c, &creator, &p, value.as_bytes(), env.now()).await;
+        let gate = Gate::start(&env, c, &creator).await;
+        let answer = gate
+            .call(cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &content_params(
+                    &content,
+                    &[("package", text("widget")), ("version", text("1.2.3"))],
+                ),
+                effect(),
+                Some(&content),
+                env.now(),
+            ))
+            .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&done(&answer)).unwrap(),
+            json!({"outcome":"published"})
+        );
+        no_value(&answer, value.as_bytes());
+        gate.close().await;
+    }
+}
+
+#[cfg(feature = "adapter-cloud")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_handles() {
+    use rtk_custodian::adapter::cloud::Exchange;
+    use std::process::{Command, Stdio};
+    for profile in ["gcp", "azure"] {
+        let mut env = Env::new();
+        if profile == "azure" {
+            env.key_store = key_file(env.dir.path());
+        }
+        let private_path = env.dir.path().join("rsa.der");
+        let public_path = env.dir.path().join("rsa.pub");
+        let generated = Command::new("/usr/bin/openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-outform",
+                "DER",
+                "-out",
+            ])
+            .arg(&private_path)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(generated.success());
+        assert!(
+            Command::new("/usr/bin/openssl")
+                .args(["pkey", "-inform", "DER", "-in"])
+                .arg(&private_path)
+                .args(["-pubout", "-out"])
+                .arg(&public_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let key = zeroize::Zeroizing::new(std::fs::read(&private_path).unwrap());
+        std::fs::remove_file(private_path).unwrap();
+        let token = data_encoding::HEXLOWER.encode(&random32());
+        let ca = rtk_testkit::TestCa::new();
+        let issuer_origin = Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer = Fake::start(&ca, {
+            let (token, issuer_origin) = (token.clone(), issuer_origin.clone());
+            let signature_path = env.dir.path().join("signature");
+            let message_path = env.dir.path().join("message");
+            move |seen| {
+                assert_eq!(seen.method, "POST"); assert_eq!(seen.path, "/token"); assert!(seen.authorization.is_none());
+                let fields: BTreeMap<_, _> = url::form_urlencoded::parse(&seen.body).into_owned().collect();
+                let assertion = if profile == "gcp" {
+                    assert_eq!(fields["grant_type"], "urn:ietf:params:oauth:grant-type:jwt-bearer");
+                    &fields["assertion"]
+                } else {
+                    assert_eq!(fields["grant_type"], "client_credentials");
+                    assert_eq!(fields["client_assertion_type"], "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+                    assert_eq!(fields["scope"], "read");
+                    &fields["client_assertion"]
+                };
+                let parts: Vec<_> = assertion.split('.').collect(); assert_eq!(parts.len(), 3);
+                let claims: serde_json::Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(parts[1].as_bytes()).unwrap()).unwrap();
+                assert_eq!(claims["iss"], "service-account");
+                assert_eq!(claims["aud"], format!("{}/token", issuer_origin.lock().unwrap()));
+                assert_eq!(claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(), 3600);
+                if profile == "gcp" { assert_eq!(claims["scope"], "read"); } else { assert_eq!(claims["sub"], "service-account"); assert!(claims["jti"].is_string()); }
+                std::fs::write(&message_path, format!("{}.{}", parts[0], parts[1])).unwrap();
+                std::fs::write(&signature_path, data_encoding::BASE64URL_NOPAD.decode(parts[2].as_bytes()).unwrap()).unwrap();
+                assert!(Command::new("/usr/bin/openssl").args(["dgst", "-sha256", "-verify"]).arg(&public_path).arg("-signature").arg(&signature_path).arg(&message_path).stdout(Stdio::null()).status().unwrap().success());
+                Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":3600,"scope":"read"}))
+            }
+        }).await;
+        *issuer_origin.lock().unwrap() = issuer.origin.clone();
+        let resource = Fake::start(&ca, {
+            let token = token.clone();
+            move |seen| {
+                assert_eq!(
+                    seen.authorization.as_deref(),
+                    Some(format!("Bearer {token}").as_str())
+                );
+                Reply::Json(
+                    200,
+                    json!({"id":"order1","status":"paid","total_cents":125,"request_id":"r1"}),
+                )
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.conformance.facts.claimed = rtk_types::CustodianClass::Sc1;
+        config.network = Some(network(
+            &ca,
+            &[&issuer.origin, &resource.origin],
+            env.clock.clone(),
+        ));
+        config
+            .reviewed_adapters
+            .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
+        let mut c = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let cell = Cell::register(&c, env.now()).await;
+        let mut child_clause = bound(
+            "acme-http",
+            "get_order",
+            "acme",
+            resource.destination(),
+            MraClass::Mra3,
+            EffectClass::E1,
+        );
+        child_clause
+            .parameters
+            .insert("order".into(), ParameterRule::Text { max_bytes: 32 });
+        let mut child = policy(
+            &creator,
+            c.identity().custodian_key,
+            SecretKind::Token,
+            vec![child_clause.clone()],
+            Some(2),
+            env.now(),
+        );
+        child.expires = env
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_secs(1800));
+        let exchange = Exchange {
+            child: creator.request(
+                &child,
+                rtk_proto::IngestOrigin::Exchange,
+                c.identity().custodian_key,
+                0,
+                env.now(),
+            ),
+        };
+        let content = rtk_codec::to_vec(&exchange).unwrap();
+        let mut clause = bound(
+            "assertion-exchange",
+            "exchange",
+            "oauth-assertion",
+            issuer.destination(),
+            MraClass::Mra1,
+            EffectClass::E3,
+        );
+        clause.charged = true;
+        clause.response_alphabet = rtk_secrets::ledger::Charge::bits(3).unwrap();
+        clause.parameters = BTreeMap::from([
+            ("profile".into(), fixed(profile)),
+            ("token_path".into(), fixed("/token")),
+            ("client_id".into(), fixed("service-account")),
+            ("scope".into(), fixed("read")),
+            ("kid".into(), fixed("key1")),
+        ]);
+        content_rule(&mut clause);
+        let p = policy(
+            &creator,
+            c.identity().custodian_key,
+            SecretKind::SigningKey,
+            vec![clause.clone()],
+            Some(1),
+            env.now(),
+        );
+        import(&c, &creator, &p, &key, env.now()).await;
+        let mut gate = Gate::start(&env, c.clone(), &creator).await;
+        let params = content_params(
+            &content,
+            &[
+                ("profile", text(profile)),
+                ("token_path", text("/token")),
+                ("client_id", text("service-account")),
+                ("scope", text("read")),
+                ("kid", text("key1")),
+            ],
+        );
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &params,
+            effect(),
+            Some(&content),
+            env.now(),
+        );
+        let denied = gate.call(call.clone()).await;
+        assert_eq!(refusal(&denied), Outcome::CeremonyRequired);
+        assert!(issuer.seen().is_empty());
+        call.passport = cell.passport(p.handle, &clause.name, &params, effect());
+        let controller = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::OsRng,
+            rtk_crypto::KeyClass::Controller,
+        );
+        call.facts.grant = Some(GrantFacts {
+            grant: Signed::sign(
+                ControllerGrant {
+                    kind: ControllerGrantKind::HighValueWrite,
+                    creator: creator.principal,
+                    handle: p.handle,
+                    generation: p.generation,
+                    recipient: principal(AGENT),
+                    destination: clause.destination.clone(),
+                    use_name: clause.name.clone(),
+                    expires: p.expires,
+                    acknowledgment: "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
+                        .into(),
+                },
+                &controller,
+            )
+            .unwrap(),
+            key: controller.verifying_key(),
+            human: true,
+            separation: rtk_types::ControllerSeparation::Cc1,
+            user_verified: true,
+            ceremony_completed: true,
+        });
+        let answer = if profile == "azure" {
+            std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+            std::fs::write(env.dir.path().join("origin"), &issuer.origin).unwrap();
+            gate.close().await;
+            drop(c);
+            env.key_store = Arc::new(rtk_crypto::MemoryKeyStore::new());
+            crash_in_child(
+                env.dir.path(),
+                "cloud_crash_child",
+                &ChildCall::Use(Box::new(call.clone())),
+                "custodian.issuance.after_seal",
+            )
+            .await;
+            // Snapshot the acknowledged sealed artifact before local acceptance. The key
+            // store remains outside this backup and will record the later acceptance/spend.
+            let backup = env.dir.path().join("before-accept");
+            std::fs::create_dir(&backup).unwrap();
+            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+                let source = env.dir.path().join(name);
+                if source.exists() {
+                    std::fs::copy(source, backup.join(name)).unwrap();
+                }
+            }
+            env.key_store = key_file(env.dir.path());
+            let mut config = env.config();
+            config.network = Some(network(
+                &ca,
+                &[&issuer.origin, &resource.origin],
+                env.clock.clone(),
+            ));
+            config
+                .reviewed_adapters
+                .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
+            c = Custodian::open(config).await.unwrap();
+            gate = Gate::start(&env, c.clone(), &creator).await;
+            call.passport = cell.passport(
+                p.handle,
+                &clause.name,
+                &params,
+                call.passport.statement.effect,
+            );
+            let answer = gate.call(call).await;
+            assert_eq!(
+                done(&answer),
+                vec![0; 16],
+                "a killed release over-charges and resumes sealed"
+            );
+            answer
+        } else {
+            let answer = gate.call(call).await;
+            let decoded = rtk_custodian::adapter::harness::compiled("assertion-exchange")
+                .unwrap()
+                .manifest()
+                .operation("exchange")
+                .unwrap()
+                .decode_charged(&done(&answer))
+                .unwrap();
+            assert_eq!(
+                decoded.get("phase"),
+                Some(&rtk_custodian::adapter::ProjectedValue::Text(
+                    "ready".into()
+                ))
+            );
+            answer
+        };
+        no_value(&answer, token.as_bytes());
+        no_value(&answer, &key);
+        let used = gate
+            .call(cell.call(
+                &creator,
+                &child,
+                &child_clause.name,
+                &common::params(&[("order", text("order1"))]),
+                UseEffect::Internal,
+                None,
+                env.now(),
+            ))
+            .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&done(&used)).unwrap()["status"],
+            "paid"
+        );
+        no_value(&used, token.as_bytes());
+        assert_eq!(issuer.seen().len(), 1);
+        gate.close().await;
+        if profile == "azure" {
+            drop(c);
+            let backup = env.dir.path().join("before-accept");
+            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+                let target = env.dir.path().join(name);
+                if target.exists() {
+                    std::fs::remove_file(&target).unwrap();
+                }
+                let source = backup.join(name);
+                if source.exists() {
+                    std::fs::copy(source, target).unwrap();
+                }
+            }
+            let restored = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(
+                restored
+                    .explain(p.handle)
+                    .await
+                    .unwrap()
+                    .handle
+                    .budget_remaining(),
+                Some(0)
+            );
+            let used = restored
+                .use_secret(cell.call(
+                    &creator,
+                    &child,
+                    &child_clause.name,
+                    &common::params(&[("order", text("order1"))]),
+                    UseEffect::Internal,
+                    None,
+                    env.now(),
+                ))
+                .await;
+            assert_eq!(
+                refusal(&used),
+                Outcome::NotFound,
+                "a restored pending child must not regain its original count slice"
+            );
+            assert_eq!(resource.seen().len(), 1);
+        }
+    }
+}
+
+#[cfg(feature = "adapter-cloud")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_crash_child() {
+    run_child().await;
+}
+
+#[tokio::test]
+async fn adapter_reviews_are_bound_to_the_exact_running_build() {
+    for review in [
+        "acme-http".to_owned(),
+        format!("acme-http@{}", "00".repeat(32)),
+        reviewed("acme-http"),
+    ] {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters.insert(review.clone());
+        let custodian = Custodian::open(config).await.unwrap();
+        let evidence = custodian
+            .adapters()
+            .into_iter()
+            .find(|a| a.id == "secret.adapter.acme-http")
+            .unwrap();
+        assert_eq!(evidence.opacity_claim, review == reviewed("acme-http"));
+    }
+}
+
+#[tokio::test]
+async fn authenticated_preparation_and_token_refusals_are_durable_over_ipc() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(5),
+        env.now(),
+    );
+    import(&custodian, &creator, &p, &random32(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let gate = Gate::start(&env, custodian.clone(), &creator).await;
+    let mut calls = vec![cell.call(
+        &creator,
+        &p,
+        "unknown-operation",
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    )];
+    let mut bad_params = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    );
+    let mut request = bad_params.passport.statement;
+    request.parameters = vec![0xff];
+    bad_params.passport = Signed::sign(request, &cell.key).unwrap();
+    calls.push(bad_params);
+    let mut bad_token = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    );
+    bad_token.token = vec![0xff];
+    calls.push(bad_token);
+    for call in calls {
+        let answer = gate.call(call).await;
+        assert!(matches!(answer.result, rtk_proto::UseResult::Refused(_)));
+        let record = answer
+            .ledger
+            .expect("authenticated refusal has a signed ledger record");
+        assert_eq!(
+            record
+                .verify(&custodian.identity().statement_key)
+                .unwrap()
+                .handle,
+            p.handle
+        );
+    }
+    gate.close().await;
+    drop(custodian);
+    let reopened = env.open().await;
+    let panel = reopened.explain(p.handle).await.unwrap();
+    assert_eq!(
+        panel
+            .ledger
+            .iter()
+            .filter(|l| l.statement.event == rtk_custodian::LedgerEvent::Use)
+            .count(),
+        3
+    );
+    assert_eq!(panel.handle.budget_remaining(), Some(5));
+}
+
+/// PRD §7.11 redirects and §10.3: a response outside the grant is returned;
+/// once a hop was sent, a subsequent connection failure cannot authorize replay.
+#[cfg(feature = "egress-proxy")]
+#[tokio::test]
+async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
+    use rtk_custodian::sidecar::{HttpOutput, HttpUse};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct SwitchDns(Arc<AtomicBool>);
+    impl rtk_net::Dns for SwitchDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(vec![
+                    if self.0.load(Ordering::SeqCst) {
+                        "127.0.0.2"
+                    } else {
+                        "127.0.0.1"
+                    }
+                    .parse()
+                    .unwrap(),
+                ])
+            })
+        }
+    }
+    for location in [
+        "/outside",
+        "http://localhost/outside",
+        "https://[",
+        "/api/next",
+        "destroyed-cell",
+    ] {
+        let delivery_failure = location == "destroyed-cell";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let later_connect_failure = location == "/api/next";
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let switch = Arc::new(AtomicBool::new(false));
+        let fake = Fake::start(&ca, {
+            let switch = switch.clone();
+            let (entered, release) = (entered.clone(), release.clone());
+            move |_| {
+                if later_connect_failure {
+                    switch.store(true, Ordering::SeqCst);
+                }
+                let response = Reply::Raw(
+                    303,
+                    vec![(
+                        "location",
+                        if delivery_failure {
+                            "/outside"
+                        } else {
+                            location
+                        }
+                        .into(),
+                    )],
+                    b"redirect response".to_vec(),
+                );
+                if delivery_failure {
+                    entered.notify_one();
+                    Reply::Wait(release.clone(), Box::new(response))
+                } else {
+                    response
+                }
+            }
+        })
+        .await;
+        let mut config = env.config();
+        let mut net = network(&ca, &[&fake.origin], env.clock.clone());
+        net.dns = Arc::new(SwitchDns(switch));
+        net.policy.internal_destinations[0]
+            .addresses
+            .insert("127.0.0.2".parse().unwrap());
+        config.network = Some(net);
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = bound(
+            "none",
+            "none",
+            "none",
+            fake.destination(),
+            MraClass::Mra4,
+            EffectClass::E3,
+        );
+        clause.name = "http-header".into();
+        clause.form = UseForm::Contained {
+            form: ContainedForm::HttpHeader,
+            position: "authorization".into(),
+            method: Some("GET".into()),
+            path_prefix: Some("/api/".into()),
+        };
+        content_rule(&mut clause);
+        let mut p = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause.clone()],
+            Some(5),
+            env.now(),
+        );
+        p.acknowledgments.reveal_equivalent = true;
+        import(
+            &custodian,
+            &creator,
+            &p,
+            data_encoding::HEXLOWER.encode(&random32()).as_bytes(),
+            env.now(),
+        )
+        .await;
+        let cell = Cell::register(&custodian, env.now()).await;
+        let placeholder = "placeholder-for-redirect-test";
+        let content = HttpUse {
+            origin: fake.origin.clone(),
+            method: "GET".into(),
+            path: "/api/start".into(),
+            headers: vec![("authorization".into(), placeholder.into())],
+            body: vec![],
+            placeholder: placeholder.into(),
+        }
+        .encode()
+        .unwrap();
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            effect(),
+            Some(&content),
+            env.now(),
+        );
+        call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+        let answer = if delivery_failure {
+            let (service, request) = (custodian.clone(), call.clone());
+            let running = tokio::spawn(async move { service.use_secret(request).await });
+            entered.notified().await;
+            custodian.destroy_cell(cell.id).await.unwrap();
+            release.notify_one();
+            running.await.unwrap()
+        } else {
+            custodian.use_secret(call.clone()).await
+        };
+        if later_connect_failure || delivery_failure {
+            assert!(
+                matches!(
+                    answer.result,
+                    UseResult::Refused(Outcome::OutcomeUnknown { .. })
+                ),
+                "{:?}",
+                answer.result
+            );
+        } else {
+            let output: HttpOutput = rtk_codec::from_slice(&done(&answer)).unwrap();
+            assert_eq!(output.status, 303);
+            assert_eq!(output.body, b"redirect response");
+        }
+        let replacement = if delivery_failure {
+            Some(Cell::register(&custodian, env.now()).await)
+        } else {
+            None
+        };
+        let retry_cell = replacement.as_ref().unwrap_or(&cell);
+        let mut retry = retry_cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            call.passport.statement.effect,
+            Some(&content),
+            env.now(),
+        );
+        retry.facts.grant = call.facts.grant;
+        let replay = custodian.use_secret(retry).await;
+        assert_eq!(replay.result, answer.result);
+        assert_eq!(
+            fake.seen().len(),
+            1,
+            "no redirect outside the grant or E3 replay"
+        );
+    }
+}
+
+/// Dropping a caller cannot strand an admitted use or its durable release/commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::start(&ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            entered.notify_one();
+            Reply::Wait(
+                release.clone(),
+                Box::new(Reply::Json(201, json!({"outcome":"created","id":"one"}))),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("sku".into(), ParameterRule::Text { max_bytes: 32 }),
+        (
+            "quantity".into(),
+            ParameterRule::Integer { min: 1, max: 1000 },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[("sku", text("widget")), ("quantity", Parameter::Integer(1))]);
+    let eff = effect();
+    let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
+    let service = custodian.clone();
+    let call = make();
+    let caller = tokio::spawn(async move { service.use_secret(call).await });
+    entered.notified().await;
+    // Hold the real SQLite writer while the completed network call reaches delivery/commit.
+    let database = rusqlite::Connection::open(env.db()).unwrap();
+    database.execute_batch("BEGIN IMMEDIATE").unwrap();
+    release.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    database.execute_batch("ROLLBACK").unwrap();
+    let UseEffect::Journaled { attempt_id, .. } = eff else {
+        unreachable!()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if custodian
+                .ledger(p.handle, 0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.statement.attempt == Some(attempt_id) && entry.statement.outcome.is_none()
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut next = make();
+    next.passport = cell.passport(p.handle, &clause.name, &args, effect());
+    release.notify_one();
+    done(&custodian.use_secret(next).await);
+    done(&custodian.use_secret(make()).await);
+    assert_eq!(fake.seen().len(), 2);
+    assert_eq!(custodian.halted().await, None);
+}
+
+#[tokio::test]
+async fn a_bad_verifier_is_a_non_vote_and_cannot_veto_an_honest_quorum() {
+    use rtk_custodian::verifier::{AuthorizeRequest, AuthorizeVote, VClient, VerifierEndpoint};
+    use rtk_secrets::epoch::{VerifierSet, VerifierState};
+    for bad_reply in [0, 1, 2] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let device = device_key();
+        let mut fakes = Vec::new();
+        let mut endpoints = Vec::new();
+        for i in 0..3 {
+            let key = rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::OsRng,
+                rtk_crypto::KeyClass::Verifier,
+            );
+            let public = key.verifying_key();
+            let fake = Fake::start(&ca, move |seen| {
+                if i == 0 && bad_reply == 0 {
+                    return Reply::Raw(200, vec![], b"invalid vote".to_vec());
+                }
+                let mut request: Signed<AuthorizeRequest> =
+                    rtk_codec::from_slice(&seen.body).unwrap();
+                if i == 0 && bad_reply == 1 {
+                    request.statement.id = rtk_secrets::AuthorizationId(random16());
+                }
+                let mut vote = Signed::sign(
+                    AuthorizeVote {
+                        verifier: principal(7 + i),
+                        request: request.statement,
+                    },
+                    &key,
+                )
+                .unwrap();
+                if i == 0 && bad_reply == 2 {
+                    vote = Signed::sign(vote.statement, &device_key()).unwrap();
+                }
+                let reply = Reply::Raw(200, vec![], rtk_codec::to_vec(&vote).unwrap());
+                if i == 0 {
+                    reply
+                } else {
+                    Reply::Delayed(50, Box::new(reply))
+                }
+            })
+            .await;
+            let config = network(&ca, &[&fake.origin], env.clock.clone());
+            let tls = rtk_net::tls::ClientTls::new(config.roots, None, None, config.clock).unwrap();
+            endpoints.push(VerifierEndpoint {
+                principal: principal(7 + i),
+                key: public,
+                url: rtk_net::Destination::parse(&fake.origin).unwrap(),
+                network: rtk_net::Network::new(config.policy, config.dns, tls),
+            });
+            fakes.push(fake);
+        }
+        let client = VClient::new(endpoints, env.compute.clone()).unwrap();
+        let mut state = VerifierState::new(VerifierSet {
+            id: rtk_secrets::ConfigId(random32()),
+            members: BTreeSet::from([principal(7), principal(8), principal(9)]),
+            independent: BTreeSet::from([principal(7), principal(8), principal(9)]),
+            threshold: 2,
+            bootstrap: false,
+        })
+        .unwrap();
+        let custodian = env.open().await;
+        let request = AuthorizeRequest {
+            custodian: custodian.identity().custodian_key,
+            id: rtk_secrets::AuthorizationId(random16()),
+            epoch: state.epoch(),
+            command: random32(),
+            release: None,
+            anchor: None,
+        };
+        let (authorization, proof) = client
+            .authorize(Signed::sign(request.clone(), &device).unwrap(), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(proof.signers, BTreeSet::from([principal(8), principal(9)]));
+        state
+            .redeem(&authorization, request.command, Some(&proof))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn transient_accept_pressure_does_not_end_the_proxy() {
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_session",
+            "--nocapture",
+        ])
+        .env("RTK_FIX2_ACCEPT_PRESSURE", "1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

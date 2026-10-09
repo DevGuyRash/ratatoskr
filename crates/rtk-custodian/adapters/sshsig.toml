@@ -1,0 +1,21 @@
+# sshsig signatures over a document, in the one namespace the policy's adapter domain names
+# (a fixed namespace naming one verifier). The signature is public by design and returned.
+id = "sshsig"
+domain = "sshsig"
+kind = "crypto"
+feature = "adapter-crypto"
+review = "unreviewed"
+queue = 0
+placement = { kind = "signer", scheme = "sshsig" }
+reflection = "Not a reflection surface: the gate signs only in the policy's namespace and returns only the public signature."
+leaks = "The signature, which is public by design."
+
+[[operations]]
+name = "sign"
+effect = "E1"
+class = "MRA-1"
+safe_idempotent = true
+output = "public-signature"
+content = { max = 900000 }
+params = [{ name = "namespace", type = "text", max = 128, charset = "printable", fixed = true }]
+projection = [{ name = "signature", type = "text", max = 4096, rule = "compared" }]

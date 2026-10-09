@@ -7,8 +7,119 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# The bound-use HTTP adapter framework (§7.11) over rtk-net, with the adapters whose schemas
+# live in `adapters/http/`.
+adapter-http = []
+egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
+remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
+adapter-cloud = ["adapter-http", "dep:rustls"]
+adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
+adapter-llm = ["adapter-http"]
+adapter-git = ["adapter-http", "dep:tempfile"]
+adapter-registry = ["adapter-http"]
+adapter-ssh = ["dep:russh"]
+adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
+# Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
+# canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
+adapter-reference = ["adapter-http"]
+# Cryptographic signing and MAC adapters: git commit objects and sshsig, JWT, Standard Webhooks
+# signing and verification (the ingest `verify-mac` operation).
+adapter-crypto = ["dep:ssh-key"]
+# Decryption adapters over CCA-secure formats only: age, HPKE and integrity-protected OpenPGP.
+adapter-decrypt = ["dep:age", "dep:pgp", "dep:hpke-rs", "dep:hpke-rs-crypto", "dep:hpke-rs-rust-crypto"]
+# The custodian state store on PostgreSQL (the default store is SQLite).
+postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
+# An in-process stand-in for the T-CELL veiled-use cell that enforces the cell's channel
+# contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
+# unavailable, and rtkd never enables this.
+cell-test-backend = []
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-policy.workspace = true
+rtk-secrets.workspace = true
+rtk-delivery.workspace = true
+rtk-net.workspace = true
+rtk-ipc.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+rusqlite.workspace = true
+http.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+time = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["client", "server", "http1"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio"] }
+http-body-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+russh = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+stringprep = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+hpke-rs = { workspace = true, optional = true }
+hpke-rs-crypto = { workspace = true, optional = true }
+hpke-rs-rust-crypto = { workspace = true, optional = true }
+ssh-key = { workspace = true, optional = true }
+age = { workspace = true, optional = true }
+pgp = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+deadpool-postgres = { workspace = true, optional = true }
+
+[build-dependencies]
+sha2.workspace = true
+toml.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+x509-parser.workspace = true
+rtk-testkit.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+bytes.workspace = true
+
+[[test]]
+name = "http_use"
+required-features = ["adapter-reference"]
+
+[[test]]
+name = "crypto"
+required-features = ["adapter-crypto", "adapter-decrypt"]
+
+[[test]]
+name = "postgres"
+required-features = ["postgres"]
+
+[[test]]
+name = "cells"
+required-features = ["cell-test-backend"]
+
+[[test]]
+name = "pass2"
+required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto"]
 
 [lints]
 workspace = true

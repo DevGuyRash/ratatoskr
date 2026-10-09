@@ -1,0 +1,1275 @@
+//! Key-bound uses (MRA-1): signing and MAC adapters whose objects the custodian builds from
+//! typed fields, decryption adapters over CCA-secure formats, single-use passports across a
+//! restart, slice discard after a restore, and relay to another principal's custodian.
+mod common;
+
+use common::*;
+use rtk_crypto::rand_core::OsRng;
+use rtk_custodian::Custodian;
+use rtk_custodian::protocol::{GenerateSpec, IngestAnswer, RelayCall, RelayNarrowing, UseCall};
+use rtk_proto::{
+    CustodianRecipient, ExtKey, ExternalClass, IngestOrigin, RelayRequest, RelayTarget, UseEffect,
+    UseResult,
+};
+use rtk_secrets::budget::{BudgetMode, BudgetPolicy, SliceGrant};
+use rtk_secrets::policy::{Parameter, ParameterRule, Recipient, RelayPolicy, UseClause, UsePolicy};
+use rtk_secrets::{CustodianId, SliceId};
+use rtk_types::{
+    AttemptId, CustodianClass, DeviceId, EffectClass, EnforcementClass, MraClass, Outcome,
+    RequestId, SecretKind,
+};
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const REVIEWED: [&str; 8] = [
+    "jwt",
+    "git-commit",
+    "sshsig",
+    "webhook-v1",
+    "webhook-verify",
+    "age-decrypt",
+    "hpke-decrypt",
+    "openpgp-decrypt",
+];
+
+async fn open(env: &Env) -> Custodian {
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    Custodian::open(config).await.unwrap()
+}
+
+fn enumeration(value: &str) -> ParameterRule {
+    ParameterRule::Enumeration(BTreeSet::from([value.to_owned()]))
+}
+
+fn clause(
+    adapter: &str,
+    operation: &str,
+    domain: &str,
+    class: MraClass,
+    rules: &[(&str, ParameterRule)],
+) -> UseClause {
+    let mut clause = bound(
+        adapter,
+        operation,
+        domain,
+        executable(),
+        class,
+        EffectClass::E1,
+    );
+    clause.parameters = rules
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    clause
+}
+
+fn sha256_hex(content: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(content))
+}
+
+/// Generate an Ed25519 key inside the custodian under `uses`; returns the policy and the
+/// public key, the only part that leaves.
+async fn generated_key(
+    env: &Env,
+    custodian: &Custodian,
+    creator: &Creator,
+    uses: Vec<UseClause>,
+    count: Option<u64>,
+) -> (UsePolicy, [u8; 32]) {
+    let key = custodian.identity().custodian_key;
+    let policy = policy(creator, key, SecretKind::SigningKey, uses, count, env.now());
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed {
+        payload, public, ..
+    } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    custodian
+        .accept(payload, creator.facts(IngestOrigin::Generate))
+        .await
+        .unwrap();
+    (policy, public.unwrap().try_into().unwrap())
+}
+
+fn jwt_clause() -> UseClause {
+    clause(
+        "jwt",
+        "sign_jwt",
+        "jwt",
+        MraClass::Mra1,
+        &[
+            ("iss", enumeration("https://issuer.test")),
+            ("aud", enumeration("api.test")),
+            ("kid", enumeration("k1")),
+            ("sub", ParameterRule::Text { max_bytes: 256 }),
+            ("scope", ParameterRule::Text { max_bytes: 512 }),
+            ("lifetime_s", ParameterRule::Integer { min: 1, max: 86400 }),
+        ],
+    )
+}
+
+fn jwt_params(lifetime: i64) -> rtk_custodian::adapter::ParamMap {
+    params(&[
+        ("iss", text("https://issuer.test")),
+        ("aud", text("api.test")),
+        ("kid", text("k1")),
+        ("sub", text("agent-2")),
+        ("scope", text("read")),
+        ("lifetime_s", Parameter::Integer(lifetime)),
+    ])
+}
+
+fn jwt_call(
+    cell: &Cell,
+    creator: &Creator,
+    policy: &UsePolicy,
+    lifetime: i64,
+    env: &Env,
+) -> UseCall {
+    cell.call(
+        creator,
+        policy,
+        "bound:jwt:sign_jwt",
+        &jwt_params(lifetime),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    )
+}
+
+/// SEC-7.11-MRA1, SEC-7.11-ADAPTER-CRYPTO-SIGN, APX-F-NO-RAW-CRYPTO: a key-bound use returns
+/// only a token the gate built from typed claims, verifiable with the public key; the policy
+/// pins issuer, audience and key ID, and no token outlives the policy.
+#[tokio::test]
+async fn a_jwt_use_returns_only_a_token_built_from_typed_claims() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let (policy, public) =
+        generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(jwt_call(&cell, &creator, &policy, 600, &env))
+        .await;
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let token = output["token"].as_str().unwrap();
+    let mut parts = token.split('.');
+    let (header, claims, signature) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let decode = |part: &str| {
+        data_encoding::BASE64URL_NOPAD
+            .decode(part.as_bytes())
+            .unwrap()
+    };
+    let signature = ed25519_dalek::Signature::from_slice(&decode(signature)).unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&public)
+        .unwrap()
+        .verify_strict(format!("{header}.{claims}").as_bytes(), &signature)
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&decode(claims)).unwrap();
+    let iat = env.now().as_millis() / 1000;
+    assert_eq!(
+        claims,
+        json!({"aud": "api.test", "exp": iat + 600, "iat": iat, "iss": "https://issuer.test",
+               "scope": "read", "sub": "agent-2"})
+    );
+    let header: serde_json::Value = serde_json::from_slice(&decode(header)).unwrap();
+    assert_eq!(header, json!({"alg": "EdDSA", "kid": "k1", "typ": "JWT"}));
+
+    // An issuer the policy does not pin, or a token outliving the policy, is outside the adapter.
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+    };
+    let mut forged = jwt_params(600);
+    forged.insert("iss".into(), text("https://other.test"));
+    let call = cell.call(
+        &creator,
+        &policy,
+        "bound:jwt:sign_jwt",
+        &forged,
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    assert_eq!(refusal(&custodian.use_secret(call).await), outside);
+    env.clock
+        .advance(rtk_types::DurationMs::from_mins(24 * 60 - 5));
+    let late = jwt_call(&cell, &creator, &policy, 3600, &env);
+    assert_eq!(refusal(&custodian.use_secret(late).await), outside);
+    // Agent-chosen bytes are never signed: a document offered to the JWT operation is refused.
+    let mut with_content = jwt_call(&cell, &creator, &policy, 60, &env);
+    with_content.content = Some(serde_bytes::ByteBuf::from(b"raw bytes to sign".to_vec()));
+    assert_eq!(refusal(&custodian.use_secret(with_content).await), outside);
+}
+
+/// APX-F-NO-RAW-CRYPTO: a policy naming a raw `sign`, `mac` or `decrypt` use is refused at
+/// creation; keys exist only behind bound adapters.
+#[tokio::test]
+async fn raw_sign_mac_and_decrypt_uses_are_refused_at_creation() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    for raw in ["sign", "mac", "decrypt"] {
+        let valid = policy(
+            &creator,
+            key,
+            SecretKind::SigningKey,
+            vec![jwt_clause()],
+            None,
+            env.now(),
+        );
+        // The creator's token is genuine; only the policy names a raw operation.
+        let mut request = creator.request(&valid, IngestOrigin::Generate, key, 0, env.now());
+        let mut bundle = rtk_custodian::PolicyBundle::decode(&request.policy).unwrap();
+        bundle.policy.uses[0].name = raw.into();
+        request.policy = bundle.encode().unwrap();
+        assert_eq!(
+            custodian
+                .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+                .await,
+            IngestAnswer::Refused(Outcome::PolicyDenied)
+        );
+    }
+}
+
+fn ssh_public(public: [u8; 32]) -> ssh_key::PublicKey {
+    ssh_key::PublicKey::new(
+        ssh_key::public::KeyData::Ed25519(ssh_key::public::Ed25519PublicKey(public)),
+        "",
+    )
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN: a git commit object built from typed fields with the author
+/// fixed by the policy, and an sshsig in the policy's one namespace, both verify against the
+/// public key; the private key never leaves.
+#[tokio::test]
+async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let cell = Cell::register(&custodian, env.now()).await;
+
+    let git = clause(
+        "git-commit",
+        "sign_commit",
+        "git-commit",
+        MraClass::Mra1,
+        &[
+            ("tree", ParameterRule::Text { max_bytes: 64 }),
+            ("parents", ParameterRule::Text { max_bytes: 520 }),
+            ("author_name", enumeration("Build Bot")),
+            ("author_email", enumeration("bot@example.test")),
+            (
+                "timestamp",
+                ParameterRule::Integer {
+                    min: 0,
+                    max: 17179869184,
+                },
+            ),
+            ("timezone", enumeration("+0000")),
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+        ],
+    );
+    let (policy, public) = generated_key(&env, &custodian, &creator, vec![git], None).await;
+    let message = b"Release 1.0\n";
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let parent = "a".repeat(40);
+    let call = cell.call(
+        &creator,
+        &policy,
+        "bound:git-commit:sign_commit",
+        &params(&[
+            ("tree", text(tree)),
+            ("parents", text(&parent)),
+            ("author_name", text("Build Bot")),
+            ("author_email", text("bot@example.test")),
+            ("timestamp", Parameter::Integer(1_791_000_000)),
+            ("timezone", text("+0000")),
+            ("content_sha256", text(&sha256_hex(message))),
+        ]),
+        UseEffect::Internal,
+        Some(message),
+        env.now(),
+    );
+    let output: serde_json::Value =
+        serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+    let signed = output["commit"].as_str().unwrap();
+    let identity = "Build Bot <bot@example.test> 1791000000 +0000";
+    let unsigned = format!(
+        "tree {tree}\nparent {parent}\nauthor {identity}\ncommitter {identity}\n\nRelease 1.0\n"
+    );
+    let start = signed.find("\ngpgsig ").unwrap() + "\ngpgsig ".len();
+    let end = signed.find("\n\n").unwrap();
+    let armored = signed[start..end].replace("\n ", "\n");
+    assert_eq!(
+        format!(
+            "{}{}",
+            &signed[..start - "gpgsig ".len()],
+            &signed[end + 1..]
+        ),
+        unsigned
+    );
+    let signature = ssh_key::SshSig::from_pem(armored.as_bytes()).unwrap();
+    ssh_public(public)
+        .verify("git", unsigned.as_bytes(), &signature)
+        .unwrap();
+    // The policy fixes the author: another identity is outside the adapter.
+    let call = cell.call(
+        &creator,
+        &policy,
+        "bound:git-commit:sign_commit",
+        &params(&[
+            ("tree", text(tree)),
+            ("parents", text(&parent)),
+            ("author_name", text("Someone Else")),
+            ("author_email", text("bot@example.test")),
+            ("timestamp", Parameter::Integer(1_791_000_000)),
+            ("timezone", text("+0000")),
+            ("content_sha256", text(&sha256_hex(message))),
+        ]),
+        UseEffect::Internal,
+        Some(message),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian.use_secret(call).await.result,
+        UseResult::Refused(Outcome::SecretUseDenied { .. })
+    ));
+
+    let sshsig = clause(
+        "sshsig",
+        "sign",
+        "sshsig",
+        MraClass::Mra1,
+        &[
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+            ("namespace", enumeration("release-artifacts@example.test")),
+        ],
+    );
+    let (policy, public) = generated_key(&env, &custodian, &creator, vec![sshsig], None).await;
+    let document = b"artifact digest list\n";
+    let call = cell.call(
+        &creator,
+        &policy,
+        "bound:sshsig:sign",
+        &params(&[
+            ("content_sha256", text(&sha256_hex(document))),
+            ("namespace", text("release-artifacts@example.test")),
+        ]),
+        UseEffect::Internal,
+        Some(document),
+        env.now(),
+    );
+    let output: serde_json::Value =
+        serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+    let signature = ssh_key::SshSig::from_pem(output["signature"].as_str().unwrap()).unwrap();
+    ssh_public(public)
+        .verify("release-artifacts@example.test", document, &signature)
+        .unwrap();
+    assert!(
+        ssh_public(public)
+            .verify("git", document, &signature)
+            .is_err(),
+        "the signature is bound to the policy's one namespace"
+    );
+    // A document that does not match its declared digest is refused.
+    let call = cell.call(
+        &creator,
+        &policy,
+        "bound:sshsig:sign",
+        &params(&[
+            ("content_sha256", text(&sha256_hex(b"something else"))),
+            ("namespace", text("release-artifacts@example.test")),
+        ]),
+        UseEffect::Internal,
+        Some(document),
+        env.now(),
+    );
+    assert!(matches!(
+        custodian.use_secret(call).await.result,
+        UseResult::Refused(Outcome::SecretUseDenied { .. })
+    ));
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN (Standard Webhooks), the ingest `verify-mac` operation: the
+/// custodian signs the delivery it sends to the one pinned sink (the signature is never
+/// returned), and verifies a provider's signature, returning only the verdict.
+#[tokio::test]
+async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_returns_a_verdict() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let raw = random32();
+    // The Standard Webhooks secret format, assembled at run time.
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let mut deliver = clause(
+        "webhook-v1",
+        "deliver",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            ("path", enumeration("/hooks")),
+            ("msg_id", ParameterRule::Text { max_bytes: 128 }),
+            (
+                "timestamp",
+                ParameterRule::Integer {
+                    min: 0,
+                    max: 17179869184,
+                },
+            ),
+            ("event", enumeration("order.created")),
+            ("subject", ParameterRule::Text { max_bytes: 256 }),
+        ],
+    );
+    deliver.destination = sink.destination();
+    deliver.effect = EffectClass::E3;
+    let verify = clause(
+        "webhook-verify",
+        "verify",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            ("msg_id", ParameterRule::Text { max_bytes: 128 }),
+            (
+                "timestamp",
+                ParameterRule::Integer {
+                    min: 0,
+                    max: 17179869184,
+                },
+            ),
+            ("signature", ParameterRule::Text { max_bytes: 2048 }),
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+        ],
+    );
+    let policy = policy(
+        &creator,
+        key,
+        SecretKind::MacKey,
+        vec![deliver, verify],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &policy, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let payload = br#"{"subject":"order-1","type":"order.created"}"#;
+    let mut call = cell.call(
+        &creator,
+        &policy,
+        "bound:webhook-v1:deliver",
+        &params(&[
+            ("path", text("/hooks")),
+            ("msg_id", text("msg_1")),
+            ("timestamp", Parameter::Integer(1_791_000_000)),
+            ("event", text("order.created")),
+            ("subject", text("order-1")),
+        ]),
+        UseEffect::Journaled {
+            class: ExternalClass::E3,
+            attempt_id: AttemptId::from_bytes(random16()),
+            ext_key: ExtKey(random32()),
+        },
+        None,
+        env.now(),
+    );
+    let mut raw_call = call.clone();
+    raw_call.content = Some(br#"{"admin":true}"#.to_vec().into());
+    assert_eq!(
+        refusal(&custodian.use_secret(raw_call).await),
+        rtk_custodian::adapter::schema::outside().outcome
+    );
+    assert!(sink.seen().is_empty());
+    let mut fresh = call.passport.statement.clone();
+    fresh.nonce = random32();
+    call.passport = rtk_proto::Signed::sign(fresh, &cell.key).unwrap();
+    let output: serde_json::Value =
+        serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+    assert_eq!(
+        output,
+        json!({"status": 200}),
+        "only the sink's status returns"
+    );
+    let delivery = sink.seen().pop().unwrap();
+    assert_eq!(
+        (delivery.method.as_str(), delivery.path.as_str()),
+        ("POST", "/hooks")
+    );
+    assert_eq!(delivery.body, payload);
+    assert_eq!(
+        delivery.authorization, None,
+        "no credential is placed on a signed delivery"
+    );
+    let header = |name: &str| {
+        delivery
+            .headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    let expected = rtk_crypto::hmac_sha256(
+        &raw,
+        b"msg_1.1791000000.{\"subject\":\"order-1\",\"type\":\"order.created\"}",
+    );
+    assert_eq!(
+        header("webhook-signature"),
+        format!("v1,{}", data_encoding::BASE64.encode(&expected))
+    );
+    assert_eq!(header("webhook-id"), "msg_1");
+
+    // verify-mac: a full tag verifies; any other is `false`; only the verdict leaves.
+    for (signature, valid) in [
+        (
+            format!("v1,{}", data_encoding::BASE64.encode(&expected)),
+            true,
+        ),
+        (
+            format!("v1,{}", data_encoding::BASE64.encode(&[0u8; 32])),
+            false,
+        ),
+    ] {
+        let call = cell.call(
+            &creator,
+            &policy,
+            "bound:webhook-verify:verify",
+            &params(&[
+                ("msg_id", text("msg_1")),
+                ("timestamp", Parameter::Integer(1_791_000_000)),
+                ("signature", text(&signature)),
+                ("content_sha256", text(&sha256_hex(payload))),
+            ]),
+            UseEffect::Internal,
+            Some(payload),
+            env.now(),
+        );
+        let output: serde_json::Value =
+            serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+        assert_eq!(output, json!({"valid": valid}));
+    }
+}
+
+fn decrypt_clause(adapter: &str) -> UseClause {
+    clause(
+        adapter,
+        "decrypt",
+        adapter,
+        MraClass::Mra1,
+        &[("content_sha256", ParameterRule::Text { max_bytes: 64 })],
+    )
+}
+
+async fn decrypt(
+    custodian: &Custodian,
+    cell: &Cell,
+    creator: &Creator,
+    policy: &UsePolicy,
+    adapter: &str,
+    ciphertext: &[u8],
+    env: &Env,
+) -> UseResult {
+    let call = cell.call(
+        creator,
+        policy,
+        &format!("bound:{adapter}:decrypt"),
+        &params(&[("content_sha256", text(&sha256_hex(ciphertext)))]),
+        UseEffect::Internal,
+        Some(ciphertext),
+        env.now(),
+    );
+    custodian.use_secret(call).await.result
+}
+
+fn plaintext(result: &UseResult) -> Vec<u8> {
+    let UseResult::Done { output, .. } = result else {
+        panic!("decrypted: {result:?}");
+    };
+    let output: serde_json::Value = serde_json::from_slice(output).unwrap();
+    data_encoding::BASE64
+        .decode(output["plaintext"].as_str().unwrap().as_bytes())
+        .unwrap()
+}
+
+fn age_encrypt(recipient: &dyn age::Recipient, message: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient)).unwrap();
+    let mut out = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut out).unwrap();
+    writer.write_all(message).unwrap();
+    writer.finish().unwrap();
+    out
+}
+
+/// SEC-7.11-ADAPTER-DECRYPT: age, HPKE and integrity-protected OpenPGP decrypt with a sealed
+/// key and return the plaintext, the key's read right; every failure — a mauled or foreign
+/// ciphertext, a passphrase-encrypted age file, garbage — is the one `decrypt-failed`.
+#[tokio::test]
+async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let message = b"the deploy credentials rotate on Friday";
+    let failed = UseResult::Refused(Outcome::DecryptFailed);
+    let decryption_policy = |adapter: &str| {
+        policy(
+            &creator,
+            key,
+            SecretKind::DecryptionKey,
+            vec![decrypt_clause(adapter)],
+            None,
+            env.now(),
+        )
+    };
+
+    // age (X25519 recipients only).
+    let identity = age::x25519::Identity::generate();
+    let age_policy = decryption_policy("age-decrypt");
+    use age::secrecy::ExposeSecret;
+    let secret = identity.to_string();
+    import(
+        &custodian,
+        &creator,
+        &age_policy,
+        secret.expose_secret().as_bytes(),
+        env.now(),
+    )
+    .await;
+    let ciphertext = age_encrypt(&identity.to_public(), message);
+    let result = decrypt(
+        &custodian,
+        &cell,
+        &creator,
+        &age_policy,
+        "age-decrypt",
+        &ciphertext,
+        &env,
+    )
+    .await;
+    assert_eq!(plaintext(&result), message);
+    let mut mauled = ciphertext.clone();
+    let last = mauled.len() - 1;
+    mauled[last] ^= 1;
+    let foreign = age_encrypt(&age::x25519::Identity::generate().to_public(), message);
+    let passphrase = {
+        use std::io::Write;
+        let encryptor = age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(
+            "correct horse".to_owned(),
+        ));
+        let mut out = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut out).unwrap();
+        writer.write_all(message).unwrap();
+        writer.finish().unwrap();
+        out
+    };
+    for bad in [mauled, foreign, passphrase, b"not an age file".to_vec()] {
+        assert_eq!(
+            decrypt(
+                &custodian,
+                &cell,
+                &creator,
+                &age_policy,
+                "age-decrypt",
+                &bad,
+                &env
+            )
+            .await,
+            failed
+        );
+    }
+
+    // HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305; info is the adapter domain).
+    use hpke_rs_crypto::types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+    let mut hpke = hpke_rs::Hpke::<hpke_rs_rust_crypto::HpkeRustCrypto>::new(
+        hpke_rs::Mode::Base,
+        KemAlgorithm::DhKem25519,
+        KdfAlgorithm::HkdfSha256,
+        AeadAlgorithm::ChaCha20Poly1305,
+    );
+    // The private key's raw bytes, and its public key computed from the same generator output.
+    let seed = random32();
+    let mut private = [0u8; 32];
+    rtk_crypto::rand_core::RngCore::fill_bytes(
+        &mut rtk_crypto::SeededRng::from_seed(seed),
+        &mut private,
+    );
+    let public = hpke_rs::HpkePublicKey::new(
+        rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_seed(seed))
+            .public_key()
+            .to_bytes()
+            .to_vec(),
+    );
+    let hpke_policy = decryption_policy("hpke-decrypt");
+    import(&custodian, &creator, &hpke_policy, &private, env.now()).await;
+    let (enc, ct) = hpke
+        .seal(&public, b"hpke-decrypt", b"", message, None, None, None)
+        .unwrap();
+    let ciphertext = [enc.as_slice(), ct.as_slice()].concat();
+    let result = decrypt(
+        &custodian,
+        &cell,
+        &creator,
+        &hpke_policy,
+        "hpke-decrypt",
+        &ciphertext,
+        &env,
+    )
+    .await;
+    assert_eq!(plaintext(&result), message);
+    let (enc, ct) = hpke
+        .seal(&public, b"another-domain", b"", message, None, None, None)
+        .unwrap();
+    let wrong_domain = [enc.as_slice(), ct.as_slice()].concat();
+    for bad in [wrong_domain, ciphertext[..31].to_vec()] {
+        assert_eq!(
+            decrypt(
+                &custodian,
+                &cell,
+                &creator,
+                &hpke_policy,
+                "hpke-decrypt",
+                &bad,
+                &env
+            )
+            .await,
+            failed
+        );
+    }
+
+    // OpenPGP with integrity protection (SEIPD), Curve25519 keys.
+    use pgp::composed::{
+        ArmorOptions, EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder,
+        SubkeyParamsBuilder,
+    };
+    use pgp::crypto::ecc_curve::ECCCurve;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Agent <agent@example.test>".into())
+        .subkeys(vec![
+            SubkeyParamsBuilder::default()
+                .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+                .can_encrypt(EncryptionCaps::All)
+                .build()
+                .unwrap(),
+        ]);
+    let secret_key = params.build().unwrap().generate(OsRng).unwrap();
+    let armored = secret_key
+        .to_armored_string(ArmorOptions::default())
+        .unwrap();
+    let public_key = secret_key.to_public_key();
+    let pgp_policy = decryption_policy("openpgp-decrypt");
+    import(
+        &custodian,
+        &creator,
+        &pgp_policy,
+        armored.as_bytes(),
+        env.now(),
+    )
+    .await;
+    let mut builder = MessageBuilder::from_bytes("", message.to_vec())
+        .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+    builder
+        .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
+        .unwrap();
+    let ciphertext = builder.to_vec(OsRng).unwrap();
+    let result = decrypt(
+        &custodian,
+        &cell,
+        &creator,
+        &pgp_policy,
+        "openpgp-decrypt",
+        &ciphertext,
+        &env,
+    )
+    .await;
+    assert_eq!(plaintext(&result), message);
+    let mut mauled = ciphertext.clone();
+    let last = mauled.len() - 1;
+    mauled[last] ^= 1;
+    for bad in [mauled, b"-----BEGIN PGP MESSAGE-----\nnot armor".to_vec()] {
+        assert_eq!(
+            decrypt(
+                &custodian,
+                &cell,
+                &creator,
+                &pgp_policy,
+                "openpgp-decrypt",
+                &bad,
+                &env
+            )
+            .await,
+            failed
+        );
+    }
+
+    // A public-key sender can authenticate a compressed bomb; ciphertext bounds
+    // alone do not bound the plaintext. The generated field permits 1,200,000
+    // encoded bytes, so two million plaintext bytes must fail without release.
+    let mut builder = MessageBuilder::from_bytes("", vec![b'x'; 2_000_000])
+        .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+    builder.compression(pgp::types::CompressionAlgorithm::ZLIB);
+    builder
+        .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
+        .unwrap();
+    let compressed = builder.to_vec(OsRng).unwrap();
+    assert!(compressed.len() < 900_000);
+    assert_eq!(
+        decrypt(
+            &custodian,
+            &cell,
+            &creator,
+            &pgp_policy,
+            "openpgp-decrypt",
+            &compressed,
+            &env
+        )
+        .await,
+        failed
+    );
+
+    // The handle says what a decryption key's use is: a read right over everything to it.
+    let explanation = custodian.explain(pgp_policy.handle).await.unwrap();
+    assert_eq!(explanation.custody, CustodianClass::Sc1);
+}
+
+/// SEC-7.11-PASSPORT: a use passport is single-use across a custodian restart.
+#[tokio::test]
+async fn a_passport_stays_single_use_across_a_restart() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let (policy, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    done(&custodian.use_secret(call.clone()).await);
+    drop(custodian);
+    let custodian = open(&env).await;
+    let replay = custodian.use_secret(call).await;
+    assert!(matches!(replay.result, UseResult::Refused(_)));
+    assert!(
+        replay.ledger.is_some(),
+        "authenticated replay refusal is recorded"
+    );
+    // A fresh passport for the same use is performed.
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+            .await,
+    );
+}
+
+/// SEC-7.11-BUDGET-RESTORE: a custodian whose database was restored from an earlier copy
+/// detects it against its key store's monotonic counter and discards every slice it holds
+/// before any use; the handle says so.
+#[tokio::test]
+async fn a_restored_custodian_discards_its_slices_before_any_use() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let (policy, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(5)).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+            .await,
+    );
+    drop(custodian);
+    let backup = env.dir.path().join("backup.db");
+    std::fs::copy(env.db(), &backup).unwrap();
+    assert!(
+        !env.dir.path().join("custodian.db-wal").exists() || {
+            // The WAL was checkpointed when the last connection closed.
+            std::fs::metadata(env.dir.path().join("custodian.db-wal"))
+                .unwrap()
+                .len()
+                == 0
+        }
+    );
+
+    let custodian = open(&env).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+            .await,
+    );
+    assert_eq!(
+        custodian
+            .explain(policy.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(3)
+    );
+    drop(custodian);
+    // The operator restores the earlier database; the key store was not rolled back.
+    std::fs::copy(&backup, env.db()).unwrap();
+    for stale in ["custodian.db-wal", "custodian.db-shm"] {
+        let _ = std::fs::remove_file(env.dir.path().join(stale));
+    }
+    let custodian = open(&env).await;
+    let explanation = custodian.explain(policy.handle).await.unwrap();
+    assert!(
+        explanation
+            .handle
+            .labels()
+            .iter()
+            .any(|l| l.contains("restored from an earlier state; its slices were discarded")),
+        "{:?}",
+        explanation.handle.labels()
+    );
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+/// SEC-7.11 relay (`secret.relay`): the relaying custodian durably moves uses and leakage bits
+/// to the recipient's custodian, re-seals the value to it with the policy narrowed, and signs
+/// the transfer; the child opens only there, carries exactly the transferred uses, and never
+/// widens the parent.
+#[tokio::test]
+async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
+    let (env_a, env_b) = (Env::new(), Env::new());
+    let a = open(&env_a).await;
+    let b = open(&env_b).await;
+    let creator = Creator::new(1);
+    let key = a.identity().custodian_key;
+    let mut parent = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        Some(10),
+        env_a.now(),
+    );
+    parent.relay = Some(RelayPolicy {
+        targets: vec![RelayTarget::Principal(principal(3))],
+        maximum_depth: 1,
+    });
+    let request = creator.request(&parent, IngestOrigin::Generate, key, 0, env_a.now());
+    let IngestAnswer::Sealed { payload, .. } = a
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    a.accept(payload, creator.facts(IngestOrigin::Generate))
+        .await
+        .unwrap();
+
+    let b_id = CustodianId::from(b.identity().custodian_key);
+    let mut child = parent.clone();
+    child.depth = 1;
+    child.relay = None;
+    child.recipients = vec![Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: b_id,
+    }];
+    child.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Partitioned,
+        count: Some(4),
+        slices: vec![SliceGrant {
+            id: SliceId(random16()),
+            custodian: b_id,
+            size: 4,
+        }],
+    };
+    let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let relay = |child: &UsePolicy| RelayCall {
+        request: RelayRequest {
+            handle: parent.handle,
+            to: RelayTarget::Principal(principal(3)),
+            recipient: CustodianRecipient {
+                principal: principal(3),
+                device: DeviceId::from_bytes([3; 16]),
+                custodian_key: b.identity().custodian_key,
+            },
+            uses: Some(4),
+            narrowing: rtk_codec::to_vec(&RelayNarrowing {
+                child: child.clone(),
+                token: creator.token(&parent, &b_cell_key.verifying_key(), env_a.now()),
+            })
+            .unwrap(),
+            request_id: RequestId::from_bytes(random16()),
+        },
+        caller: principal(AGENT),
+        token: creator.token(&parent, &relayer.verifying_key(), env_a.now()),
+        holder: relayer.verifying_key().to_bytes(),
+        facts: gate_facts(env_a.now()),
+        consent: true,
+        role_membership_verified: false,
+        recipient_custody: CustodianClass::Sc1,
+        recipient_attested: false,
+        recipient_enforcement: EnforcementClass::X1,
+        recipient_is_agent: true,
+        register: None,
+    };
+
+    // A child that widens the parent is refused and moves nothing.
+    let mut wider = child.clone();
+    wider.uses[0].rate = None;
+    assert!(a.relay(relay(&wider)).await.is_err());
+    // Without the recipient's consent nothing moves either.
+    let mut declined = relay(&child);
+    declined.consent = false;
+    assert_eq!(
+        a.relay(declined).await.unwrap_err().outcome,
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert_eq!(
+        a.explain(parent.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(10)
+    );
+
+    let (payload, transferred, ledger) = a.relay(relay(&child)).await.unwrap();
+    assert_eq!(transferred, 4);
+    let entry = ledger.verify(&a.identity().statement_key).unwrap();
+    assert!(matches!(
+        entry.event,
+        rtk_custodian::LedgerEvent::Relay { transferred: 4, .. }
+    ));
+    assert_eq!(
+        a.explain(parent.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(6),
+        "the uses moved; they were not copied"
+    );
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.relay_signers = vec![(a.identity().custodian_key, a.identity().statement_key)];
+    // The relaying custodian cannot open the child it sealed; the recipient's custodian can.
+    assert_eq!(
+        a.accept(payload.clone(), facts.clone())
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::DecryptFailed
+    );
+    // Without the relaying custodian's key from KT the chain is not accepted.
+    assert!(
+        b.accept(payload.clone(), creator.facts(IngestOrigin::Generate))
+            .await
+            .is_err()
+    );
+    let handle = b.accept(payload, facts).await.unwrap();
+    assert_eq!(handle.budget_remaining(), Some(4));
+
+    // Principal 3's agent uses it through B, exactly four times.
+    let (id, attestation) = b
+        .register_cell(
+            rtk_custodian::CellKind::Execution,
+            principal(3),
+            b_cell_key.verifying_key(),
+            env_b
+                .now()
+                .checked_add(rtk_types::DurationMs::from_mins(60))
+                .unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+    let cell = Cell {
+        key: b_cell_key,
+        id,
+        attestation,
+    };
+    let token = creator.token(&parent, &cell.key.verifying_key(), env_b.now());
+    let call = || UseCall {
+        passport: cell.passport(
+            child.handle,
+            "bound:jwt:sign_jwt",
+            &jwt_params(60),
+            UseEffect::Internal,
+        ),
+        token: token.clone(),
+        facts: gate_facts(env_b.now()),
+        content: None,
+        register: None,
+    };
+    for _ in 0..4 {
+        done(&b.use_secret(call()).await);
+    }
+    assert_eq!(
+        refusal(&b.use_secret(call()).await),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+/// Spend registers (§7.11 `sequenced`, §6.13): a sequenced budget's use is performed only after
+/// the space's spend register sequenced a conditional write and it won its slot; the custodian
+/// asks for the reservation, verifies the sequencer's signature on the winner, and never
+/// performs a use the register did not grant.
+#[tokio::test]
+async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    // A sequenced budget is accepted only with its space's sequencer key.
+    assert_eq!(
+        custodian
+            .accept(payload.clone(), creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut register = rtk_secrets::budget::SpendRegister::new(&policy).unwrap();
+    let win = |register: &mut rtk_secrets::budget::SpendRegister,
+               call: &UseCall,
+               seq: u64,
+               signer: &rtk_crypto::SigningKey| {
+        let won = register.reserve(
+            CustodianId::from(key),
+            rtk_secrets::budget::use_count_command(&call.passport.statement).unwrap(),
+            // A conditional write on the register's previous sequence.
+            (seq > 1).then(|| rtk_types::Seq(seq - 1)),
+            rtk_types::Seq(seq),
+            1,
+            true,
+        );
+        won.map(|won| {
+            rtk_proto::Signed::sign(
+                rtk_custodian::protocol::RegisterWin {
+                    handle: policy.handle,
+                    seq: rtk_types::Seq(seq),
+                    reservation: rtk_codec::to_vec(&won).unwrap(),
+                },
+                signer,
+            )
+            .unwrap()
+        })
+    };
+    for seq in 1..=2 {
+        let mut call = jwt_call(&cell, &creator, &policy, 60, &env);
+        // First call: every check passes, then the custodian asks for the reservation.
+        let answer = custodian.use_secret(call.clone()).await;
+        assert_eq!(
+            answer.result,
+            UseResult::Refused(Outcome::SecretBudgetUnreachable)
+        );
+        let reserve = answer.reserve.expect("a reservation request");
+        assert_eq!((reserve.handle, reserve.uses), (policy.handle, 1));
+        // A winner the sequencer did not sign is refused.
+        let impostor = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+        let mut forged = call.clone();
+        forged.register = Some(win(&mut register.clone(), &call, seq, &impostor).unwrap());
+        assert_eq!(
+            refusal(&custodian.use_secret(forged).await),
+            Outcome::SignatureInvalid
+        );
+        // The same passport with the register's signed winner performs the use, once.
+        call.register = Some(win(&mut register, &call, seq, &sequencer).unwrap());
+        done(&custodian.use_secret(call.clone()).await);
+        assert!(matches!(
+            custodian.use_secret(call).await.result,
+            UseResult::Refused(_)
+        ));
+    }
+    // The register is the authority: with no slot left it grants nothing.
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    assert_eq!(
+        win(&mut register, &call, 3, &sequencer)
+            .unwrap_err()
+            .outcome,
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+#[tokio::test]
+async fn cryptographic_domains_and_low_entropy_outputs_are_enforced_at_use() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let cell = Cell::register(&custodian, env.now()).await;
+    // The policy's single domain must also match the selected adapter's domain.
+    let mut cross_domain = jwt_clause();
+    if let rtk_secrets::policy::UseForm::Bound { domain, .. } = &mut cross_domain.form {
+        *domain = "git-commit".into();
+    }
+    let (domain_policy, _) =
+        generated_key(&env, &custodian, &creator, vec![cross_domain], None).await;
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &domain_policy, 60, &env))
+                .await
+        ),
+        rtk_custodian::adapter::schema::outside().outcome
+    );
+    let weak_policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &weak_policy, &[b'A'; 32], env.now()).await;
+    let answer = custodian
+        .use_secret(jwt_call(&cell, &creator, &weak_policy, 60, &env))
+        .await;
+    assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
+}

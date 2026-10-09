@@ -1,4 +1,103 @@
-//! Services: sealed-secret custodian and bound-use adapters.
+//! Services: the sealed-secret custodian and its bound-use adapters.
 //!
-//! PRD: §7.11, E1, F2, App. G.
+//! PRD: §7.11 (sealed secrets: envelopes, custodian key, handle, use policy, MRA classes, twin
+//! gating, cells, quantitative opacity, CI-1′–CI-5, R-CONT/R-IND′, budgets, `secret.use`,
+//! relay, lifecycle), §10.6 (secret use and exchange boundaries), §15.1 (custodian
+//! concurrency), §17.5 (credential routing, adapter priority), §22.3 and §22.8 (adapter
+//! evidence, typed secrets and adapters), §24 T35, §25 E1 and F2, Appendices F and G.
+//!
+//! This crate is the only one that can name a secret's value: the value type is private to it,
+//! zeroized on drop, and implements neither `Debug`, `Display`, `Clone` nor serialization.
+//! Everything outside holds a `SecretHandle`. Every decision (budgets, ledgers, Q_L, twins,
+//! releases, passports, policy verification, V epochs) comes from `rtk-secrets`; this crate
+//! persists their state, performs the I/O they authorize, and places credentials itself.
+//!
+//! Public API for the daemon:
+//! - [`Custodian::open`] with a [`CustodianConfig`] (store, key store, clock, network, compute
+//!   pool, conformance facts, cell backend, RNG, reviewed adapters). `rtkd custodian` runs
+//!   [`serve::serve`] with a [`serve::ServeConfig`]: the ingest socket for the local creator
+//!   and the use socket for the gate, both over `rtk-ipc`.
+//! - Ingest ([`Custodian::put`], [`Custodian::generate`], [`Custodian::exchange`],
+//!   [`Custodian::activate`], [`Custodian::finalize`]) answer [`protocol::IngestAnswer`]; the
+//!   CLI streams a value with [`serve::put_secret`].
+//! - Gate calls ([`protocol::GateCall`]): [`Custodian::accept`], [`Custodian::register_cell`],
+//!   [`Custodian::destroy_cell`], [`Custodian::use_secret`], [`Custodian::relay`],
+//!   [`Custodian::revoke`], [`Custodian::burn`], [`Custodian::explain`],
+//!   [`Custodian::ledger`], [`Custodian::statement`].
+//! - Adapters: the [`adapter::BoundAdapter`] trait with [`adapter::CredentialPlacement`],
+//!   schema-generated from `adapters/*.toml` (`build.rs`), feature-gated; the evidence registry
+//!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
+//! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
+//!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
+//! - Routing: [`Custodian::route_tool`] selects the installed adapter or an explicitly granted
+//!   contained use; [`Custodian::record_controller_grant`] records D3/D4 grants before use.
+//! - Provider budgets: [`ModelReservation`] is the stable protocol projection of a durable
+//!   rtk-delivery reservation. The gate supplies it with provider calls and settles usage.
+//! - Optional `egress-proxy`: `sidecar::EgressProxy` terminates CONNECT/TLS with a per-session
+//!   CA and a bounded authorization channel to the gate's EffectRunner. Optional
+//!   `remote-custodian`: `remote::serve_remote` and `remote::RemoteClient` use mutual TLS,
+//!   pinned SPKIs and the signed custodian identity. [`verifier::VClient`] is the authenticated
+//!   V protocol client for the authority role, wired into protected transitions and store commits;
+//!   an omitted configuration selects the labeled local bootstrap V.
+//!
+//! The value type cannot be named outside this crate:
+//!
+//! ```compile_fail
+//! use rtk_custodian::value::SecretValue;
+//! ```
+//!
+//! Features: `adapter-http` (the HTTP framework), `adapter-reference` (Appendix G's `acme-http`
+//! fixture, never enabled in rtkd), `adapter-crypto` (git commit, sshsig, JWT, Standard
+//! Webhooks signing and verify-mac), `adapter-decrypt` (age, HPKE, OpenPGP), `adapter-aws`
+//! (pinned-model SigV4), `adapter-git` (smart HTTP and canonical objects), `adapter-registry`
+//! (npm/PyPI/OCI/crates.io), `adapter-ssh` (pinned native SSH), `adapter-postgres`
+//! (TLS SCRAM), `adapter-cloud` (GCP/Azure RFC 7523 exchange), `adapter-llm` (OpenAI/Anthropic), `egress-proxy`,
+//! `remote-custodian`, `postgres` (the
+//! state store on PostgreSQL) and `cell-test-backend` (an in-process stand-in for the veiled
+//! cell, for tests only). The default build has none of them.
 #![forbid(unsafe_code)]
+
+mod accept;
+pub mod adapter;
+pub mod cells;
+mod commit;
+pub mod conformance;
+mod custodian;
+mod entropy;
+mod envelope;
+mod error;
+mod grant;
+pub mod ingest;
+mod issuer;
+pub mod keys;
+pub mod lifecycle;
+pub mod model;
+mod net;
+pub use model::ModelReservation;
+pub mod protocol;
+mod relay;
+#[cfg(feature = "remote-custodian")]
+pub mod remote;
+pub mod routing;
+pub mod scrub;
+pub mod serve;
+#[cfg(feature = "egress-proxy")]
+pub mod sidecar;
+mod state;
+mod store;
+#[cfg(feature = "postgres")]
+mod store_pg;
+mod twin;
+mod usepath;
+mod value;
+pub mod verifier;
+
+pub use cells::{CellBackend, TCellStatus};
+pub use conformance::{ConformanceInput, ConformanceStatement};
+pub use custodian::{Custodian, CustodianConfig};
+pub use envelope::{LeakGrant, PolicyBundle};
+pub use error::{Error, Result};
+pub use lifecycle::Explanation;
+pub use net::NetworkConfig;
+pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
+pub use store::StoreConfig;

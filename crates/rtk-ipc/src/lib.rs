@@ -164,6 +164,34 @@ where
     Ok(payload)
 }
 
+/// Read a bounded secret frame into a zeroizing allocation before awaiting payload
+/// bytes. The allocation never grows; partial reads and cancellation wipe it too.
+/// Discard the connection after cancelling or failing a frame read.
+pub async fn read_secret_frame<R>(
+    reader: &mut R,
+    max_frame_size: usize,
+) -> Result<Zeroizing<Vec<u8>>, IpcError>
+where
+    R: AsyncRead + Unpin,
+{
+    let limit = max_frame_size.min(MAX_FRAME_SIZE);
+    let mut prefix = [0; FRAME_PREFIX_BYTES];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .map_err(map_read_error)?;
+    let size = u32::from_be_bytes(prefix) as usize;
+    if size > limit {
+        return Err(IpcError::FrameTooLarge { size, limit });
+    }
+    let mut payload = Zeroizing::new(vec![0; size]);
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(map_read_error)?;
+    Ok(payload)
+}
+
 /// Writes one big-endian u32 length-prefixed payload after enforcing the caller's capped limit.
 /// Do not cancel this future after it starts writing a frame; cancellation can leave a partial
 /// frame on the stream.
@@ -620,6 +648,16 @@ impl AuthenticatedUnixStream {
     /// reading a frame; cancellation in the middle consumes an unknown prefix of the stream.
     pub async fn recv(&mut self) -> Result<Vec<u8>, IpcError> {
         let result = read_frame(&mut self.stream, MAX_FRAME_SIZE).await;
+        if result.is_err() {
+            self.lease.take();
+        }
+        result
+    }
+
+    /// Receive a secret payload with zeroizing storage throughout the read. The
+    /// caller caps this frame at the remaining bytes of its declared value.
+    pub async fn recv_secret(&mut self, limit: usize) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+        let result = read_secret_frame(&mut self.stream, limit).await;
         if result.is_err() {
             self.lease.take();
         }

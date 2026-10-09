@@ -1,0 +1,45 @@
+id = "git-http"
+domain = "git-http"
+kind = "protocol"
+feature = "adapter-git"
+review = "unreviewed"
+queue = 5
+placement = { kind = "basic" }
+reflection = "Smart-HTTP admits only git service operations on the pinned repository. Ref advertisements and fetched objects are canonicalized before twin comparison. No authentication or arbitrary HTTP fields are projected."
+leaks = "Repository refs, objects, push verdict and timing."
+max_response_bytes = 524288
+
+[[operations]]
+name = "list_refs"
+effect = "E1"
+class = "MRA-2"
+safe_idempotent = true
+params = [
+    { name = "repository", type = "text", max = 1024, charset = "printable", fixed = true },
+]
+projection = [{ name = "refs", type = "text", max = 700000, rule = "compared" }]
+
+[[operations]]
+name = "fetch"
+effect = "E1"
+class = "MRA-2"
+safe_idempotent = true
+params = [
+    { name = "repository", type = "text", max = 1024, charset = "printable", fixed = true },
+    { name = "want", type = "text", max = 64, charset = "hex" },
+]
+projection = [{ name = "objects_base64", type = "text", max = 700000, rule = "compared" }]
+
+[[operations]]
+name = "push"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+content = { max = 524288 }
+params = [
+    { name = "repository", type = "text", max = 1024, charset = "printable", fixed = true },
+    { name = "old", type = "text", max = 64, charset = "hex" },
+    { name = "new", type = "text", max = 64, charset = "hex" },
+    { name = "branch", type = "text", max = 256, charset = "printable" },
+]
+projection = [{ name = "status", type = "text", max = 700000, rule = "compared" }]

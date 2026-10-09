@@ -1,0 +1,26 @@
+id = "assertion-exchange"
+domain = "oauth-assertion"
+kind = "crypto"
+feature = "adapter-cloud"
+review = "unreviewed"
+queue = 3
+placement = { kind = "signer", scheme = "rsa-pkcs1-sha256" }
+reflection = "The custodian constructs RFC 7523 claims for the pinned issuer/account/scope and seals every returned access token. Only a charged issuance-phase symbol is returned."
+leaks = "A fixed issuance phase; no assertion, bearer token or issuer body."
+max_response_bytes = 65536
+
+[[operations]]
+name = "exchange"
+effect = "E3"
+class = "MRA-1"
+safe_idempotent = false
+output = "attached-signature"
+content = { max = 65536 }
+params = [
+ { name = "profile", type = "enum", values = ["gcp", "azure"], fixed = true },
+ { name = "token_path", type = "text", max = 1024, charset = "printable", fixed = true },
+ { name = "client_id", type = "text", max = 256, charset = "printable", fixed = true },
+ { name = "scope", type = "text", max = 1024, charset = "printable", fixed = true },
+ { name = "kid", type = "text", max = 256, charset = "id", fixed = true },
+]
+projection = [{ name = "phase", type = "enum", values = ["ready", "rejected", "pending", "issuance-aborted"], rule = "compared" }]

@@ -137,8 +137,11 @@ impl VerifierState {
         if p.epoch != self.epoch || p.command != command {
             return Err(Outcome::EpochStale.into());
         }
-        if !p.signers.is_subset(&self.set.members) || p.signers.len() < self.set.threshold {
-            return Err(Error::denied("invalid or insufficient V quorum proof"));
+        if !p.signers.is_subset(&self.set.members) {
+            return Err(Error::denied("invalid V quorum proof"));
+        }
+        if p.signers.len() < self.set.threshold {
+            return Err(Outcome::SecretBudgetUnreachable.into());
         }
         Ok(())
     }

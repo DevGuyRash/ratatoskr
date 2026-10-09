@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpSocket, TcpStream},
     time::{Instant, Sleep, timeout_at},
 };
@@ -223,6 +223,23 @@ impl Network {
                 let attempt = async {
                     let mut tcp = self.connect_tcp(*address).await?;
                     tcp.set_nodelay(true).map_err(|_| ErrorKind::Connect)?;
+                    if validated.destination.protocol() == Protocol::Ssh {
+                        return Ok((Transport::Ssh(tcp), None));
+                    }
+                    if validated.destination.protocol() == Protocol::Postgres {
+                        // SSLRequest is transport negotiation, never an authentication value.
+                        // Refusing TLS never permits a cleartext startup or password fallback.
+                        tcp.write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+                            .await
+                            .map_err(|_| ErrorKind::Tls)?;
+                        let mut answer = [0u8];
+                        tcp.read_exact(&mut answer)
+                            .await
+                            .map_err(|_| ErrorKind::Tls)?;
+                        if answer != *b"S" {
+                            return Err(ErrorKind::Tls);
+                        }
+                    }
                     let read_prefix =
                         crate::starttls::negotiate(&mut tcp, validated.destination.protocol())
                             .await?;
@@ -230,7 +247,7 @@ impl Network {
                         .connect(name.clone(), tcp)
                         .await
                         .map_err(|_| ErrorKind::Tls)?;
-                    Ok((stream, read_prefix))
+                    Ok((Transport::Tls(Box::new(stream)), read_prefix))
                 };
                 match timeout_at(attempt_deadline, attempt).await {
                     Ok(Ok((stream, read_prefix))) => return Ok((stream, *address, read_prefix)),
@@ -262,6 +279,31 @@ impl Network {
         })
     }
 
+    /// Connect native SSH through the same fresh DNS validation and IP/port allowlist.
+    /// Only the SSH adapter may send authentication, after its pinned-host-key check.
+    pub async fn connect_ssh(
+        &self,
+        destination: Destination,
+        limits: Limits,
+        progress: SendProgress,
+    ) -> Result<Connection> {
+        self.connect_protocol(destination, Protocol::Ssh, limits, progress)
+            .await
+    }
+
+    /// PostgreSQL with a mandatory SSLRequest upgrade and the configured TLS 1.3 roots and pins.
+    /// The returned stream is encrypted; cleartext and MD5 authentication remain refused by
+    /// the custodian's SASL adapter.
+    pub async fn connect_postgres(
+        &self,
+        destination: Destination,
+        limits: Limits,
+        progress: SendProgress,
+    ) -> Result<Connection> {
+        self.connect_protocol(destination, Protocol::Postgres, limits, progress)
+            .await
+    }
+
     /// SMTP over implicit TLS (`smtps`, port 465) or mandatory STARTTLS (`smtp`,
     /// default port 25, or explicit submission port 587); ports require operator grants.
     /// STARTTLS consumes the cleartext negotiation and replays the original SMTP greeting on
@@ -275,7 +317,7 @@ impl Network {
         limits: Limits,
         progress: SendProgress,
     ) -> Result<Connection> {
-        self.connect_mail(destination, Protocol::Smtps, limits, progress)
+        self.connect_protocol(destination, Protocol::Smtps, limits, progress)
             .await
     }
 
@@ -289,11 +331,11 @@ impl Network {
         limits: Limits,
         progress: SendProgress,
     ) -> Result<Connection> {
-        self.connect_mail(destination, Protocol::Imaps, limits, progress)
+        self.connect_protocol(destination, Protocol::Imaps, limits, progress)
             .await
     }
 
-    async fn connect_mail(
+    async fn connect_protocol(
         &self,
         destination: Destination,
         protocol: Protocol,
@@ -319,10 +361,69 @@ impl Network {
     }
 }
 
-/// An established, pinned TLS connection with application-write tracking. No raw
+// Protocol encryption belongs to rustls (TLS) or to the SSH adapter (SSH). The socket
+// itself never escapes, so deadlines, byte caps and send-progress tracking remain common.
+enum Transport {
+    Tls(Box<TlsStream<TcpStream>>),
+    Ssh(TcpStream),
+}
+impl AsyncRead for Transport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Ssh(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tls(s) => Pin::new(s).poll_write(cx, bytes),
+            Self::Ssh(s) => Pin::new(s).poll_write(cx, bytes),
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+            Self::Ssh(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Ssh(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.is_write_vectored(),
+            Self::Ssh(s) => s.is_write_vectored(),
+        }
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Ssh(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
+/// An established, pinned protocol connection with application-write tracking. No raw
 /// socket extraction or TLS bypass is exposed. Any I/O error poisons the stream.
 pub struct Connection {
-    stream: TlsStream<TcpStream>,
+    stream: Transport,
     progress: SendProgress,
     pub(crate) deadline: Pin<Box<Sleep>>,
     pub(crate) origin: Origin,
@@ -371,7 +472,10 @@ impl Connection {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<()> {
-        self.stream
+        let Transport::Tls(stream) = &self.stream else {
+            return Err(Error::new(ErrorKind::CapabilityAbsent));
+        };
+        stream
             .get_ref()
             .1
             .export_keying_material(output, label, context)
