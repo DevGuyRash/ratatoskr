@@ -241,7 +241,7 @@ impl OperationSpec {
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             _ => {}
         }
-        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon) {
+        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon | Interrupt) {
             result.push(F::DurablyQueued);
         }
         if matches!(self.id, MessageSend | MessageEdit) {
