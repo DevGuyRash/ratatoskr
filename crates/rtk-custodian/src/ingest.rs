@@ -411,11 +411,12 @@ impl Custodian {
         let token = crate::issuer::decode(&response.body)?;
         if token
             .token_type
+            .as_ref()
             .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bearer"))
         {
             return Err(Error::failed("unsupported issuer token type"));
         }
-        let scope = match (token.subject, token.scope) {
+        let scope = match (&token.subject, &token.scope) {
             (Some(subject), Some(scope))
                 if !subject.is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
             {
@@ -423,7 +424,7 @@ impl Custodian {
                     issuer: rtk_net::Destination::parse(&spec.token_url)?
                         .url()
                         .to_owned(),
-                    subject: subject.to_owned(),
+                    subject: subject.as_str().to_owned(),
                     scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
                 })
             }

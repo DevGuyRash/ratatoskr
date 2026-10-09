@@ -406,10 +406,14 @@ impl Custodian {
         let expires_in = token.expires_in.ok_or_else(fixed_error)?;
         if !token
             .token_type
+            .as_ref()
             .is_some_and(|t| t.eq_ignore_ascii_case("Bearer"))
             || expires_in == 0
             || expires_in > lifetime.as_millis() / 1000
-            || token.scope.is_some_and(|s| s != plan.scope)
+            || token
+                .scope
+                .as_ref()
+                .is_some_and(|s| s.as_str() != plan.scope)
             || token
                 .ext_expires_in
                 .is_some_and(|s| s > lifetime.as_millis() / 1000)

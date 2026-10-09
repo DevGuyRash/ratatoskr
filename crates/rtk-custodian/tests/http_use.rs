@@ -2088,19 +2088,40 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
         "refresh_token":data_encoding::HEXLOWER.encode(&random32()), "unknown":{"credential":value}})).unwrap();
     let invalid = vec![
         serde_json::to_vec(&json!({"access_token":value,"token_type":"unsupported"})).unwrap(),
-        br#"{"access_token":"escaped\u0041credential","expires_in":60}"#.to_vec(),
         serde_json::to_vec(&json!({"access_token":value,"expires_in":value})).unwrap(),
         serde_json::to_vec(&json!({"access_token":"x".repeat(16385),"refresh_token":value}))
             .unwrap(),
         format!(r#"{{"access_token":"{value}","access_token":"{value}"}}"#).into_bytes(),
     ];
-    for (body, expected_success) in
-        std::iter::once((valid, true)).chain(invalid.into_iter().map(|b| (b, false)))
+    let escaped =
+        br#"{"access_\u0074oken":"escaped\u0041credential\/part","expires_in":60,"refresh_token":"unused\u0041"}"#
+            .to_vec();
+    for (index, (body, expected_success)) in [(valid, true), (escaped, true)]
+        .into_iter()
+        .chain(invalid.into_iter().map(|b| (b, false)))
+        .enumerate()
     {
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
-        let fake = Fake::start(&ca, move |_| Reply::Raw(200, vec![], body.clone())).await;
+        let expected = if index == 1 {
+            "escapedAcredential/part"
+        } else {
+            &value
+        };
+        let authorization = format!("Bearer {expected}");
+        let fake = Fake::start(&ca, move |seen| {
+            if seen.path == "/token" {
+                return Reply::Raw(200, vec![], body.clone());
+            }
+            assert_eq!(seen.authorization.as_deref(), Some(authorization.as_str()));
+            Reply::Json(
+                200,
+                json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}),
+            )
+        })
+        .await;
         let mut config = env.config();
+        config.reviewed_adapters.insert(reviewed("acme-http"));
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
         let custodian = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
@@ -2140,6 +2161,26 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
         );
         let encoded = rtk_codec::to_vec(&answer).unwrap();
         assert!(!encoded.windows(value.len()).any(|w| w == value.as_bytes()));
+        if expected_success {
+            custodian
+                .accept(sealed(answer), creator.facts(IngestOrigin::Exchange))
+                .await
+                .unwrap();
+            let cell = Cell::register(&custodian, env.now()).await;
+            done(
+                &custodian
+                    .use_secret(cell.call(
+                        &creator,
+                        &p,
+                        "bound:acme-http:get_order",
+                        &params(&[("order", text("o1"))]),
+                        UseEffect::Internal,
+                        None,
+                        env.now(),
+                    ))
+                    .await,
+            );
+        }
     }
 }
 
