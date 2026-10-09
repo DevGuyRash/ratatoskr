@@ -11,7 +11,7 @@ use rtkd_core::{
 use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
-async fn local_api_reference_groups_round_trip_after_up() {
+async fn local_api_reference_groups_round_trip_after_up_and_broker_dies_with_parent() {
     let mut fixture = common::DaemonFixture::start().await;
     let up = fixture
         .client
@@ -87,7 +87,68 @@ async fn local_api_reference_groups_round_trip_after_up() {
             ..
         }
     ));
-    let _ = fixture.child.kill().await;
+    #[cfg(target_os = "linux")]
+    let broker_pid = {
+        let parent = fixture.child.id().unwrap();
+        let mut brokers = std::collections::BTreeSet::new();
+        for task in std::fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
+            let children = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+            for pid in children.split_whitespace() {
+                let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+                if command.split(|byte| *byte == 0).any(|arg| arg == b"broker") {
+                    brokers.insert(pid.parse::<i32>().unwrap());
+                }
+            }
+        }
+        assert_eq!(brokers.len(), 1, "up owns one separate broker process");
+        brokers.into_iter().next().unwrap()
+    };
+    fixture.child.kill().await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match std::fs::read_to_string(format!("/proc/{broker_pid}/stat")) {
+                    Ok(stat) => {
+                        let (_, fields) = stat.rsplit_once(") ").unwrap();
+                        if matches!(fields.split_whitespace().next(), Some("Z" | "X")) {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => panic!("broker process state: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // A broken lifetime binding must fail without leaving this test's broker serving.
+        if stopped.is_err() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(broker_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        stopped.expect("the embedded broker exits after abrupt daemon death");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn embedded_broker_refuses_an_already_missing_parent_before_loading_configuration() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtkd"))
+        .args(["broker", "--parent-pid", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(rtk_api::outcomes::exit_code(&Outcome::CapabilityAbsent) as i32)
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("managed parent exited before child entry")
+    );
 }
 
 #[tokio::test]

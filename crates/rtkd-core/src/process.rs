@@ -89,6 +89,17 @@ impl ProcessRole {
     }
 }
 
+/// Bind a managed role to its expected parent before starting threads or loading keys.
+/// Checking the supplied PID also closes the window where the parent died before child entry.
+#[cfg(target_os = "linux")]
+pub fn prepare_managed_child(expected_parent: u32) -> Result<()> {
+    prepare_child_process(true)?;
+    if expected_parent <= 1 || nix::unistd::getppid().as_raw() as u32 != expected_parent {
+        return Err(Error::absent("managed parent exited before child entry"));
+    }
+    Ok(())
+}
+
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox
 /// re-execs use this home for inherited-descriptor and parent-lifetime handling.
 #[cfg(target_os = "linux")]

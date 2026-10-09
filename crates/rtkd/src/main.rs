@@ -32,6 +32,10 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Internal lifetime binding for the daemon's embedded broker child.
+        #[cfg(target_os = "linux")]
+        #[arg(long, hide = true)]
+        parent_pid: Option<u32>,
     },
     Bridge {
         platform: String,
@@ -73,6 +77,14 @@ fn main() {
 }
 fn entry() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if let Command::Broker {
+        parent_pid: Some(parent),
+        ..
+    } = &cli.command
+    {
+        rtkd_core::process::prepare_managed_child(*parent)?;
+    }
     #[cfg(unix)]
     if matches!(cli.command, Command::Custodian) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Custodian)?;
@@ -122,6 +134,7 @@ fn entry() -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            ..
         } => {
             #[cfg(feature = "broker")]
             {

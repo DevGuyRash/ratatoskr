@@ -300,8 +300,13 @@ impl EndpointRuntime {
             rtk_sdk::local_broker::connector(&directory, port, Arc::new(rtk_env::SystemClock))
                 .map_err(domain)?;
         drop(listener);
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .arg("broker")
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.arg("broker");
+        #[cfg(target_os = "linux")]
+        command
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string());
+        let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
             .env_clear()
