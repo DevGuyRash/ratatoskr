@@ -198,3 +198,36 @@ fn own_license_symlinks_cannot_copy_host_contents_into_a_release() {
     assert!(license::stage(root, &[], &root.join("stage")).is_err());
     assert!(!root.join("stage/LICENSE-MIT").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn release_staging_refuses_destination_and_vendor_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace.package]\nlicense='Apache-2.0 OR MIT'\n",
+    )
+    .unwrap();
+    for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
+        std::fs::write(dir.join(name), "license text").unwrap();
+    }
+    let staging = dir.join("staging");
+    std::fs::create_dir(&staging).unwrap();
+    let host = dir.join("host");
+    std::fs::write(&host, "untouched").unwrap();
+    std::os::unix::fs::symlink(&host, staging.join("LICENSE-MIT")).unwrap();
+    assert!(
+        license::stage(dir, &[], &staging)
+            .unwrap_err()
+            .contains("symlink")
+    );
+    assert_eq!(std::fs::read_to_string(&host).unwrap(), "untouched");
+    std::fs::remove_file(staging.join("LICENSE-MIT")).unwrap();
+    std::os::unix::fs::symlink(dir, staging.join("vendor")).unwrap();
+    assert!(
+        license::archive(dir, &[], &staging, &dir.join("release.tar"))
+            .unwrap_err()
+            .contains("symlink")
+    );
+}

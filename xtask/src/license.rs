@@ -116,8 +116,18 @@ pub fn stage(root: &Path, packages: &[Package], destination: &Path) -> Result<()
     }
     std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
-        std::fs::copy(root.join(name), destination.join(name))
-            .map_err(|e| format!("cannot stage {name}: {e}"))?;
+        let target = destination.join(name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!(
+                    "{} must be a regular file, not a symlink",
+                    target.display()
+                ));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+        std::fs::copy(root.join(name), target).map_err(|e| format!("cannot stage {name}: {e}"))?;
     }
     Ok(())
 }
@@ -132,6 +142,9 @@ pub fn archive(
 ) -> Result<(), String> {
     stage(root, packages, staging)?;
     let vendor = staging.join("vendor");
+    if !std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.is_dir()) {
+        return Err("release requires a regular vendor directory, not a symlink".into());
+    }
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(&vendor)
         .map_err(|e| format!("release requires a complete vendor notice set: {e}"))?
