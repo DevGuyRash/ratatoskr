@@ -99,6 +99,11 @@ impl BoundEmailSigner {
     }
 }
 
+fn filename_parameter(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
 fn address(s: &str) -> Result<()> {
     if s.is_empty()
         || s.len() > 254
@@ -234,7 +239,7 @@ pub fn protect(
         {
             return Err(Outcome::Malformed.into());
         }
-        inner.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",url::form_urlencoded::byte_serialize(file.name.as_bytes()).collect::<String>(),data_encoding::BASE64.encode(&file.bytes)));
+        inner.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
     }
     inner.push_str(&format!("--{boundary}--\r\n"));
     let mut rng = rng;
@@ -309,7 +314,7 @@ pub fn mirror_mail(
         {
             return Err(Outcome::Malformed.into());
         }
-        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",url::form_urlencoded::byte_serialize(file.name.as_bytes()).collect::<String>(),data_encoding::BASE64.encode(&file.bytes)));
+        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
     }
     message.push_str(&format!("--{boundary}--\r\n"));
     Ok(message.into_bytes())
