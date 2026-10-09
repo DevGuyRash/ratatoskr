@@ -343,6 +343,10 @@ where
             return Err(error);
         }
         rebuild_directory(&shared).await;
+        shared.tracker.spawn(crate::device_sessions::run(
+            shared.clone(),
+            sessions.clone(),
+        ));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
         for _ in 0..PUSH_WORKERS {
             shared

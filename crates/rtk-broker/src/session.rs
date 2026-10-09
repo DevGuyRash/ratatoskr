@@ -150,6 +150,7 @@ type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 
 /// An established session.
 pub(crate) struct Session {
+    pub(crate) cluster_managed: bool,
     /// Admission lasts for every reference to the session, including an outstanding request.
     _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) id: SessionId,
@@ -191,6 +192,15 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 impl Sessions {
+    pub(crate) fn cluster_sessions(&self) -> Vec<Arc<Session>> {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|session| session.cluster_managed)
+            .cloned()
+            .collect()
+    }
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             pending: Mutex::default(),
@@ -376,6 +386,7 @@ impl Sessions {
         let closer = Arc::new(Closer::default());
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
+            cluster_managed: true,
             _permit: self.reserve(shared)?,
             id: verified.session,
             caller: caller.clone(),
@@ -393,6 +404,7 @@ impl Sessions {
             closer: closer.clone(),
             liveness: liveness.clone(),
         });
+        crate::device_sessions::claim(shared, self, &session).await?;
         shared
             .hub
             .register(
@@ -509,6 +521,7 @@ impl Sessions {
             None => Liveness::passive(),
         });
         let session = Arc::new(Session {
+            cluster_managed: false,
             _permit: self.reserve(shared)?,
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),
@@ -561,6 +574,20 @@ impl Sessions {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        if session.cluster_managed {
+            let shared_task = shared.clone();
+            let device = session.caller.device;
+            let principal = session.caller.principal;
+            let id = session.id;
+            shared.tracker.spawn(async move {
+                tokio::select! {
+                    () = shared_task.cancel.cancelled() => {}
+                    result = crate::device_sessions::release(&shared_task, principal, device, id) => {
+                        if let Err(error) = result { tracing::warn!(%error, "device ownership expires after unsuccessful release"); }
+                    }
+                }
+            });
+        }
         self.live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -745,6 +772,7 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        crate::device_sessions::check(shared, self).await?;
         let mut live = self.live.lock().await;
         let mut outbox = self.outbox.lock().await;
         outbox.fill(shared, &mut live, max).await
@@ -1247,7 +1275,9 @@ where
             .collect();
     }
     let started = tokio::time::Instant::now();
-    let result = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
+    let result = if let Err(error) = crate::device_sessions::check(shared, session).await {
+        Err(error)
+    } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed
         && !is_read(frame.cap.as_str(), &frame.op)
     {
         // Fail-closed (§19 step 3): cursor reads only. Nothing is dispatched, admitted,
@@ -1976,7 +2006,9 @@ where
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
             if shared.journals.mode() != crate::journal::ServingMode::FailClosed
-                && !shared.journals.needs_repair(rtk_proto::Scope::Space(read.space))
+                && !shared
+                    .journals
+                    .needs_repair(rtk_proto::Scope::Space(read.space))
                 && !delivery_allowed(shared, read.space, item.seq, recipient).await?
             {
                 continue;

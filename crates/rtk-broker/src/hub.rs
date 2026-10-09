@@ -213,7 +213,7 @@ impl Liveness {
     }
 
     /// Whether the client answers now (WSS) or is in contact (HTTPS).
-    async fn alive(&self) -> bool {
+    pub(crate) async fn alive(&self) -> bool {
         match &self.probes {
             Some(probes) => {
                 let (answer, answered) = tokio::sync::oneshot::channel();

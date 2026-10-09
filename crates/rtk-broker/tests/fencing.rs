@@ -14,6 +14,58 @@ use rtk_types::Outcome;
 
 on_both! {
     a_deposed_sequencer_is_fenced_at_storage => deposed_sequencer;
+    different_processes_probe_and_fence_duplicate_devices => clustered_devices;
+}
+
+async fn clustered_devices(env: Env) {
+    let a_config = write_config(&env, &env.path("device-node-a"), "");
+    let b_config = write_config(&env, &env.path("device-node-b"), "");
+    let mut a = Process::spawn(&a_config, None, false).await;
+    let b = Process::spawn(&b_config, None, false).await;
+    let identity = env.org.identity();
+    let mut first = Client::connect(a.addr, &env.ca, &identity).await;
+    assert_eq!(
+        Client::establish(b.addr, &env.ca, &identity, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(
+        first.ended(WAIT).await,
+        Some(Some(Outcome::DeviceDuplicate)),
+        "the existing copy was positively probed and fenced on the other process"
+    );
+    a.stop().await;
+    b.stop().await;
+    a = Process::spawn(&a_config, None, false).await;
+    let b = Process::spawn(&b_config, None, false).await;
+    for address in [a.addr, b.addr] {
+        assert_eq!(
+            Client::establish(address, &env.ca, &identity, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::DeviceDuplicate),
+            "the shared duplicate flag survives both process restarts"
+        );
+    }
+    let reconnecting = env.org.identity();
+    let first = Client::connect(a.addr, &env.ca, &reconnecting).await;
+    first.abort();
+    let second = Client::connect(b.addr, &env.ca, &reconnecting).await;
+    second.close().await;
+
+    let orphan = env.org.identity();
+    let mut old = Client::connect(a.addr, &env.ca, &orphan).await;
+    a.signal("STOP");
+    // A silent/unreachable owner is not a positive clone observation. Its lease can expire;
+    // once the process resumes, the shared ownership fence closes the old session.
+    let mut replacement = Client::connect(b.addr, &env.ca, &orphan).await;
+    a.signal("CONT");
+    assert_eq!(old.ended(WAIT).await, Some(Some(Outcome::TimedOut)));
+    create_space(&mut replacement).await;
+    replacement.close().await;
+    a.stop().await;
+    b.stop().await;
 }
 
 /// The lease row's time to live in these tests.

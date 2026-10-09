@@ -46,6 +46,7 @@ mod broker;
 pub mod config;
 mod context;
 mod delivery_outcome;
+mod device_sessions;
 mod directory;
 mod error;
 pub mod federation;
