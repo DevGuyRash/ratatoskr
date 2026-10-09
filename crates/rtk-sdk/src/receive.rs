@@ -690,10 +690,26 @@ fn buffer(
 ) -> Result<()> {
     let key = seq_key(statement.space, statement.seq);
     match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
-        Some(existing) => {
+        Some(mut existing) => {
             if existing.annotation().statement.header_digest != statement.header_digest {
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
+            } else if let (
+                Sequenced::Delivery { deliver: held, .. },
+                Sequenced::Delivery {
+                    deliver: incoming, ..
+                },
+            ) = (&mut existing, item)
+                && held.mls.is_empty()
+                && !incoming.mls.is_empty()
+                && held.header.digest()? == statement.header_digest
+                && incoming.header.digest()? == statement.header_digest
+            {
+                // A membership commit cannot advance without its ciphertext. Fill the
+                // matching placeholder, retaining its authenticated position and freshness;
+                // drain still authenticates and validates the complete MLS delivery.
+                held.mls.clone_from(&incoming.mls);
+                ctx.tx.put(kind::AHEAD, &key, &existing)?;
             }
             Ok(())
         }

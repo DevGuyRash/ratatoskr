@@ -390,6 +390,138 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
     }
 }
 
+async fn a_header_only_commit_accepts_its_full_retransmission_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 7801, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 7802, PrincipalKind::Human).await;
+    let carol = Member::enroll(pki, 7803, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    let before = bob.endpoint.space_info(space).await.unwrap();
+    common::join(pki, &alice, &a, &carol, space).await;
+    let id = alice
+        .endpoint
+        .send_text(
+            space,
+            before.main_thread,
+            "after the restored commit".into(),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let items: Vec<_> = broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|item| item.annotation.statement.seq > before.cursor)
+        .collect();
+    let at = items
+        .iter()
+        .position(|item| item.header.statement.op_class == rtk_types::OpClass::Membership)
+        .expect("the Add commit");
+    for item in &items[..at] {
+        bob.endpoint.process_delivery(item.clone()).await.unwrap();
+    }
+    let commit = items[at].clone();
+    let mut header_only = commit.clone();
+    header_only.mls.clear();
+    bob.endpoint.process_delivery(header_only).await.unwrap();
+    for item in &items[at + 1..] {
+        bob.endpoint.process_delivery(item.clone()).await.unwrap();
+    }
+    let waiting = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(waiting.epoch, before.epoch);
+    assert_eq!(waiting.cursor.0 + 1, commit.annotation.statement.seq.0);
+    assert_eq!(status(&bob, space, message).await, None);
+
+    // An unrelated signed header cannot fill the placeholder, even with its broker annotation.
+    let mut mismatched = commit.clone();
+    mismatched.header = items.last().unwrap().header.clone();
+    assert!(
+        bob.endpoint
+            .process_delivery(mismatched)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        waiting.cursor
+    );
+    let reports = bob.endpoint.process_delivery(commit.clone()).await.unwrap();
+    assert!(reports.iter().all(|report| report.denial.is_none()));
+    let after = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert!(after.members.contains(&carol.principal));
+    assert_eq!(after.cursor, message.seq);
+    assert_eq!(
+        status(&bob, space, message).await,
+        Some(HistoryStatus::Validated)
+    );
+    assert!(matches!(bob.endpoint.body(message).await.unwrap().payload,
+        Payload::Text(text) if text.text == "after the restored commit"));
+    assert!(
+        bob.endpoint
+            .process_delivery(commit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().epoch,
+        after.epoch
+    );
+    a.close().await;
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_only_commit_accepts_its_full_retransmission_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_header_only_commit_accepts_its_full_retransmission_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_only_commit_accepts_its_full_retransmission_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_header_only_commit_accepts_its_full_retransmission_case(&pki, &broker).await;
+}
+
 async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_case<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
