@@ -362,11 +362,7 @@ impl Custodian {
         };
         prepared.domain = domain.clone();
         let manifest = bound.manifest();
-        if matches!(
-            manifest.kind,
-            crate::adapter::AdapterKind::Crypto | crate::adapter::AdapterKind::Decrypt
-        ) && domain != manifest.domain
-        {
+        if domain != manifest.domain {
             prepared.plan_error = Some(outside());
         }
         #[cfg(feature = "adapter-llm")]
