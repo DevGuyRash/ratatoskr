@@ -330,7 +330,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** `CancellationToken` and `TaskTracker` for structured task ownership (ED-19), codecs for framed IPC.
 - **Alternatives considered:** hand-rolled cancellation over `watch` channels (repeated in every service).
 - **Attack surface:** privileged position — framing codecs parse IPC bytes; unsafe/native — 29 `unsafe` sites; reachable code — codecs and synchronization helpers; publishers — 23 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `rt` (its defaults are empty).
+- **Features:** `default-features = false`; `rt` (its defaults are empty). The `rtk-ffi` C integration fixture additionally enables `codec` as a dev-dependency for cancellation-safe framed Unix transport; shipped FFI code does not enable it.
 
 ### `futures`
 
@@ -855,3 +855,7 @@ The workspace declaration of `rtk-broker` disables its default features so embed
 - **Alternatives considered:** a hand-written Markdown recognizer would mishandle escaped and nested link syntax. The adopted parser is used without an HTML renderer.
 - **Attack surface:** at most 32 KiB of authenticated but untrusted comment text; only HTTPS URLs on GitHub's attachment paths become files, and transfers still pass the custodian/network policy. No HTML or script is executed.
 - **Features:** `default-features = false`; optional under `rtk-bridges/github`.
+
+### `rtk-ffi` surface reuse
+
+The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded frontend grammar and `tokio` with `rt-multi-thread` for one owned runtime per endpoint. Operation outcomes come directly from `rtk-api`; cryptography, key custody, storage, identity, network policy and protocol decisions remain in their existing crates. No additional external dependency or generator is introduced. `include/rtk.h` is handwritten and checked by a compiled C client and a C++ header compilation; using the installed C compiler in tests avoids shipping a binding generator or C build dependency. The FFI's unsafe surface is limited to exported symbols, borrowed input/output byte ranges and synchronous callbacks; it does not construct handles from raw pointers or expose Rust allocation ownership.

@@ -1,3 +1,528 @@
-//! Surfaces: C ABI over the SDK.
+//! C ABI over the endpoint SDK, PRD §17.5 (DMN-17.5-LIBRARY).
 //!
-//! PRD: §17.5.
+//! The trusted Rust host supplies SDK configuration, key stores and network policy through
+//! [`prepare`], [`prepare_existing`], [`prepare_connector`] and [`prepare_enrollment_token`].
+//! C receives opaque integer handles only. See `include/rtk.h` and `README.md` for the C
+//! ownership, threading, UTF-8, error and callback contracts. No exported function accepts
+//! or returns a private key, credential value, recovery code or custodian secret value.
+//!
+//! Synchronous C calls must run outside Tokio runtime contexts. They serialize mutations
+//! per client with fail-fast `overloaded` admission. Event callbacks run on the polling
+//! thread, never on a runtime worker, and may call client operations. There are no detached
+//! FFI workers: each client owns its runtime and SDK broker driver; free closes and joins it.
+
+mod driver;
+mod handles;
+mod operations;
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
+
+use handles::{Configuration, Resource};
+use rtk_identity::EnrollmentToken;
+use rtk_sdk::{Connector, Endpoint, EndpointConfig, SdkError, WssConnector};
+use rtk_store::EndpointStore;
+use rtk_types::{HasOutcome, Outcome};
+use serde_json::json;
+use tokio::runtime::{Handle, Runtime};
+use tokio::sync::watch;
+
+/// Maximum input and result buffer length, shared with the local API.
+pub const MAX_BYTES: usize = rtk_api::dto::MAX_JSON_BYTES;
+/// Maximum event wait; callers can poll again without losing the SDK's change signal.
+pub const MAX_WAIT_MS: u32 = 60_000;
+/// Storage for every outcome spelling in the current `rtk-api` catalogue (tested).
+pub const OUTCOME_BYTES: usize = 192;
+
+/// ABI v1 result. `code` is exactly `rtk_api::outcomes::exit_code` for a reported outcome.
+/// Success has `code == 0` and `outcome_len == 0`. `value` is documented per function:
+/// a handle, byte count, or zero. A nonzero code may still carry an owned result buffer
+/// (notably `send`: `durably-queued` and the outbox ID, or a ceremony proposal ID).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RtkResult {
+    pub code: u32,
+    pub outcome_len: u32,
+    pub value: u64,
+    pub outcome: [u8; OUTCOME_BYTES],
+}
+
+impl RtkResult {
+    fn success(value: u64) -> Self {
+        Self {
+            code: 0,
+            value,
+            outcome_len: 0,
+            outcome: [0; OUTCOME_BYTES],
+        }
+    }
+
+    fn reported(outcome: Outcome, value: u64) -> Self {
+        let text = outcome.to_string();
+        if text.len() > OUTCOME_BYTES {
+            return Self::panic();
+        }
+        let mut result = Self::success(value);
+        result.code = u32::from(rtk_api::outcomes::exit_code(&outcome));
+        result.outcome_len = text.len() as u32;
+        result.outcome[..text.len()].copy_from_slice(text.as_bytes());
+        result
+    }
+
+    fn panic() -> Self {
+        // No allocation or user-defined destructor runs while containing an unwind.
+        let mut result = Self::success(0);
+        result.code = u32::from(rtk_api::outcomes::exit_code(&Outcome::OutcomeUnknown {
+            reason: None,
+        }));
+        let text = b"outcome-unknown";
+        result.outcome[..text.len()].copy_from_slice(text);
+        result.outcome_len = text.len() as u32;
+        result
+    }
+}
+
+fn boundary(f: impl FnOnce() -> Result<RtkResult, Outcome>) -> RtkResult {
+    match catch_unwind(AssertUnwindSafe(|| match f() {
+        Ok(result) => result,
+        Err(outcome) => RtkResult::reported(outcome, 0),
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            // A panic payload may itself have a panicking destructor. It must not unwind
+            // through C. Only this exceptional payload is intentionally leaked.
+            std::mem::forget(payload);
+            RtkResult::panic()
+        }
+    }
+}
+
+fn outside_runtime() -> Result<(), Outcome> {
+    if Handle::try_current().is_ok() {
+        Err(Outcome::Malformed)
+    } else {
+        Ok(())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, Outcome> {
+    mutex.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => Outcome::Overloaded,
+        TryLockError::Poisoned(_) => Outcome::OutcomeUnknown { reason: None },
+    })
+}
+
+fn buffer(slot: handles::Reservation, value: serde_json::Value) -> Result<u64, Outcome> {
+    let bytes = serde_json::to_vec(&value).map_err(|_| Outcome::Failed)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(Outcome::Overloaded);
+    }
+    slot.finish(Resource::Buffer(bytes))
+}
+
+fn sdk_error(slot: handles::Reservation, error: SdkError) -> Result<RtkResult, Outcome> {
+    let value = if let SdkError::CeremonyRequired(id) = &error {
+        buffer(slot, json!({"proposal_id": id}))?
+    } else {
+        0
+    };
+    Ok(RtkResult::reported(error.outcome(), value))
+}
+
+struct Session {
+    endpoint: Endpoint,
+    broker: Option<driver::Driver>,
+}
+
+struct Client {
+    session: Mutex<Option<Session>>,
+    streams: AtomicUsize,
+    runtime: Runtime,
+}
+
+impl Client {
+    fn close(&self) -> Result<(), Outcome> {
+        outside_runtime()?;
+        // No new stream or operation can be admitted while closing. Poison is recovered
+        // only for teardown, never for another domain operation.
+        let mut session = match self.session.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::WouldBlock) => return Err(Outcome::Overloaded),
+            Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+        };
+        if self.streams.load(Ordering::Acquire) != 0 {
+            return Err(Outcome::Overloaded);
+        }
+        if let Some(mut session) = session.take() {
+            if let Some(broker) = session.broker.take() {
+                self.runtime.block_on(broker.close());
+            }
+            drop(session);
+        }
+        Ok(())
+    }
+}
+
+struct EventStream {
+    client: Arc<Client>,
+    state: Mutex<StreamState>,
+    cancelled: watch::Sender<bool>,
+}
+
+struct StreamState {
+    changes: watch::Receiver<u64>,
+    initial: bool,
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        self.client.streams.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Provision the host's SDK store and configuration without exposing key material to C.
+/// `reopen` selects SDK `Endpoint::open` (including its safe-rejoin checks) instead of
+/// `Endpoint::create`. The returned handle must be freed even after client creation.
+/// Configuration is consumed once by `rtk_client_create`, including on SDK failure.
+pub fn prepare(store: EndpointStore, config: EndpointConfig, reopen: bool) -> Result<u64, Outcome> {
+    handles::insert(Resource::Configuration(Mutex::new(Some(
+        Configuration::New(Box::new((store, config)), reopen),
+    ))))
+}
+
+/// Provision an endpoint already managed by a trusted host. C owns its clone; the host can
+/// continue feeding authenticated identity/KT/burn/startup evidence through the SDK.
+pub fn prepare_existing(endpoint: Endpoint) -> Result<u64, Outcome> {
+    handles::insert(Resource::Configuration(Mutex::new(Some(
+        Configuration::Attached(endpoint),
+    ))))
+}
+
+/// Provision an outbound WSS connector built under the host's `rtk-net` network policy.
+/// The connector is consumed once by `rtk_client_connect`; its handle still needs freeing.
+pub fn prepare_connector(connector: WssConnector) -> Result<u64, Outcome> {
+    handles::insert(Resource::Connector(Box::new(Mutex::new(Some(connector)))))
+}
+
+/// Provision a zeroizing enrollment token. C can use the handle for `enrollment-proof` and
+/// free it, but cannot read, print or serialize the token. Keep it only as long as needed.
+pub fn prepare_enrollment_token(token: Arc<EnrollmentToken>) -> Result<u64, Outcome> {
+    handles::insert(Resource::Token(token))
+}
+
+/// Attach an SDK transport supplied by the trusted host (for example authenticated IPC).
+/// Replacing a live broker driver is refused. Like C calls, run this outside a Tokio context.
+pub fn connect<C: Connector>(client: u64, connector: C) -> Result<(), Outcome> {
+    outside_runtime()?;
+    let client = handles::client(client)?;
+    let mut session = lock(&client.session)?;
+    let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
+    if session.broker.is_some() {
+        return Err(Outcome::CasConflict);
+    }
+    let _enter = client.runtime.enter();
+    session.broker = Some(driver::Driver::start(session.endpoint.clone(), connector));
+    Ok(())
+}
+
+/// Create one client from a provisioned configuration. `value` is an owned client handle.
+// SAFETY: All exported symbols use the unique rtk_ prefix and match include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        let resource = handles::get(configuration)?;
+        let Resource::Configuration(config) = &*resource else {
+            return Err(Outcome::Malformed);
+        };
+        let slot = handles::Reservation::new()?;
+        let config = lock(config)?.take().ok_or(Outcome::Malformed)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| Outcome::Failed)?;
+        let endpoint = match config {
+            Configuration::Attached(endpoint) => endpoint,
+            Configuration::New(pair, reopen) => {
+                let (store, config) = *pair;
+                let result = if reopen {
+                    runtime.block_on(Endpoint::open(store, config))
+                } else {
+                    runtime.block_on(Endpoint::create(store, config))
+                };
+                match result {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return sdk_error(slot, error),
+                }
+            }
+        };
+        let client = Client {
+            session: Mutex::new(Some(Session {
+                endpoint,
+                broker: None,
+            })),
+            streams: AtomicUsize::new(0),
+            runtime,
+        };
+        Ok(RtkResult::success(
+            slot.finish(Resource::Client(Arc::new(client)))?,
+        ))
+    })
+}
+
+/// Start an owned SDK broker driver. Connection and authentication proceed asynchronously;
+/// send remains durably queued while offline. `value` is zero.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_client_connect(client: u64, connector: u64) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        let resource = handles::get(connector)?;
+        let Resource::Connector(connector) = &*resource else {
+            return Err(Outcome::Malformed);
+        };
+        let connector = lock(connector)?.take().ok_or(Outcome::Malformed)?;
+        connect(client, connector)?;
+        Ok(RtkResult::success(0))
+    })
+}
+
+/// Execute a UTF-8 JSON frontend operation. `value`, when nonzero, is an owned JSON buffer.
+///
+/// # Safety
+/// For non-null `data` and nonzero `len <= MAX_BYTES`, `data` must point to `len` initialized
+/// readable bytes in one allocation, unchanged for this call. Null with nonzero length and
+/// oversized ranges may be passed and are rejected before access. No pointer is retained.
+/// Invalid UTF-8/JSON is refused; zero length never accesses `data`.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usize) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        let text = std::str::from_utf8(bytes).map_err(|_| Outcome::Malformed)?;
+        let request =
+            serde_json::from_str::<operations::Request>(text).map_err(|_| Outcome::Malformed)?;
+        let client = handles::client(client)?;
+        let mut session = lock(&client.session)?;
+        let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
+        let slot = handles::Reservation::new()?;
+        let result = client
+            .runtime
+            .block_on(operations::execute(&session.endpoint, request));
+        // SDK flush is a bounded, nonblocking hint. Outbox persistence is the authority.
+        if let Some(broker) = &session.broker {
+            broker.flush();
+        }
+        match result {
+            Ok((value, outcome)) => {
+                let handle = buffer(slot, value)?;
+                Ok(match outcome {
+                    Some(outcome) => RtkResult::reported(outcome, handle),
+                    None => RtkResult::success(handle),
+                })
+            }
+            Err(error) => sdk_error(slot, error),
+        }
+    })
+}
+
+/// # Safety
+/// For a nonempty accepted length the caller guarantees one live readable initialized allocation
+/// of `len` bytes and no mutation for the returned borrow. The borrow never leaves the C call.
+unsafe fn input<'a>(data: *const u8, len: usize) -> Result<&'a [u8], Outcome> {
+    if len > MAX_BYTES || len > isize::MAX as usize {
+        return Err(Outcome::Malformed);
+    }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() {
+        return Err(Outcome::Malformed);
+    }
+    // SAFETY: The caller's contract establishes allocation, initialization and lifetime; u8 has
+    // alignment 1, and the non-null and isize length checks above establish slice requirements.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+/// Return the size of an immutable output buffer in `value`; this value is not a handle.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_buffer_len(buffer: u64) -> RtkResult {
+    boundary(|| {
+        let resource = handles::get(buffer)?;
+        let Resource::Buffer(bytes) = &*resource else {
+            return Err(Outcome::Malformed);
+        };
+        Ok(RtkResult::success(bytes.len() as u64))
+    })
+}
+
+/// Copy a whole output buffer. `value` is bytes copied, not a handle. Short capacity is
+/// `malformed` and writes nothing. No terminator is written (embedded NUL is ordinary data).
+///
+/// # Safety
+/// If the buffer exists, capacity is sufficient, and `destination` is non-null with nonzero
+/// length, `destination` must identify writable
+/// storage for at least the buffer's length, without concurrent readers or writers. Null or
+/// short capacity is rejected before access. The destination must not overlap library memory.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_buffer_copy(
+    buffer: u64,
+    destination: *mut u8,
+    capacity: usize,
+) -> RtkResult {
+    boundary(|| {
+        let resource = handles::get(buffer)?;
+        let Resource::Buffer(bytes) = &*resource else {
+            return Err(Outcome::Malformed);
+        };
+        if capacity < bytes.len() || (!bytes.is_empty() && destination.is_null()) {
+            return Err(Outcome::Malformed);
+        }
+        if !bytes.is_empty() {
+            // SAFETY: Source is pinned by resource's Arc during the copy, and the caller owns
+            // a disjoint writable destination of the checked size for this call.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
+            }
+        }
+        Ok(RtkResult::success(bytes.len() as u64))
+    })
+}
+
+/// Subscribe to the SDK's coalescing change signal (inbox, outbox and space changes).
+/// The first poll immediately supplies the current revision so callers can load a snapshot.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_stream_create(client: u64) -> RtkResult {
+    boundary(|| {
+        let client = handles::client(client)?;
+        let session = lock(&client.session)?;
+        let session = session.as_ref().ok_or(Outcome::TargetUnavailable)?;
+        let changes = session.endpoint.changes();
+        client.streams.fetch_add(1, Ordering::AcqRel);
+        let (cancelled, _) = watch::channel(false);
+        let stream = EventStream {
+            client: client.clone(),
+            state: Mutex::new(StreamState {
+                changes,
+                initial: true,
+            }),
+            cancelled,
+        };
+        Ok(RtkResult::success(handles::insert(Resource::Stream(
+            Arc::new(stream),
+        ))?))
+    })
+}
+
+/// Callback invoked synchronously on the polling thread. The revision is a change signal,
+/// not a message cursor; reload inbox/outbox/space state using SDK operations.
+pub type RtkEventCallback = unsafe extern "C" fn(context: *mut c_void, revision: u64);
+
+/// Wait for one change and call the callback once. Idle timeout succeeds without a callback;
+/// `value` is 1 if a callback ran, otherwise 0 (not a handle). Cancelled streams return
+/// `target-unavailable`. Only one poll may run per stream; another poll returns `overloaded`.
+///
+/// # Safety
+/// A non-null callback must have this ABI and remain callable throughout the call. It owns
+/// the validity of `context` and may not throw, unwind, longjmp, or retain borrowed Rust data.
+/// No context pointer is retained by the library. Callbacks may use client operations and
+/// cancel this stream; recursively polling/freeing this stream returns `overloaded`.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_stream_poll(
+    stream: u64,
+    timeout_ms: u32,
+    callback: Option<RtkEventCallback>,
+    context: *mut c_void,
+) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        let callback = callback.ok_or(Outcome::Malformed)?;
+        if timeout_ms > MAX_WAIT_MS {
+            return Err(Outcome::Malformed);
+        }
+        let stream = handles::stream(stream)?;
+        let mut state = lock(&stream.state)?;
+        let mut cancelled = stream.cancelled.subscribe();
+        if *cancelled.borrow() {
+            return Err(Outcome::TargetUnavailable);
+        }
+        let ready = if state.initial {
+            state.initial = false;
+            true
+        } else {
+            stream.client.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => Err(Outcome::TargetUnavailable),
+                    changed = state.changes.changed() => changed.map(|_| true).map_err(|_| Outcome::TargetUnavailable),
+                    _ = tokio::time::sleep(Duration::from_millis(u64::from(timeout_ms))) => Ok(false),
+                }
+            })?
+        };
+        if ready {
+            if *cancelled.borrow() {
+                return Err(Outcome::TargetUnavailable);
+            }
+            let revision = *state.changes.borrow_and_update();
+            // SAFETY: The caller supplied a callback/context valid for this synchronous call.
+            // No client/table lock is held. The stream poll guard prevents concurrent callbacks
+            // and successful free until this invocation has returned.
+            unsafe {
+                callback(context, revision);
+            }
+        }
+        Ok(RtkResult::success(u64::from(ready)))
+    })
+}
+
+/// Request cancellation from any thread (also from a callback). Wakes a pending poll.
+/// Already admitted callbacks may finish; successful free is the quiescence boundary.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_stream_cancel(stream: u64) -> RtkResult {
+    boundary(|| {
+        handles::stream(stream)?.cancelled.send_replace(true);
+        Ok(RtkResult::success(0))
+    })
+}
+
+/// Release any handle exactly once. Zero is a no-op; stale/wrong handles are `malformed`.
+/// A busy stream/client or a client with live streams returns `overloaded`, retains the
+/// handle, and must be retried after polls and streams have been stopped/freed. Client free
+/// closes and joins the SDK driver before dropping its runtime. Free never starts a retry.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_free(handle: u64) -> RtkResult {
+    boundary(|| {
+        if handle == 0 {
+            return Ok(RtkResult::success(0));
+        }
+        let resource = handles::get(handle)?;
+        match &*resource {
+            Resource::Client(client) => client.close()?,
+            Resource::Stream(stream) => {
+                let _poll = lock(&stream.state)?;
+                stream.cancelled.send_replace(true);
+                handles::remove(handle)?;
+                return Ok(RtkResult::success(0));
+            }
+            _ => {}
+        }
+        handles::remove(handle)?;
+        Ok(RtkResult::success(0))
+    })
+}
+
+#[cfg(test)]
+mod memory_tests;
