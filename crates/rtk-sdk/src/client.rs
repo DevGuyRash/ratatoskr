@@ -810,7 +810,13 @@ async fn handle_frame(
         let end: CursorEnd = frame.open()?;
         if let Some(after) = inflight.read_after.get(&end.space).copied() {
             if end.through < after {
-                return Err(Outcome::BrokerRecordRegressed.into());
+                endpoint.set_regressed(true);
+                status.send_replace(ClientStatus::BrokerRegressed {
+                    space: end.space,
+                    held: after,
+                    broker: end.through,
+                });
+                return Ok(None);
             }
             if end.through > after {
                 // A page boundary is not the stream's high-water mark. Read until the

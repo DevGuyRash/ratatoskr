@@ -229,10 +229,10 @@ impl EndpointRuntime {
     /// Public HTTPS origin of the live embedded sequencer, for its static locator pages.
     pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
         let mut broker = self.broker.lock().await;
-        if let Some(session) = broker.as_mut() {
-            if session.child.try_wait()?.is_none() {
-                return Ok(Some(format!("https://127.0.0.1:{}", session.port)));
-            }
+        if let Some(session) = broker.as_mut()
+            && session.child.try_wait()?.is_none()
+        {
+            return Ok(Some(format!("https://127.0.0.1:{}", session.port)));
         }
         Ok(None)
     }
