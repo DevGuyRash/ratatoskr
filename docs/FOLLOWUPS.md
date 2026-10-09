@@ -108,9 +108,17 @@ Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
 
 ## rtk-broker
 
-Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+Source reviews: `.git/verify-final-w3-rtk-broker.md` and `.git/verify-final-w3-rtk-broker-minor.md`. The final minor round resolved N1–N6 and P1–P2. The earlier APNs HTTP/2 item from `.git/review-c-ipc-net.md` is also resolved by the provider implementation and conforming HTTP/2 fixture.
 
-- **APNs push** (`push.rs`): dispatch through `Network::send_http2` with ALPN `h2` and the APNs authorization, topic and push-type headers. Replace the stale “egress client has no HTTP/2” refusal rationale and add a conforming APNs HTTP/2 sink beside the FCM fixture.
+- **W2 capacity evidence** (`THROUGHPUT.md`, `rtk-e2e`): the live fan-out and catch-up regressions prove bounded batching and reduced durable commit counts, not PRD §15.3 W2's sustained 15,000 recipient deliveries/s, bounded memory or latency in other spaces. Run the complete workload on named reference hardware and storage before making a capacity claim; per-recipient reads and writes remain proportional to fan-out.
+- **Federation test storage latency** (`tests/federation.rs`): the final verifier observed `a_large_snapshot_is_backpressured_and_resumed::sqlite` exceed its 30-second watchdog on contended `/storage` and pass in 14 seconds with the default tmpfs temporary directory. Its 1,050 sequential durable commits make the watchdog sensitive to fsync latency; retain this environment caveat without treating it as a throughput certification or weakening the replay assertions.
+
+## rtk-sdk
+
+Source reviews: `.git/verify-final-w3-rtk-sdk.md` and `.git/verify-final-w3-rtk-sdk-r7.md`. Round 7 resolved N1–N2, M1–M3 and the W1 feature-map documentation advisory; the accepted declines leave the following future obligations.
+
+- **Historical device-key rotation** (`facts.rs`, `evidence.rs`): `PrincipalFacts` currently carries no device-key rotation record, so reachable devices retain their certificate keys. When rotation is added, make `evidence::historical_key` select the key in force at the signature time and test replay across rotation; do not assume the current key authenticates historical evidence.
+- **W1 fleet certification** (`rtk-e2e`, `docs/feature-map-b.md`): the SDK's WSS session test proves wake delivery, message content and all three receipts under a hang watchdog. PRD §15.3 W1 requires fleet p99 with 300 active and 5,000 dormant agents, 200 spaces and 20 messages/s on published reference hardware with the build and configuration named. The feature map now assigns that measurement to the fleet benchmark; no per-message debug timing result certifies W1.
 
 ## rtkd-core
 
