@@ -11,7 +11,12 @@ use rtk_types::Seq;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let broker = env.start(Start::default()).await;
+    let broker = env
+        .start(Start {
+            clock: Some(std::sync::Arc::new(rtk_env::ManualClock::new(now()))),
+            ..Start::default()
+        })
+        .await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut recipients = Vec::new();
     for _ in 0..5 {

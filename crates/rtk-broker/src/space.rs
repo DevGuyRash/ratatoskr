@@ -313,11 +313,20 @@ where
         {
             let mut requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
             let mut replies = vec![(requests.len(), reply)];
-            // Drain work already waiting. A lone decision has no batching timer; a page is
-            // one command, and arrivals during the preceding commit are coalesced here.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
+            // A lone decision has no batching wait. Once concurrent work is already queued,
+            // allow its other recipients the remaining bounded window to join the commit.
             while requests.len() < shared.limits.space_mailbox {
-                match rx.try_recv() {
-                    Ok(Command::Deliver {
+                let next = if replies.len() == 1 {
+                    rx.try_recv().ok()
+                } else {
+                    tokio::time::timeout_at(deadline, rx.recv())
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                match next {
+                    Some(Command::Deliver {
                         recipient,
                         seqs,
                         reply,
@@ -325,7 +334,7 @@ where
                         replies.push((seqs.len(), reply));
                         requests.extend(seqs.into_iter().map(|seq| (recipient, seq)));
                     }
-                    Ok(command) => {
+                    Some(command) => {
                         pending = Some(command);
                         break;
                     }
