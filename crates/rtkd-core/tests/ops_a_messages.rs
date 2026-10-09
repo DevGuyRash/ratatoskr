@@ -28,10 +28,11 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
 #[tokio::test]
 async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
     let mut daemon = Daemon::start().await;
-    let up = daemon.up().await;
+    // Creating a local space without `up` leaves the broker disconnected deliberately.
+    let space = completed(daemon.call::<SpaceCreate>(&support::solo()).await).space;
     let other = completed(daemon.call::<SpaceCreate>(&support::solo()).await);
     let inbox = InboxRequest {
-        page: page(Some(up.solo.space), 10),
+        page: page(Some(space), 10),
         wait: DurationMs::ZERO,
         mentioned: false,
         replied_to: false,
@@ -46,7 +47,7 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
             .messages
             .is_empty()
     );
-    let request = send(up.solo.space);
+    let request = send(space);
     outcome(
         daemon.call::<MessageSend>(&request).await,
         Outcome::DurablyQueued,
@@ -112,7 +113,19 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
 #[tokio::test]
 async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() {
     let mut daemon = Daemon::start().await;
+    let space = completed(daemon.call::<SpaceCreate>(&support::solo()).await).space;
+    let offline_checkpoint = completed(
+        daemon
+            .call::<Checkpoint>(&CheckpointRequest { space })
+            .await,
+    )
+    .checkpoint
+    .decode()
+    .unwrap();
+    assert_eq!(offline_checkpoint.statement.space, space);
+    assert_eq!(offline_checkpoint.statement.position, rtk_types::Seq(0));
     let up = daemon.up().await;
+    assert_eq!(up.solo.space, space);
     let missing = rtk_types::MessageRef {
         space: up.solo.space,
         seq: rtk_types::Seq(42),
@@ -186,13 +199,18 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
     .decode()
     .unwrap();
     assert_eq!(checkpoint.statement.space, up.solo.space);
-    assert_eq!(checkpoint.statement.position, rtk_types::Seq(0));
+    // Publishing the space sequences exactly one initial policy notice before user traffic.
+    assert_eq!(checkpoint.statement.position, rtk_types::Seq(1));
     assert_eq!(checkpoint.statement.signer, up.device);
+    assert_eq!(offline_checkpoint.statement.signer, up.device);
     daemon.stop();
     let sdk = rtkd_core::endpoint::EndpointRuntime::open(daemon.state.path())
         .await
         .unwrap();
     checkpoint.verify(&sdk.endpoint().device_key()).unwrap();
+    offline_checkpoint
+        .verify(&sdk.endpoint().device_key())
+        .unwrap();
 }
 
 #[tokio::test]

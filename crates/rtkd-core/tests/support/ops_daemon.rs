@@ -1,5 +1,5 @@
-//! Real daemon and custodian fixture for the ops-a families. The daemon on this base has no
-//! embedded broker/client assembly; these tests exercise its available local/offline paths.
+//! Real daemon and custodian fixture for the operation families. Calling `up` starts the
+//! embedded broker; tests of offline paths create spaces directly without calling `up`.
 #![allow(dead_code)]
 
 #[path = "../../../rtk-testkit/src/bin.rs"]
