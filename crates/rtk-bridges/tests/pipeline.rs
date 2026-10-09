@@ -1231,12 +1231,12 @@ where
             .as_slice(),
         b"attachment plaintext"
     );
-    let rtk_proto::Payload::External(body) = bob.endpoint.body(message).await.unwrap().payload
+    let rtk_proto::Payload::External(external) = bob.endpoint.body(message).await.unwrap().payload
     else {
         panic!("external");
     };
     let content: rtk_bridges::ingest::InboundMessage =
-        serde_json::from_slice(&body.content).unwrap();
+        serde_json::from_slice(&external.content).unwrap();
     assert_eq!(content.text, "a file");
     assert_eq!(content.attachment_refusals.len(), 1);
     assert_eq!(content.attachment_refusals[0].index, 0);
