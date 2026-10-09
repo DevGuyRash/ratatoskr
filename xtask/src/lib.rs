@@ -21,6 +21,7 @@ pub mod forbid_unsafe;
 pub mod license;
 pub mod minimal;
 pub mod results;
+pub mod sans_io;
 pub mod secrets;
 pub mod tiers;
 pub mod workspace;

@@ -6,11 +6,12 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, license, minimal, results, secrets, tiers, workspace};
+use xtask::{deps, forbid_unsafe, license, minimal, results, sans_io, secrets, tiers, workspace};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
   license  exact Apache-2.0 OR MIT license and both release license files
   dco      author Signed-off-by trailers after the documented main baseline
   ci       every check below, plus fmt --check, clippy -D warnings, tests, and
@@ -53,6 +54,7 @@ fn main() -> ExitCode {
         (Some("minimal"), None) => check_minimal(),
         (Some("license"), None) => check_license(),
         (Some("dco"), None) => check_dco(),
+        (Some("sans-io"), None) => check_sans_io(),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -72,6 +74,7 @@ fn ci() -> Step {
     check_secrets()?;
     check_license()?;
     check_dco()?;
+    check_sans_io()?;
     cargo(&[
         "deny",
         "--locked",
@@ -156,6 +159,10 @@ fn check_license() -> Step {
 
 fn check_dco() -> Step {
     report("dco", license::dco(&workspace::root(), license::DCO_START)?)
+}
+
+fn check_sans_io() -> Step {
+    report("sans-io", sans_io::check(&workspace::packages()?)?)
 }
 
 fn check_unsafe() -> Step {

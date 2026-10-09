@@ -19,6 +19,8 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+proc-macro2 = { version = "1.0.107", default-features = false }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }
