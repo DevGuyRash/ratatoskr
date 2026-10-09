@@ -446,15 +446,19 @@ async fn an_unreviewed_adapter_is_never_labeled_opaque_and_admits_no_mediated_us
         .iter()
         .filter(|e| (1..=8).contains(&e.queue))
         .collect();
+    let mut positions = queue.iter().map(|e| e.queue).collect::<Vec<_>>();
+    assert!(positions.windows(2).all(|p| p[0] <= p[1]));
+    positions.dedup();
     assert_eq!(
-        queue.iter().map(|e| e.queue).collect::<Vec<_>>(),
+        positions,
         (1..=8).collect::<Vec<_>>(),
         "every E1 queue position is reported, in order"
     );
-    assert!(queue.iter().all(
-        |e| e.status == rtk_custodian::adapter::AdapterStatus::NotBuilt
-            && e.label.contains("pass-through")
-    ));
+    assert!(queue.iter().all(|e| match e.status {
+        rtk_custodian::adapter::AdapterStatus::NotBuilt => e.label.contains("pass-through"),
+        rtk_custodian::adapter::AdapterStatus::Built =>
+            !e.opacity_claim && e.evidence == rtk_types::EvidenceStatus::Unreviewed,
+    }));
     let acme = evidence
         .iter()
         .find(|e| e.id == "secret.adapter.acme-http")

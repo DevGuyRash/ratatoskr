@@ -249,6 +249,7 @@ impl Env {
 
     pub fn config(&self) -> CustodianConfig {
         CustodianConfig {
+            verifier: None,
             store: StoreConfig::Sqlite(self.db()),
             key_store: self.key_store.clone(),
             clock: self.clock.clone(),
@@ -504,6 +505,7 @@ impl Cell {
 
 pub fn gate_facts(now: Timestamp) -> GateFacts {
     GateFacts {
+        model_reservation: None,
         caller_is_agent: true,
         enforcement: EnforcementClass::X1,
         authority_allowed: true,
@@ -611,6 +613,8 @@ pub enum Reply {
     Hangup,
     /// Answer after a delay.
     Delayed(u64, Box<Reply>),
+    /// Deterministic coordination for in-flight retry tests.
+    Wait(Arc<tokio::sync::Notify>, Box<Reply>),
 }
 
 type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
@@ -660,6 +664,11 @@ async fn reply(
             Reply::Hangup => Err(std::io::Error::other("hang up")),
             Reply::Delayed(ms, inner) => {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                reply = *inner;
+                continue;
+            }
+            Reply::Wait(ready, inner) => {
+                ready.notified().await;
                 reply = *inner;
                 continue;
             }
@@ -835,6 +844,7 @@ pub enum ChildCall {
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
 pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> CustodianConfig {
     CustodianConfig {
+        verifier: None,
         store: StoreConfig::Sqlite(dir.join("custodian.db")),
         key_store: key_file(dir),
         clock,
@@ -850,7 +860,10 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: BTreeSet::from(["acme-http".to_owned()]),
+        reviewed_adapters: BTreeSet::from([
+            "acme-http".to_owned(),
+            "assertion-exchange".to_owned(),
+        ]),
     }
 }
 

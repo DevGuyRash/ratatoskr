@@ -7,11 +7,25 @@
 //! the result through the operation's generated response type. A key adapter builds the object
 //! it signs from typed fields in a fixed format, so no raw sign, MAC or decrypt over
 //! agent-chosen bytes exists anywhere (Appendix F).
+#[cfg(feature = "adapter-aws")]
+pub mod aws;
+#[cfg(feature = "adapter-cloud")]
+pub mod cloud;
+#[cfg(feature = "adapter-git")]
+pub mod git;
 pub mod harness;
 #[cfg(feature = "adapter-http")]
 pub mod http;
+#[cfg(feature = "adapter-llm")]
+pub mod llm;
+#[cfg(feature = "adapter-registry")]
+pub mod packages;
+#[cfg(feature = "adapter-postgres")]
+pub mod postgres;
 pub(crate) mod registry;
 pub mod schema;
+#[cfg(feature = "adapter-ssh")]
+pub mod ssh;
 
 #[cfg(feature = "adapter-crypto")]
 pub(crate) mod crypto;
@@ -33,6 +47,9 @@ pub use schema::{
 /// What an adapter plans from: the operation, its typed parameters and document, and the
 /// creator-signed clause they were admitted under. Never the credential.
 pub struct PlanInput<'a> {
+    /// A provider-call reservation supplied by the authenticated gate, verified against the
+    /// passport and its journaled attempt before planning.
+    pub model_reservation: Option<&'a crate::model::ModelReservation>,
     /// The operation.
     pub operation: &'static OperationManifest,
     /// Its parameters (already admitted by the policy clause).
@@ -55,7 +72,7 @@ pub struct PlanInput<'a> {
 
 /// An HTTP request built entirely by an adapter. Its origin is the policy's pinned destination;
 /// only the custodian adds the credential, and only where the manifest places it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpPlan {
     /// The fixed method.
     pub method: ::http::Method,
@@ -70,8 +87,22 @@ pub struct HttpPlan {
 }
 
 /// The custodian-side step an adapter asks for.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Plan {
+    #[cfg(feature = "adapter-cloud")]
+    Assertion(Box<cloud::AssertionPlan>),
+    /// A PostgreSQL connection authenticated by custodian-owned SCRAM.
+    #[cfg(feature = "adapter-postgres")]
+    Postgres(postgres::PostgresPlan),
+    /// An SSH service command over a custodian-owned, pinned connection.
+    #[cfg(feature = "adapter-ssh")]
+    Ssh(ssh::SshPlan),
+    /// Smart-HTTP with canonical git-object projection.
+    #[cfg(feature = "adapter-git")]
+    Git(git::GitPlan),
+    /// A modeled AWS request re-signed inside the custodian.
+    #[cfg(feature = "adapter-aws")]
+    Aws(aws::AwsPlan),
     /// Send an HTTP request to the pinned destination.
     Http(HttpPlan),
     /// Sign or MAC exactly these adapter-built bytes with the key, under the manifest's scheme.
@@ -85,6 +116,25 @@ pub enum Plan {
     },
     /// Decrypt an adapter-validated ciphertext with the key.
     Decrypt(Vec<u8>),
+}
+
+impl Plan {
+    pub(crate) fn uses_network(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            #[cfg(feature = "adapter-cloud")]
+            Self::Assertion(_) => true,
+            #[cfg(feature = "adapter-postgres")]
+            Self::Postgres(_) => true,
+            #[cfg(feature = "adapter-ssh")]
+            Self::Ssh(_) => true,
+            #[cfg(feature = "adapter-git")]
+            Self::Git(_) => true,
+            #[cfg(feature = "adapter-aws")]
+            Self::Aws(_) => true,
+            _ => false,
+        }
+    }
 }
 
 /// The result of a custodian-side step.
@@ -121,6 +171,40 @@ pub trait BoundAdapter: Send + Sync {
     fn plan(&self, input: &PlanInput<'_>) -> Result<Plan>;
     /// Project a step's result; a result that does not match is the one fixed typed error.
     fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish>;
+}
+
+/// One source of installed adapter facts for both admission and the handle's current label.
+pub(crate) fn admission_metadata<'a>(
+    manifest: &AdapterManifest,
+    clause: &UseClause,
+    reviewed: bool,
+    reflection: &'a rtk_secrets::twin::ReflectionBook,
+    twin: Option<&'a rtk_secrets::twin::TwinGate>,
+) -> rtk_secrets::machine::AdapterAdmission<'a> {
+    let (operation, domain) = match &clause.form {
+        rtk_secrets::policy::UseForm::Bound {
+            operation, domain, ..
+        } => (manifest.operation(operation).ok(), domain.as_str()),
+        _ => (None, ""),
+    };
+    let key_bound = matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt);
+    rtk_secrets::machine::AdapterAdmission {
+        reviewed,
+        reflection,
+        grammar_valid: operation.is_some(),
+        parameters_safe: true,
+        safe_idempotent_read: operation.is_some_and(|op| op.safe_idempotent),
+        key_bound,
+        crypto_output: operation.and_then(|op| op.output),
+        signing_authority: signing_authority(manifest, domain, clause),
+        reads_own_verifier: false,
+        entire_object_gate_built: key_bound,
+        twin,
+        issuer_can_mint_twin: false,
+        compares_every_call: true,
+        issuer_expiring_credentials: manifest.id == "assertion-exchange",
+        whole_value_candidate: manifest.id == "webhook-verify",
+    }
 }
 
 /// The custodian's signature or MAC over adapter-built bytes, under the manifest's scheme.
@@ -208,6 +292,21 @@ pub(crate) fn signing_authority(
     domain: &str,
     clause: &UseClause,
 ) -> Option<(String, String)> {
+    if manifest.id == "assertion-exchange" {
+        return Some(("RFC 7523 assertions for the policy-pinned issuer, account and scope; resulting authority stays in custody".into(), "the pinned provider account".into()));
+    }
+    #[cfg(feature = "adapter-ssh")]
+    if manifest.id == "ssh" {
+        return Some((
+            if clause.name.ends_with(":host_exec") {
+                "host authority: the separately granted host command"
+            } else {
+                "git service commands on the pinned repository"
+            }
+            .into(),
+            "the pinned SSH account".into(),
+        ));
+    }
     #[cfg(feature = "adapter-crypto")]
     if let Some(statement) = crypto::signing_authority(manifest, domain, clause) {
         return Some(statement);

@@ -8,8 +8,9 @@ use zeroize::Zeroizing;
 /// The words every handle and `rtk explain secret` use for scrubbing.
 pub const SCRUBBING_IS_ADVISORY: &str = "scrubbing is advisory: it replaces the value and its common encodings (raw, base64, hex, URL encoding) where they appear, and it does not catch a transformed value or an agent that tries";
 
-/// Encodings shorter than this are not scanned: they would match ordinary output by chance.
-const MIN_PATTERN: usize = 8;
+/// Short credentials still need accident scrubbing. False positives are preferable to
+/// returning an exact echoed password; this remains advisory for transformations.
+const MIN_PATTERN: usize = 1;
 
 pub(crate) struct Scrubber {
     patterns: Vec<Zeroizing<Vec<u8>>>,
@@ -33,8 +34,8 @@ fn base64_windows(
     }
 }
 
-fn percent_encode(value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(value.len() * 3);
+fn percent_encode(value: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len() * 3));
     for &b in value {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b);
@@ -46,6 +47,21 @@ fn percent_encode(value: &[u8]) -> Vec<u8> {
 }
 
 impl Scrubber {
+    /// Add a component of a structured credential (for example an AWS session token).
+    pub(crate) fn extend(&mut self, value: &[u8]) {
+        self.patterns.extend(Self::new(value).patterns);
+        self.patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        self.patterns.dedup_by(|a, b| a.as_slice() == b.as_slice());
+    }
+    pub(crate) fn for_kind(value: &[u8], kind: rtk_types::SecretKind) -> Self {
+        let mut scrubber = Self::new(value);
+        if kind == rtk_types::SecretKind::Login
+            && let Some(at) = value.iter().position(|b| *b == b':')
+        {
+            scrubber.extend(&value[at + 1..]);
+        }
+        scrubber
+    }
     pub(crate) fn new(value: &[u8]) -> Self {
         let mut patterns = vec![Zeroizing::new(value.to_vec())];
         patterns.push(Zeroizing::new(
@@ -57,11 +73,20 @@ impl Scrubber {
         base64_windows(value, &data_encoding::BASE64, &mut patterns);
         base64_windows(value, &data_encoding::BASE64URL, &mut patterns);
         let url = percent_encode(value);
-        if url != value {
-            patterns.push(Zeroizing::new(url.clone()));
-            patterns.push(Zeroizing::new(
-                String::from_utf8_lossy(&url).to_lowercase().into_bytes(),
-            ));
+        if url.as_slice() != value {
+            let mut lowercase = url.clone();
+            let mut i = 0;
+            while i + 2 < lowercase.len() {
+                if lowercase[i] == b'%' {
+                    lowercase[i + 1].make_ascii_lowercase();
+                    lowercase[i + 2].make_ascii_lowercase();
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            patterns.push(url);
+            patterns.push(lowercase);
         }
         patterns.retain(|p| p.len() >= MIN_PATTERN);
         patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));

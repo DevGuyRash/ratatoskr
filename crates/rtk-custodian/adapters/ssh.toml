@@ -1,0 +1,42 @@
+id = "ssh"
+domain = "ssh"
+kind = "crypto"
+feature = "adapter-ssh"
+review = "unreviewed"
+queue = 2
+placement = { kind = "signer", scheme = "ssh-userauth" }
+reflection = "The key signs only the proxy's own SSH user-authentication transcript after a pinned host-key check. No agent socket or forwarding channel is exposed."
+leaks = "Git service output, or explicitly granted host-authority command output, exit status and timing."
+max_response_bytes = 524288
+
+[[operations]]
+name = "git_upload_pack"
+effect = "E1"
+class = "MRA-1"
+safe_idempotent = true
+output = "attached-signature"
+content = { max = 524288 }
+params = [{ name = "username", type = "text", max = 64, charset = "id", fixed = true },
+ { name = "repository", type = "text", max = 1024, charset = "printable", fixed = true }]
+projection = [{ name = "stdout_base64", type = "text", max = 700000, rule = "compared" }, { name = "status", type = "integer", min = 0, max = 255, rule = "compared" }]
+
+[[operations]]
+name = "git_receive_pack"
+effect = "E3"
+class = "MRA-1"
+safe_idempotent = false
+output = "attached-signature"
+content = { max = 524288 }
+params = [{ name = "username", type = "text", max = 64, charset = "id", fixed = true },
+ { name = "repository", type = "text", max = 1024, charset = "printable", fixed = true }]
+projection = [{ name = "stdout_base64", type = "text", max = 700000, rule = "compared" }, { name = "status", type = "integer", min = 0, max = 255, rule = "compared" }]
+
+[[operations]]
+name = "host_exec"
+effect = "E3"
+class = "MRA-1"
+safe_idempotent = false
+output = "attached-signature"
+params = [{ name = "username", type = "text", max = 64, charset = "id", fixed = true },
+ { name = "command", type = "enum", values = ["uname", "uptime"], fixed = true }]
+projection = [{ name = "stdout_base64", type = "text", max = 700000, rule = "compared" }, { name = "status", type = "integer", min = 0, max = 255, rule = "compared" }]

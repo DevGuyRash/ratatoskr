@@ -775,3 +775,30 @@ mod untrusted_input {
         }
     }
 }
+
+/// F2: a generator's known key kind cannot be relabeled to evade the custody floor.
+#[tokio::test]
+async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let policy = policy_for_token(&creator, key, env.now());
+    for spec in [GenerateSpec::Ed25519SigningKey, GenerateSpec::MacKey] {
+        let request = creator.request(
+            &policy,
+            rtk_proto::IngestOrigin::Generate,
+            key,
+            0,
+            env.now(),
+        );
+        assert_eq!(
+            custodian.generate(&creator.context(), request, spec).await,
+            IngestAnswer::Refused(Outcome::PolicyDenied)
+        );
+    }
+    assert_eq!(
+        custodian.explain(policy.handle).await.unwrap_err().outcome,
+        Outcome::NotFound
+    );
+}

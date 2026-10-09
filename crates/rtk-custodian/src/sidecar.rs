@@ -1,0 +1,467 @@
+//! Custodian-terminated egress (§7.11, §17.5, D4). Each request goes through the existing
+//! passport, policy, journal and budget pipeline. This module has no handle-only use API.
+//! The agent holds a per-run placeholder; only the custodian replaces it at the declared
+//! credential position. Responses, including headers, are scrubbed before being persisted.
+use crate::adapter::schema::outside;
+use crate::value::SecretValue;
+use crate::{Custodian, Error, Result};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use rtk_secrets::policy::{ContainedForm, Destination, UseClause, UseForm};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+mod server;
+pub use server::{EgressProxy, PendingUse, ProxyInfo, ProxyPermit, authorization_channel};
+
+pub const MAX_HTTP_BYTES: usize = 512 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+/// Credential-free HTTP request encoded as a use's `content`; its SHA-256 is carried in the
+/// signed `content_sha256` parameter. The proxy obtains that signature from the gate for each
+/// request, after the gate's EffectRunner journals the attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpUse {
+    pub origin: String,
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+    pub placeholder: String,
+}
+
+/// Persisted, scrubbed response. No raw provider error or response is logged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpOutput {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    #[serde(with = "serde_bytes")]
+    pub body: Vec<u8>,
+}
+
+pub(crate) struct ContainedPlan {
+    pub request: HttpUse,
+    pub form: ContainedForm,
+    pub position: String,
+    method_constraint: Option<String>,
+    path_constraint: Option<String>,
+}
+impl ContainedPlan {
+    pub(crate) fn decode(content: &[u8], clause: &UseClause) -> Result<Self> {
+        let UseForm::Contained {
+            form,
+            position,
+            method,
+            path_prefix,
+        } = &clause.form
+        else {
+            return Err(outside());
+        };
+        if !matches!(
+            form,
+            ContainedForm::HttpHeader | ContainedForm::HttpBasic | ContainedForm::FormFill
+        ) {
+            // Local env/file/stdin provisioning is veiled; network tools use this HTTP path
+            // with a placeholder in their env/file/stdin, never a plaintext process secret.
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        let mut request: HttpUse = rtk_codec::from_slice_with_limits(
+            content,
+            rtk_codec::Limits {
+                max_size: MAX_HTTP_BYTES + MAX_HEADER_BYTES,
+                max_depth: 12,
+                max_seq_len: MAX_HTTP_BYTES,
+            },
+        )
+        .map_err(|_| outside())?;
+        request.validate()?;
+        let Destination::Origin { origin, .. } = &clause.destination else {
+            return Err(outside());
+        };
+        if rtk_net::Origin::parse(&request.origin)? != rtk_net::Origin::parse(origin)? {
+            return Err(Error::denied("request left the pinned origin"));
+        }
+        request.origin = rtk_net::Origin::parse(origin)?.as_str().to_owned();
+        if *form == ContainedForm::HttpHeader {
+            clean_headers(&[(position.clone(), String::new())])?;
+        }
+        Ok(Self {
+            request,
+            form: *form,
+            position: position.clone(),
+            method_constraint: method.clone(),
+            path_constraint: path_prefix.clone(),
+        })
+    }
+    pub(crate) fn admission(&self) -> rtk_secrets::machine::ContainedRequest<'_> {
+        rtk_secrets::machine::ContainedRequest {
+            form: self.form,
+            position: &self.position,
+            method: Some(&self.request.method),
+            path: Some(&self.request.path),
+        }
+    }
+}
+use rtk_types::Outcome;
+
+impl HttpUse {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        Ok(rtk_codec::to_vec(self)?)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.body.len() > MAX_HTTP_BYTES
+            || self.placeholder.len() < 16
+            || self.placeholder.len() > 256
+            || !self
+                .placeholder
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !self.path.starts_with('/')
+            || self.path.starts_with("//")
+            || self.path.contains(['#', '\\'])
+            || self.headers.len() > 64
+        {
+            return Err(outside());
+        }
+        let origin = rtk_net::Origin::parse(&self.origin)?;
+        let destination = rtk_net::Destination::parse(&format!("{}{}", self.origin, self.path))?;
+        if destination.protocol() != rtk_net::Protocol::Https
+            || destination.origin() != &origin
+            || destination.url() != format!("{}{}", origin.as_str(), self.path)
+        {
+            return Err(outside());
+        }
+        let method = Method::from_bytes(self.method.as_bytes()).map_err(|_| outside())?;
+        if matches!(method, Method::CONNECT | Method::TRACE) {
+            return Err(outside());
+        }
+        clean_headers(&self.headers)?;
+        Ok(())
+    }
+}
+
+fn clean_headers(headers: &[(String, String)]) -> Result<HeaderMap> {
+    if headers
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum::<usize>()
+        > MAX_HEADER_BYTES
+    {
+        return Err(outside());
+    }
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let name = HeaderName::from_lowercase(name.as_bytes()).map_err(|_| outside())?;
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "forwarded"
+                | "x-forwarded-for"
+                | "x-real-ip"
+        ) {
+            return Err(outside());
+        }
+        if map
+            .insert(name, HeaderValue::from_str(value).map_err(|_| outside())?)
+            .is_some()
+        {
+            return Err(outside());
+        }
+    }
+    Ok(map)
+}
+
+fn substitute(
+    plan: &ContainedPlan,
+    value: &SecretValue,
+) -> Result<(HeaderMap, Zeroizing<Vec<u8>>)> {
+    let mut headers = clean_headers(&plan.request.headers)?;
+    let mut body = Zeroizing::new(plan.request.body.clone());
+    let placeholder = plan.request.placeholder.as_bytes();
+    match plan.form {
+        ContainedForm::HttpHeader | ContainedForm::HttpBasic => {
+            let name = if plan.form == ContainedForm::HttpBasic {
+                http::header::AUTHORIZATION
+            } else {
+                HeaderName::from_bytes(plan.position.as_bytes()).map_err(|_| outside())?
+            };
+            let old = headers.get(&name).ok_or_else(outside)?;
+            let new = if plan.form == ContainedForm::HttpBasic {
+                let encoded = old.as_bytes().strip_prefix(b"Basic ").ok_or_else(outside)?;
+                let decoded = Zeroizing::new(
+                    data_encoding::BASE64
+                        .decode(encoded)
+                        .map_err(|_| outside())?,
+                );
+                let replaced = replace_once(&decoded, placeholder, value.expose())?;
+                Zeroizing::new(
+                    format!("Basic {}", data_encoding::BASE64.encode(&replaced)).into_bytes(),
+                )
+            } else {
+                replace_once(old.as_bytes(), placeholder, value.expose())?
+            };
+            let mut header = HeaderValue::from_bytes(&new)
+                .map_err(|_| Error::denied("credential cannot occupy this header"))?;
+            header.set_sensitive(true);
+            headers.insert(name, header);
+        }
+        ContainedForm::FormFill => {
+            if headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                != Some("application/x-www-form-urlencoded")
+            {
+                return Err(outside());
+            }
+            let text = std::str::from_utf8(&body).map_err(|_| outside())?;
+            let mut fields: Vec<(String, String)> = url::form_urlencoded::parse(text.as_bytes())
+                .into_owned()
+                .collect();
+            if fields.iter().filter(|(k, _)| k == &plan.position).count() != 1 {
+                return Err(outside());
+            }
+            let raw = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+            for (key, field) in &mut fields {
+                if key == &plan.position {
+                    if field != &plan.request.placeholder {
+                        return Err(outside());
+                    }
+                    encoded.append_pair(key, raw);
+                } else {
+                    encoded.append_pair(key, field);
+                }
+            }
+            body = Zeroizing::new(encoded.finish().into_bytes());
+        }
+        _ => return Err(Outcome::CapabilityAbsent.into()),
+    }
+    Ok((headers, body))
+}
+fn replace_once(input: &[u8], needle: &[u8], value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut matches = input
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle);
+    let (offset, _) = matches.next().ok_or_else(outside)?;
+    if matches.next().is_some() {
+        return Err(outside());
+    }
+    let mut result = Zeroizing::new(input[..offset].to_vec());
+    result.extend_from_slice(value);
+    result.extend_from_slice(&input[offset + needle.len()..]);
+    Ok(result)
+}
+
+impl Custodian {
+    pub(crate) async fn execute_contained(
+        &self,
+        plan: &ContainedPlan,
+        destination: &Destination,
+        value: &SecretValue,
+        handle: rtk_types::SecretHandleId,
+    ) -> Result<(Vec<u8>, bool)> {
+        let Destination::Origin { identity_pin, .. } = destination else {
+            return Err(outside());
+        };
+        let origin = &plan.request.origin;
+        let network = self
+            .network(Some(*identity_pin))
+            .ok_or_else(|| Error::from(Outcome::CapabilityAbsent))?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut current = plan.request.path.clone();
+        let mut method =
+            Method::from_bytes(plan.request.method.as_bytes()).map_err(|_| outside())?;
+        let scrubber = crate::scrub::Scrubber::for_kind(
+            value.expose(),
+            if plan.form == ContainedForm::HttpBasic {
+                rtk_types::SecretKind::Login
+            } else {
+                rtk_types::SecretKind::Token
+            },
+        );
+        let mut echo = false;
+        for hop in 0..=MAX_REDIRECTS {
+            let (mut headers, mut body) = substitute(plan, value)?;
+            if method == Method::GET && plan.request.method != "GET" {
+                body.clear();
+                headers.remove(http::header::CONTENT_TYPE);
+            }
+            let target = rtk_net::Destination::parse(&format!("{origin}{current}"))?;
+            if target.origin().as_str() != origin {
+                return Err(Error::denied("redirect left the pin"));
+            }
+            // Apply the creator's method/path constraints to every redirected request too.
+            let request = crate::adapter::HttpPlan {
+                method: method.clone(),
+                path: current.clone(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                body: Vec::new(),
+                credential: false,
+            };
+            let response =
+                tokio::time::timeout_at(deadline, send_raw(&network, target, &request, body))
+                    .await
+                    .map_err(|_| Error::unknown("egress deadline"))??;
+            let mut output = HttpOutput {
+                status: response.status.as_u16(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            for (name, value) in &response.headers {
+                if matches!(
+                    name.as_str(),
+                    "connection"
+                        | "transfer-encoding"
+                        | "content-length"
+                        | "set-cookie"
+                        | "set-cookie2"
+                ) {
+                    continue;
+                }
+                let (clean, found) =
+                    scrubber.scrub(value.as_bytes(), handle.to_string().as_bytes());
+                echo |= found;
+                output.headers.push((
+                    name.to_string(),
+                    String::from_utf8(clean).map_err(|_| outside())?,
+                ));
+            }
+            let (body, found) = scrubber.scrub(&response.body, handle.to_string().as_bytes());
+            echo |= found;
+            output.body = body;
+            if (300..400).contains(&output.status)
+                && let Some(location) = response
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                let base = url::Url::parse(&format!("{origin}{current}")).map_err(|_| outside())?;
+                let next = base.join(location).map_err(|_| outside())?;
+                let parsed = rtk_net::Destination::parse(next.as_str())?;
+                if parsed.origin().as_str() == origin {
+                    if hop == MAX_REDIRECTS {
+                        return Err(Error::unknown("redirect limit"));
+                    }
+                    let next_method = if output.status == 303
+                        || matches!(output.status, 301 | 302) && method == Method::POST
+                    {
+                        Method::GET
+                    } else {
+                        method.clone()
+                    };
+                    // A redirect cannot broaden the original method/path envelope.
+                    if plan
+                        .method_constraint
+                        .as_deref()
+                        .is_some_and(|m| m != next_method.as_str())
+                        || plan
+                            .path_constraint
+                            .as_deref()
+                            .is_some_and(|p| !next.path().starts_with(p))
+                    {
+                        return Err(Error::denied("redirect outside contained constraints"));
+                    }
+                    method = next_method;
+                    current = next
+                        .as_str()
+                        .strip_prefix(origin)
+                        .ok_or_else(outside)?
+                        .to_owned();
+                    continue;
+                }
+            }
+            return Ok((rtk_codec::to_vec(&output)?, echo));
+        }
+        Err(Error::unknown("redirect limit"))
+    }
+}
+
+/// Send over an rtk-net-created connection while retaining redirection headers for the
+/// contained-use redirect rule. Network never follows redirects; this caller owns each hop.
+pub(crate) async fn send_raw(
+    network: &rtk_net::Network,
+    target: rtk_net::Destination,
+    plan: &crate::adapter::HttpPlan,
+    body: Zeroizing<Vec<u8>>,
+) -> Result<rtk_net::HttpResponse> {
+    use http_body_util::BodyExt;
+    let limits = rtk_net::Limits {
+        request_bytes: MAX_HTTP_BYTES,
+        response_bytes: MAX_HTTP_BYTES,
+        ..rtk_net::Limits::default()
+    };
+    let progress = rtk_net::SendProgress::default();
+    let connection = network
+        .connect_https(target.clone(), limits, progress.clone())
+        .await
+        .map_err(|e| Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT))?;
+    let host = target
+        .origin()
+        .as_str()
+        .strip_prefix("https://")
+        .ok_or_else(outside)?;
+    let (mut sender, driver) = hyper::client::conn::http1::handshake::<
+        _,
+        http_body_util::Full<bytes::Bytes>,
+    >(hyper_util::rt::TokioIo::new(connection))
+    .await
+    .map_err(|_| Error::new(Outcome::Failed, crate::net::NOT_SENT))?;
+    let mut request = http::Request::builder()
+        .method(plan.method.clone())
+        .uri(&plan.path)
+        .body(http_body_util::Full::new(bytes::Bytes::from_owner(body)))
+        .map_err(|_| outside())?;
+    for (name, value) in &plan.headers {
+        request.headers_mut().insert(name.clone(), value.clone());
+    }
+    request.headers_mut().insert(
+        http::header::HOST,
+        HeaderValue::from_str(host).map_err(|_| outside())?,
+    );
+    let operation = async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| Error::unknown("egress response missing"))?;
+        let (parts, mut incoming) = response.into_parts();
+        if parts
+            .headers
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 4)
+            .sum::<usize>()
+            > MAX_HEADER_BYTES
+        {
+            return Err(Error::unknown("egress response header bound"));
+        }
+        let mut body = Zeroizing::new(Vec::new());
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|_| Error::unknown("egress response incomplete"))?;
+            if let Ok(chunk) = frame.into_data() {
+                if chunk.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
+                    return Err(Error::unknown("egress response size"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+        }
+        Ok(rtk_net::HttpResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+            first_byte_written: progress.first_byte_written(),
+            internal_exception: None,
+        })
+    };
+    tokio::pin!(operation, driver);
+    tokio::select! { result = &mut operation => result, _ = &mut driver => operation.await }
+}

@@ -77,6 +77,7 @@ pub fn check_reflection(
     let mut projections = Vec::new();
     for credential in credentials {
         let input = PlanInput {
+            model_reservation: None,
             operation: op,
             params,
             content: None,

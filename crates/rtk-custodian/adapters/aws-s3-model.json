@@ -1,0 +1,1035 @@
+{
+  "api_version": "2006-03-01",
+  "credential_issuing": [
+    "CreateSession"
+  ],
+  "operations": {
+    "AbortMultipartUpload": {
+      "allowed_query": [
+        "uploadId"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": [
+        "uploadId"
+      ],
+      "responseCode": 204
+    },
+    "CompleteMultipartUpload": {
+      "allowed_query": [
+        "uploadId"
+      ],
+      "method": "POST",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": [
+        "uploadId"
+      ]
+    },
+    "CopyObject": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [
+        "x-amz-copy-source"
+      ],
+      "required_query": []
+    },
+    "CreateBucket": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "CreateBucketMetadataConfiguration": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/{Bucket}?metadataConfiguration",
+      "required_headers": [],
+      "required_query": []
+    },
+    "CreateBucketMetadataTableConfiguration": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/{Bucket}?metadataTable",
+      "required_headers": [],
+      "required_query": []
+    },
+    "CreateMultipartUpload": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/{Bucket}/{Key+}?uploads",
+      "required_headers": [],
+      "required_query": []
+    },
+    "CreateSession": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?session",
+      "required_headers": [],
+      "required_query": []
+    },
+    "DeleteBucket": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketAnalyticsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?analytics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ],
+      "responseCode": 204
+    },
+    "DeleteBucketCors": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?cors",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketEncryption": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?encryption",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketIntelligentTieringConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?intelligent-tiering",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ],
+      "responseCode": 204
+    },
+    "DeleteBucketInventoryConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?inventory",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ],
+      "responseCode": 204
+    },
+    "DeleteBucketLifecycle": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?lifecycle",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketMetadataConfiguration": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?metadataConfiguration",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketMetadataTableConfiguration": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?metadataTable",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketMetricsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?metrics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ],
+      "responseCode": 204
+    },
+    "DeleteBucketOwnershipControls": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?ownershipControls",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketPolicy": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?policy",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketReplication": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?replication",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketTagging": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?tagging",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteBucketWebsite": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?website",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteObject": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteObjectAnnotation": {
+      "allowed_query": [
+        "annotationName",
+        "versionId"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}/{Key+}?annotation",
+      "required_headers": [],
+      "required_query": [
+        "annotationName"
+      ],
+      "responseCode": 204
+    },
+    "DeleteObjectTagging": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}/{Key+}?tagging",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "DeleteObjects": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/{Bucket}?delete",
+      "required_headers": [],
+      "required_query": []
+    },
+    "DeletePublicAccessBlock": {
+      "allowed_query": [],
+      "method": "DELETE",
+      "requestUri": "/{Bucket}?publicAccessBlock",
+      "required_headers": [],
+      "required_query": [],
+      "responseCode": 204
+    },
+    "GetBucketAbac": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?abac",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketAccelerateConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?accelerate",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketAcl": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?acl",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketAnalyticsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?analytics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "GetBucketCors": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?cors",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketEncryption": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?encryption",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketIntelligentTieringConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?intelligent-tiering",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "GetBucketInventoryConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?inventory",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "GetBucketLifecycle": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?lifecycle",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketLifecycleConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?lifecycle",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketLocation": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?location",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketLogging": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?logging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketMetadataConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?metadataConfiguration",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketMetadataTableConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?metadataTable",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketMetricsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?metrics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "GetBucketNotification": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?notification",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketNotificationConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?notification",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketOwnershipControls": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?ownershipControls",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketPolicy": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?policy",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketPolicyStatus": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?policyStatus",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketReplication": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?replication",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketRequestPayment": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?requestPayment",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketTagging": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?tagging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketVersioning": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?versioning",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetBucketWebsite": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?website",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObject": {
+      "allowed_query": [
+        "response-cache-control",
+        "response-content-disposition",
+        "response-content-encoding",
+        "response-content-language",
+        "response-content-type",
+        "response-expires",
+        "versionId",
+        "partNumber"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectAcl": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?acl",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectAnnotation": {
+      "allowed_query": [
+        "annotationName",
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?annotation",
+      "required_headers": [],
+      "required_query": [
+        "annotationName"
+      ]
+    },
+    "GetObjectAttributes": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?attributes",
+      "required_headers": [
+        "x-amz-object-attributes"
+      ],
+      "required_query": []
+    },
+    "GetObjectLegalHold": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?legal-hold",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectLockConfiguration": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?object-lock",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectRetention": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?retention",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectTagging": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?tagging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetObjectTorrent": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?torrent",
+      "required_headers": [],
+      "required_query": []
+    },
+    "GetPublicAccessBlock": {
+      "allowed_query": [],
+      "method": "GET",
+      "requestUri": "/{Bucket}?publicAccessBlock",
+      "required_headers": [],
+      "required_query": []
+    },
+    "HeadBucket": {
+      "allowed_query": [],
+      "method": "HEAD",
+      "requestUri": "/{Bucket}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "HeadObject": {
+      "allowed_query": [
+        "response-cache-control",
+        "response-content-disposition",
+        "response-content-encoding",
+        "response-content-language",
+        "response-content-type",
+        "response-expires",
+        "versionId",
+        "partNumber"
+      ],
+      "method": "HEAD",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListBucketAnalyticsConfigurations": {
+      "allowed_query": [
+        "continuation-token"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?analytics",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListBucketIntelligentTieringConfigurations": {
+      "allowed_query": [
+        "continuation-token"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?intelligent-tiering",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListBucketInventoryConfigurations": {
+      "allowed_query": [
+        "continuation-token"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?inventory",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListBucketMetricsConfigurations": {
+      "allowed_query": [
+        "continuation-token"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?metrics",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListBuckets": {
+      "allowed_query": [
+        "max-buckets",
+        "continuation-token",
+        "prefix",
+        "bucket-region"
+      ],
+      "method": "GET",
+      "requestUri": "/",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListDirectoryBuckets": {
+      "allowed_query": [
+        "continuation-token",
+        "max-directory-buckets"
+      ],
+      "method": "GET",
+      "requestUri": "/",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListMultipartUploads": {
+      "allowed_query": [
+        "delimiter",
+        "encoding-type",
+        "key-marker",
+        "max-uploads",
+        "prefix",
+        "upload-id-marker"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?uploads",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListObjectAnnotations": {
+      "allowed_query": [
+        "versionId",
+        "max-annotation-results",
+        "annotation-prefix",
+        "continuation-token"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}?annotation",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListObjectVersions": {
+      "allowed_query": [
+        "delimiter",
+        "encoding-type",
+        "key-marker",
+        "max-keys",
+        "prefix",
+        "version-id-marker"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?versions",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListObjects": {
+      "allowed_query": [
+        "delimiter",
+        "encoding-type",
+        "marker",
+        "max-keys",
+        "prefix"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListObjectsV2": {
+      "allowed_query": [
+        "delimiter",
+        "encoding-type",
+        "max-keys",
+        "prefix",
+        "continuation-token",
+        "fetch-owner",
+        "start-after"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}?list-type=2",
+      "required_headers": [],
+      "required_query": []
+    },
+    "ListParts": {
+      "allowed_query": [
+        "max-parts",
+        "part-number-marker",
+        "uploadId"
+      ],
+      "method": "GET",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": [
+        "uploadId"
+      ]
+    },
+    "PutBucketAbac": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?abac",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketAccelerateConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?accelerate",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketAcl": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?acl",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketAnalyticsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?analytics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "PutBucketCors": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?cors",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketEncryption": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?encryption",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketIntelligentTieringConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?intelligent-tiering",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "PutBucketInventoryConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?inventory",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "PutBucketLifecycle": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?lifecycle",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketLifecycleConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?lifecycle",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketLogging": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?logging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketMetricsConfiguration": {
+      "allowed_query": [
+        "id"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?metrics",
+      "required_headers": [],
+      "required_query": [
+        "id"
+      ]
+    },
+    "PutBucketNotification": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?notification",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketNotificationConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?notification",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketOwnershipControls": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?ownershipControls",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketPolicy": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?policy",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketReplication": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?replication",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketRequestPayment": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?requestPayment",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketTagging": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?tagging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketVersioning": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?versioning",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutBucketWebsite": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?website",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObject": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObjectAcl": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?acl",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObjectAnnotation": {
+      "allowed_query": [
+        "versionId",
+        "annotationName"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?annotation",
+      "required_headers": [],
+      "required_query": [
+        "annotationName"
+      ]
+    },
+    "PutObjectLegalHold": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?legal-hold",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObjectLockConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?object-lock",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObjectRetention": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?retention",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutObjectTagging": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?tagging",
+      "required_headers": [],
+      "required_query": []
+    },
+    "PutPublicAccessBlock": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?publicAccessBlock",
+      "required_headers": [],
+      "required_query": []
+    },
+    "RenameObject": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?renameObject",
+      "required_headers": [
+        "x-amz-rename-source"
+      ],
+      "required_query": []
+    },
+    "RestoreObject": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "POST",
+      "requestUri": "/{Bucket}/{Key+}?restore",
+      "required_headers": [],
+      "required_query": []
+    },
+    "SelectObjectContent": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/{Bucket}/{Key+}?select&select-type=2",
+      "required_headers": [],
+      "required_query": []
+    },
+    "UpdateBucketMetadataAnnotationTableConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?metadataAnnotationTable",
+      "required_headers": [],
+      "required_query": []
+    },
+    "UpdateBucketMetadataInventoryTableConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?metadataInventoryTable",
+      "required_headers": [],
+      "required_query": []
+    },
+    "UpdateBucketMetadataJournalTableConfiguration": {
+      "allowed_query": [],
+      "method": "PUT",
+      "requestUri": "/{Bucket}?metadataJournalTable",
+      "required_headers": [],
+      "required_query": []
+    },
+    "UpdateObjectEncryption": {
+      "allowed_query": [
+        "versionId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}?encryption",
+      "required_headers": [],
+      "required_query": []
+    },
+    "UploadPart": {
+      "allowed_query": [
+        "partNumber",
+        "uploadId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [],
+      "required_query": [
+        "partNumber",
+        "uploadId"
+      ]
+    },
+    "UploadPartCopy": {
+      "allowed_query": [
+        "partNumber",
+        "uploadId"
+      ],
+      "method": "PUT",
+      "requestUri": "/{Bucket}/{Key+}",
+      "required_headers": [
+        "x-amz-copy-source"
+      ],
+      "required_query": [
+        "partNumber",
+        "uploadId"
+      ]
+    },
+    "WriteGetObjectResponse": {
+      "allowed_query": [],
+      "method": "POST",
+      "requestUri": "/WriteGetObjectResponse",
+      "required_headers": [
+        "x-amz-request-route",
+        "x-amz-request-token"
+      ],
+      "required_query": []
+    }
+  },
+  "source": "https://raw.githubusercontent.com/boto/botocore/f5506411e36783687a41be838472a8c47e52e3dc/botocore/data/s3/2006-03-01/service-2.json",
+  "source_sha256": "84c3a4e6ac1c80ed49cb1ddf1f548ea7f51d8a41acbfa0f198b9ba0028d784e8"
+}

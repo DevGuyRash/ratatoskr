@@ -4,7 +4,6 @@
 //! non-independent rotation, R-IND′ for an independent replacement, which freezes the old
 //! lineage). A carrier that is not the final recipient holds no key that opens the envelope.
 use crate::cells::leak_slice;
-use crate::commit::authorize;
 use crate::custodian::Custodian;
 use crate::envelope::PolicyBundle;
 use crate::error::{Error, Result};
@@ -115,7 +114,7 @@ impl Custodian {
                 "a sequenced budget needs its space's sequencer key",
             ));
         }
-        let entropy = crate::entropy::estimate(value.expose());
+        let entropy = crate::entropy::estimate_kind(value.expose(), policy.evidence.kind);
         let my_id = self.inner.keys.custodian_id();
         let custodians: BTreeSet<_> = policy.recipients.iter().map(|r| r.custodian).collect();
         if !custodians.contains(&my_id) {
@@ -134,212 +133,224 @@ impl Custodian {
                 ceremony_completed(facts.activation.as_ref(), &policy),
             )
         });
+        let registration = Registration {
+            version: version_id(policy.handle, policy.generation),
+            slot: policy.handle,
+            principal: policy.creator,
+            proposed_lineage: policy.lineage,
+            origin: IngestOrigin::ImportFromDevice,
+            declared_entropy: None,
+            estimated_entropy: Some(entropy),
+            independent: false,
+            replaces: None,
+            issuer_expires: None,
+            creator_authenticated: true,
+            accept_unevidenced_recovery: policy.acknowledgments.accept_unevidenced_recovery,
+        };
         let record = self
-            .transact(|txn, durable| {
-                let existing = txn.handle(&policy.handle).cloned();
-                let version = version_id(policy.handle, policy.generation);
-                if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
-                    let mut verifier = txn
-                        .verifier
-                        .take()
-                        .unwrap_or_else(|| durable.verifier.clone());
-                    if txn.registry().version(version).is_none() {
-                        let registration = Registration {
+            .transact_v(
+                |state, verifier| {
+                    let mut commands = Vec::new();
+                    if !state.handles.contains_key(&policy.handle)
+                        && let Some((fingerprint, _)) = device_import
+                    {
+                        if state.registry.version(registration.version).is_none() {
+                            commands.push((
+                                state.registry.registration_command(
+                                    &registration,
+                                    &Fingerprint::from_hmac(fingerprint),
+                                    verifier.epoch(),
+                                )?,
+                                None,
+                            ));
+                        }
+                        commands.push((
+                            state
+                                .registry
+                                .activation_command(registration.version, policy.creator)?,
+                            None,
+                        ));
+                    }
+                    Ok(commands)
+                },
+                |txn, durable, grants| {
+                    let existing = txn.handle(&policy.handle).cloned();
+                    let version = version_id(policy.handle, policy.generation);
+                    if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
+                        let mut verifier = txn
+                            .verifier
+                            .take()
+                            .unwrap_or_else(|| durable.verifier.clone());
+                        if txn.registry().version(version).is_none() {
+                            let fp = Fingerprint::from_hmac(*fingerprint);
+                            let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                            txn.registry_mut().register(
+                                registration.clone(),
+                                &fp,
+                                &mut verifier,
+                                &authorization,
+                                Some(&proof),
+                                now,
+                            )?;
+                        }
+                        let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                        // The registration persists when the ceremony is missing: a later delivery
+                        // with the ceremony activates it.
+                        let activated = txn.registry_mut().activate(
                             version,
-                            slot: policy.handle,
-                            principal: policy.creator,
-                            proposed_lineage: policy.lineage,
-                            origin: IngestOrigin::ImportFromDevice,
-                            declared_entropy: None,
-                            estimated_entropy: Some(entropy),
-                            independent: false,
-                            replaces: None,
-                            issuer_expires: None,
-                            creator_authenticated: true,
-                            accept_unevidenced_recovery: policy
-                                .acknowledgments
-                                .accept_unevidenced_recovery,
-                        };
-                        let fp = Fingerprint::from_hmac(*fingerprint);
-                        let command = txn.registry().registration_command(
-                            &registration,
-                            &fp,
-                            verifier.epoch(),
-                        )?;
-                        let (authorization, proof) = {
-                            let mut rng = self.rng();
-                            authorize(keys, &mut verifier, command, None, rng.as_mut())?
-                        };
-                        txn.registry_mut().register(
-                            registration,
-                            &fp,
+                            policy.creator,
+                            *ceremony,
                             &mut verifier,
                             &authorization,
                             Some(&proof),
-                            now,
-                        )?;
-                    }
-                    let command = txn.registry().activation_command(version, policy.creator)?;
-                    let (authorization, proof) = {
-                        let mut rng = self.rng();
-                        authorize(keys, &mut verifier, command, None, rng.as_mut())?
-                    };
-                    // The registration persists when the ceremony is missing: a later delivery
-                    // with the ceremony activates it.
-                    let activated = txn.registry_mut().activate(
-                        version,
-                        policy.creator,
-                        *ceremony,
-                        &mut verifier,
-                        &authorization,
-                        Some(&proof),
-                    );
-                    txn.verifier = Some(verifier);
-                    if activated? != policy.lineage {
-                        // The value joined an existing lineage of its creator: the policy must
-                        // be re-signed for that lineage before it is usable.
-                        return Err(Error::policy(
-                            "import joined another lineage; re-sign the policy for it",
-                        ));
-                    }
-                }
-                let slice = leak_slice(policy.lineage, my_id);
-                // The lineage's ledger: joined if this custodian already holds it.
-                let ledgers = txn.registry_mut().ledgers_mut();
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    ledgers.entry(policy.lineage)
-                {
-                    entry.insert(LeakageLedger::new(
-                        policy.lineage,
-                        entropy,
-                        defaults::RESIDUAL_SECURITY_MARGIN_BITS,
-                        None,
-                    )?);
-                }
-                let ledger = ledgers
-                    .get_mut(&policy.lineage)
-                    .ok_or_else(|| Error::failed("lineage ledger"))?;
-                if ledger.slice_cap(slice).is_none() {
-                    let bits = match granted {
-                        // A relayed child holds exactly the bits its relayer transferred.
-                        Some(bits) => bits.min(ledger.cap()),
-                        // The recipients' slices partition the lineage cap (§7.11 slices).
-                        None => {
-                            ledger.cap()
-                                / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
+                        );
+                        txn.verifier = Some(verifier);
+                        if activated? != policy.lineage {
+                            // The value joined an existing lineage of its creator: the policy must
+                            // be re-signed for that lineage before it is usable.
+                            return Err(Error::policy(
+                                "import joined another lineage; re-sign the policy for it",
+                            ));
                         }
-                    };
-                    ledger.allocate(slice, my_id, bits)?;
-                }
-                let record = match existing {
-                    Some(mut old) if policy.generation > old.bundle.policy.generation => {
-                        let mut state = old.state.clone();
-                        if let Err(e) = state.rotate_policy(&policy, now) {
-                            // A refused rotation still records the newer generation as held: the
-                            // older one is never admitted again (rtk-secrets N5).
-                            let mut held = old.clone();
-                            held.state = state;
-                            txn.put_handle(policy.handle, held);
-                            return Err(e.into());
-                        }
-                        if policy.lineage == old.lineage {
-                            // R-CONT: a non-independent rotation keeps the lineage and its spend.
-                            if let Some(l) =
-                                txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                    }
+                    let slice = leak_slice(policy.lineage, my_id);
+                    // The lineage's ledger: joined if this custodian already holds it.
+                    let ledgers = txn.registry_mut().ledgers_mut();
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        ledgers.entry(policy.lineage)
+                    {
+                        entry.insert(LeakageLedger::new(
+                            policy.lineage,
+                            entropy,
+                            defaults::RESIDUAL_SECURITY_MARGIN_BITS,
+                            None,
+                        )?);
+                    }
+                    let ledger = ledgers
+                        .get_mut(&policy.lineage)
+                        .ok_or_else(|| Error::failed("lineage ledger"))?;
+                    if ledger.slice_cap(slice).is_none() {
+                        let bits = match granted {
+                            // A relayed child holds exactly the bits its relayer transferred.
+                            Some(bits) => bits.min(ledger.cap()),
+                            // The recipients' slices partition the lineage cap (§7.11 slices).
+                            None => {
+                                ledger.cap()
+                                    / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
+                            }
+                        };
+                        ledger.allocate(slice, my_id, bits)?;
+                    }
+                    let record = match existing {
+                        Some(mut old) if policy.generation > old.bundle.policy.generation => {
+                            let mut state = old.state.clone();
+                            if let Err(e) = state.rotate_policy(&policy, now) {
+                                // A refused rotation still records the newer generation as held: the
+                                // older one is never admitted again (rtk-secrets N5).
+                                let mut held = old.clone();
+                                held.state = state;
+                                txn.put_handle(policy.handle, held);
+                                return Err(e.into());
+                            }
+                            if policy.lineage == old.lineage {
+                                // R-CONT: a non-independent rotation keeps the lineage and its spend.
+                                if let Some(l) =
+                                    txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                                {
+                                    l.register_non_independent(entropy)?;
+                                }
+                            } else if let Some(l) =
+                                txn.registry_mut().ledgers_mut().get_mut(&old.lineage)
                             {
-                                l.register_non_independent(entropy)?;
+                                // R-IND′: the old lineage is frozen; none of its versions is used again.
+                                l.freeze()?;
                             }
-                        } else if let Some(l) =
-                            txn.registry_mut().ledgers_mut().get_mut(&old.lineage)
-                        {
-                            // R-IND′: the old lineage is frozen; none of its versions is used again.
-                            l.freeze()?;
+                            old.state = state;
+                            old.bundle = bundle.clone();
+                            old.envelope = Some(envelope.clone());
+                            old.version = version;
+                            old.lineage = policy.lineage;
+                            old.leak_slice = slice;
+                            old.sequencer = facts.sequencer.or(old.sequencer);
+                            txn.record(
+                                keys,
+                                UseLedgerEntry {
+                                    seq: 0,
+                                    handle: policy.handle,
+                                    event: LedgerEvent::Rotation,
+                                    use_name: String::new(),
+                                    destination: String::new(),
+                                    stamp: None,
+                                    at: now,
+                                    outcome: None,
+                                    reveal_equivalent: false,
+                                    echo_detected: false,
+                                    attempt: None,
+                                },
+                            )?;
+                            old
                         }
-                        old.state = state;
-                        old.bundle = bundle.clone();
-                        old.envelope = Some(envelope.clone());
-                        old.version = version;
-                        old.lineage = policy.lineage;
-                        old.leak_slice = slice;
-                        old.sequencer = facts.sequencer.or(old.sequencer);
-                        txn.record(
-                            keys,
-                            UseLedgerEntry {
-                                seq: 0,
-                                handle: policy.handle,
-                                event: LedgerEvent::Rotation,
-                                use_name: String::new(),
-                                destination: String::new(),
-                                stamp: None,
-                                at: now,
-                                outcome: None,
-                                reveal_equivalent: false,
-                                echo_detected: false,
-                                attempt: None,
-                            },
-                        )?;
-                        old
-                    }
-                    Some(old) if policy.generation == old.bundle.policy.generation => old,
-                    Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
-                    None => HandleRecord {
-                        display_name: display_name.clone(),
-                        space: facts.space,
-                        creator_root: facts.creator_root,
-                        bundle: bundle.clone(),
-                        envelope: Some(envelope.clone()),
-                        version,
-                        lineage: policy.lineage,
-                        leak_slice: slice,
-                        origin: facts.origin,
-                        importer: policy.creator,
-                        state: UseState::new(&policy, now)?,
-                        sequencer: facts.sequencer,
-                        twin: None,
-                        echoes: 0,
-                        relay_signers: facts.relay_signers.clone(),
-                        revoked: false,
-                    },
-                };
-                txn.put_handle(policy.handle, record.clone());
-                // Twin gating: arm the primary's MRA-2 read when both halves are held here.
-                let pair = match facts.twin_of {
-                    Some(primary) => txn
-                        .handle(&primary)
-                        .cloned()
-                        .map(|p| (primary, p, record.clone())),
-                    None => None,
-                };
-                if let Some((primary_id, primary, twin)) = pair
-                    && let Some(clause) = mra2_clause(&primary.bundle.policy)
-                    && clause.twin == Some(twin.version)
-                    && let UseForm::Bound {
-                        adapter, operation, ..
-                    } = &clause.form
-                    && let Some(op) = self
-                        .inner
-                        .adapters
-                        .get(adapter)
-                        .and_then(|a| a.manifest().operation(operation).ok())
-                {
-                    match crate::twin::arm(
-                        &primary,
-                        &twin,
-                        primary.bundle.policy.creator,
-                        adapter,
-                        op,
-                    ) {
-                        Ok(gate) => {
-                            txn.put_twin(primary_id, gate);
-                            if let Some(p) = txn.handle_mut(&primary_id) {
-                                p.twin = Some(policy.handle);
+                        Some(old) if policy.generation == old.bundle.policy.generation => old,
+                        Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
+                        None => HandleRecord {
+                            display_name: display_name.clone(),
+                            space: facts.space,
+                            creator_root: facts.creator_root,
+                            bundle: bundle.clone(),
+                            envelope: Some(envelope.clone()),
+                            version,
+                            lineage: policy.lineage,
+                            leak_slice: slice,
+                            origin: facts.origin,
+                            importer: policy.creator,
+                            state: UseState::new(&policy, now)?,
+                            sequencer: facts.sequencer,
+                            twin: None,
+                            echoes: 0,
+                            relay_signers: facts.relay_signers.clone(),
+                            revoked: false,
+                        },
+                    };
+                    txn.put_handle(policy.handle, record.clone());
+                    // Twin gating: arm the primary's MRA-2 read when both halves are held here.
+                    let pair = match facts.twin_of {
+                        Some(primary) => txn
+                            .handle(&primary)
+                            .cloned()
+                            .map(|p| (primary, p, record.clone())),
+                        None => None,
+                    };
+                    if let Some((primary_id, primary, twin)) = pair
+                        && let Some(clause) = mra2_clause(&primary.bundle.policy)
+                        && clause.twin == Some(twin.version)
+                        && let UseForm::Bound {
+                            adapter, operation, ..
+                        } = &clause.form
+                        && let Some(op) = self
+                            .inner
+                            .adapters
+                            .get(adapter)
+                            .and_then(|a| a.manifest().operation(operation).ok())
+                    {
+                        match crate::twin::arm(
+                            &primary,
+                            &twin,
+                            primary.bundle.policy.creator,
+                            adapter,
+                            op,
+                        ) {
+                            Ok(gate) => {
+                                txn.put_twin(primary_id, gate);
+                                if let Some(p) = txn.handle_mut(&primary_id) {
+                                    p.twin = Some(policy.handle);
+                                }
                             }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
                     }
-                }
-                Ok(record)
-            })
+                    Ok(record)
+                },
+            )
             .await?;
         if record.origin == IngestOrigin::ImportFromDevice {
             tracing::info!("accepted a secret imported from another device");

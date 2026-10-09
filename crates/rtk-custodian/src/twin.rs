@@ -207,7 +207,8 @@ impl Custodian {
             match decision {
                 TwinDecision::Release { fields, .. } => {
                     let output = primary.release(|name| fields.contains(name));
-                    let scrubber = Scrubber::new(value.expose());
+                    let scrubber =
+                        Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
                     return Ok(scrubber.scrub(&output, request.handle.to_string().as_bytes()));
                 }
                 TwinDecision::Reissue => continue,

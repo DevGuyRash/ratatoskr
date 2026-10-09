@@ -259,7 +259,7 @@ fn jwt_signing_input(input: &PlanInput<'_>) -> Result<String> {
     let exp = iat.saturating_add(p.lifetime_s as u64);
     if exp.saturating_mul(1000) > input.expires.as_millis() {
         // AT-24: a token outliving the policy is refused.
-        return Err(Error::denied("JWT expiry beyond the policy"));
+        return Err(outside());
     }
     let header = serde_json::json!({"alg": "EdDSA", "kid": kid, "typ": "JWT"});
     let claims = serde_json::json!({

@@ -10,7 +10,6 @@
 //! to each recipient's custodian key bound to the creator-signed policy. A cross-register
 //! import enters one uniform "imported, pending-activation" state and becomes usable only after
 //! a separate authorization ceremony.
-use crate::commit::authorize;
 use crate::custodian::Custodian;
 use crate::envelope::{self, PolicyBundle};
 use crate::error::{Error, Result};
@@ -77,7 +76,7 @@ impl Custodian {
         ) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
-        let estimated = crate::entropy::estimate(&value);
+        let estimated = crate::entropy::estimate_kind(&value, request.kind);
         self.create(
             creator,
             request,
@@ -99,6 +98,22 @@ impl Custodian {
         spec: GenerateSpec,
     ) -> IngestAnswer {
         if request.origin != IngestOrigin::Generate {
+            return IngestAnswer::Refused(Outcome::PolicyDenied);
+        }
+        let kind_matches = match spec {
+            GenerateSpec::Ed25519SigningKey => matches!(
+                request.kind,
+                rtk_types::SecretKind::SigningKey | rtk_types::SecretKind::SshKey
+            ),
+            GenerateSpec::MacKey => request.kind == rtk_types::SecretKind::MacKey,
+            GenerateSpec::Token { .. } => matches!(
+                request.kind,
+                rtk_types::SecretKind::Token
+                    | rtk_types::SecretKind::Password
+                    | rtk_types::SecretKind::Opaque
+            ),
+        };
+        if !kind_matches {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
         let (value, entropy, public) = match spec {
@@ -202,6 +217,7 @@ impl Custodian {
                 txn.put_attempt(
                     spec.ext_key.0,
                     crate::state::AttemptBinding {
+                        release: None,
                         handle,
                         use_name: "exchange".to_owned(),
                         caller: creator.principal,
@@ -249,7 +265,7 @@ impl Custodian {
             )),
             None => None,
         };
-        let entropy = crate::entropy::estimate(&value);
+        let entropy = crate::entropy::estimate_kind(&value, request.kind);
         let exposure =
             vec!["the issuer and the custodian, and nothing on the agent's side".to_owned()];
         let issuer_expires =
@@ -267,7 +283,7 @@ impl Custodian {
             .await?;
         let twin_payload = match twin {
             Some((twin_request, (twin_value, _))) => {
-                let entropy = crate::entropy::estimate(&twin_value);
+                let entropy = crate::entropy::estimate_kind(&twin_value, twin_request.kind);
                 match self
                     .create(
                         creator,
@@ -413,31 +429,34 @@ impl Custodian {
             && statement.rendered == activation_digest(handle, pending.version, creator.principal)
             && statement.channel != rtk_proto::CeremonyChannel::SharedShell
             && pending.principal == creator.principal;
-        let keys = &self.inner.keys;
         let lineage = self
-            .transact(|txn, durable| {
-                let command = txn
-                    .registry()
-                    .activation_command(pending.version, creator.principal)?;
-                let mut verifier = txn
-                    .verifier
-                    .take()
-                    .unwrap_or_else(|| durable.verifier.clone());
-                let (authorization, proof) = {
-                    let mut rng = self.rng();
-                    authorize(keys, &mut verifier, command, None, rng.as_mut())?
-                };
-                let lineage = txn.registry_mut().activate(
-                    pending.version,
-                    creator.principal,
-                    ceremony,
-                    &mut verifier,
-                    &authorization,
-                    Some(&proof),
-                )?;
-                txn.verifier = Some(verifier);
-                Ok(lineage)
-            })
+            .transact_v(
+                |state, _| {
+                    Ok(vec![(
+                        state
+                            .registry
+                            .activation_command(pending.version, creator.principal)?,
+                        None,
+                    )])
+                },
+                |txn, durable, grants| {
+                    let mut verifier = txn
+                        .verifier
+                        .take()
+                        .unwrap_or_else(|| durable.verifier.clone());
+                    let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                    let lineage = txn.registry_mut().activate(
+                        pending.version,
+                        creator.principal,
+                        ceremony,
+                        &mut verifier,
+                        &authorization,
+                        Some(&proof),
+                    )?;
+                    txn.verifier = Some(verifier);
+                    Ok(lineage)
+                },
+            )
             .await?;
         if lineage != pending.bundle.policy.lineage {
             return Ok(IngestAnswer::NeedsPolicy { lineage });
@@ -531,7 +550,7 @@ impl Custodian {
 
     /// Validate, register and seal one value (all creation paths).
     #[allow(clippy::too_many_arguments)]
-    async fn create(
+    pub(crate) async fn create(
         &self,
         creator: &CreatorContext,
         request: IngestRequest,
@@ -631,50 +650,56 @@ impl Custodian {
             None
         };
         let result = self
-            .transact(|txn, durable| {
-                let fp = Fingerprint::from_hmac(fingerprint);
-                let mut verifier = txn
-                    .verifier
-                    .take()
-                    .unwrap_or_else(|| durable.verifier.clone());
-                let command =
-                    txn.registry()
-                        .registration_command(&registration, &fp, verifier.epoch())?;
-                let (authorization, proof) = {
-                    let mut rng = self.rng();
-                    authorize(keys, &mut verifier, command, None, rng.as_mut())?
-                };
-                let result = txn.registry_mut().register(
-                    registration.clone(),
-                    &fp,
-                    &mut verifier,
-                    &authorization,
-                    Some(&proof),
-                    now,
-                )?;
-                txn.verifier = Some(verifier);
-                if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
-                    (&result, &staged)
-                {
-                    txn.put_pending(
-                        policy.handle,
-                        PendingImport {
-                            version,
-                            principal: creator.principal,
-                            creator_root: creator.root,
-                            display_name: request.display_name.clone(),
-                            space: request.space,
-                            kind: request.kind,
-                            origin: request.origin,
-                            bundle: bundle.clone(),
-                            recipients: request.recipients.clone(),
-                            staged: staged.clone(),
-                            exposure: exposure.clone(),
-                        },
-                    );
-                }
-                Ok(result)
-            })
+            .transact_v(
+                |state, verifier| {
+                    Ok(vec![(
+                        state.registry.registration_command(
+                            &registration,
+                            &Fingerprint::from_hmac(fingerprint),
+                            verifier.epoch(),
+                        )?,
+                        None,
+                    )])
+                },
+                |txn, durable, grants| {
+                    let fp = Fingerprint::from_hmac(fingerprint);
+                    let mut verifier = txn
+                        .verifier
+                        .take()
+                        .unwrap_or_else(|| durable.verifier.clone());
+                    let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                    let result = txn.registry_mut().register(
+                        registration.clone(),
+                        &fp,
+                        &mut verifier,
+                        &authorization,
+                        Some(&proof),
+                        now,
+                    )?;
+                    txn.verifier = Some(verifier);
+                    if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
+                        (&result, &staged)
+                    {
+                        txn.put_pending(
+                            policy.handle,
+                            PendingImport {
+                                version,
+                                principal: creator.principal,
+                                creator_root: creator.root,
+                                display_name: request.display_name.clone(),
+                                space: request.space,
+                                kind: request.kind,
+                                origin: request.origin,
+                                bundle: bundle.clone(),
+                                recipients: request.recipients.clone(),
+                                staged: staged.clone(),
+                                exposure: exposure.clone(),
+                            },
+                        );
+                    }
+                    Ok(result)
+                },
+            )
             .await?;
         rtk_env::failpoint!("custodian.ingest.after_register")?;
         match result {

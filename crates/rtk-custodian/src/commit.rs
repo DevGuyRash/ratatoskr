@@ -33,6 +33,7 @@ pub(crate) struct Txn<'s> {
     passports: Option<PassportBook>,
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
+    issuance: Option<IssuanceState>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -95,6 +96,7 @@ impl<'s> Txn<'s> {
             passports: None,
             releases: None,
             reflection: None,
+            issuance: None,
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -111,6 +113,10 @@ impl<'s> Txn<'s> {
     single!(passports, passports_mut, passports, PassportBook);
     single!(releases, releases_mut, releases, ReleaseBook);
     single!(reflection, reflection_mut, reflection, ReflectionBook);
+    pub(crate) fn issuance_mut(&mut self) -> &mut IssuanceState {
+        self.issuance
+            .get_or_insert_with(|| self.base.issuance.clone())
+    }
     keyed!(
         handle,
         handle_mut,
@@ -226,6 +232,7 @@ impl<'s> Txn<'s> {
             passports: self.passports,
             releases: self.releases,
             reflection: self.reflection,
+            issuance: self.issuance,
             handles: self.handles,
             cells: self.cells,
             attempts: self.attempts,
@@ -246,6 +253,7 @@ pub(crate) struct Changes {
     passports: Option<PassportBook>,
     releases: Option<ReleaseBook>,
     reflection: Option<ReflectionBook>,
+    issuance: Option<IssuanceState>,
     handles: BTreeMap<SecretHandleId, Option<HandleRecord>>,
     cells: BTreeMap<CellId, Option<CellRecord>>,
     attempts: BTreeMap<[u8; 32], Option<AttemptBinding>>,
@@ -264,6 +272,7 @@ impl Changes {
             && self.passports.is_none()
             && self.releases.is_none()
             && self.reflection.is_none()
+            && self.issuance.is_none()
             && self.handles.is_empty()
             && self.cells.is_empty()
             && self.attempts.is_empty()
@@ -286,6 +295,7 @@ mod key {
     pub(super) const REGISTRY: &str = "registry";
     pub(super) const PASSPORTS: &str = "passports";
     pub(super) const RELEASES: &str = "releases";
+    pub(super) const ISSUANCE: &str = "issuance";
     pub(super) const REFLECTION: &str = "reflection";
     pub(super) const HANDLE: &str = "handle/";
     pub(super) const CELL: &str = "cell/";
@@ -306,6 +316,43 @@ pub(crate) struct Prepared {
     verifier: VerifierState,
     /// The key-store counter value this commit's head records.
     pub(crate) counter: u64,
+}
+
+/// Sealed transition awaiting an online authorization; it cannot be written yet.
+pub(crate) struct PendingCommit {
+    prepared: Prepared,
+    presented: u64,
+    digest: [u8; 32],
+}
+impl PendingCommit {
+    pub(crate) async fn authorize(mut self, custodian: &crate::Custodian) -> Result<Prepared> {
+        let command = self
+            .prepared
+            .anchor
+            .commit_command(self.digest, self.prepared.verifier.epoch())?;
+        let (authorization, proof) = custodian
+            .authorize_v(
+                &mut self.prepared.verifier,
+                command,
+                None,
+                Some(crate::verifier::CommitProposal {
+                    previous: self.prepared.anchor.head().clone(),
+                    next_digest: self.digest,
+                }),
+            )
+            .await?;
+        rtk_env::failpoint!("custodian.commit.after_v_authorization")?;
+        self.prepared.anchor.commit(
+            self.presented,
+            self.digest,
+            &mut self.prepared.verifier,
+            &authorization,
+            Some(&proof),
+        )?;
+        self.prepared.write.head.anchored = self.prepared.anchor.head().clone();
+        self.prepared.write.verifier = rtk_codec::to_vec(&self.prepared.verifier)?;
+        Ok(self.prepared)
+    }
 }
 
 /// The durable custodian: committed state, record digests, anchor and bootstrap V.
@@ -420,8 +467,15 @@ fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
 
 impl Durable {
     /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.
-    pub(crate) fn genesis(keys: &CustodianKeys, counter: u64) -> Result<(Self, HeadRecord)> {
-        let verifier = VerifierState::new(verifier_set(keys)?)?;
+    pub(crate) fn genesis(
+        keys: &CustodianKeys,
+        counter: u64,
+        set: Option<VerifierSet>,
+    ) -> Result<(Self, HeadRecord)> {
+        let verifier = VerifierState::new(match set {
+            Some(set) => set,
+            None => verifier_set(keys)?,
+        })?;
         let digests = BTreeMap::new();
         let head = HeadRecord {
             anchored: rtk_secrets::epoch::AnchoredHead {
@@ -490,6 +544,7 @@ impl Durable {
             key::PASSPORTS => state.passports = unseal(keys, name, sealed)?,
             key::RELEASES => state.releases = unseal(keys, name, sealed)?,
             key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
+            key::ISSUANCE => state.issuance = unseal(keys, name, sealed)?,
             _ => {
                 if let Some(id) = name.strip_prefix(key::HANDLE) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
@@ -499,9 +554,13 @@ impl Durable {
                         .cells
                         .insert(CellId(parse_hex(id)?), unseal(keys, name, sealed)?);
                 } else if let Some(id) = name.strip_prefix(key::ATTEMPT) {
-                    state
-                        .attempts
-                        .insert(parse_hex(id)?, unseal(keys, name, sealed)?);
+                    let attempt =
+                        unseal::<AttemptBinding>(keys, name, sealed).or_else(|current_error| {
+                            unseal::<LegacyAttemptBinding>(keys, name, sealed)
+                                .map(AttemptBinding::from)
+                                .map_err(|_| current_error)
+                        })?;
+                    state.attempts.insert(parse_hex(id)?, attempt);
                 } else if let Some(id) = name.strip_prefix(key::TWIN) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.twins.insert(id, unseal(keys, name, sealed)?);
@@ -536,7 +595,7 @@ impl Durable {
         changes: Changes,
         counter: u64,
         rng: &mut dyn Rng,
-    ) -> Result<Option<Prepared>> {
+    ) -> Result<Option<PendingCommit>> {
         if changes.is_empty() {
             return Ok(None);
         }
@@ -551,7 +610,7 @@ impl Durable {
         keys: &CustodianKeys,
         counter: u64,
         rng: &mut dyn Rng,
-    ) -> Result<Prepared> {
+    ) -> Result<PendingCommit> {
         let current = self.anchor.head().fencing;
         let next = current
             .checked_add(1)
@@ -568,7 +627,7 @@ impl Durable {
         takeover: Option<u64>,
         counter: u64,
         rng: &mut dyn Rng,
-    ) -> Result<Prepared> {
+    ) -> Result<PendingCommit> {
         if let Some(outcome) = &self.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
@@ -591,6 +650,7 @@ impl Durable {
         single!(passports, key::PASSPORTS);
         single!(releases, key::RELEASES);
         single!(reflection, key::REFLECTION);
+        single!(issuance, key::ISSUANCE);
         macro_rules! keyed {
             ($field:ident, $prefix:expr, $name:expr) => {
                 for (id, value) in &changes.$field {
@@ -630,7 +690,7 @@ impl Durable {
             put(name, sealed, &mut digests);
         }
         let digest = root(&digests)?;
-        let mut verifier = changes
+        let verifier = changes
             .verifier
             .clone()
             .unwrap_or_else(|| self.verifier.clone());
@@ -643,15 +703,6 @@ impl Durable {
             }
             None => previous.fencing,
         };
-        let command = anchor.commit_command(digest, verifier.epoch())?;
-        let (authorization, proof) = authorize(keys, &mut verifier, command, None, rng)?;
-        anchor.commit(
-            presented,
-            digest,
-            &mut verifier,
-            &authorization,
-            Some(&proof),
-        )?;
         let write = Write {
             expected: Some((previous.sequence.0, previous.fencing)),
             head: HeadRecord {
@@ -663,13 +714,17 @@ impl Durable {
             verifier: rtk_codec::to_vec(&verifier)?,
             seeds: None,
         };
-        Ok(Prepared {
-            write,
-            changes,
-            digests,
-            anchor,
-            verifier,
-            counter,
+        Ok(PendingCommit {
+            prepared: Prepared {
+                write,
+                changes,
+                digests,
+                anchor,
+                verifier,
+                counter,
+            },
+            presented,
+            digest,
         })
     }
 
@@ -718,6 +773,9 @@ impl Durable {
         }
         if let Some(v) = changes.releases {
             state.releases = v;
+        }
+        if let Some(v) = changes.issuance {
+            state.issuance = v;
         }
         if let Some(v) = changes.reflection {
             state.reflection = v;

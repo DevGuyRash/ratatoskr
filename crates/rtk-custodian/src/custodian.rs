@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What the custodian needs from its process (`rtkd custodian` assembles it).
 pub struct CustodianConfig {
+    /// Online V-set selected at first open; None is the explicitly labeled local bootstrap.
+    pub verifier: Option<crate::verifier::VerifierConfig>,
     /// Where the anchored state lives.
     pub store: StoreConfig,
     /// The platform key store holding the custodian's wrapping key (the §4.4 key file in
@@ -56,7 +58,8 @@ impl CustodianConfig {
 }
 
 pub(crate) struct Inner {
-    pub keys: CustodianKeys,
+    pub verifier: Option<crate::verifier::VerifierConfig>,
+    pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
     pub store: Store,
     pub durable: tokio::sync::Mutex<Durable>,
@@ -67,6 +70,7 @@ pub(crate) struct Inner {
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
+    pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     rng: Mutex<Box<dyn Rng + Send>>,
 }
 
@@ -85,6 +89,7 @@ impl Custodian {
     /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
         let CustodianConfig {
+            verifier,
             store,
             key_store,
             clock,
@@ -108,13 +113,15 @@ impl Custodian {
             None if loaded.head.is_none() => {
                 let (keys, wrapped) = CustodianKeys::generate(key_store.as_ref(), rng.as_mut())?;
                 let counter = key_store.state_counter() + 1;
-                let (durable, head) = Durable::genesis(&keys, counter)?;
+                let (durable, head) =
+                    Durable::genesis(&keys, counter, verifier.as_ref().map(|v| v.set.clone()))?;
                 durable
                     .init(&store, head, rtk_codec::to_vec(&wrapped)?)
                     .await?;
                 advance_counter(key_store.as_ref(), counter)?;
                 let inner = Arc::new(Inner {
-                    keys,
+                    verifier,
+                    keys: Arc::new(keys),
                     key_store,
                     store,
                     durable: tokio::sync::Mutex::new(durable),
@@ -125,6 +132,7 @@ impl Custodian {
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
+                    in_flight: Mutex::new(std::collections::BTreeSet::new()),
                     rng: Mutex::new(rng),
                 });
                 tracing::info!("custodian created");
@@ -143,10 +151,18 @@ impl Custodian {
                 .verifier
                 .ok_or_else(|| Error::malformed("missing V state"))?,
         )?;
+        let expected_set = match &verifier {
+            Some(v) => v.set.id,
+            None => crate::commit::verifier_set(&keys)?.id,
+        };
+        if durable.verifier.epoch().config != expected_set {
+            return Err(Outcome::EpochStale.into());
+        }
         let restored = durable.counter < key_store.state_counter();
         let halted = durable.halted.is_some();
         let inner = Arc::new(Inner {
-            keys,
+            verifier,
+            keys: Arc::new(keys),
             key_store,
             store,
             durable: tokio::sync::Mutex::new(durable),
@@ -157,6 +173,7 @@ impl Custodian {
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
+            in_flight: Mutex::new(std::collections::BTreeSet::new()),
             rng: Mutex::new(rng),
         });
         let custodian = Self { inner };
@@ -181,8 +198,67 @@ impl Custodian {
         if !halted {
             // CI-4′: a release reserved before a crash is settled before anything else runs.
             custodian.settle_open_releases().await?;
+            Box::pin(custodian.recover_issued()).await?;
         }
         Ok(custodian)
+    }
+
+    /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
+    /// and envelope were committed together; quarantined/revoked results remain sealed.
+    pub(crate) async fn recover_issued(&self) -> Result<()> {
+        let pending = self
+            .read(|state, _| {
+                Ok(state
+                    .issuance
+                    .pending
+                    .values()
+                    .filter(|p| !p.aborted)
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for issued in pending {
+            let handle = issued.payload.handle.id();
+            let usable = self
+                .read(|state, _| {
+                    Ok(state.handles.get(&issued.parent).is_some_and(|p| {
+                        !p.revoked && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
+                    }) && crate::PolicyBundle::decode(&issued.payload.policy)?
+                        .policy
+                        .expires
+                        > self.now())
+                })
+                .await?;
+            if !usable {
+                self.transact(|txn, _| {
+                    if let Some(p) = txn.issuance_mut().pending.get_mut(&handle) {
+                        p.aborted = true;
+                    }
+                    Ok(())
+                })
+                .await?;
+                continue;
+            }
+            self.accept(
+                issued.payload,
+                crate::protocol::AcceptFacts {
+                    creator_root: issued.creator_root,
+                    space: issued.space,
+                    sequencer: None,
+                    twin_of: None,
+                    origin: rtk_proto::IngestOrigin::Exchange,
+                    relay_signers: vec![],
+                    activation: None,
+                },
+            )
+            .await?;
+            self.transact(|txn, _| {
+                txn.issuance_mut().pending.remove(&handle);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// The custodian's public identity.
@@ -201,6 +277,38 @@ impl Custodian {
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
         self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Capability observations come from the whole admitted operation set, so selecting
+    /// another clause cannot hide a key's minting/decryption floor.
+    pub(crate) fn observed_capabilities(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+    ) -> rtk_secrets::custody::CapabilityEvidence {
+        let mut evidence = policy.evidence.clone();
+        for clause in &policy.uses {
+            if let rtk_secrets::policy::UseForm::Bound {
+                adapter, operation, ..
+            } = &clause.form
+            {
+                evidence.policy_mints |= adapter == "assertion-exchange";
+                evidence.policy_decrypts |= self
+                    .inner
+                    .adapters
+                    .get(adapter)
+                    .and_then(|a| a.manifest().operation(operation).ok())
+                    .is_some_and(|op| {
+                        matches!(
+                            op.output,
+                            Some(
+                                rtk_secrets::custody::CryptoOutput::Decryption
+                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
+                            )
+                        )
+                    });
+            }
+        }
+        evidence
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
@@ -248,7 +356,9 @@ impl Custodian {
             let mut rng = self.rng();
             fresh.prepare_takeover(&self.inner.keys, counter, rng.as_mut())?
         };
-        fresh.write(&self.inner.store, prepared).await?;
+        fresh
+            .write(&self.inner.store, prepared.authorize(self).await?)
+            .await?;
         self.advance_key_store(counter);
         let fencing = fresh.anchor.head().fencing;
         *durable = fresh;
@@ -288,7 +398,9 @@ impl Custodian {
         let Some(prepared) = prepared else {
             return Ok(());
         };
-        durable.write(&self.inner.store, prepared).await?;
+        durable
+            .write(&self.inner.store, prepared.authorize(self).await?)
+            .await?;
         self.advance_key_store(counter);
         Ok(())
     }
@@ -319,6 +431,46 @@ impl Custodian {
         let (result, changes) = {
             let mut txn = Txn::new(&durable.state);
             let result = decide(&mut txn, &durable);
+            (result, txn.finish())
+        };
+        self.commit_changes(&mut durable, changes).await?;
+        result
+    }
+
+    /// Obtain exactly the protected commands this transition needs while holding the
+    /// commit lock, then run its pure decisions with the resulting one-shot grants.
+    pub(crate) async fn transact_v<T>(
+        &self,
+        commands: impl FnOnce(
+            &State,
+            &rtk_secrets::epoch::VerifierState,
+        ) -> Result<Vec<([u8; 32], Option<rtk_secrets::ReleaseId>)>>,
+        decide: impl FnOnce(
+            &mut Txn<'_>,
+            &Durable,
+            &mut std::collections::VecDeque<(
+                rtk_secrets::epoch::Authorization,
+                rtk_secrets::epoch::QuorumEvidence,
+            )>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let mut durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        let commands = commands(&durable.state, &durable.verifier)?;
+        let mut verifier = durable.verifier.clone();
+        let mut grants = std::collections::VecDeque::new();
+        for (command, release) in commands {
+            grants.push_back(
+                self.authorize_v(&mut verifier, command, release, None)
+                    .await?,
+            );
+        }
+        let (result, changes) = {
+            let mut txn = Txn::new(&durable.state);
+            txn.verifier = Some(verifier);
+            let result = decide(&mut txn, &durable, &mut grants);
             (result, txn.finish())
         };
         self.commit_changes(&mut durable, changes).await?;

@@ -167,8 +167,8 @@ fn validate(s: &Schema, path: &Path) {
     if !ident_ok(&s.id) || !ident_ok(&s.domain) {
         fail(path, "id and domain must be lowercase identifiers");
     }
-    if !matches!(s.kind.as_str(), "http" | "crypto" | "decrypt") {
-        fail(path, "kind must be http, crypto or decrypt");
+    if !matches!(s.kind.as_str(), "http" | "crypto" | "decrypt" | "protocol") {
+        fail(path, "kind must be http, crypto, decrypt or protocol");
     }
     if !matches!(s.review.as_str(), "unreviewed" | "reviewed") {
         fail(path, "review must be unreviewed or reviewed");
@@ -506,6 +506,7 @@ fn generate(s: &Schema) -> String {
         match s.kind.as_str() {
             "http" => "Http",
             "crypto" => "Crypto",
+            "protocol" => "Protocol",
             _ => "Decrypt",
         }
     );

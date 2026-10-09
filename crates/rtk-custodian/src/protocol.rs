@@ -216,6 +216,9 @@ pub struct DeviceActivation {
 /// custodian's own checks (§7.11 zero-trust table, "breached gate").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
+    /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
+    /// budget store; the custodian enforces its cap and returns provider usage for settlement.
+    pub model_reservation: Option<crate::model::ModelReservation>,
     /// The caller's principal kind from identity evaluation.
     pub caller_is_agent: bool,
     /// The enforcement class on this path of use (§12.6).
@@ -376,6 +379,8 @@ pub enum GateCall {
     },
     /// `secret.use`.
     Use(Box<UseCall>),
+    /// Record D3/D4 controller evidence at grant time, without performing or spending a use.
+    RecordGrant(Box<UseCall>),
     /// `secret.relay`.
     Relay(Box<RelayCall>),
     /// Revoke a secret: no further uses here.
@@ -421,6 +426,8 @@ pub enum GateAnswer {
     Done,
     /// A use's answer.
     Use(UseAnswer),
+    /// The durable, signed grant ledger entry.
+    Grant(Signed<UseLedgerEntry>),
     /// A relay's child secret.
     Relayed {
         /// The child `secret` message payload.

@@ -105,6 +105,20 @@ impl Registry {
         all.extend(super::crypto::adapters());
         #[cfg(feature = "adapter-decrypt")]
         all.extend(super::decrypt::adapters());
+        #[cfg(feature = "adapter-cloud")]
+        all.push(Arc::new(super::cloud::Adapter));
+        #[cfg(feature = "adapter-aws")]
+        all.push(Arc::new(super::aws::Adapter));
+        #[cfg(feature = "adapter-llm")]
+        all.extend(super::llm::adapters());
+        #[cfg(feature = "adapter-git")]
+        all.push(Arc::new(super::git::Adapter));
+        #[cfg(feature = "adapter-registry")]
+        all.extend(super::packages::adapters());
+        #[cfg(feature = "adapter-ssh")]
+        all.push(Arc::new(super::ssh::Adapter));
+        #[cfg(feature = "adapter-postgres")]
+        all.push(Arc::new(super::postgres::Adapter));
         Self {
             adapters: all.into_iter().map(|a| (a.manifest().id, a)).collect(),
             reviewed: std::collections::BTreeSet::new(),
@@ -146,6 +160,10 @@ impl Registry {
 
     fn built(&self, m: &'static AdapterManifest) -> AdapterEvidence {
         let review = self.review_state(m);
+        let contained_only = m
+            .operations
+            .iter()
+            .all(|op| op.class == rtk_types::MraClass::Mra4);
         AdapterEvidence {
             id: format!("secret.adapter.{}", m.id),
             queue: m.queue,
@@ -154,8 +172,16 @@ impl Registry {
                 ReviewState::Unreviewed => EvidenceStatus::Unreviewed,
                 ReviewState::Reviewed => EvidenceStatus::Reviewed,
             },
-            opacity_claim: review == ReviewState::Reviewed,
-            label: review_label(review).to_owned(),
+            opacity_claim: review == ReviewState::Reviewed && !contained_only,
+            label: if contained_only {
+                format!(
+                    "MRA-4, reveal-equivalent: {}; {}",
+                    rtk_secrets::labels::PASS_THROUGH,
+                    review_label(review)
+                )
+            } else {
+                review_label(review).to_owned()
+            },
         }
     }
 }

@@ -119,9 +119,20 @@ impl Custodian {
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
             let operator = operator_guarantee(&durable.verifier, None, None);
+            let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
+                let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
+                let adapter = self.inner.adapters.get(adapter)?;
+                Some((clause.name.clone(), crate::adapter::admission_metadata(
+                    adapter.manifest(), clause, self.inner.adapters.reviewed(adapter.manifest()),
+                    &state.reflection, state.twins.get(&record.bundle.policy.handle),
+                )))
+            }).collect();
+            let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
+            let mut observed_policy = record.bundle.policy.clone();
+            observed_policy.evidence = self.observed_capabilities(&record.bundle.policy);
             let mut panel = handle_panel(
                 record.display_name.clone(),
-                &record.bundle.policy,
+                &observed_policy,
                 &record.state,
                 ledger,
                 if record.bundle.policy.uses.iter().any(|u| matches!(u.form, UseForm::Contained { .. })) {
@@ -134,6 +145,8 @@ impl Custodian {
                 &operator,
                 false,
                 &HandleEvidence {
+                    adapters: Some(&adapters),
+                    recovery: Some(&recovery),
                     custodian: Some(self.inner.keys.custodian_id()),
                     version: state.registry.version(record.version),
                     ..HandleEvidence::default()

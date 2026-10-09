@@ -102,6 +102,21 @@ pub(crate) fn estimate(value: &[u8]) -> u32 {
     len.saturating_mul(per_char_x10) / 10
 }
 
+/// Login names are public structure, not password entropy. Unknown compound token encodings
+/// stay at Tier L until an adapter supplies a documented secret-part estimate.
+pub(crate) fn estimate_kind(value: &[u8], kind: SecretKind) -> u32 {
+    if kind == SecretKind::Login {
+        return value
+            .iter()
+            .position(|b| *b == b':')
+            .map_or(0, |at| estimate(&value[at + 1..]));
+    }
+    if kind == SecretKind::Token && value.contains(&b'\n') {
+        return 0;
+    }
+    estimate(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

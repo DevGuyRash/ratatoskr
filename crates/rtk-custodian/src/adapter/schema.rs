@@ -17,6 +17,8 @@ pub type ParamMap = BTreeMap<String, Parameter>;
 /// Kinds of bound-use adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterKind {
+    /// A protocol adapter with custodian-owned authentication and framing.
+    Protocol,
     /// Builds an HTTP request from a closed grammar and projects the response.
     Http,
     /// Builds an object in a fixed format and signs or MACs it with the key.
@@ -277,6 +279,171 @@ impl AdapterManifest {
     }
 }
 
+impl OperationManifest {
+    /// The schema's entire response alphabet, including sealed and error symbols, with one
+    /// fixed timing bucket. A projection too large for Q_L cannot be made a charged channel.
+    /// Appendix G's explicitly declared boolean predicate uses its specified two symbols.
+    pub fn charged_alphabet(&self) -> Result<rtk_secrets::ledger::Charge> {
+        if self.predicate.is_some() {
+            return Ok(rtk_secrets::ledger::Charge::bits(1)?);
+        }
+        let mut product = 1u64;
+        for field in self.projection {
+            product = product
+                .checked_mul(cardinality(field.ty)?)
+                .ok_or_else(alphabet_error)?;
+            rtk_secrets::ledger::Charge::alphabet(product, 1)?;
+        }
+        Ok(rtk_secrets::ledger::Charge::alphabet(
+            product.checked_add(2).ok_or_else(alphabet_error)?,
+            1,
+        )?)
+    }
+
+    pub(crate) fn encode_charged(&self, projection: &Projection) -> Result<u64> {
+        self.charged_alphabet()?;
+        let mut symbol = 0u64;
+        let mut stride = 1u64;
+        for field in self.projection {
+            let value = projection.get(field.name).ok_or_else(fixed_error)?;
+            let number = match (field.ty, value) {
+                (FieldType::Boolean, ProjectedValue::Boolean(value)) => u64::from(*value),
+                (FieldType::Integer { min, max }, ProjectedValue::Integer(value))
+                    if (min..=max).contains(value) =>
+                {
+                    (*value as i128 - min as i128) as u64
+                }
+                (FieldType::Enum(values), ProjectedValue::Text(value)) => values
+                    .iter()
+                    .position(|v| *v == value)
+                    .ok_or_else(fixed_error)?
+                    as u64,
+                (FieldType::Text { max }, ProjectedValue::Text(value))
+                    if value.len() as i64 <= max =>
+                {
+                    let mut offset = 0u64;
+                    let mut power = 1u64;
+                    for _ in 0..value.len() {
+                        offset = offset.checked_add(power).ok_or_else(alphabet_error)?;
+                        power = power.checked_mul(256).ok_or_else(alphabet_error)?;
+                    }
+                    let mut n = 0u64;
+                    for b in value.bytes() {
+                        n = n
+                            .checked_mul(256)
+                            .and_then(|n| n.checked_add(u64::from(b)))
+                            .ok_or_else(alphabet_error)?;
+                    }
+                    offset.checked_add(n).ok_or_else(alphabet_error)?
+                }
+                _ => return Err(fixed_error()),
+            };
+            symbol = symbol
+                .checked_add(number.checked_mul(stride).ok_or_else(alphabet_error)?)
+                .ok_or_else(alphabet_error)?;
+            stride = stride
+                .checked_mul(cardinality(field.ty)?)
+                .ok_or_else(alphabet_error)?;
+        }
+        symbol.checked_add(2).ok_or_else(alphabet_error)
+    }
+
+    /// Decode the fixed 16-byte charged response into its schema projection. Zero is sealed,
+    /// one is the fixed error, and an invalid symbol or timing bucket is malformed.
+    pub fn decode_charged(&self, bytes: &[u8]) -> Result<Projection> {
+        if bytes.len() != 16 || bytes.get(8..) != Some(&[0; 8]) {
+            return Err(Outcome::Malformed.into());
+        }
+        let first: [u8; 8] = bytes
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| Error::from(Outcome::Malformed))?;
+        let symbol = u64::from_be_bytes(first);
+        if let Some(predicate) = self.predicate {
+            if symbol > 1 {
+                return Err(Outcome::Malformed.into());
+            }
+            return Ok(Projection::new(
+                self.name,
+                vec![(predicate.field, ProjectedValue::Boolean(symbol == 1))],
+            ));
+        }
+        if symbol == 0 {
+            return Err(Outcome::SecretBudgetExhausted.into());
+        }
+        if symbol == 1 {
+            return Err(Outcome::Failed.into());
+        }
+        if symbol >= self.charged_alphabet()?.factor() || self.predicate.is_some() {
+            return Err(Outcome::Malformed.into());
+        }
+        let mut remaining = symbol - 2;
+        let mut fields = Vec::new();
+        for field in self.projection {
+            let size = cardinality(field.ty)?;
+            let mut n = remaining % size;
+            remaining /= size;
+            let value = match field.ty {
+                FieldType::Boolean => ProjectedValue::Boolean(n == 1),
+                FieldType::Integer { min, .. } => ProjectedValue::Integer(
+                    i64::try_from(min as i128 + n as i128).map_err(|_| fixed_error())?,
+                ),
+                FieldType::Enum(values) => ProjectedValue::Text(
+                    values.get(n as usize).ok_or_else(fixed_error)?.to_string(),
+                ),
+                FieldType::Text { max } => {
+                    let mut len = 0;
+                    let mut power = 1u64;
+                    while n >= power {
+                        n -= power;
+                        power = power.checked_mul(256).ok_or_else(alphabet_error)?;
+                        len += 1;
+                    }
+                    if len > max || len > 6 {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    let mut bytes = vec![0; len as usize];
+                    for byte in bytes.iter_mut().rev() {
+                        *byte = (n % 256) as u8;
+                        n /= 256;
+                    }
+                    ProjectedValue::Text(String::from_utf8(bytes).map_err(|_| fixed_error())?)
+                }
+            };
+            fields.push((field.name, value));
+        }
+        Ok(Projection::new(self.name, fields))
+    }
+}
+fn alphabet_error() -> Error {
+    Error::new(
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL,
+        },
+        "projected alphabet exceeds Q_L",
+    )
+}
+fn cardinality(ty: FieldType) -> Result<u64> {
+    match ty {
+        FieldType::Boolean => Ok(2),
+        FieldType::Enum(values) if !values.is_empty() => Ok(values.len() as u64),
+        FieldType::Integer { min, max } if max >= min => {
+            u64::try_from(max as i128 - min as i128 + 1).map_err(|_| alphabet_error())
+        }
+        FieldType::Text { max } if max >= 0 => {
+            let mut count = 1u64;
+            let mut power = 1u64;
+            for _ in 0..max {
+                power = power.checked_mul(256).ok_or_else(alphabet_error)?;
+                count = count.checked_add(power).ok_or_else(alphabet_error)?;
+                rtk_secrets::ledger::Charge::alphabet(count, 1)?;
+            }
+            Ok(count)
+        }
+        _ => Err(alphabet_error()),
+    }
+}
+
 /// A projected value of a declared type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectedValue {
@@ -316,13 +483,25 @@ impl ProjectedValue {
 pub struct Projection {
     operation: &'static str,
     fields: Vec<(&'static str, ProjectedValue)>,
+    echo_detected: bool,
 }
 impl Projection {
     pub(crate) fn new(
         operation: &'static str,
         fields: Vec<(&'static str, ProjectedValue)>,
     ) -> Self {
-        Self { operation, fields }
+        Self {
+            operation,
+            fields,
+            echo_detected: false,
+        }
+    }
+    pub(crate) fn with_echo(mut self, echo: bool) -> Self {
+        self.echo_detected |= echo;
+        self
+    }
+    pub(crate) fn echo_detected(&self) -> bool {
+        self.echo_detected
     }
     /// The operation.
     pub fn operation(&self) -> &'static str {
@@ -444,7 +623,10 @@ pub(crate) fn project_text(
         .ok_or_else(fixed_error)?;
     match spec.ty {
         FieldType::Text { max }
-            if value.len() as i64 <= max && !value.chars().any(char::is_control) =>
+            if value.len() as i64 <= max
+                && !value
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
         {
             Ok(value.to_owned())
         }

@@ -48,12 +48,16 @@ const PARAM_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 
 /// The adapter work a use was admitted for.
 pub(crate) struct Prepared {
+    #[cfg(feature = "egress-proxy")]
+    contained: Option<crate::sidecar::ContainedPlan>,
+    model_reservation: Option<crate::model::ModelReservation>,
     pub(crate) adapter: Option<Arc<dyn BoundAdapter>>,
     pub(crate) operation: Option<&'static crate::adapter::OperationManifest>,
     pub(crate) params: crate::adapter::ParamMap,
     /// The document the operation consumes, bound by `content_sha256`.
     pub(crate) content: Option<Vec<u8>>,
     pub(crate) plan: Option<Plan>,
+    pub(crate) plan_error: Option<Error>,
     pub(crate) clause: UseClause,
     pub(crate) domain: String,
     pub(crate) decryption: Option<(DecryptionFormat, bool, bool)>,
@@ -95,6 +99,22 @@ fn bound(request: &UseRequest) -> Option<Bound> {
     }
 }
 
+/// A same-process retry cannot overtake the owner between admission and the Calling write.
+/// Dropping/cancelling the use releases this guard; the persisted stage governs later retries.
+struct InFlight {
+    inner: Arc<crate::custodian::Inner>,
+    key: [u8; 32],
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
 fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswer {
     UseAnswer {
         result: UseResult::Refused(outcome),
@@ -115,7 +135,11 @@ fn destination_label(destination: &Destination) -> String {
     }
 }
 
-fn request_digest(request: &UseRequest, content: Option<&[u8]>) -> Result<[u8; 32]> {
+fn request_digest(
+    request: &UseRequest,
+    content: Option<&[u8]>,
+    policy: [u8; 32],
+) -> Result<[u8; 32]> {
     let content = content.map(rtk_crypto::sha256);
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.secret.use-binding",
@@ -124,6 +148,7 @@ fn request_digest(request: &UseRequest, content: Option<&[u8]>) -> Result<[u8; 3
             &request.use_name,
             &request.parameters,
             content,
+            policy,
         ),
     )?)
 }
@@ -131,7 +156,7 @@ fn request_digest(request: &UseRequest, content: Option<&[u8]>) -> Result<[u8; 3
 impl Custodian {
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
-        match self.use_inner(call).await {
+        match Box::pin(self.use_inner(call)).await {
             Ok(answer) => answer,
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
@@ -143,30 +168,48 @@ impl Custodian {
     async fn use_inner(&self, call: UseCall) -> Result<UseAnswer> {
         let now = self.now();
         let request = call.passport.statement.clone();
+        let _in_flight = if let Some(bound) = bound(&request) {
+            let mut active = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.len() >= crate::serve::MAX_CONNECTIONS || !active.insert(bound.key) {
+                return Err(Outcome::Overloaded.into());
+            }
+            Some(InFlight {
+                inner: self.inner.clone(),
+                key: bound.key,
+            })
+        } else {
+            None
+        };
         let content = call.content.as_ref().map(|c| c.as_slice());
-        let (record, cell_id, cell) = self
+        let (record, cell_id) = self
             .read(|state, _| {
                 let record = state
                     .handles
                     .get(&request.handle)
                     .cloned()
                     .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
-                let (cell_id, cell) = state
+                let cell_id = state
                     .cells
                     .iter()
                     .find(|(_, c)| c.key == request.cell_key)
-                    .map(|(id, c)| (*id, c.clone()))
+                    .map(|(id, _)| *id)
                     .ok_or_else(|| Error::denied("passport cell is not attested here"))?;
-                Ok((record, cell_id, cell))
+                Ok((record, cell_id))
             })
             .await?;
-        let prepared = self.prepare_use(&record, &request, content, now).await?;
+        let prepared = self
+            .prepare_use(&record, &request, content, &call.facts, now)
+            .await?;
         let register = match &call.register {
             Some(win) => Some(self.verify_register(&record, win)?),
             None => None,
         };
         let admitted = self
-            .admit_use(&call, &request, content, &prepared, &cell, register, now)
+            .admit_use(&call, &request, content, &prepared, cell_id, register, now)
             .await?;
         match admitted {
             Admitted::Answer(answer) => {
@@ -206,6 +249,7 @@ impl Custodian {
         record: &HandleRecord,
         request: &UseRequest,
         content: Option<&[u8]>,
+        _facts: &crate::protocol::GateFacts,
         now: Timestamp,
     ) -> Result<Prepared> {
         let policy = &record.bundle.policy;
@@ -214,11 +258,15 @@ impl Custodian {
             rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
                 .map_err(|_| outside())?;
         let mut prepared = Prepared {
+            #[cfg(feature = "egress-proxy")]
+            contained: None,
+            model_reservation: _facts.model_reservation.clone(),
             adapter: None,
             operation: None,
             params,
             content: None,
             plan: None,
+            plan_error: None,
             domain: String::new(),
             decryption: None,
             opened: None,
@@ -226,6 +274,33 @@ impl Custodian {
             network_allowed: true,
             clause,
         };
+        if matches!(prepared.clause.form, UseForm::Contained { .. }) {
+            #[cfg(feature = "egress-proxy")]
+            {
+                let parsed = content
+                    .filter(|bytes| {
+                        crate::adapter::schema::content_digest(&prepared.params)
+                            .is_ok_and(|hash| hash == rtk_crypto::sha256(bytes))
+                    })
+                    .ok_or_else(outside)
+                    .and_then(|bytes| {
+                        crate::sidecar::ContainedPlan::decode(bytes, &prepared.clause)
+                    });
+                match parsed {
+                    Ok(plan) => {
+                        prepared.network_allowed =
+                            self.destination_allowed(&plan.request.origin).await;
+                        prepared.contained = Some(plan);
+                    }
+                    Err(error) => prepared.plan_error = Some(error),
+                }
+            }
+            #[cfg(not(feature = "egress-proxy"))]
+            {
+                prepared.plan_error = Some(Outcome::CapabilityAbsent.into());
+            }
+            return Ok(prepared);
+        }
         let UseForm::Bound {
             adapter,
             operation,
@@ -239,6 +314,16 @@ impl Custodian {
         };
         prepared.domain = domain.clone();
         let manifest = bound.manifest();
+        #[cfg(feature = "adapter-llm")]
+        if matches!(manifest.id, "openai" | "anthropic") {
+            if let Some(reservation) = prepared.model_reservation.as_ref() {
+                if let Err(error) = reservation.verify(request, &prepared.params) {
+                    prepared.plan_error = Some(error);
+                }
+            } else {
+                prepared.plan_error = Some(Outcome::BudgetDenied.into());
+            }
+        }
         let Ok(op) = manifest.operation(operation) else {
             prepared.adapter = Some(bound);
             return Ok(prepared);
@@ -257,9 +342,10 @@ impl Custodian {
             UseEffect::Journaled { ext_key, .. } => Some(ext_key),
             UseEffect::Internal => None,
         };
-        if content_ok {
+        if content_ok && prepared.plan_error.is_none() {
             prepared.content = content.map(<[u8]>::to_vec);
             let input = PlanInput {
+                model_reservation: prepared.model_reservation.as_ref(),
                 operation: op,
                 params: &prepared.params,
                 content,
@@ -270,7 +356,33 @@ impl Custodian {
                 expires: policy.expires,
                 ext_key,
             };
-            prepared.plan = bound.plan(&input).ok();
+            let planner = bound.clone();
+            let params = input.params.clone();
+            let content = input.content.map(<[u8]>::to_vec);
+            let clause = input.clause.clone();
+            let domain = input.domain.to_owned();
+            let expires = input.expires;
+            let model_reservation = input.model_reservation.cloned();
+            let planned = self
+                .compute(move || {
+                    planner.plan(&PlanInput {
+                        model_reservation: model_reservation.as_ref(),
+                        operation: op,
+                        params: &params,
+                        content: content.as_deref(),
+                        clause: &clause,
+                        domain: &domain,
+                        caller: rtk_types::PrincipalId::from_bytes([0; 16]),
+                        now,
+                        expires,
+                        ext_key,
+                    })
+                })
+                .await?;
+            match planned {
+                Ok(plan) => prepared.plan = Some(plan),
+                Err(error) => prepared.plan_error = Some(error),
+            }
         }
         if let (Some(Plan::Decrypt(ciphertext)), Some(envelope)) =
             (&prepared.plan, &record.envelope)
@@ -289,8 +401,8 @@ impl Custodian {
             prepared.plaintext = plain;
             prepared.opened = Some(value);
         }
-        if let (Some(Plan::Http(_)), Destination::Origin { origin, .. }) =
-            (&prepared.plan, &prepared.clause.destination)
+        if prepared.plan.as_ref().is_some_and(Plan::uses_network)
+            && let Destination::Origin { origin, .. } = &prepared.clause.destination
         {
             prepared.network_allowed = self.destination_allowed(origin).await;
         }
@@ -304,8 +416,10 @@ impl Custodian {
         envelope: rtk_proto::SecretEnvelope,
         policy: rtk_secrets::policy::UsePolicy,
     ) -> Result<SecretValue> {
-        let inner = self.inner.clone();
-        self.compute(move || envelope::open(&inner.keys, &envelope, &policy))
+        // A worker must not own Inner (and therefore its own ComputePool); that would make
+        // final cancellation drop/join the pool from one of the pool's worker threads.
+        let keys = self.inner.keys.clone();
+        self.compute(move || envelope::open(&keys, &envelope, &policy))
             .await?
     }
 
@@ -335,7 +449,7 @@ impl Custodian {
         request: &UseRequest,
         content: Option<&[u8]>,
         prepared: &Prepared,
-        cell: &CellRecord,
+        cell_id: CellId,
         register: Option<WonReservation>,
         now: Timestamp,
     ) -> Result<Admitted> {
@@ -344,7 +458,6 @@ impl Custodian {
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
-        let digest = request_digest(request, content)?;
         let passport_key =
             rtk_crypto::sha256(&rtk_codec::to_vec(&(&request.cell_key, &request.nonce))?);
         self.transact(|txn, _| {
@@ -357,7 +470,11 @@ impl Custodian {
             if txn.registry().version(record.version).is_some() {
                 txn.registry().usable(record.version, now)?;
             }
-            let attestation = attestation(cell, now);
+            let cell = txn
+                .cell(&cell_id)
+                .cloned()
+                .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
+            let attestation = attestation(&cell, now);
             let preflighted = txn.preflight(&passport_key).cloned();
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
@@ -407,6 +524,124 @@ impl Custodian {
                 return Err(Error::denied("token names another policy"));
             }
             let policy = verified.policy();
+            let digest = request_digest(request, content, policy.digest()?)?;
+            let reflection = txn.reflection().clone();
+            let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
+            let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
+                let reviewed = self.inner.adapters.reviewed(adapter.manifest());
+                admission(
+                    adapter.as_ref(),
+                    reviewed,
+                    prepared,
+                    &reflection,
+                    twin.as_ref(),
+                )
+            });
+            let grant = match &call.facts.grant {
+                Some(g) => Some(VerifiedControllerGrant::verify(
+                    &g.grant,
+                    &ControllerEvidence {
+                        creator: policy.creator,
+                        key: g.key,
+                        human: g.human,
+                        separation: g.separation,
+                        user_verified: g.user_verified,
+                        ceremony_completed: g.ceremony_completed,
+                    },
+                    now,
+                )?),
+                None => None,
+            };
+            if prepared
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.manifest().id == "assertion-exchange")
+                && !grant.as_ref().is_some_and(|g| {
+                    g.permits(
+                        rtk_secrets::policy::ControllerGrantKind::HighValueWrite,
+                        policy,
+                        cell.principal,
+                        &prepared.clause,
+                        now,
+                    )
+                })
+            {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            let count_slice = policy
+                .budget
+                .slices
+                .iter()
+                .find(|s| s.custodian == me)
+                .map_or(SliceId([0; 16]), |s| s.id);
+            let operation_effect = if matches!(prepared.clause.form, UseForm::Contained { .. }) {
+                // Unrestricted HTTP may act even on GET; E3 is the undeclared-effect default.
+                EffectClass::E3
+            } else {
+                prepared.operation.map_or(EffectClass::E1, |op| op.effect)
+            };
+            let mut observed_capabilities = self.observed_capabilities(policy);
+            observed_capabilities.policy_mints |= prepared
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.manifest().id == "assertion-exchange");
+            if prepared.operation.is_some_and(|op| {
+                matches!(
+                    op.output,
+                    Some(
+                        rtk_secrets::custody::CryptoOutput::PublicSignature
+                            | rtk_secrets::custody::CryptoOutput::AttachedSignature
+                    )
+                )
+            }) {
+                observed_capabilities.recognized_kind =
+                    Some(if policy.evidence.kind == rtk_types::SecretKind::SshKey {
+                        rtk_types::SecretKind::SshKey
+                    } else {
+                        rtk_types::SecretKind::SigningKey
+                    });
+            }
+            let context = UseContext {
+                observed_capabilities: &observed_capabilities,
+                operation_effect,
+                custody,
+                enforcement: call.facts.enforcement,
+                custodian: me,
+                destination: &prepared.clause.destination,
+                network_policy_allowed: prepared.network_allowed,
+                adapter: adapter_admission.as_ref(),
+                contained: {
+                    #[cfg(feature = "egress-proxy")]
+                    {
+                        prepared.contained.as_ref().map(|plan| plan.admission())
+                    }
+                    #[cfg(not(feature = "egress-proxy"))]
+                    {
+                        None
+                    }
+                },
+                decryption: prepared.decryption,
+                authority_allowed: call.facts.authority_allowed,
+                approvals_satisfied: call.facts.approvals_satisfied,
+                andon_clear: call.facts.andon_clear,
+                journal_acknowledged: matches!(request.effect, UseEffect::Journaled { .. }),
+                revocation_as_of: call.facts.revocation_as_of,
+                grant: grant.as_ref(),
+                veiled_cell_available: veiled_available,
+                count_slice,
+                register: register.as_ref(),
+                leak_slice: record.leak_slice,
+                release: release_id(&request.cell_key, &request.nonce)?,
+                gate_minted_lifetime: gate_minted,
+            };
+            let charged_restored = txn.meta().restored_at.is_some();
+            let mut ledger = txn
+                .registry()
+                .ledgers()
+                .get(&record.lineage)
+                .cloned()
+                .ok_or_else(|| Error::denied("lineage ledger missing"))?;
+            let mut state = record.state.clone();
             // E2/E3: a use already bound to this effect's key resumes; it never spends again.
             // The caller proved itself with a fresh passport and a current token above.
             if let Some(bound) = bound(request)
@@ -419,7 +654,42 @@ impl Custodian {
                 {
                     return Err(Error::denied("external key is bound to another use"));
                 }
+                if let Err(error) = record
+                    .state
+                    .check_retry(&verified, &passport, &context, &ledger, now)
+                {
+                    let signed = txn.record(
+                        keys,
+                        UseLedgerEntry {
+                            seq: 0,
+                            handle: request.handle,
+                            event: LedgerEvent::Use,
+                            use_name: request.use_name.clone(),
+                            destination: destination_label(&prepared.clause.destination),
+                            stamp: None,
+                            at: now,
+                            outcome: Some(error.outcome.clone()),
+                            reveal_equivalent: prepared.clause.class
+                                == UseClass::Mediated(MraClass::Mra4),
+                            echo_detected: false,
+                            attempt: Some(bound.attempt),
+                        },
+                    )?;
+                    return Ok(Admitted::Answer(refused(error.outcome, Some(signed))));
+                }
                 binding.attempt = bound.attempt;
+                if let Some(release) = binding.release {
+                    // An interrupted charged call never recomputes an observation. Startup
+                    // settles open releases; otherwise the reservation stays charged and the
+                    // effect must be reconciled through the endpoint's EffectRunner.
+                    binding.stage = match txn.releases().stored(release) {
+                        Some(output) => AttemptStage::Done {
+                            output: output.to_vec(),
+                            echo_detected: false,
+                        },
+                        None => AttemptStage::OutcomeUnknown,
+                    };
+                }
                 let answer = match &binding.stage {
                     AttemptStage::Done {
                         output,
@@ -453,74 +723,54 @@ impl Custodian {
                     None => Admitted::Resume(bound, binding),
                 });
             }
-            let reflection = txn.reflection().clone();
-            let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
-            let adapter_admission = prepared.adapter.as_ref().map(|adapter| {
-                let reviewed = self.inner.adapters.reviewed(adapter.manifest());
-                admission(
-                    adapter.as_ref(),
-                    reviewed,
-                    prepared,
-                    &reflection,
-                    twin.as_ref(),
-                )
-            });
-            let grant = match &call.facts.grant {
-                Some(g) => Some(VerifiedControllerGrant::verify(
-                    &g.grant,
-                    &ControllerEvidence {
-                        creator: policy.creator,
-                        key: g.key,
-                        human: g.human,
-                        separation: g.separation,
-                        user_verified: g.user_verified,
-                        ceremony_completed: g.ceremony_completed,
-                    },
-                    now,
-                )?),
-                None => None,
-            };
-            let count_slice = policy
-                .budget
-                .slices
-                .iter()
-                .find(|s| s.custodian == me)
-                .map_or(SliceId([0; 16]), |s| s.id);
-            let operation_effect = prepared.operation.map_or(EffectClass::E1, |op| op.effect);
-            let context = UseContext {
-                observed_capabilities: &policy.evidence,
-                operation_effect,
-                custody,
-                enforcement: call.facts.enforcement,
-                custodian: me,
-                destination: &prepared.clause.destination,
-                network_policy_allowed: prepared.network_allowed,
-                adapter: adapter_admission.as_ref(),
-                contained: None,
-                decryption: prepared.decryption,
-                authority_allowed: call.facts.authority_allowed,
-                approvals_satisfied: call.facts.approvals_satisfied,
-                andon_clear: call.facts.andon_clear,
-                journal_acknowledged: matches!(request.effect, UseEffect::Journaled { .. }),
-                revocation_as_of: call.facts.revocation_as_of,
-                grant: grant.as_ref(),
-                veiled_cell_available: veiled_available,
-                count_slice,
-                register: register.as_ref(),
-                leak_slice: record.leak_slice,
-                release: release_id(&request.cell_key, &request.nonce)?,
-                gate_minted_lifetime: gate_minted,
-            };
-            let charged_restored = txn.meta().restored_at.is_some();
-            let mut ledger = txn
-                .registry()
-                .ledgers()
-                .get(&record.lineage)
-                .cloned()
-                .ok_or_else(|| Error::denied("lineage ledger missing"))?;
-            let mut state = record.state.clone();
-            let decision = state.admit(&verified, &passport, &context, &mut ledger, now);
+
+            let decision = state
+                .admit(&verified, &passport, &context, &mut ledger, now)
+                .map_err(|error| {
+                    if (error.outcome == outside().outcome
+                        || error.reason == "contained request evidence missing")
+                        && let Some(planning) = &prepared.plan_error
+                    {
+                        return rtk_secrets::Error::new(planning.outcome.clone(), planning.reason);
+                    }
+                    error
+                });
             let decision = decision.and_then(|admitted| {
+                use rtk_secrets::custody::{CryptoOutput, OutputDisposition};
+                if prepared.operation.is_some_and(|op| {
+                    matches!(
+                        op.output,
+                        Some(CryptoOutput::PublicSignature | CryptoOutput::PublicDecryption)
+                    )
+                }) && admitted.output() != Some(OutputDisposition::ReturnPublic)
+                {
+                    return Err(rtk_secrets::Error::new(
+                        Outcome::SecretUseDenied { reason: None },
+                        "Tier-L cryptographic output stays at the gate",
+                    ));
+                }
+                if admitted.charged() && !matches!(prepared.clause.form, UseForm::Veiled { .. }) {
+                    let required = prepared
+                        .operation
+                        .ok_or_else(|| {
+                            rtk_secrets::Error::new(
+                                Outcome::BoundViolated {
+                                    parameter: rtk_types::Param::QL,
+                                },
+                                "charged projection exceeds its declared alphabet",
+                            )
+                        })?
+                        .charged_alphabet()
+                        .map_err(|e| rtk_secrets::Error::new(e.outcome, e.reason))?;
+                    if admitted.response_alphabet().factor() < required.factor() {
+                        return Err(rtk_secrets::Error::new(
+                            Outcome::BoundViolated {
+                                parameter: rtk_types::Param::QL,
+                            },
+                            "charged projection exceeds its declared alphabet",
+                        ));
+                    }
+                }
                 if charged_restored && admitted.charged() {
                     // A restored custodian cannot show its leakage ledger complete.
                     Err(rtk_secrets::Error::new(
@@ -552,6 +802,7 @@ impl Custodian {
                         txn.put_attempt(
                             bound.key,
                             AttemptBinding {
+                                release: admitted.charged().then_some(admitted.release()),
                                 handle: request.handle,
                                 use_name: request.use_name.clone(),
                                 caller: cell.principal,
@@ -666,11 +917,86 @@ impl Custodian {
                 )
                 .await;
         }
+        #[cfg(feature = "egress-proxy")]
+        if let Some(plan) = &prepared.contained {
+            self.mark_calling(attempt.as_ref()).await?;
+            let result = self
+                .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                .await;
+            return match result {
+                Ok((output, echo)) => {
+                    self.deliver_into_cell(
+                        cell_id,
+                        record,
+                        rtk_secrets::release::Provenance::UncertifiedMediated,
+                    )
+                    .await?;
+                    self.finish_use(
+                        record, request, &prepared, &admitted, attempt, output, echo, now,
+                    )
+                    .await
+                }
+                Err(error) => {
+                    self.fail_use(request, &prepared, &admitted, attempt, error, now)
+                        .await
+                }
+            };
+        }
         let adapter = prepared
             .adapter
             .clone()
             .ok_or_else(|| Error::denied("adapter absent"))?;
         let op = prepared.operation.ok_or_else(outside)?;
+        #[cfg(feature = "adapter-cloud")]
+        if let Some(Plan::Assertion(plan)) = &prepared.plan {
+            let channel = channel(
+                ObservationClass::C3IssuancePhase,
+                admitted.response_alphabet().factor(),
+                now,
+                20_000,
+            )?;
+            let observable = self
+                .charged_release(cell_id, &admitted, channel, record.lineage, async {
+                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                        return 1;
+                    }
+                    let run = Box::pin(self.execute_assertion(plan, record, &admitted, &value));
+                    let phase =
+                        match tokio::time::timeout(std::time::Duration::from_millis(19_500), run)
+                            .await
+                        {
+                            Ok(Ok(phase)) => phase,
+                            _ => rtk_secrets::issuance::Phase::Pending,
+                        };
+                    let phase = match phase {
+                        rtk_secrets::issuance::Phase::Ready => "ready",
+                        rtk_secrets::issuance::Phase::Pending => "pending",
+                        rtk_secrets::issuance::Phase::Rejected => "rejected",
+                        rtk_secrets::issuance::Phase::IssuanceAborted => "issuance-aborted",
+                    };
+                    crate::adapter::schema::assertion_exchange::project(
+                        "exchange",
+                        &serde_json::json!({"phase":phase}),
+                    )
+                    .and_then(|p| op.encode_charged(&p))
+                    .unwrap_or(1)
+                })
+                .await?;
+            // Child handles become visible only after the fixed C3 observation slot.
+            Box::pin(self.recover_issued()).await?;
+            return self
+                .finish_use(
+                    record,
+                    request,
+                    &prepared,
+                    &admitted,
+                    attempt,
+                    observable.to_vec(),
+                    false,
+                    now,
+                )
+                .await;
+        }
         if let Some(predicate) = op.predicate {
             // A deliberately admitted charged credential predicate (C2): the request is sent
             // only after its full charge is reserved; an exhausted ledger refused admission.
@@ -711,6 +1037,40 @@ impl Custodian {
         }
         // MRA-2: a twin-gated read runs under both credentials and releases only matching
         // fields.
+        if admitted.charged() {
+            let channel = channel(
+                ObservationClass::C4TimingOrCompletion,
+                admitted.response_alphabet().factor(),
+                now,
+                20_000,
+            )?;
+            let observable = self
+                .charged_release(cell_id, &admitted, channel, record.lineage, async {
+                    if self.mark_calling(attempt.as_ref()).await.is_err() {
+                        return 1;
+                    }
+                    let run =
+                        self.execute(adapter.as_ref(), &prepared, request, record, &value, now);
+                    match tokio::time::timeout(std::time::Duration::from_millis(19_950), run).await
+                    {
+                        Ok(Ok(projection)) => op.encode_charged(&projection).unwrap_or(1),
+                        _ => 1,
+                    }
+                })
+                .await?;
+            return self
+                .finish_use(
+                    record,
+                    request,
+                    &prepared,
+                    &admitted,
+                    attempt,
+                    observable.to_vec(),
+                    false,
+                    now,
+                )
+                .await;
+        }
         let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
         let result = if twin_gated {
             self.twin_read(record, request, &prepared, &admitted, value, now)
@@ -732,7 +1092,8 @@ impl Custodian {
                         _ => rtk_secrets::release::Provenance::UncertifiedMediated,
                     };
                     self.deliver_into_cell(cell_id, record, provenance).await?;
-                    let scrubber = Scrubber::new(value.expose());
+                    let scrubber =
+                        Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
                     // Fields a persistent twin mismatch dropped for this secret never leave,
                     // including through the MRA-3 fallback the quarantine leaves the read at.
                     let dropped = self
@@ -747,7 +1108,7 @@ impl Custodian {
                     let output = projection.release(|name| !dropped.contains(name));
                     let (output, echo) =
                         scrubber.scrub(&output, request.handle.to_string().as_bytes());
-                    Ok((output, echo))
+                    Ok((output, echo || projection.echo_detected()))
                 }
                 Err(e) => Err(e),
             }
@@ -783,6 +1144,7 @@ impl Custodian {
             UseEffect::Internal => None,
         };
         let input = PlanInput {
+            model_reservation: prepared.model_reservation.as_ref(),
             operation: op,
             params: &prepared.params,
             content: prepared.content.as_deref(),
@@ -796,6 +1158,32 @@ impl Custodian {
         let mut plan = prepared.plan.clone().ok_or_else(outside)?;
         for _ in 0..3 {
             let finish = match &plan {
+                #[cfg(feature = "adapter-cloud")]
+                Plan::Assertion(_) => return Err(outside()),
+                #[cfg(feature = "adapter-postgres")]
+                Plan::Postgres(postgres) => {
+                    return self
+                        .execute_postgres(postgres, &prepared.clause.destination, value)
+                        .await;
+                }
+                #[cfg(feature = "adapter-ssh")]
+                Plan::Ssh(ssh) => {
+                    return self
+                        .execute_ssh(ssh, &prepared.clause.destination, value)
+                        .await;
+                }
+                #[cfg(feature = "adapter-git")]
+                Plan::Git(git) => {
+                    return self
+                        .execute_git(git, &prepared.clause.destination, value)
+                        .await;
+                }
+                #[cfg(feature = "adapter-aws")]
+                Plan::Aws(aws) => {
+                    return self
+                        .execute_aws(aws.clone(), &prepared.clause.destination, value)
+                        .await;
+                }
                 Plan::Http(http) => {
                     let (status, body) = self
                         .send_http(
@@ -814,23 +1202,36 @@ impl Custodian {
                     )?
                 }
                 Plan::Sign(message) => {
-                    let signature =
-                        crate::adapter::sign(adapter.manifest(), value, &prepared.domain, message)?;
+                    let manifest = adapter.manifest();
+                    let value = SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
+                    let (domain, message) = (prepared.domain.clone(), message.clone());
+                    let signature = self
+                        .compute(move || crate::adapter::sign(manifest, &value, &domain, &message))
+                        .await??;
                     adapter.finish(&input, StepResult::Signature(&signature))?
                 }
                 Plan::VerifyMac { message, tags } => {
-                    let verdict = crate::adapter::verify_mac(value, message, tags);
+                    let value = SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
+                    let (message, tags) = (message.clone(), tags.clone());
+                    let verdict = self
+                        .compute(move || crate::adapter::verify_mac(&value, &message, &tags))
+                        .await?;
                     adapter.finish(&input, StepResult::MacVerdict(verdict))?
                 }
                 Plan::Decrypt(ciphertext) => {
                     let plain = match &prepared.plaintext {
                         Some(plain) => plain.clone(),
-                        None => crate::adapter::decrypt(
-                            adapter.manifest(),
-                            value,
-                            ciphertext,
-                            &prepared.domain,
-                        )?,
+                        None => {
+                            let manifest = adapter.manifest();
+                            let value =
+                                SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
+                            let (ciphertext, domain) =
+                                (ciphertext.clone(), prepared.domain.clone());
+                            self.compute(move || {
+                                crate::adapter::decrypt(manifest, &value, &ciphertext, &domain)
+                            })
+                            .await??
+                        }
                     };
                     adapter.finish(&input, StepResult::Plaintext(&plain))?
                 }
@@ -1006,10 +1407,6 @@ impl Custodian {
         binding: AttemptBinding,
         now: Timestamp,
     ) -> Result<UseAnswer> {
-        let adapter = prepared
-            .adapter
-            .clone()
-            .ok_or_else(|| Error::denied("adapter absent"))?;
         let envelope = record
             .envelope
             .clone()
@@ -1019,25 +1416,36 @@ impl Custodian {
             .await?;
         self.mark_calling(Some(&bound)).await?;
         let keys = &self.inner.keys;
-        let result = self
-            .execute(adapter.as_ref(), &prepared, request, record, &value, now)
-            .await;
-        let (stage, outcome, output) = match result {
-            Ok(projection) => {
-                let scrubber = Scrubber::new(value.expose());
-                let (output, echo) = scrubber.scrub(
-                    &projection.release(|_| true),
-                    request.handle.to_string().as_bytes(),
-                );
-                (
-                    AttemptStage::Done {
-                        output: output.clone(),
-                        echo_detected: echo,
-                    },
-                    None,
-                    Some((output, echo)),
-                )
+        let run = async {
+            #[cfg(feature = "egress-proxy")]
+            if let Some(plan) = &prepared.contained {
+                return self
+                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
+                    .await;
             }
+            let adapter = prepared
+                .adapter
+                .as_ref()
+                .ok_or_else(|| Error::denied("adapter absent"))?;
+            let projection = self
+                .execute(adapter.as_ref(), &prepared, request, record, &value, now)
+                .await?;
+            let scrubber = Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
+            let (output, echo) = scrubber.scrub(
+                &projection.release(|_| true),
+                request.handle.to_string().as_bytes(),
+            );
+            Ok::<_, Error>((output, echo || projection.echo_detected()))
+        };
+        let (stage, outcome, output) = match run.await {
+            Ok((output, echo)) => (
+                AttemptStage::Done {
+                    output: output.clone(),
+                    echo_detected: echo,
+                },
+                None,
+                Some((output, echo)),
+            ),
             Err(e) => (
                 AttemptStage::after(crate::net::external_result(&e), e.outcome.clone()),
                 Some(e.outcome),
@@ -1060,7 +1468,8 @@ impl Custodian {
                         stamp: Some(binding.stamp),
                         at: now,
                         outcome: outcome.clone(),
-                        reveal_equivalent: false,
+                        reveal_equivalent: prepared.clause.class
+                            == UseClass::Mediated(MraClass::Mra4),
                         echo_detected: output.as_ref().is_some_and(|(_, echo)| *echo),
                         attempt: Some(bound.attempt),
                     },
@@ -1130,34 +1539,25 @@ fn admission<'a>(
 ) -> AdapterAdmission<'a> {
     let manifest = adapter.manifest();
     let op = prepared.operation;
-    let key_bound = matches!(
-        manifest.kind,
-        crate::adapter::AdapterKind::Crypto | crate::adapter::AdapterKind::Decrypt
-    );
-    let grammar_valid = op.is_some() && prepared.plan.is_some();
-    let parameters_safe = prepared.params.values().all(|p| match p {
+    let grammar_valid = op.is_some_and(|o| {
+        prepared.plan.is_some()
+            && (prepared.clause.class == UseClass::Mediated(o.class)
+                || o.class == MraClass::Mra2
+                    && prepared.clause.class == UseClass::Mediated(MraClass::Mra3)
+                || prepared.clause.class == UseClass::Mediated(MraClass::Mra4))
+            && (manifest.id == "sshsig" || prepared.domain == manifest.domain)
+    });
+    let parameters_safe = op.is_some_and(|o| o.params.iter().filter(|p| p.fixed).all(|spec| {
+        matches!((prepared.clause.parameters.get(spec.name), prepared.params.get(spec.name)),
+            (Some(rtk_secrets::policy::ParameterRule::Enumeration(allowed)), Some(rtk_secrets::policy::Parameter::Text(actual)))
+                if allowed.len() == 1 && allowed.contains(actual))
+    })) && prepared.params.values().all(|p| match p {
         rtk_secrets::policy::Parameter::Text(s) => !s.starts_with("secret:"),
         _ => true,
     });
-    AdapterAdmission {
-        reviewed,
-        reflection,
-        grammar_valid,
-        parameters_safe,
-        safe_idempotent_read: op.is_some_and(|o| o.safe_idempotent),
-        key_bound,
-        crypto_output: op.and_then(|o| o.output),
-        signing_authority: crate::adapter::signing_authority(
-            manifest,
-            &prepared.domain,
-            &prepared.clause,
-        ),
-        reads_own_verifier: false,
-        entire_object_gate_built: key_bound,
-        twin,
-        issuer_can_mint_twin: false,
-        compares_every_call: true,
-        issuer_expiring_credentials: false,
-        whole_value_candidate: false,
-    }
+    let mut admission =
+        crate::adapter::admission_metadata(manifest, &prepared.clause, reviewed, reflection, twin);
+    admission.grammar_valid = grammar_valid;
+    admission.parameters_safe = parameters_safe;
+    admission
 }

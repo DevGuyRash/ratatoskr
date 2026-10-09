@@ -1,0 +1,21 @@
+id = "postgres"
+domain = "postgres"
+kind = "protocol"
+feature = "adapter-postgres"
+review = "unreviewed"
+queue = 4
+placement = { kind = "sasl" }
+reflection = "Only successful SCRAM-SHA-256 authentication is returned. Neither the password, proof, verifier, backend key nor server diagnostics reach the caller."
+leaks = "The authentication verdict and timing."
+max_response_bytes = 16384
+
+[[operations]]
+name = "connect"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+params = [
+    { name = "username", type = "text", max = 64, charset = "id", fixed = true },
+    { name = "database", type = "text", max = 64, charset = "id", fixed = true },
+]
+projection = [{ name = "authenticated", type = "boolean", rule = "compared" }]

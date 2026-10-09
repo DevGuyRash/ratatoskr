@@ -1,0 +1,502 @@
+//! Bounded HTTP CONNECT/TLS server owned by `rtkd custodian`. The daemon's EffectRunner
+//! supplies a fresh passport through the authorization channel for every intercepted request.
+use super::{HttpOutput, HttpUse, MAX_HEADER_BYTES, MAX_HTTP_BYTES};
+use crate::protocol::{UseAnswer, UseCall};
+use crate::{Custodian, Error, Result};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
+use rtk_crypto::VerifyingKey;
+use rtk_proto::UseResult;
+use rtk_secrets::policy::{Destination, UseForm};
+use rtk_types::{Outcome, SecretHandleId, Timestamp};
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+const MAX_CONNECTIONS: usize = 32;
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+type Body = Full<Bytes>;
+
+/// A pending credential use. The receiver belongs to the daemon's gate, which checks the
+/// caller, journals through EffectRunner, signs the exact content digest and replies once.
+pub struct PendingUse {
+    pub handle: SecretHandleId,
+    pub use_name: String,
+    pub cell_key: VerifyingKey,
+    pub request: HttpUse,
+    pub credential_required: bool,
+    pub authorize: oneshot::Sender<Result<ProxyPermit>>,
+    /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
+    pub completed: oneshot::Receiver<UseAnswer>,
+}
+/// Per-request authorization from the trusted gate. Public requests never open an envelope.
+pub enum ProxyPermit {
+    Credential(Box<UseCall>),
+    Public(rtk_delivery::CallPermit),
+}
+
+pub fn authorization_channel() -> (mpsc::Sender<PendingUse>, mpsc::Receiver<PendingUse>) {
+    mpsc::channel(MAX_CONNECTIONS)
+}
+
+/// The only session material given to the confined tool: an address, a public CA certificate,
+/// and a placeholder. It contains neither a provider key nor a private CA key.
+#[derive(Clone, Debug)]
+pub struct ProxyInfo {
+    pub address: SocketAddr,
+    pub ca_der: Vec<u8>,
+    pub placeholder: String,
+}
+
+struct Session {
+    custodian: Custodian,
+    handle: SecretHandleId,
+    use_name: String,
+    cell_key: VerifyingKey,
+    origin: String,
+    expires: Timestamp,
+    placeholder: String,
+    ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
+    authorize: mpsc::Sender<PendingUse>,
+}
+/// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
+/// connections. The caller owns the task running `serve` and its shutdown future.
+pub struct EgressProxy {
+    listener: tokio::net::TcpListener,
+    session: Arc<Session>,
+    info: ProxyInfo,
+}
+impl EgressProxy {
+    /// Bind to an already-created listener inside the confined tool's network path. The
+    /// supervisor supplies the gate channel; the only mutable authority is a per-request passport.
+    pub async fn new(
+        custodian: Custodian,
+        listener: tokio::net::TcpListener,
+        handle: SecretHandleId,
+        use_name: String,
+        cell_key: VerifyingKey,
+        expires: Timestamp,
+        authorize: mpsc::Sender<PendingUse>,
+    ) -> Result<Self> {
+        let now = custodian.now();
+        let origin = custodian
+            .read(|state, _| {
+                let record = state
+                    .handles
+                    .get(&handle)
+                    .ok_or_else(|| Error::from(Outcome::NotFound))?;
+                let clause = record.bundle.policy.clause(&use_name)?;
+                let cell = state
+                    .cells
+                    .values()
+                    .find(|c| c.key == cell_key && !c.destroyed && c.valid_until >= expires)
+                    .ok_or_else(|| Error::denied("unknown proxy cell"))?;
+                if now >= expires
+                    || expires > record.bundle.policy.expires
+                    || !record
+                        .bundle
+                        .policy
+                        .recipients
+                        .iter()
+                        .any(|r| r.principal == cell.principal)
+                {
+                    return Err(Error::denied("proxy session lifetime or principal"));
+                }
+                if !matches!(clause.form, UseForm::Contained { .. }) {
+                    return Err(crate::adapter::schema::outside());
+                }
+                let Destination::Origin { origin, .. } = &clause.destination else {
+                    return Err(crate::adapter::schema::outside());
+                };
+                Ok(rtk_net::Origin::parse(origin)?.as_str().to_owned())
+            })
+            .await?;
+        let issuer = custodian
+            .compute(|| {
+                let mut params = CertificateParams::new(Vec::<String>::new())
+                    .map_err(|_| Error::failed("proxy CA parameters"))?;
+                params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+                let key = KeyPair::generate().map_err(|_| Error::failed("proxy CA key"))?;
+                CertifiedIssuer::self_signed(params, key)
+                    .map_err(|_| Error::failed("proxy CA certificate"))
+            })
+            .await??;
+        let placeholder = format!(
+            "rtk-placeholder-{}",
+            data_encoding::HEXLOWER.encode(&custodian.random::<16>())
+        );
+        let info = ProxyInfo {
+            address: listener
+                .local_addr()
+                .map_err(|_| Error::failed("proxy listener"))?,
+            ca_der: issuer.der().to_vec(),
+            placeholder: placeholder.clone(),
+        };
+        Ok(Self {
+            listener,
+            session: Arc::new(Session {
+                custodian,
+                handle,
+                use_name,
+                cell_key,
+                origin,
+                expires,
+                placeholder,
+                ca: Arc::new(Mutex::new(issuer)),
+                authorize,
+            }),
+            info,
+        })
+    }
+    pub fn info(&self) -> &ProxyInfo {
+        &self.info
+    }
+    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        let lifetime = self
+            .session
+            .expires
+            .saturating_since(self.session.custodian.now());
+        let expiry = tokio::time::sleep(std::time::Duration::from_millis(lifetime.as_millis()));
+        tokio::pin!(expiry);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                () = &mut expiry => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                accepted = self.listener.accept(), if tasks.len() < MAX_CONNECTIONS => {
+                    let (stream, _) = accepted.map_err(|_| Error::failed("proxy accept"))?;
+                    let session = self.session.clone();
+                    tasks.spawn(async move { let _ = connect(stream, session).await; });
+                }
+            }
+        }
+        tasks.shutdown().await;
+        Ok(())
+    }
+}
+
+async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result<()> {
+    let (upgrade_tx, upgrade_rx) = oneshot::channel();
+    let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let connection_session = session.clone();
+    let service = service_fn(move |mut request: hyper::Request<Incoming>| {
+        let tx = upgrade_tx.clone();
+        let session = connection_session.clone();
+        async move {
+            let origin = request
+                .uri()
+                .authority()
+                .and_then(|authority| rtk_net::Origin::parse(&format!("https://{authority}")).ok());
+            let Some(origin) = origin.filter(|o| {
+                request.method() == http::Method::CONNECT
+                    && !o.as_str().contains(&session.placeholder)
+            }) else {
+                return Ok::<_, Infallible>(refusal(Outcome::SecretUseDenied { reason: None }));
+            };
+            let Some(network) = session.custodian.network(None) else {
+                return Ok(refusal(Outcome::CapabilityAbsent));
+            };
+            let allowed = match rtk_net::Destination::parse(origin.as_str()) {
+                Ok(target) => network
+                    .validate(target, rtk_net::Limits::default())
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if !allowed {
+                return Ok(refusal(Outcome::PolicyDenied));
+            }
+            let sender = tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some(sender) = sender else {
+                return Ok(refusal(Outcome::PolicyDenied));
+            };
+            let _ = sender.send((hyper::upgrade::on(&mut request), origin.as_str().to_owned()));
+            Ok(hyper::Response::new(Full::new(Bytes::new())))
+        }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .max_buf_size(MAX_HEADER_BYTES)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    tokio::time::timeout(REQUEST_DEADLINE, connection)
+        .await
+        .map_err(|_| Error::from(Outcome::TimedOut))?
+        .map_err(|_| Error::malformed("proxy CONNECT"))?;
+    let (upgrade, origin) = upgrade_rx
+        .await
+        .map_err(|_| Error::malformed("proxy CONNECT missing"))?;
+    let upgraded = upgrade
+        .await
+        .map_err(|_| Error::malformed("proxy upgrade"))?;
+    let host = rtk_net::Destination::parse(&origin)?.host().to_owned();
+    let ca = session.ca.clone();
+    let identity = session
+        .custodian
+        .compute(move || {
+            let mut params = CertificateParams::new(vec![host])
+                .map_err(|_| Error::failed("proxy leaf parameters"))?;
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let key = KeyPair::generate().map_err(|_| Error::failed("proxy leaf key"))?;
+            let issuer = ca.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cert = params
+                .signed_by(&key, &*issuer)
+                .map_err(|_| Error::failed("proxy leaf certificate"))?;
+            rtk_net::tls::TlsIdentity::from_pkcs8(
+                vec![cert.der().clone()],
+                zeroize::Zeroizing::new(key.serialize_der()),
+            )
+            .map_err(Error::from)
+        })
+        .await??;
+    let tls = rtk_net::tls::server_config(&identity, None, session.custodian.inner.clock.clone())?;
+    let tls = tokio::time::timeout(
+        REQUEST_DEADLINE,
+        tokio_rustls::TlsAcceptor::from(tls).accept(TokioIo::new(upgraded)),
+    )
+    .await
+    .map_err(|_| Error::from(Outcome::TimedOut))?
+    .map_err(|_| Error::failed("proxy TLS"))?;
+    let service = service_fn(move |request| {
+        let session = session.clone();
+        let origin = origin.clone();
+        async move {
+            let result =
+                tokio::time::timeout(REQUEST_DEADLINE, request_use(request, session, origin)).await;
+            Ok::<_, Infallible>(match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => refusal(error.outcome),
+                Err(_) => refusal(Outcome::OutcomeUnknown { reason: None }),
+            })
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .max_buf_size(MAX_HEADER_BYTES)
+        .serve_connection(TokioIo::new(tls), service)
+        .await
+        .map_err(|_| Error::failed("proxy HTTP"))?;
+    Ok(())
+}
+
+async fn request_use(
+    request: hyper::Request<Incoming>,
+    session: Arc<Session>,
+    origin: String,
+) -> Result<hyper::Response<Body>> {
+    if session.custodian.now() >= session.expires {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let (parts, mut incoming) = request.into_parts();
+    let host = parts
+        .headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(crate::adapter::schema::outside)?;
+    if !rtk_net::Origin::parse(&format!("https://{host}")).is_ok_and(|o| o.as_str() == origin)
+        || parts.uri.scheme().is_some()
+        || parts.uri.authority().is_some()
+    {
+        return Err(crate::adapter::schema::outside());
+    }
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|_| Error::malformed("proxy body"))?;
+        if let Ok(bytes) = frame.into_data() {
+            if bytes.len() > MAX_HTTP_BYTES.saturating_sub(body.len()) {
+                return Err(Outcome::Malformed.into());
+            }
+            body.extend_from_slice(&bytes);
+        }
+    }
+    let headers = parts
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "host" | "content-length" | "connection" | "transfer-encoding"
+            )
+        })
+        .map(|(name, value)| {
+            Ok((
+                name.to_string(),
+                value
+                    .to_str()
+                    .map_err(|_| Error::malformed("proxy header"))?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let request = HttpUse {
+        origin: origin.clone(),
+        method: parts.method.to_string(),
+        path: parts
+            .uri
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .into(),
+        headers,
+        body,
+        placeholder: session.placeholder.clone(),
+    };
+    let content = request.encode()?;
+    let credential_required = origin == session.origin;
+    let original = request.clone();
+    let (authorize, permit) = oneshot::channel();
+    let (completion, completed) = oneshot::channel();
+    session
+        .authorize
+        .try_send(PendingUse {
+            handle: session.handle,
+            use_name: session.use_name.clone(),
+            cell_key: session.cell_key,
+            request,
+            credential_required,
+            authorize,
+            completed,
+        })
+        .map_err(|_| Error::from(Outcome::Overloaded))?;
+    let permit = permit
+        .await
+        .map_err(|_| Error::from(Outcome::JournalUnavailable))??;
+    let answer = match permit {
+        ProxyPermit::Credential(call) if credential_required => {
+            if call.passport.statement.cell_key != session.cell_key
+                || call.passport.statement.handle != session.handle
+                || call.passport.statement.use_name != session.use_name
+                || call.content.as_ref().map(|c| c.as_slice()) != Some(content.as_slice())
+            {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            session.custodian.use_secret(*call).await
+        }
+        ProxyPermit::Public(permit) if !credential_required => {
+            match forward_public(&session, original, permit).await {
+                Ok(output) => UseAnswer {
+                    result: UseResult::Done {
+                        output: rtk_codec::to_vec(&output)?,
+                        echo_detected: false,
+                        ledger_ordinal: 0,
+                    },
+                    ledger: None,
+                    reserve: None,
+                },
+                Err(error) => UseAnswer {
+                    result: UseResult::Refused(error.outcome),
+                    ledger: None,
+                    reserve: None,
+                },
+            }
+        }
+        _ => return Err(Outcome::PolicyDenied.into()),
+    };
+    let _ = completion.send(answer.clone());
+    let UseResult::Done { output, .. } = answer.result else {
+        let UseResult::Refused(outcome) = answer.result else {
+            return Err(Outcome::Failed.into());
+        };
+        return Err(outcome.into());
+    };
+    let output: HttpOutput =
+        rtk_codec::from_slice(&output).map_err(|_| Error::malformed("proxy output"))?;
+    let mut response = hyper::Response::builder().status(output.status);
+    for (name, value) in output.headers {
+        response = response.header(name, value);
+    }
+    response
+        .body(Full::new(Bytes::from(output.body)))
+        .map_err(|_| Error::malformed("proxy output headers"))
+}
+fn refusal(outcome: Outcome) -> hyper::Response<Body> {
+    let mut response = hyper::Response::new(Full::new(Bytes::from(outcome.to_string())));
+    *response.status_mut() = http::StatusCode::FORBIDDEN;
+    response
+}
+
+// Public requests still need EffectRunner's permit. They carry no secret use or value;
+// their outcome goes back to the gate for the ordinary external-effect journal.
+async fn forward_public(
+    session: &Session,
+    request: HttpUse,
+    permit: rtk_delivery::CallPermit,
+) -> Result<HttpOutput> {
+    let scrubber = crate::scrub::Scrubber::new(session.placeholder.as_bytes());
+    let (body, _) = scrubber.scrub(&request.body, b"");
+    let (path, _) = scrubber.scrub(request.path.as_bytes(), b"");
+    let path = String::from_utf8(path).map_err(|_| Error::malformed("public proxy path"))?;
+    let mut headers = Vec::new();
+    for (name, value) in request.headers {
+        if matches!(
+            name.as_str(),
+            "authorization" | "cookie" | "proxy-authorization"
+        ) || crate::scrub::contains_encoded(value.as_bytes(), session.placeholder.as_bytes())
+        {
+            continue;
+        }
+        headers.push((
+            http::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| Error::malformed("public proxy header"))?,
+            http::HeaderValue::from_str(&value)
+                .map_err(|_| Error::malformed("public proxy header"))?,
+        ));
+    }
+    headers.push((
+        http::HeaderName::from_static("idempotency-key"),
+        http::HeaderValue::from_str(&data_encoding::HEXLOWER.encode(&permit.ext_key.0))
+            .map_err(|_| Error::malformed("public effect key"))?,
+    ));
+    let plan = crate::adapter::HttpPlan {
+        method: request
+            .method
+            .parse()
+            .map_err(|_| Error::malformed("public proxy method"))?,
+        path: path.clone(),
+        headers,
+        body: Vec::new(),
+        credential: false,
+    };
+    let network = session
+        .custodian
+        .network(None)
+        .ok_or_else(|| Error::from(Outcome::CapabilityAbsent))?;
+    let target = rtk_net::Destination::parse(&format!("{}{path}", request.origin))?;
+    if target.origin().as_str() != request.origin {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let response = super::send_raw(&network, target, &plan, zeroize::Zeroizing::new(body)).await?;
+    let headers = response
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "connection" | "transfer-encoding" | "content-length" | "set-cookie"
+            )
+        })
+        .map(|(k, v)| {
+            Ok((
+                k.to_string(),
+                v.to_str()
+                    .map_err(|_| Error::malformed("public response header"))?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(HttpOutput {
+        status: response.status.as_u16(),
+        headers,
+        body: response.body.to_vec(),
+    })
+}

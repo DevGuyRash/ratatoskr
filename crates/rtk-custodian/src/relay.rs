@@ -124,8 +124,9 @@ impl Custodian {
                     .get(&record.lineage)
                     .and_then(|l| l.slice_cap(record.leak_slice))
                     .unwrap_or(0);
+                let observed = self.observed_capabilities(verified.policy());
                 let input = RelayContext {
-                    observed_capabilities: &verified.policy().evidence,
+                    observed_capabilities: &observed,
                     leakage: LeakTransfer {
                         source: record.leak_slice,
                         child: child_leak,

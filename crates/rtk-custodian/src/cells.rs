@@ -15,7 +15,6 @@
 //! full worst-case charge against every lineage in Λ, persist the reservation and the delivery
 //! barrier, compute, commit the debit and the fixed-length observable under a one-shot V
 //! authorization, persist, and only then emit it at its scheduled bucket boundary.
-use crate::commit::authorize;
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::state::{CellAttestationRecord, CellKind, CellRecord, OpenRelease};
@@ -281,36 +280,34 @@ impl Custodian {
         fence: u64,
         symbol: u64,
     ) -> Result<()> {
-        self.transact(|txn, durable| {
-            let command = txn.releases().commit_command(release, symbol, 0)?;
-            let mut verifier = txn
-                .verifier
-                .take()
-                .unwrap_or_else(|| durable.verifier.clone());
-            let (authorization, proof) = {
-                let mut rng = self.rng();
-                authorize(
-                    &self.inner.keys,
-                    &mut verifier,
-                    command,
+        self.transact_v(
+            |state, _| {
+                Ok(vec![(
+                    state.releases.commit_command(release, symbol, 0)?,
                     Some(release),
-                    rng.as_mut(),
-                )?
-            };
-            let (releases, ledgers) = txn.releases_and_ledgers();
-            releases.commit(
-                release,
-                fence,
-                symbol,
-                0,
-                ledgers,
-                &mut verifier,
-                &authorization,
-                Some(&proof),
-            )?;
-            txn.verifier = Some(verifier);
-            Ok(())
-        })
+                )])
+            },
+            |txn, durable, grants| {
+                let mut verifier = txn
+                    .verifier
+                    .take()
+                    .unwrap_or_else(|| durable.verifier.clone());
+                let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                let (releases, ledgers) = txn.releases_and_ledgers();
+                releases.commit(
+                    release,
+                    fence,
+                    symbol,
+                    0,
+                    ledgers,
+                    &mut verifier,
+                    &authorization,
+                    Some(&proof),
+                )?;
+                txn.verifier = Some(verifier);
+                Ok(())
+            },
+        )
         .await
     }
 

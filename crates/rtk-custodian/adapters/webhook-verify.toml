@@ -2,7 +2,7 @@
 # Standard Webhooks `v1` HMAC signature over an ingested event with the provider's signing secret,
 # a sealed secret held by the ingest member's custodian. Only the verdict leaves the custodian.
 id = "webhook-verify"
-domain = "webhook-verify"
+domain = "standard-webhooks-hmac"
 kind = "crypto"
 feature = "adapter-crypto"
 review = "unreviewed"

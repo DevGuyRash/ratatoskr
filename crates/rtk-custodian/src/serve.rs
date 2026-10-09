@@ -254,7 +254,7 @@ async fn serve_gate(
     }
 }
 
-async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         GateCall::Accept { payload, facts } => custodian
@@ -279,6 +279,10 @@ async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::RecordGrant(call) => custodian
+            .record_controller_grant(*call)
+            .await
+            .map_or_else(refused, GateAnswer::Grant),
         GateCall::Relay(call) => {
             custodian
                 .relay(*call)

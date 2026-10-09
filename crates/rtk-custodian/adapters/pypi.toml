@@ -1,0 +1,27 @@
+id = "pypi"
+domain = "registry"
+kind = "protocol"
+feature = "adapter-registry"
+review = "unreviewed"
+queue = 6
+placement = { kind = "basic" }
+reflection = "Only the named package version and integrity digest are returned. Publish returns a fixed outcome, never raw error bodies or authentication headers."
+leaks = "Package metadata, the publication verdict and timing."
+max_response_bytes = 524288
+
+[[operations]]
+name = "install"
+effect = "E1"
+class = "MRA-2"
+safe_idempotent = true
+params = [{ name = "package", type = "text", max = 256, charset = "printable", fixed = true }, { name = "version", type = "text", max = 128, charset = "id" }]
+projection = [{ name = "package", type = "text", max = 256, rule = "compared" }, { name = "version", type = "text", max = 128, rule = "compared" }, { name = "integrity", type = "text", max = 8192, rule = "compared" }]
+
+[[operations]]
+name = "publish"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+content = { max = 524288 }
+params = [{ name = "package", type = "text", max = 256, charset = "printable", fixed = true }, { name = "version", type = "text", max = 128, charset = "id" }]
+projection = [{ name = "outcome", type = "enum", values = ["published"], rule = "compared" }]

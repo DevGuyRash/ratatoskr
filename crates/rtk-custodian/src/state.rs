@@ -108,6 +108,8 @@ pub struct CellAttestationRecord {
 /// so a retry under that key resumes this binding and never spends again.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AttemptBinding {
+    /// A charged response has one immutable logical release across every retry.
+    pub release: Option<rtk_secrets::ReleaseId>,
     pub handle: SecretHandleId,
     pub use_name: String,
     /// The principal whose cell made the use; only it resumes the binding.
@@ -119,6 +121,36 @@ pub(crate) struct AttemptBinding {
     pub request: [u8; 32],
     pub stamp: SpendStamp,
     pub stage: AttemptStage,
+}
+
+/// Pass-1 persisted shape. RCE deliberately rejects missing fields, so upgrades decode
+/// this exact historical shape explicitly. Old attempts keep their old binding digest:
+/// they cannot be replayed under the stronger policy-bound pass-2 request contract.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LegacyAttemptBinding {
+    pub handle: SecretHandleId,
+    pub use_name: String,
+    pub caller: PrincipalId,
+    pub class: ExternalClass,
+    pub attempt: AttemptId,
+    pub request: [u8; 32],
+    pub stamp: SpendStamp,
+    pub stage: AttemptStage,
+}
+impl From<LegacyAttemptBinding> for AttemptBinding {
+    fn from(old: LegacyAttemptBinding) -> Self {
+        Self {
+            release: None,
+            handle: old.handle,
+            use_name: old.use_name,
+            caller: old.caller,
+            class: old.class,
+            attempt: old.attempt,
+            request: old.request,
+            stamp: old.stamp,
+            stage: old.stage,
+        }
+    }
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
@@ -220,6 +252,8 @@ impl rtk_proto::Statement for UseLedgerEntry {
 /// The kinds of use-ledger record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerEvent {
+    /// A creator-controller grant, recorded even when it is never exercised.
+    Grant,
     /// A use, performed or refused.
     Use,
     /// A relay and its budget transfer.
@@ -246,6 +280,23 @@ pub(crate) struct OpenRelease {
     pub channel: rtk_secrets::release::Channel,
 }
 
+/// Issuer authority and recovery artifacts stay sealed across crashes. The pure book owns
+/// closure/quarantine decisions; the service owns only the already-sealed pending payloads.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct IssuanceState {
+    pub book: rtk_secrets::issuance::IssuanceBook,
+    pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct IssuedSecret {
+    pub parent: SecretHandleId,
+    pub parent_policy: [u8; 32],
+    pub payload: rtk_proto::SecretPayload,
+    pub creator_root: CapabilityRoot,
+    pub space: SpaceId,
+    pub aborted: bool,
+}
+
 /// Everything persisted, keyed by record.
 #[derive(Clone)]
 pub(crate) struct State {
@@ -254,6 +305,7 @@ pub(crate) struct State {
     pub passports: PassportBook,
     pub releases: ReleaseBook,
     pub reflection: ReflectionBook,
+    pub issuance: IssuanceState,
     pub handles: BTreeMap<SecretHandleId, HandleRecord>,
     pub cells: BTreeMap<CellId, CellRecord>,
     /// Bound E2/E3 effects by external idempotency key.
@@ -277,6 +329,7 @@ impl State {
             passports: PassportBook::default(),
             releases: ReleaseBook::default(),
             reflection: ReflectionBook::default(),
+            issuance: IssuanceState::default(),
             handles: BTreeMap::new(),
             cells: BTreeMap::new(),
             attempts: BTreeMap::new(),

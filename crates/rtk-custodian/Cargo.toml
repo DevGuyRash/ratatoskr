@@ -14,6 +14,15 @@ default = []
 # The bound-use HTTP adapter framework (§7.11) over rtk-net, with the adapters whose schemas
 # live in `adapters/http/`.
 adapter-http = []
+egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
+remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
+adapter-cloud = ["adapter-http", "dep:rustls"]
+adapter-aws = ["adapter-http", "dep:time", "dep:url"]
+adapter-llm = ["adapter-http"]
+adapter-git = ["adapter-http", "dep:tempfile"]
+adapter-registry = ["adapter-http"]
+adapter-ssh = ["dep:russh"]
+adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 # Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
 # canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
 adapter-reference = ["adapter-http"]
@@ -51,6 +60,21 @@ rusqlite.workspace = true
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
+time = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["client", "server", "http1"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio"] }
+http-body-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+russh = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+stringprep = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
 hpke-rs = { workspace = true, optional = true }
 hpke-rs-crypto = { workspace = true, optional = true }
 hpke-rs-rust-crypto = { workspace = true, optional = true }
@@ -90,6 +114,10 @@ required-features = ["postgres"]
 [[test]]
 name = "cells"
 required-features = ["cell-test-backend"]
+
+[[test]]
+name = "pass2"
+required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto"]
 
 [lints]
 workspace = true
