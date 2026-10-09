@@ -12,11 +12,15 @@ pub mod ceremony;
 pub mod config;
 #[cfg(unix)]
 pub mod custody;
+#[cfg(unix)]
+pub mod endpoint;
 mod error;
 pub mod forms;
 pub mod frontend;
 #[cfg(feature = "lan")]
 pub mod lan;
+#[cfg(unix)]
+pub mod ops;
 pub mod platform;
 pub mod process;
 pub mod sandbox;

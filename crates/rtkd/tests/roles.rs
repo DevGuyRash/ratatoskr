@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod common;
 use rand_core::RngCore;
 use rtk_env::{Clock, SystemClock};
 use rtk_types::{HasOutcome, Outcome};
@@ -8,6 +9,86 @@ use rtkd_core::{
     supervisor::{RestartPolicy, RoleState, Supervisor, SupervisorPlan},
 };
 use std::{sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn local_api_reference_groups_round_trip_after_up() {
+    let mut fixture = common::DaemonFixture::start().await;
+    let up = fixture
+        .client
+        .call::<rtk_api::ops::Up>(
+            &rtk_api::dto::UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let rtk_api::dto::Reply::Completed { result } = up.reply else {
+        panic!("up refused")
+    };
+    let device = result.device;
+    let principal = result.principal;
+    let devices = fixture
+        .client
+        .call::<rtk_api::ops::DeviceList>(
+            &rtk_api::dto::PrincipalPageRequest {
+                principal,
+                cursor: None,
+                limit: 10,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        devices.reply,
+        rtk_api::dto::Reply::Completed { .. }
+    ));
+    let device = fixture
+        .client
+        .call::<rtk_api::ops::DeviceGet>(
+            &rtk_api::dto::DeviceRequest { device },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        device.reply,
+        rtk_api::dto::Reply::Completed { .. }
+    ));
+    let keys = fixture
+        .client
+        .call::<rtk_api::ops::KeyList>(
+            &rtk_api::dto::PrincipalPageRequest {
+                principal,
+                cursor: None,
+                limit: 10,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(keys.reply, rtk_api::dto::Reply::Completed { .. }));
+    let handle = fixture
+        .client
+        .call::<rtk_api::ops::HandleResolve>(
+            &rtk_api::dto::HandleRequest {
+                handle: "missing@example.invalid".into(),
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        handle.reply,
+        rtk_api::dto::Reply::Reported {
+            outcome: Outcome::NotFound,
+            ..
+        }
+    ));
+    let _ = fixture.child.kill().await;
+}
 
 #[tokio::test]
 async fn real_custodian_has_private_state_distinct_creator_credentials_and_fails_closed_on_death() {

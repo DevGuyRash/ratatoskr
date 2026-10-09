@@ -30,6 +30,12 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-secrets.workspace = true
 rtk-net.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-mls.workspace = true
+rtk-store.workspace = true
+rtk-sdk.workspace = true
+rtk-kt.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }

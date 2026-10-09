@@ -231,10 +231,7 @@ fn service_error(error: impl HasOutcome) -> Error {
 
 #[cfg(unix)]
 struct Control {
-    peers: Vec<(ProcessRole, rtkd_core::supervisor::RoleHandle)>,
-    classes: rtk_api::dto::ClassReport,
-    changes: tokio::sync::watch::Sender<u64>,
-    config: rtkd_core::config::ConfigStore,
+    context: Arc<rtkd_core::ops::DispatchContext>,
 }
 #[cfg(unix)]
 impl rtkd_core::api::ApiExecutor for Control {
@@ -243,51 +240,10 @@ impl rtkd_core::api::ApiExecutor for Control {
         _: rtkd_core::api::ApiCaller,
         request: rtk_api::Request,
     ) -> Result<serde_json::Value> {
-        use rtkd_core::api::{completed, reported};
-        let operation = request.operation();
-        match request {
-            rtk_api::Request::ConfigGet(_) => completed(operation, self.config.get()?),
-            rtk_api::Request::ConfigSet(document) => {
-                completed(operation, self.config.replace(document.toml).await?)
-            }
-            rtk_api::Request::DaemonStatus(_) => {
-                let mut running = vec![rtk_api::dto::DaemonRole::Endpoint];
-                if self
-                    .peers
-                    .iter()
-                    .any(|(role, handle)| *role == ProcessRole::Custodian && handle.check().is_ok())
-                {
-                    running.push(rtk_api::dto::DaemonRole::Custodian);
-                }
-                completed(
-                    operation,
-                    rtk_api::dto::DaemonStatus {
-                        running,
-                        classes: self.classes.clone(),
-                    },
-                )
-            }
-            rtk_api::Request::Pair(_) => reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("no-vetting-record:cpace"),
-            ),
-            _ => {
-                for (_, peer) in &self.peers {
-                    peer.check()?;
-                }
-                reported(
-                    operation,
-                    Outcome::TargetUnavailable,
-                    None,
-                    Some("endpoint enrollment and broker control service are not configured"),
-                )
-            }
-        }
+        rtkd_core::ops::dispatch(request.operation(), request, self.context.clone()).await
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.changes.subscribe()
+        self.context.changes.subscribe()
     }
 }
 #[cfg(unix)]
@@ -335,24 +291,34 @@ async fn run(
             unavailable: Vec::new(),
         };
         let (changes, _) = tokio::sync::watch::channel(0);
-        let executor = Arc::new(Control {
-            config: rtkd_core::config::ConfigStore::open(
-                state_dir.join("daemon.toml"),
-                config.clone(),
-                Arc::new(
-                    rtk_crypto::ComputePool::new(
-                        std::num::NonZeroUsize::MIN,
-                        std::num::NonZeroUsize::new(16).expect("bounded queue"),
-                    )
-                    .map_err(|error| {
-                        Error::refused(error.outcome(), "configuration compute pool")
-                    })?,
-                ),
-            )?,
-            peers: vec![(ProcessRole::Custodian, custodian)],
+        let config_store = rtkd_core::config::ConfigStore::open(
+            state_dir.join("daemon.toml"),
+            config.clone(),
+            Arc::new(
+                rtk_crypto::ComputePool::new(
+                    std::num::NonZeroUsize::MIN,
+                    std::num::NonZeroUsize::new(16).expect("bounded queue"),
+                )
+                .map_err(|error| Error::refused(error.outcome(), "configuration compute pool"))?,
+            ),
+        )?;
+        let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+        let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
+        let context = Arc::new(rtkd_core::ops::DispatchContext {
+            endpoint: Some(Arc::new(endpoint)),
+            config: config_store,
             classes,
+            running: vec![
+                rtk_api::dto::DaemonRole::Endpoint,
+                rtk_api::dto::DaemonRole::Custodian,
+            ],
+            peers: vec![(ProcessRole::Custodian, custodian)],
+            custodian: Some(custodian_peer),
+            state_dir: state_dir.clone(),
+            embedded_broker: false,
             changes,
         });
+        let executor = Arc::new(Control { context });
         let (tokens, _) = rtkd_core::api::bootstrap_token(seed)?;
         let socket = config
             .socket_directory()
