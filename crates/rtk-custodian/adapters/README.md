@@ -1,21 +1,35 @@
 # Bound-use adapter schemas
 
-Each `*.toml` file here declares one bound-use adapter (§7.11, §22.8): its closed operation set, the
-typed parameters of each operation, the credential placement, and for HTTP adapters the method, URL
-template and typed response projection. `build.rs` generates the adapter's Rust types from the
-schema at build time (an operation enum, one parameter struct per operation and one projection
-struct per HTTP operation), so no request builder that takes a credential is untyped, and an
-operation outside the schema is refused with `secret-use-denied: outside adapter`.
+Each TOML file declares a closed operation set, typed parameters, credential placement, response projection and review evidence. `build.rs` emits operation enums, parameter structs and projection structs; an unmatched operation is `secret-use-denied: outside adapter`. Schemas use `kind = "http"` for a generated HTTP builder, `crypto` for key-bound formats, `decrypt` for authenticated decryption, or `protocol` for an adapter that owns protocol framing. Every adapter starts `unreviewed`; deployment review records permit the operation's declared MRA class, and unreviewed uses require an explicit MRA-4 policy and controller grant.
 
-A schema names the cargo `feature` that compiles it. Fields:
+The common schema fields are `id`, `domain`, `kind`, `feature`, `review`, `queue`, `placement`, `reflection`, `leaks`, `max_response_bytes` and `operations`. Each operation states `effect`, `class`, `safe_idempotent`, typed `params`, optional `content`, and a typed `projection`. `content` generates the mandatory `content_sha256` parameter. `fixed = true` requires the creator's policy to enumerate exactly the supplied parameter value; the gate checks that condition in addition to ordinary parameter constraints.
 
-- `id`, `domain`, `kind` (`http`, `crypto` or `decrypt`), `review` (`unreviewed` until an
-  independent review is recorded, §22.3), `queue` (the E1 queue position, 0 outside it),
-  `placement`, `reflection` (the reflection declaration), `leaks` (what leaks anyway).
-- Per operation: `name`, `effect` (E1, E2 or E3), `class` (MRA-1 to MRA-4), `safe_idempotent`,
-  `params` (`text` with `max` bytes and a `charset`, `integer` with `min`/`max`, `boolean`, or
-  `enum` with `values`; `fixed = true` requires the creator's policy to pin the parameter to one
-  value), optional `content` (`max` bytes of a document bound by its SHA-256 in the parameter
-  `content_sha256`), and for HTTP operations `method`, `path` (typed `{param}` segments only),
-  optional `body = "json"`, `projection` fields with their twin-gating `rule`, and an optional
-  charged `predicate`.
+Charged projections use the entire schema alphabet plus sealed and error symbols, with one fixed timing bucket. The creator's declared charge cannot be smaller than that alphabet. A projection that cannot fit under Q_L is refused before sending. `OperationManifest::decode_charged` converts the fixed 16-byte response back to its typed projection. Appendix G predicates retain their specified two-symbol encoding.
+
+## AWS
+
+`aws-s3-model.json` contains the HTTP routing portion of AWS's published botocore S3 model. Its source URL fixes the upstream commit and its `source_sha256` identifies the complete original model. AWS/botocore distributes that model under Apache-2.0. The custodian matches method, path, discriminator query parameters and required headers against this snapshot; ambiguous and unmatched requests are refused. S3 `CreateSession` and policy/ACL/access-authority routes are refused because this build has no issuance-bound protocol for them. Other modeled re-signing is MRA-4, including after review, as DEC-E1-AWS-TAXONOMY requires. Every such call uses an E3 journal binding.
+
+The sealed AWS value is newline-separated access-key ID, secret-access key, and optional session token. Those fields are parsed only inside the custodian. `adapter::aws::Request` is the credential-free, content-digest-bound request. The custodian constructs the canonical request, derives and erases the signing keys on ComputePool, and attaches the signature itself. Presigned URLs and non-S3 service protocols are outside this pinned grammar. Structured credential components are scrubbed separately from responses.
+
+## Provider calls
+
+`openai` and `anthropic` accept a content-digest-bound `adapter::llm::Conversation`, fixed model, requested `max_tokens`, and the digest of a `ModelReservation`. The authenticated gate constructs that reservation projection from a durable `rtk-delivery::Reservation` and binds it to the external effect key and conversation digest. The outgoing provider limit is the smaller of the requested limit and the reservation. Streaming is disabled. Only generated text and provider token usage return; `ModelReservation::settle` applies usage to the gate's rtk-delivery ledger using the reservation's price-table version. An ambiguous response retains the reserved maximum as disputed. The daemon/SDK owns durable budget storage and the EffectRunner journal.
+
+## Git and registries
+
+`git-http` builds smart-HTTP advertisements, single-object fetch negotiations and push commands for a pinned repository. Fetch responses are projected as a canonical, ID-sorted set of verified Git objects, so packing and compression differences do not affect twin comparison. The credential is a sealed Basic-auth login. Pack decoding uses the bounded native helper documented in `docs/DEPENDENCIES.md`; no git network command or credential helper is invoked.
+
+The `npm`, `pypi`, `oci` and `crates-io` adapters grant `install` metadata and `publish` separately. Install returns the named package/version and validated integrity information; publication returns only a fixed verdict. PyPI uses a sealed Basic-auth login; npm and OCI use bearer tokens; crates.io uses its raw authorization token. OCI publication takes typed descriptors without external URLs. Crates.io publication takes author-supplied `CratePublication` metadata and archive bytes; the custodian does not invent a license or dependency list. All four use the network policy, pins and no-redirect rule.
+
+## Native SSH and PostgreSQL
+
+`ssh` is a proxying MRA-1 client, never an SSH-agent socket. The creator fixes the account and repository; host identity is SHA-256 over its SSH public-key wire encoding. Git upload/receive-pack are separate operations; the separately granted `host_exec` operation is labeled host authority and has a closed command set. Port, agent and X11 forwarding have no admitted operation. The private key is an Ed25519 seed or unencrypted OpenSSH Ed25519 key; signatures run on ComputePool. The transport bridge and channel buffers are bounded and owned by the operation.
+
+`postgres` sends SSLRequest, requires TLS 1.3 and the pinned server identity, then accepts only SCRAM-SHA-256. It bounds the server nonce, salt and work factor, derives the proof on ComputePool, and checks the server signature in constant time. Its `connect` operation returns only an authentication verdict and terminates the connection; it never exposes a password, SASL proof, backend cancellation key or server diagnostic. Cleartext, MD5 and trust authentication are refused.
+
+## RFC 7523 cloud exchange
+
+`assertion-exchange` has GCP service-account and Azure certificate profiles. The creator fixes the token path, account, scope and key identifier; the custodian builds and signs the complete RS256 assertion using the already-adopted aws-lc-rs implementation through rustls. The private input is DER. Azure uses the pinned certificate thumbprint as `kid`/`x5t`; GCP uses the provider key identifier. Assertions are short lived and never returned. The exchange content names a creator-signed child token policy, limited to this custodian and the parent recipients.
+
+Because these providers do not offer complete enumeration or idempotent reconciliation for token issuance, an authenticated controller ceremony is required. `rtk-secrets::IssuanceBook` records the intent, operation, scope confinement and closure; a lost response remains quarantined and is never reminted under the same external key. Received tokens are bounded by issuer expiry, the deployment lifetime and the child policy, then registered and HPKE-sealed. The sealed artifact and issuance completion persist together before local acceptance, which startup can finish after a crash. Revoked/narrowed parents leave their results sealed. A restored snapshot also quarantines a pending child instead of recreating an allocation that may already have been spent. The only observation is a charged C3 phase at a fixed slot. Unknown provider response fields are refused.
