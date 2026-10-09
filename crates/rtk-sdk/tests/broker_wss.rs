@@ -28,46 +28,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[19; 32], "sdk-wss-test").unwrap();
     let broker_key = keys.verifying_key();
-    let leases = Leases::single(keys.broker_id());
-    let broker = BrokerBuilder::new(
-        SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
-        SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
-        SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
-        keys,
-        leases,
-        pki.clock.clone(),
-        Arc::new(ca.issue_localhost().server_config()),
-        "127.0.0.1:0".parse().unwrap(),
-        rtk_broker::operator_statement(&OperatorConfig {
-            operator: "SDK integration fixture".into(),
-            jurisdiction: "test".into(),
-            client_ip_retention: "test lifetime".into(),
-            session_log_retention: "test lifetime".into(),
-            audit_log_retention: "test lifetime".into(),
-            delivery_record_retention: "test lifetime".into(),
-            link_webhook_log_retention: "test lifetime".into(),
-            join_request_retention: "test lifetime".into(),
-            call_metadata_retention: "test lifetime".into(),
-            at_rest_encryption: "test fixture only".into(),
-            backup_retention_days: None,
-            legal_demand_policy: "test fixture only".into(),
-            transparency_report_cadence: "test fixture only".into(),
-            roles: Vec::new(),
-            inclusion: None,
-        }),
-        Arc::new(ProviderPush::new(None, None)),
-        dir.path().join("state"),
-    )
-    .trust(vec![TrustAnchor {
-        org: pki.org,
-        root: pki.root.verifying_key(),
-        authorities: vec![pki.authority_cert.clone()],
-        namespace: None,
-        probationary: false,
-    }])
-    .start()
-    .await
-    .unwrap();
+    let broker = start_broker(&pki, &dir, &ca, keys).await;
     let identity = alice.endpoint.identity().await.unwrap();
     // A human's self-signed first-device certificate must be in the authority-published
     // KT device set before the broker can authenticate it (§4.1, §4.3).
@@ -211,4 +172,198 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
     drop(transport);
     broker.shutdown().await;
     assert_eq!(broker.task_count(), 0, "broker tasks outlived shutdown");
+}
+
+async fn start_broker(
+    pki: &common::Pki,
+    dir: &tempfile::TempDir,
+    ca: &TestCa,
+    keys: BrokerKeys,
+) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+    let leases = Leases::single(keys.broker_id());
+    BrokerBuilder::new(
+        SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+        SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+        keys,
+        leases,
+        pki.clock.clone(),
+        Arc::new(ca.issue_localhost().server_config()),
+        "127.0.0.1:0".parse().unwrap(),
+        rtk_broker::operator_statement(&OperatorConfig {
+            operator: "SDK integration fixture".into(),
+            jurisdiction: "test".into(),
+            client_ip_retention: "test lifetime".into(),
+            session_log_retention: "test lifetime".into(),
+            audit_log_retention: "test lifetime".into(),
+            delivery_record_retention: "test lifetime".into(),
+            link_webhook_log_retention: "test lifetime".into(),
+            join_request_retention: "test lifetime".into(),
+            call_metadata_retention: "test lifetime".into(),
+            at_rest_encryption: "test fixture only".into(),
+            backup_retention_days: None,
+            legal_demand_policy: "test fixture only".into(),
+            transparency_report_cadence: "test fixture only".into(),
+            roles: Vec::new(),
+            inclusion: None,
+        }),
+        Arc::new(ProviderPush::new(None, None)),
+        dir.path().join("state"),
+    )
+    .trust(vec![TrustAnchor {
+        org: pki.org,
+        root: pki.root.verifying_key(),
+        authorities: vec![pki.authority_cert.clone()],
+        namespace: None,
+        probationary: false,
+    }])
+    .start()
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_control_requests_correlate_concurrent_replies_and_preserve_refusals() {
+    use rtk_crypto::MemoryKeyStore;
+    use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential};
+    use rtk_sdk::{BrokerClient, Endpoint, Identity};
+    use rtk_types::{ClientClass, HasOutcome, KeyCustody, PrincipalId};
+    let pki = common::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let keys = BrokerKeys::from_seed(&[49; 32], "sdk-control-test").unwrap();
+    let key = keys.verifying_key();
+    let broker = start_broker(&pki, &dir, &ca, keys).await;
+    let mut config = pki.config(Arc::new(MemoryKeyStore::new()), 49);
+    config.trust.broker = key;
+    let endpoint = Endpoint::create(
+        rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
+    let principal = PrincipalId::from_bytes([49; 16]);
+    let certificate = endpoint
+        .certify_device(DeviceCertificate {
+            device: endpoint.device(),
+            principal,
+            device_key: endpoint.device_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(endpoint.device()),
+            issued_at: pki.now(),
+        })
+        .await
+        .unwrap();
+    let credential = Signed::sign(
+        PrincipalCredential {
+            principal_id: principal,
+            kind: PrincipalKind::Agent,
+            org: pki.org,
+            handle: None,
+            controller_set: None,
+            issued_at: pki.now(),
+            expiry: pki.now().saturating_add(DurationMs::from_days(1)),
+        },
+        &pki.authority,
+    )
+    .unwrap();
+    endpoint
+        .install_identity(Identity {
+            certificate: certificate.clone(),
+            certificate_signer: endpoint.device_key(),
+            credential: credential.clone(),
+            authority: pki.authority_cert.clone(),
+        })
+        .await
+        .unwrap();
+    broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            rtk_kt::KtEntry {
+                principal,
+                devices: vec![certificate.statement],
+                custodian_keys: Vec::new(),
+                credentials: vec![credential.statement],
+                controller_set: None,
+                attributes: Vec::new(),
+            },
+            pki.now(),
+        )
+        .unwrap();
+    let port = broker.local_addr().port();
+    let client = BrokerClient::start(
+        endpoint,
+        WssConnector::new(
+            common::loopback_network(&ca, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        ),
+    );
+    client.connected(WAIT).await.unwrap();
+    let left = SpaceCreate {
+        space: SpaceId::from_bytes([50; 16]),
+        epoch: 0,
+        policy: SpacePolicy::new_private(principal),
+    };
+    let right = SpaceCreate {
+        space: SpaceId::from_bytes([51; 16]),
+        epoch: 0,
+        policy: SpacePolicy::new_private(principal),
+    };
+    let (a, b) = tokio::join!(
+        client.request::<_, SpaceCreated>(&left, WAIT),
+        client.request::<_, SpaceCreated>(&right, WAIT)
+    );
+    assert_eq!(
+        a.unwrap(),
+        SpaceCreated {
+            space: left.space,
+            generation: Generation(1)
+        }
+    );
+    assert_eq!(
+        b.unwrap(),
+        SpaceCreated {
+            space: right.space,
+            generation: Generation(1)
+        }
+    );
+    let invalid = SpaceCreate {
+        space: SpaceId::from_bytes([52; 16]),
+        epoch: 0,
+        policy: SpacePolicy::new_private(PrincipalId::from_bytes([53; 16])),
+    };
+    assert_eq!(
+        client
+            .request::<_, SpaceCreated>(&invalid, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        client
+            .request::<_, rtk_proto::SessionReady>(&rtk_proto::SessionClose { reason: None }, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // The rejected control cannot close or change the driver's session.
+    let another = SpaceCreate {
+        space: SpaceId::from_bytes([54; 16]),
+        ..left
+    };
+    assert_eq!(
+        client
+            .request::<_, SpaceCreated>(&another, WAIT)
+            .await
+            .unwrap()
+            .space,
+        another.space
+    );
+    client.close().await;
+    broker.shutdown().await;
+    assert_eq!(broker.task_count(), 0);
 }

@@ -118,6 +118,10 @@ enum Command {
         event: Box<EvidenceEvent>,
         reply: oneshot::Sender<Result<AttemptAck>>,
     },
+    Control {
+        frame: Frame,
+        reply: oneshot::Sender<Result<Frame>>,
+    },
     Close,
 }
 
@@ -228,6 +232,47 @@ impl BrokerClient {
             .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
     }
 
+    /// Send one domain request over the authenticated session and await its correlated reply.
+    /// The driver supplies the correlation ID and signs the batch. This is a single attempt:
+    /// losing a reply or connection yields uncertainty, never an automatic mutation retry.
+    /// Callers reconcile through the owning operation's deduplication/read contract.
+    pub async fn request<B: rtk_proto::FrameBody, R: rtk_proto::FrameBody>(
+        &self,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<R> {
+        let frame = Frame::wrap(0, body)?;
+        if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
+            return Err(Outcome::Malformed.into());
+        }
+        // Session lifecycle and durable sends belong to this driver, not a control caller.
+        if frame.op.starts_with("session.")
+            || matches!(
+                frame.op.as_str(),
+                "send" | "receipts" | "denial" | "attempt.append"
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !matches!(*self.status.borrow(), ClientStatus::Connected { .. }) {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(Command::Control { frame, reply })
+            .map_err(|error| {
+                SdkError::Outcome(match error {
+                    mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
+                    mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
+                })
+            })?;
+        let response = tokio::time::timeout(timeout, response)
+            .await
+            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+        Ok(response.open()?)
+    }
+
     /// Whether the broker was found regressed.
     pub fn regressed(&self) -> bool {
         matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })
@@ -291,6 +336,7 @@ async fn drive<C: Connector>(
                     Some(Command::Evidence { reply, .. }) => {
                         let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
                     }
+                    Some(Command::Control { reply, .. }) => { let _ = reply.send(Err(Outcome::TargetUnavailable.into())); }
                     Some(Command::Flush) => {}
                 },
             }
@@ -413,6 +459,7 @@ struct Inflight {
     sends: BTreeMap<u64, OutboxId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
+    control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     /// Entries to retry after a short delay (overloaded, epoch-stale).
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
@@ -469,6 +516,17 @@ async fn run_session<T: FrameTransport>(
                     return Ok(SessionEnd::Closed);
                 }
                 Some(Command::Flush) => {}
+                Some(Command::Control { mut frame, reply }) => {
+                    inflight.control.retain(|_, waiting| !waiting.is_closed());
+                    if reply.is_closed() { continue; }
+                    if inflight.control.len() >= COMMAND_CAPACITY {
+                        let _ = reply.send(Err(Outcome::Overloaded.into()));
+                    } else {
+                        frame.corr = session.corr();
+                        inflight.control.insert(frame.corr, reply);
+                        session.send(vec![frame]).await?;
+                    }
+                }
                 Some(Command::Evidence { space, event, reply }) => {
                     // Withdrawn requests (their caller gave up) free their place first.
                     inflight.evidence.retain(|_, waiting| !waiting.is_closed());
@@ -495,6 +553,7 @@ async fn run_session<T: FrameTransport>(
             _ = &mut retry_timer => {
                 retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
+                inflight.control.retain(|_, waiting| !waiting.is_closed());
                 let retry = std::mem::take(&mut inflight.retry);
                 for id in retry {
                     inflight.ids.remove(&id);
@@ -539,6 +598,9 @@ async fn resume<T: FrameTransport>(
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
+    for (_, reply) in std::mem::take(&mut inflight.control) {
+        let _ = reply.send(Err(Outcome::OutcomeUnknown { reason: None }.into()));
+    }
     for (_, reply) in std::mem::take(&mut inflight.evidence) {
         let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
     }
@@ -613,6 +675,17 @@ async fn handle_frame(
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
 ) -> Result<Option<SessionEnd>> {
+    if let Some(reply) = inflight.control.remove(&frame.corr) {
+        let result = if frame.is::<Refused>() {
+            Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
+        } else if frame.is::<Overloaded>() {
+            Err(SdkError::Outcome(Outcome::Overloaded))
+        } else {
+            Ok(frame)
+        };
+        let _ = reply.send(result);
+        return Ok(None);
+    }
     if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
         // Receipts and denials were queued with the item; the session sends them.
