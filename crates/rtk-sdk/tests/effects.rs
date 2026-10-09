@@ -1464,3 +1464,122 @@ async fn broker_restore_levels_keep_messaging_and_effect_refusals_distinct_on_po
     };
     restored_broker(pair_at(pki, broker, CHARGE_E2, 7563).await).await;
 }
+
+/// A protocol-only custodian consumer: the SDK and rtk-proto suffice; no dependency on the
+/// custodian service (which integrates on its own branch) is needed to construct its passport.
+struct CustodianUseContract {
+    broker: common::SqliteBroker,
+    executor_key: rtk_crypto::VerifyingKey,
+    class: rtk_types::EffectClass,
+    uses: std::sync::Mutex<Vec<rtk_proto::UseRequest>>,
+}
+impl rtk_sdk::ExternalSystem for CustodianUseContract {
+    fn declaration(&self) -> ExternalDeclaration {
+        ExternalDeclaration {
+            durable_external_keys: self.class == rtk_types::EffectClass::E2,
+            external_lookup: self.class == rtk_types::EffectClass::E2,
+            external_retention: DurationMs::from_days(30),
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        "custodian:bound:contract"
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        _op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        let entries = self.broker.evidence_entries(permit.space).await;
+        let attempt = entries
+            .iter()
+            .find_map(
+                |entry| match rtk_proto::EvidenceEvent::from_body(entry.body()).unwrap() {
+                    rtk_proto::EvidenceEvent::Attempt(a)
+                        if a.record().statement.attempt_id == permit.attempt =>
+                    {
+                        Some(a.record().clone())
+                    }
+                    _ => None,
+                },
+            )
+            .expect("the use cannot reach the custodian before its attempt is durable");
+        let record = attempt.verify(&self.executor_key).unwrap();
+        assert_eq!(record.effect_class, self.class);
+        assert_eq!(record.request_id, permit.request);
+        assert_eq!(record.effect_id, permit.effect);
+        assert_eq!(record.claim_generation, permit.claim_generation);
+        let cell = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(7590),
+            rtk_crypto::KeyClass::Session,
+        );
+        let request = rtk_proto::UseRequest {
+            handle: rtk_types::SecretHandleId::from_bytes([9; 16]),
+            use_name: "bound:contract".into(),
+            parameters: args.to_vec(),
+            space: permit.space,
+            request_id: permit.request,
+            effect: permit.custodian_effect(),
+            clause: "contract".into(),
+            nonce: [10; 32],
+            cell_key: cell.verifying_key(),
+            attestation: b"opaque cell attestation".to_vec(),
+        };
+        let passport = rtk_proto::Signed::sign(request, &cell).unwrap();
+        let decoded: rtk_proto::Signed<rtk_proto::UseRequest> =
+            rtk_codec::from_slice(&rtk_codec::to_vec(&passport).unwrap()).unwrap();
+        let received = decoded.verify(&cell.verifying_key()).unwrap();
+        let rtk_proto::UseEffect::Journaled {
+            class,
+            attempt_id,
+            ext_key,
+        } = received.effect
+        else {
+            panic!("an external use needs journal evidence")
+        };
+        assert_eq!(attempt_id, record.attempt_id);
+        assert_eq!(ext_key, permit.ext_key);
+        assert_eq!(
+            class,
+            if self.class == rtk_types::EffectClass::E2 {
+                rtk_proto::ExternalClass::E2
+            } else {
+                rtk_proto::ExternalClass::E3
+            }
+        );
+        self.uses.lock().unwrap().push(received.clone());
+        rtk_sdk::CallResult::Done(rtk_sdk::ExternalResponse {
+            status: Some(200),
+            body: b"use complete".to_vec(),
+        })
+    }
+    async fn lookup(&self, _permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        rtk_sdk::LookupAnswer::NotFound
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custodian_use_requests_carry_the_durable_attempt_and_external_key_for_e2_and_e3() {
+    let _serial = FAILPOINTS.lock().await;
+    for (op, class) in [
+        (CHARGE_E2, rtk_types::EffectClass::E2),
+        (NOTIFY_E3, rtk_types::EffectClass::E3),
+    ] {
+        let p = pair(op, 7591).await;
+        let system = CustodianUseContract {
+            broker: p.broker.clone(),
+            executor_key: p.bob.endpoint.device_key(),
+            class,
+            uses: Default::default(),
+        };
+        let runner = EffectRunner::new(p.bob.endpoint.clone());
+        assert!(matches!(
+            runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+            EffectOutcome::Done { .. }
+        ));
+        assert_eq!(system.uses.lock().unwrap().len(), 1);
+        p.a.close().await;
+        p.b.close().await;
+    }
+}
