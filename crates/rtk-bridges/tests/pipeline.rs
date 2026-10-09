@@ -494,7 +494,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         .unwrap();
         for request in [
             protected.platform_request(&mirror).unwrap(),
-            protected.bound_request(&mirror).unwrap(),
+            protected.bound_request(&mirror, "team").unwrap(),
         ] {
             let body = String::from_utf8(request.body).unwrap();
             assert!(
