@@ -45,7 +45,7 @@ rtk-links = { path = "crates/rtk-links" }
 rtk-broker = { path = "crates/rtk-broker", default-features = false }
 rtk-authority = { path = "crates/rtk-authority" }
 rtk-custodian = { path = "crates/rtk-custodian" }
-rtk-sdk = { path = "crates/rtk-sdk" }
+rtk-sdk = { path = "crates/rtk-sdk", default-features = false }
 rtk-wasm = { path = "crates/rtk-wasm" }
 rtk-bridges = { path = "crates/rtk-bridges" }
 rtk-adapters = { path = "crates/rtk-adapters" }

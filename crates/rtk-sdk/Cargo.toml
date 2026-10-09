@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = []
+default = ["openpgp"]
 openpgp = ["rtk-identity/openpgp"]
 
 [dependencies]
