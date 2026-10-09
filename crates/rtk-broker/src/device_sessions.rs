@@ -4,6 +4,7 @@
 
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 
+use futures::StreamExt;
 use rtk_proto::{BrokerId, Scope, SessionId};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
@@ -200,6 +201,22 @@ where
     Ok(())
 }
 
+async fn probe<'a, P, J>(shared: &Shared<P, J>, session: &'a Session) -> BrokerResult<(&'a Session, Option<bool>)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let state = shared.journals.primary.state(JournalKind::Authority, Scope::Deployment,
+        key(session.caller.device)).await?.map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
+    let alive = match state {
+        Some(Ownership::Active { broker, session: owner, until, probe: true })
+            if broker == shared.broker_id() && owner == session.id && until > shared.now()
+                && session.ended(shared.now()).is_none() => Some(session.liveness.alive().await),
+        _ => None,
+    };
+    Ok((session, alive))
+}
+
 /// Probe outside the transaction, then renew every due owner in one primary commit.
 async fn renew<P, J>(shared: &Shared<P, J>, sessions: &[&Session]) -> BrokerResult<()>
 where
@@ -207,18 +224,15 @@ where
     J: JournalStore + Clone + 'static,
 {
     if sessions.is_empty() { return Ok(()); }
-    let mut probes = Vec::new();
+    let mut probes = Vec::with_capacity(sessions.len());
+    let mut pending = futures::stream::FuturesUnordered::new();
     for &session in sessions {
-        let state = shared.journals.primary.state(JournalKind::Authority, Scope::Deployment,
-            key(session.caller.device)).await?.map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
-        let alive = match state {
-            Some(Ownership::Active { broker, session: owner, until, probe: true })
-                if broker == shared.broker_id() && owner == session.id && until > shared.now()
-                    && session.ended(shared.now()).is_none() => Some(session.liveness.alive().await),
-            _ => None,
-        };
-        probes.push((session, alive));
+        pending.push(probe(shared, session));
+        if pending.len() == 16 {
+            if let Some(result) = pending.next().await { probes.push(result?); }
+        }
     }
+    while let Some(result) = pending.next().await { probes.push(result?); }
     rtk_env::failpoint!("broker.before_session_renew").map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
     let mut tx = shared.journals.primary.begin_apply(JournalKind::Authority, Scope::Deployment, None).await?;
     let mut renewed = Vec::new();
