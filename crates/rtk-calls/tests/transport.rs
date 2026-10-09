@@ -433,6 +433,7 @@ fn audio_continues_when_a_call_slot_is_reused_without_an_mls_commit() {
     }
     let old_sender = h.fixture.devices[1].certificate.device;
     assert!(h.media[0].iter().filter(|f| f.sender == old_sender).count() > 25);
+    assert_eq!(h.endpoints[0].decoder_senders_for_test(), vec![old_sender]);
     let epoch = h.fixture.call.epoch();
     h.fixture.call.leave(old_sender).unwrap();
     assert_eq!(
@@ -486,6 +487,7 @@ fn audio_continues_when_a_call_slot_is_reused_without_an_mls_commit() {
             > 25
     );
     assert!(h.media[0].iter().all(|f| f.sender != old_sender));
+    assert_eq!(h.endpoints[0].decoder_senders_for_test(), vec![replacement]);
 }
 
 #[test]
@@ -618,4 +620,102 @@ proptest::proptest! {
     fn sdp_profile_parser_never_panics(sdp in ".{0,4096}", cap in 0usize..100) {
         let _=validate_offer(&sdp,cap,SpeakingMode::Hidden);
     }
+}
+
+#[test]
+fn epoch_install_discards_only_departed_senders_decoders() {
+    use rtk_mls::Provider;
+    let mut h = Harness::new();
+    for _ in 0..1000 {
+        h.step(Voice::Silent, false);
+    }
+    let removed = h.fixture.devices[1].certificate.device;
+    let retained = h.fixture.devices[2].certificate.device;
+    assert_eq!(
+        h.endpoints[0].decoder_senders_for_test(),
+        vec![removed, retained]
+    );
+    let f = &mut h.fixture;
+    let a = &mut f.devices[0];
+    let header = a.header(f.call.space());
+    let tx = a.store.transaction();
+    let provider = Provider::new(&f.world.crypto, &mut a.rng, &tx);
+    let commit = f
+        .group
+        .remove_member(
+            &provider,
+            &a.signer,
+            &header,
+            removed,
+            &f.world.validation(),
+        )
+        .unwrap();
+    f.group
+        .merge_pending(&provider, &a.signer, &[], &f.world.validation(), |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    for device in &mut f.devices[1..] {
+        device.process_commit(&f.world, f.group, &commit, &header, &[]);
+    }
+    f.call
+        .update_roster(
+            f.call.epoch() + 1,
+            [f.devices[0].certificate.device, retained].into(),
+        )
+        .unwrap();
+    h.endpoints[0].install_epoch(f.keys(0)).unwrap();
+    assert_eq!(h.endpoints[0].decoder_senders_for_test(), vec![retained]);
+}
+
+#[test]
+fn missed_capture_slots_discard_stale_audio_before_new_speech() {
+    use rtk_calls::audio::PcmFrame;
+    let mut h = Harness::with_mode(SpeakingMode::Visible);
+    for _ in 0..1000 {
+        h.step(Voice::Silent, false);
+    }
+    assert!(h.media[1].is_empty());
+    let newest: Vec<i16> = (0..960)
+        .map(|i| (10_000.0 * (std::f64::consts::TAU * i as f64 / 120.0).sin()) as i16)
+        .collect();
+    for i in 0..10 {
+        h.endpoints[0]
+            .queue_audio(
+                PcmFrame::new(if i == 9 {
+                    newest.clone()
+                } else {
+                    vec![12_000; 960]
+                })
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    // The next due slot lies within 20 ms. At +200 ms, nine intervening
+    // captures are stale and only the tenth (the new tone) may be emitted.
+    h.now += Duration::from_millis(199);
+    for _ in 0..40 {
+        h.step(Voice::Silent, false);
+    }
+    assert_eq!(
+        h.media[1].len(),
+        1,
+        "missed slots must not replay stale capture"
+    );
+    // Compare with the independently computed 400 Hz tone, allowing codec delay
+    // and ignoring its initial filter convergence. The older DC frames cannot pass.
+    let samples = &h.media[1][0].audio.pcm.samples()[480..];
+    let best = (0..120)
+        .map(|delay| {
+            let (mut cross, mut actual, mut expected) = (0.0, 0.0, 0.0);
+            for (i, sample) in samples.iter().enumerate() {
+                let a = f64::from(*sample);
+                let b = f64::from(newest[(i + delay) % 120]);
+                cross += a * b;
+                actual += a * a;
+                expected += b * b;
+            }
+            cross / (actual * expected).sqrt()
+        })
+        .fold(-1.0_f64, f64::max);
+    assert!(best > 0.95, "newest capture correlation {best}");
 }

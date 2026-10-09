@@ -248,6 +248,11 @@ impl Endpoint {
     pub fn is_closed(&self) -> bool {
         self.session.is_none()
     }
+    /// Resource-bound evidence only; no codec internals or audio are exposed.
+    #[cfg(feature = "test-support")]
+    pub fn decoder_senders_for_test(&self) -> Vec<DeviceId> {
+        self.decoders.keys().copied().collect()
+    }
     pub fn close(&mut self) {
         self.session = None;
         self.crypto = None;

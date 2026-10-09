@@ -652,3 +652,74 @@ async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
     .await
     .unwrap();
 }
+
+/// The actual IPC consumer may stall; playback must keep the newest bounded tail.
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_playback_keeps_only_the_newest_frames() {
+    use rtk_calls::audio::MAX_PLAYBACK_FRAMES;
+    let mut fixture = CallFixture::new();
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 620).await;
+    let Response::Ready { local: address, .. } = forwarder
+        .control(Control::StartForwarder {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            call: fixture.call.clone(),
+        })
+        .await
+    else {
+        panic!("forwarder ready");
+    };
+    let mut sender = connect_media(&mut fixture, &mut forwarder, address, 0, 621).await;
+    let mut receiver = connect_media(&mut fixture, &mut forwarder, address, 1, 622).await;
+    let device = fixture.devices[0].certificate.device;
+    let initial = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = receiver
+                .stats()
+                .await
+                .received
+                .get(&device)
+                .copied()
+                .unwrap_or(0);
+            if n >= 10 {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Response::Audio(before) = receiver.control(Control::ReadAudio).await else {
+        panic!("playback");
+    };
+    let last = before.last().unwrap().timestamp;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // Stats does not drain playback. Wait for actual validated frames,
+            // not elapsed wall time, to exceed its capacity by a known margin.
+            let n = receiver.stats().await.received[&device];
+            if n >= initial + MAX_PLAYBACK_FRAMES as u64 + 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Response::Audio(frames) = receiver.control(Control::ReadAudio).await else {
+        panic!("playback");
+    };
+    assert_eq!(frames.len(), MAX_PLAYBACK_FRAMES);
+    assert!(frames.iter().all(|frame| frame.sender == device));
+    assert!(
+        frames
+            .windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp)
+    );
+    // Allow command/packet interleaving at the two snapshots. A stopped queue or
+    // dropping the newest frame instead of the oldest cannot satisfy this margin.
+    assert!(frames[0].timestamp >= last + 30 * 960);
+    assert!(frames.last().unwrap().timestamp >= last + (MAX_PLAYBACK_FRAMES as u64 + 30) * 960);
+    sender.stop().await;
+    receiver.stop().await;
+    forwarder.stop().await;
+}
