@@ -42,7 +42,7 @@ rtk-store-pg = { path = "crates/rtk-store-pg" }
 rtk-kt = { path = "crates/rtk-kt" }
 rtk-webhooks = { path = "crates/rtk-webhooks" }
 rtk-links = { path = "crates/rtk-links" }
-rtk-broker = { path = "crates/rtk-broker" }
+rtk-broker = { path = "crates/rtk-broker", default-features = false }
 rtk-authority = { path = "crates/rtk-authority" }
 rtk-custodian = { path = "crates/rtk-custodian" }
 rtk-sdk = { path = "crates/rtk-sdk" }
@@ -140,7 +140,7 @@ wat = { version = "1", default-features = false }
 landlock = { version = "0.4", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 sfv = { version = "0.16", default-features = false, features = ["parsed-types"] }

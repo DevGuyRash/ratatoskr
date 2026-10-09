@@ -384,6 +384,12 @@ mod linux {
         systemctl(root, "enable", &units(plan))?;
         if root == Path::new("/") {
             systemctl(root, "start", &units(plan))?;
+            // `start` can succeed before a Type=simple process exits with a startup error.
+            // Check every role individually: systemctl with several names succeeds if any
+            // one is active, which would conceal a missing required custodian or endpoint.
+            for unit in units(plan) {
+                systemctl(root, "is-active", &[unit])?;
+            }
         }
         Ok(())
     }
@@ -442,7 +448,11 @@ mod linux {
                 root.join("var/lib").join(&user),
                 root.join("run").join(&user),
             ] {
-                check_path(directory.parent().ok_or_else(|| Error::malformed("service state parent"))?)?;
+                check_path(
+                    directory
+                        .parent()
+                        .ok_or_else(|| Error::malformed("service state parent"))?,
+                )?;
                 match fs::symlink_metadata(&directory) {
                     Ok(m) if m.is_dir() => fs::remove_dir_all(directory)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

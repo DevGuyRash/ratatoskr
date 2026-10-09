@@ -1,0 +1,340 @@
+#![cfg(unix)]
+//! Public transport behavior, independent of the assembled endpoint's domain operation tests.
+use rtk_api::{LocalClient, Request, dto::*, ops};
+use rtk_types::{DurationMs, HasOutcome, Outcome};
+use rtkd_core::{
+    Result,
+    api::{ApiCaller, ApiExecutor, LocalApi, completed, reported},
+    config::LoopbackConfig,
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
+use tokio_util::sync::CancellationToken;
+
+struct Inbox {
+    changes: watch::Sender<u64>,
+    callers: Mutex<Vec<ApiCaller>>,
+}
+impl ApiExecutor for Inbox {
+    async fn execute(&self, caller: ApiCaller, request: Request) -> Result<serde_json::Value> {
+        self.callers.lock().unwrap().push(caller);
+        match request {
+            Request::InboxWatch(_) | Request::Inbox(_) => completed(
+                request.operation(),
+                InboxPage {
+                    messages: Vec::new(),
+                    next_cursor: Some(self.changes.borrow().to_string()),
+                },
+            ),
+            Request::Pair(_) => reported(
+                request.operation(),
+                Outcome::CapabilityAbsent,
+                None,
+                Some("no-vetting-record:cpace"),
+            ),
+            _ => reported(request.operation(), Outcome::PolicyDenied, None, None),
+        }
+    }
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+}
+fn inbox_request() -> InboxRequest {
+    InboxRequest {
+        page: PageRequest::default(),
+        wait: DurationMs::ZERO,
+        mentioned: false,
+        replied_to: false,
+    }
+}
+async fn raw<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    bytes: &[u8],
+) -> Vec<u8> {
+    stream.write_all(bytes).await.unwrap();
+    let mut output = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut output))
+        .await
+        .unwrap()
+        .unwrap();
+    output
+}
+
+#[tokio::test]
+async fn unix_http_checks_tokens_before_dispatch_and_curl_reads_openapi() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let other = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let uid = nix::unistd::geteuid().as_raw();
+    let (changes, _) = watch::channel(0);
+    let inbox = Arc::new(Inbox {
+        changes,
+        callers: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        uid,
+        tokens.clone(),
+        inbox.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.loopback_addr().unwrap(), None);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let mut client = LocalClient::new(&path, uid);
+    assert_eq!(
+        client
+            .call::<ops::Inbox>(&inbox_request(), Duration::from_secs(15))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(inbox.callers.lock().unwrap().is_empty());
+    client.set_token(token.authorization_header());
+    let reply = client
+        .call::<ops::Inbox>(&inbox_request(), Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply.reply, Reply::Completed { result: InboxPage { next_cursor: Some(ref c), .. } } if c == "0")
+    );
+    client.set_token(other.authorization_header());
+    client
+        .call::<ops::Inbox>(&inbox_request(), Duration::from_secs(15))
+        .await
+        .unwrap();
+    {
+        let callers = inbox.callers.lock().unwrap();
+        assert_ne!(callers[0].token, callers[1].token);
+    }
+    tokens.revoke(other.id());
+    assert_eq!(
+        client
+            .call::<ops::Inbox>(&inbox_request(), Duration::from_secs(15))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // curl's header comes from stdin, not argv/environment or a credential file.
+    if std::path::Path::new("/usr/bin/curl").exists() {
+        let mut curl = tokio::process::Command::new("/usr/bin/curl")
+            .args(["--fail", "--silent", "--show-error", "--unix-socket"])
+            .arg(&path)
+            .args(["-H", "@-", "http://localhost/openapi.json"])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        curl.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!("Authorization: {}\n", token.authorization_header().as_str()).as_bytes(),
+            )
+            .await
+            .unwrap();
+        let result = curl.wait_with_output().await.unwrap();
+        assert!(result.status.success());
+        let document: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        for operation in rtk_api::operations() {
+            assert!(document["paths"].get(operation.path()).is_some());
+        }
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    assert!(!path.exists(), "shutdown removes the owned socket");
+}
+
+#[tokio::test]
+async fn sse_delivers_updates_and_has_an_explicit_end_on_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let inbox = Arc::new(Inbox {
+        changes,
+        callers: Mutex::new(Vec::new()),
+    });
+    let uid = nix::unistd::geteuid().as_raw();
+    let server = LocalApi::bind(
+        &path,
+        uid,
+        tokens,
+        inbox.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let mut client = LocalClient::new(&path, uid);
+    client.set_token(token.authorization_header());
+    let mut events = client
+        .subscribe::<ops::InboxWatch>(&inbox_request(), Duration::from_secs(15))
+        .await
+        .unwrap();
+    let first = events.next(Duration::from_secs(15)).await.unwrap().unwrap();
+    assert!(
+        matches!(first.reply, Reply::Completed { result: InboxPage { next_cursor: Some(ref c), .. } } if c == "0")
+    );
+    inbox.changes.send_replace(1);
+    let next = events.next(Duration::from_secs(15)).await.unwrap().unwrap();
+    assert!(
+        matches!(next.reply, Reply::Completed { result: InboxPage { next_cursor: Some(ref c), .. } } if c == "1")
+    );
+    cancel.cancel();
+    assert!(
+        events
+            .next(Duration::from_secs(15))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn loopback_requires_token_numeric_host_and_exact_origin() {
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port_probe.local_addr().unwrap();
+    drop(port_probe);
+    let directory = tempfile::tempdir().unwrap();
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let inbox = Arc::new(Inbox {
+        changes,
+        callers: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        directory.path().join("api.sock"),
+        nix::unistd::geteuid().as_raw(),
+        tokens,
+        inbox.clone(),
+        &LoopbackConfig {
+            enabled: true,
+            address,
+            allowed_origins: vec![format!("http://{address}"), "https://hosted.example".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    for (host, origin, authorization, expected) in [
+        (address.to_string(), None, None, "401"),
+        (
+            "evil.example".into(),
+            None,
+            Some(token.authorization_header()),
+            "421",
+        ),
+        (
+            address.to_string(),
+            Some("https://evil.example".into()),
+            Some(token.authorization_header()),
+            "403",
+        ),
+        (
+            address.to_string(),
+            Some(format!("http://{address}")),
+            Some(token.authorization_header()),
+            "200",
+        ),
+    ] {
+        let mut request =
+            format!("GET /openapi.json HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        if let Some(authorization) = authorization {
+            request.push_str(&format!("Authorization: {}\r\n", authorization.as_str()));
+        }
+        request.push_str("\r\n");
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let response = raw(stream, request.as_bytes()).await;
+        assert!(response.starts_with(format!("HTTP/1.1 {expected}").as_bytes()));
+    }
+    for origin in [format!("http://{address}"), "https://hosted.example".into()] {
+        let body = serde_json::to_string(&inbox_request()).unwrap();
+        let request = format!(
+            "POST /v1/operations/inbox HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            token.authorization_header().as_str(),
+            body.len()
+        );
+        let response = raw(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            request.as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+    {
+        let callers = inbox.callers.lock().unwrap();
+        assert_eq!(
+            callers[0].frontend,
+            Some(rtkd_core::frontend::FrontendClass::LocallyInstalledBundle)
+        );
+        assert_eq!(
+            callers[1].frontend,
+            Some(rtkd_core::frontend::FrontendClass::HostTrusting)
+        );
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn foreign_uid_is_closed_before_any_http_operation_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let (changes, _) = watch::channel(0);
+    let inbox = Arc::new(Inbox {
+        changes,
+        callers: Mutex::new(Vec::new()),
+    });
+    let expected = nix::unistd::geteuid().as_raw().checked_add(1).unwrap();
+    let server = LocalApi::bind(
+        &path,
+        expected,
+        rtk_ipc::TokenRegistry::new(),
+        inbox.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let _ = stream
+        .write_all(b"GET /openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await;
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut bytes))
+        .await
+        .unwrap();
+    assert!(result.is_err() || bytes.is_empty());
+    assert!(inbox.callers.lock().unwrap().is_empty());
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
