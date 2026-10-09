@@ -1,5 +1,59 @@
 [
   {
+    "name": "config_get",
+    "description": "Read the persisted handle-only daemon configuration as canonical TOML.",
+    "inputSchema": {
+      "$defs": {
+        "Empty": {
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.config.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "config_set",
+    "description": "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.",
+    "inputSchema": {
+      "$defs": {
+        "ConfigDocument": {
+          "additionalProperties": false,
+          "description": "The daemon's declarative handle-only TOML, checked by the same validator as its file.\nA replacement takes effect on the next daemon start; the response says so explicitly.",
+          "properties": {
+            "toml": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "toml"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.config.set/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The daemon's declarative handle-only TOML, checked by the same validator as its file.\nA replacement takes effect on the next daemon start; the response says so explicitly.",
+      "properties": {
+        "toml": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "toml"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "evidence",
     "description": "Read the exact build and configuration evidence manifest, including uncovered combinations.",
     "inputSchema": {

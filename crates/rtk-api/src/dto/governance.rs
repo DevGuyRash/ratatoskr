@@ -572,3 +572,19 @@ pub enum RehearsalBackend {
 /// Pairing is unavailable under D1. Discard arguments without retaining a pairing code.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PairRequest {}
+
+/// The daemon's declarative handle-only TOML, checked by the same validator as its file.
+/// A replacement takes effect on the next daemon start; the response says so explicitly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigDocument {
+    pub toml: String,
+}
+
+/// Persisted configuration plus whether running listeners/roles still use the previous value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigResult {
+    pub toml: String,
+    pub restart_required: bool,
+}

@@ -7,6 +7,8 @@ pub fn exchange(
     request: Request,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + '_>> {
     match request {
+        Request::ConfigGet(args) => Box::pin(unary::<ops::ConfigGet>(client, args)),
+        Request::ConfigSet(args) => Box::pin(unary::<ops::ConfigSet>(client, args)),
         Request::Evidence(args) => Box::pin(unary::<ops::Evidence>(client, args)),
         Request::SpacePolicySetEnvelope(args) => {
             Box::pin(unary::<ops::SpacePolicySetEnvelope>(client, args))

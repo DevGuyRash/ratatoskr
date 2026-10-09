@@ -8830,5 +8830,27 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/2"
+  },
+  "config.get": {
+    "operation": "config.get",
+    "schema": "cli.json.config.get/1",
+    "reply": {
+      "status": "completed",
+      "result": {
+        "toml": "[loopback]\nenabled = false\n",
+        "restart_required": false
+      }
+    }
+  },
+  "config.set": {
+    "operation": "config.set",
+    "schema": "cli.json.config.set/1",
+    "reply": {
+      "status": "completed",
+      "result": {
+        "toml": "[loopback]\nenabled = false\n",
+        "restart_required": false
+      }
+    }
   }
 }

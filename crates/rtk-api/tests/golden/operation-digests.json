@@ -167,6 +167,18 @@
     "response": "d36cec791c459cfe38b721c3740889d72b420bc537be2371af5d7c847834edf8",
     "schema": "cli.json.claim.renew/2"
   },
+  "config.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "62675352078983d16993191c5340f0176c4aa252534cf95fbce1371a231ed80f",
+    "response": "55cdd35785c27e803734d3e2b1dd7cf5e4aae6e942145c6d439d8e014014473c",
+    "schema": "cli.json.config.get/1"
+  },
+  "config.set": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "83e25779c679d5580cf0624c10a13eb275c12c3777e7697bbd78adf0fd1898ff",
+    "response": "bd16f12e4d0dcd3a542524528cc5eb1c5d6739ad85b92ba9ca5474cae7d2ac4d",
+    "schema": "cli.json.config.set/1"
+  },
   "confirm": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "3b4b1ef497300199f662ce9f3fb77df5a243c3da048321ad2b7014f83cc7a23f",
