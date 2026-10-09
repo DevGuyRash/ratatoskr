@@ -123,36 +123,6 @@ pub(crate) struct AttemptBinding {
     pub stage: AttemptStage,
 }
 
-/// Pass-1 persisted shape. RCE deliberately rejects missing fields, so upgrades decode
-/// this exact historical shape explicitly. Old attempts keep their old binding digest:
-/// they cannot be replayed under the stronger policy-bound pass-2 request contract.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct LegacyAttemptBinding {
-    pub handle: SecretHandleId,
-    pub use_name: String,
-    pub caller: PrincipalId,
-    pub class: ExternalClass,
-    pub attempt: AttemptId,
-    pub request: [u8; 32],
-    pub stamp: SpendStamp,
-    pub stage: AttemptStage,
-}
-impl From<LegacyAttemptBinding> for AttemptBinding {
-    fn from(old: LegacyAttemptBinding) -> Self {
-        Self {
-            release: None,
-            handle: old.handle,
-            use_name: old.use_name,
-            caller: old.caller,
-            class: old.class,
-            attempt: old.attempt,
-            request: old.request,
-            stamp: old.stamp,
-            stage: old.stage,
-        }
-    }
-}
-
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s
 /// terms. The endpoint's effect machine decides recovery (lookup, reconcile, retry with the same
 /// key); the custodian only refuses to call twice where that could duplicate an E3 effect.

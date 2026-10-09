@@ -573,12 +573,7 @@ impl Durable {
                         .cells
                         .insert(CellId(parse_hex(id)?), unseal(keys, name, sealed)?);
                 } else if let Some(id) = local.strip_prefix(key::ATTEMPT) {
-                    let attempt =
-                        unseal::<AttemptBinding>(keys, name, sealed).or_else(|current_error| {
-                            unseal::<LegacyAttemptBinding>(keys, name, sealed)
-                                .map(AttemptBinding::from)
-                                .map_err(|_| current_error)
-                        })?;
+                    let attempt = unseal::<AttemptBinding>(keys, name, sealed)?;
                     state.attempts.insert(parse_hex(id)?, attempt);
                 } else if let Some(id) = local.strip_prefix(key::TWIN) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
