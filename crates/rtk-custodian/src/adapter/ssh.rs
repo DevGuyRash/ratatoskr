@@ -200,6 +200,8 @@ impl Custodian {
             .await
             .map_err(|e| Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT))?;
         let value = SecretValue::new(Zeroizing::new(value.expose().to_vec()));
+        let scrubber =
+            crate::scrub::Scrubber::for_kind(value.expose(), rtk_types::SecretKind::SshKey);
         let key = Arc::new(self.compute(move || key(value)).await??);
         let mut signer = Signer {
             key: key.clone(),
@@ -286,10 +288,11 @@ impl Custodian {
             let status = status
                 .filter(|s| *s <= 255)
                 .ok_or_else(|| Error::unknown("SSH exit status missing"))?;
+            let (output, echo) = scrubber.scrub(&output, b"[sealed credential]");
             ssh::project(
                 plan.operation,
                 &serde_json::json!({"status":status,"stdout_base64":data_encoding::BASE64.encode(&output)}),
-            )
+            ).map(|projection| projection.with_echo(echo))
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), run)
             .await

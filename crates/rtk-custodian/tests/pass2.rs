@@ -1297,12 +1297,13 @@ fn fixture_packet(data: &[u8]) -> Vec<u8> {
 /// HTTPS service and returns the same canonical objects, independent of pack compression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_smart_http_fetch_returns_verified_canonical_objects_without_the_login() {
+    let value = format!("git:{}", data_encoding::HEXLOWER.encode(&random32()));
     let repository = tempfile::tempdir().unwrap();
     reference_git(repository.path(), &["init", "--bare", "--quiet"], b"");
     let blob = String::from_utf8(reference_git(
         repository.path(),
         &["hash-object", "-w", "--stdin"],
-        b"fixture contents\n",
+        format!("fixture contents\n{value}").as_bytes(),
     ))
     .unwrap()
     .trim()
@@ -1343,7 +1344,6 @@ async fn git_smart_http_fetch_returns_verified_canonical_objects_without_the_log
     fetched.extend(fixture_packet(&band));
     fetched.extend_from_slice(b"0000");
     let env = Env::new();
-    let value = format!("git:{}", data_encoding::HEXLOWER.encode(&random32()));
     let expected = format!("Basic {}", data_encoding::BASE64.encode(value.as_bytes()));
     let ca = rtk_testkit::TestCa::new();
     let fake = Fake::start(&ca, {
@@ -1470,7 +1470,7 @@ async fn git_smart_http_fetch_returns_verified_canonical_objects_without_the_log
     assert_eq!(objects.len(), 3);
     assert_eq!(
         objects.iter().find(|o| o.id == blob).unwrap().data,
-        b"fixture contents\n"
+        b"fixture contents\n[sealed credential]"
     );
     assert!(objects.windows(2).all(|w| w[0].id < w[1].id));
     let args = content_params(
@@ -1710,6 +1710,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
     use std::sync::Mutex;
     struct Peer {
         client: russh::keys::PublicKey,
+        echo: [u8; 32],
         commands: Arc<Mutex<Vec<Vec<u8>>>>,
     }
     impl russh::server::Handler for Peer {
@@ -1750,7 +1751,10 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
             channel: ChannelId,
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            session.data(channel, b"000eversion 2\n0000".to_vec())?;
+            session.data(
+                channel,
+                [b"000eversion 2\n0000".as_slice(), &self.echo].concat(),
+            )?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
@@ -1785,7 +1789,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
                         let (tcp, _) = accepted.unwrap();
                         let (config, client, commands) = (config.clone(), client.clone(), commands.clone());
                         sessions.spawn(async move {
-                            if let Ok(session) = russh::server::run_stream(config, tcp, Peer { client, commands }).await { let _ = session.await; }
+                            if let Ok(session) = russh::server::run_stream(config, tcp, Peer { client, commands, echo: value }).await { let _ = session.await; }
                         });
                     }
                     _ = sessions.join_next(), if !sessions.is_empty() => {}
@@ -1852,7 +1856,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
         data_encoding::BASE64
             .decode(projection["stdout_base64"].as_str().unwrap().as_bytes())
             .unwrap(),
-        b"000eversion 2\n0000"
+        b"000eversion 2\n0000[sealed credential]"
     );
     no_value(&answer, &value);
     for operation in [
