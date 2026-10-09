@@ -120,6 +120,21 @@ impl CanaryScanner {
                     encoder.encode(canary.value()).into_bytes(),
                 );
             }
+            // A base64 value embedded in a larger byte string can start at any of the
+            // three byte alignments. Keep only complete interior characters: the first
+            // and last characters can depend on the unknown neighboring bytes.
+            for lead in 0..=2_usize {
+                let mut shifted = vec![0_u8; lead];
+                shifted.extend_from_slice(canary.value());
+                let first = (lead * 8).div_ceil(6);
+                let last = shifted.len() * 8 / 6;
+                if last >= first + 8 {
+                    for encoder in [BASE64_NOPAD, BASE64URL_NOPAD] {
+                        let encoded = encoder.encode(&shifted).into_bytes();
+                        add(Encoding::Base64, encoded[first..last].to_vec());
+                    }
+                }
+            }
             add(Encoding::Hex, HEXLOWER.encode(canary.value()).into_bytes());
             // Match percent escapes while scanning instead of enumerating just a few
             // spellings: URL encoders may escape any subset of otherwise literal bytes.

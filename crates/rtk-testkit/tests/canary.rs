@@ -68,6 +68,39 @@ fn seeded_canaries_replay_and_all_base64_padding_forms_are_found() {
     assert!(CanaryScanner::new([]).is_err());
 }
 
+#[test]
+fn embedded_base64_is_found_at_every_byte_alignment() {
+    let prefixes = [b"".as_slice(), b"x", b"xy", b"user:", b"Bearer "];
+    let suffixes = [b"".as_slice(), b"z", b"\n", b"zz"];
+    for length in [12, 32, 36] {
+        let value: Vec<u8> = (0..length).map(|byte| (byte * 37 + 11) as u8).collect();
+        let scanner = CanaryScanner::new([Canary::new(value.clone()).unwrap()]).unwrap();
+        for prefix in prefixes {
+            for suffix in suffixes {
+                let source = [prefix, value.as_slice(), suffix].concat();
+                for encoder in [
+                    data_encoding::BASE64,
+                    data_encoding::BASE64_NOPAD,
+                    data_encoding::BASE64URL,
+                    data_encoding::BASE64URL_NOPAD,
+                ] {
+                    let encoded = encoder.encode(&source);
+                    assert!(
+                        scanner
+                            .scan(encoded.as_bytes())
+                            .iter()
+                            .any(|leak| leak.canary == CanaryId(0)
+                                && leak.encoding == Encoding::Base64),
+                        "embedded base64 alignment was missed for prefix length {} and suffix length {}",
+                        prefix.len(),
+                        suffix.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct Pieces<'a> {
     bytes: &'a [u8],
     size: usize,
