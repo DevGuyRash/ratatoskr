@@ -279,9 +279,13 @@ where
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
-        let mut routes = self.router;
+        let routes = self.router;
         #[cfg(feature = "gateway-links")]
-        let gateway = crate::gateway::register::<P, J>(&mut routes)?;
+        let (routes, gateway) = {
+            let mut routes = routes;
+            let gateway = crate::gateway::register::<P, J>(&mut routes)?;
+            (routes, gateway)
+        };
         let router = Arc::new(routes);
         let federation = match self.federation {
             Some(settings) => {
