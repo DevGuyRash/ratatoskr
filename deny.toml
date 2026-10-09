@@ -26,8 +26,6 @@ allow = [
     "Unicode-DFS-2016",
     "CC0-1.0",
     "Unlicense",
-    "OpenSSL",
-    "CDLA-Permissive-2.0",
     # 0BSD is public-domain-equivalent (the "public domain" class of §22.1).
     "0BSD",
 ]
@@ -39,7 +37,18 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
+    # §22.1 case decision: these pinned Mozilla trust-store data packages permit
+    # unrestricted commercial use and redistribution under CDLA-Permissive-2.0.
+    # The license requires retaining its text with redistributed data, has no
+    # share-alike obligation, and imposes no restrictions on program use. Their
+    # certificate data is consumed by rustls-platform-verifier / reqwest, not
+    # first-party code. Release license collection must include their LICENSE.
+    # See docs/DEPENDENCIES.md (rustls, reqwest); no blanket CDLA allowance.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots@1.0.9" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs@1.0.9" },
 ]
+# The unused OpenSSL allowance was removed: the all-features locked graph has
+# no package requiring it. Adding such a package requires a new license decision.
 
 [bans]
 # ED-22: two versions of one crate fail the check (dev-dependency-only duplicates are not in

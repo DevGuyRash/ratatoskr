@@ -76,3 +76,95 @@ fn two_versions_of_one_crate_fail_the_bans_check() {
         "the failure names the duplicate:\n{stderr}"
     );
 }
+
+/// `app -> middle -> licensed-leaf`: the forbidden license is genuinely transitive.
+fn licenses(dir: &Path, license: &str, exception: bool) -> Output {
+    for (name, deps) in [
+        ("app", "middle = { path = '../middle' }"),
+        ("middle", "licensed-leaf = { path = '../licensed-leaf' }"),
+        ("licensed-leaf", ""),
+    ] {
+        let chosen = if name == "licensed-leaf" {
+            license
+        } else {
+            "MIT"
+        };
+        write(
+            &dir.join(name).join("Cargo.toml"),
+            &format!(
+                "[package]\nname = '{name}'\nversion = '1.0.0'\nedition = '2024'\nlicense = '{chosen}'\npublish = false\n[dependencies]\n{deps}\n"
+            ),
+        );
+        write(&dir.join(name).join("src/lib.rs"), "");
+    }
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers = ['app']\nexclude = ['middle', 'licensed-leaf']\nresolver = '3'\n",
+    );
+    let mut config = std::fs::read_to_string(workspace::root().join("deny.toml")).unwrap();
+    if exception {
+        config = config.replacen(
+            "exceptions = [",
+            "exceptions = [\n    { crate = 'licensed-leaf', allow = ['MPL-2.0'] },",
+            1,
+        );
+    }
+    write(&dir.join("deny.toml"), &config);
+    workspace::cargo()
+        .current_dir(dir)
+        .args([
+            "deny",
+            "--offline",
+            "--config",
+            "deny.toml",
+            "check",
+            "licenses",
+        ])
+        .output()
+        .expect("run installed cargo-deny")
+}
+
+#[test]
+fn t_lic_1_forbidden_transitive_licenses_fail_naming_the_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = licenses(dir.path(), "MIT", false);
+    assert!(allowed.status.success(), "{allowed:?}");
+    for license in [
+        "GPL-3.0-only",
+        "AGPL-3.0-only",
+        "LGPL-3.0-only",
+        "SSPL-1.0",
+        "BUSL-1.1",
+    ] {
+        let output = licenses(dir.path(), license, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{license} must fail");
+        assert!(
+            stderr.contains("licensed-leaf") && stderr.contains(license),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn t_lic_2_mpl_requires_a_recorded_per_crate_exception() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied = licenses(dir.path(), "MPL-2.0", false);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(!denied.status.success());
+    assert!(
+        stderr.contains("licensed-leaf") && stderr.contains("MPL-2.0"),
+        "{stderr}"
+    );
+    let allowed = licenses(dir.path(), "MPL-2.0", true);
+    assert!(allowed.status.success(), "{allowed:?}");
+}
+
+#[test]
+fn cdla_and_openssl_are_not_blanket_allowances() {
+    let dir = tempfile::tempdir().unwrap();
+    for license in ["OpenSSL", "CDLA-Permissive-2.0"] {
+        let denied = licenses(dir.path(), license, false);
+        assert!(!denied.status.success(), "unreviewed {license} must fail");
+    }
+}
