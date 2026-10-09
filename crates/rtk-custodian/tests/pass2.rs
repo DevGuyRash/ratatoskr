@@ -1733,6 +1733,7 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
     assert_eq!(fake.seen().len(), 1);
 }
 
+/// D3 and CI-4′: policy-imposed charges use the same ordered cell channel as explicit charges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn high_value_same_cell_uses_queue_before_release_admission() {
     let env = Env::new();
@@ -1854,7 +1855,7 @@ async fn high_value_same_cell_uses_queue_before_release_admission() {
     tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
         .await
         .expect("first high-value use reaches the destination");
-    env.clock.advance(rtk_types::DurationMs::from_mins(60));
+    env.clock.advance(rtk_types::DurationMs::from_secs(20));
 
     let second_call = make();
     let second_service = custodian.clone();
@@ -1867,12 +1868,36 @@ async fn high_value_same_cell_uses_queue_before_release_admission() {
     );
 
     first_release.notify_one();
-    done(&first.await.unwrap());
-    second_entered.notified().await;
-    env.clock.advance(rtk_types::DurationMs::from_mins(60));
+    let mut expected = [0u8; 16];
+    // Status 202 in [100, 599], preceded by the sealed and error symbols: 202 - 100 + 2.
+    expected[..8].copy_from_slice(&104u64.to_be_bytes());
+    assert_eq!(
+        done(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap()
+        ),
+        expected
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), second_entered.notified())
+        .await
+        .expect("queued high-value use reaches the destination");
+    env.clock.advance(rtk_types::DurationMs::from_secs(20));
     second_release.notify_one();
-    done(&second.await.unwrap());
+    assert_eq!(
+        done(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .unwrap()
+                .unwrap()
+        ),
+        expected
+    );
     assert_eq!(fake.seen().len(), 2);
+    let panel = custodian.explain(p.handle).await.unwrap();
+    assert!((panel.spent_bits - 2.0 * 502f64.log2()).abs() < 1e-9);
+    assert_eq!(panel.handle.budget_remaining(), Some(0));
 }
 
 #[cfg(feature = "adapter-ssh")]
