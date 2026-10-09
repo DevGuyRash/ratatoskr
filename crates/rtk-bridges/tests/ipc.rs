@@ -207,7 +207,7 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
 async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gate() {
     use rtk_bridges::transport::CustodianPlatform;
     use rtk_custodian::adapter::platform::Profile;
-    for platform in ["matrix", "telegram", "slack"] {
+    for platform in ["matrix", "matrix-encrypted", "telegram", "slack"] {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("custodian.sock");
         let mut rng = SeededRng::from_u64(301);
@@ -226,7 +226,12 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             token,
             rtk_net::Origin::parse("https://platform.example.test").unwrap(),
             Profile {
-                platform: platform.into(),
+                platform: if platform == "matrix-encrypted" {
+                    "matrix"
+                } else {
+                    platform
+                }
+                .into(),
                 account: "bridge".into(),
                 gateway: "wss://platform.example.test".into(),
                 gateway_pin: [0; 32],
@@ -253,6 +258,9 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 rtk_proto::UseEffect::Internal
             );
             let body = match platform {
+                "matrix-encrypted" => {
+                    serde_json::json!({"next_batch":"cursor-2","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"}]}}}}})
+                }
                 "matrix" => {
                     serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
                 }
@@ -280,6 +288,18 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         };
         let client = async {
             let handle = SecretHandleId::from_bytes([3; 16]);
+            if platform == "matrix-encrypted" {
+                assert_eq!(
+                    transport
+                        .poll(handle, "platform/test", "workspace", None, now)
+                        .await
+                        .err()
+                        .unwrap()
+                        .outcome(),
+                    Outcome::CapabilityAbsent
+                );
+                return;
+            }
             let event = if platform == "slack" {
                 transport
                     .receive(handle, "slack/team", None, None, now)

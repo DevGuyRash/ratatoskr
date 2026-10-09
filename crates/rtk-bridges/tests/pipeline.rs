@@ -290,6 +290,28 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     let journal = Journal::new(dir.path(), space).await;
     let now = pki.now();
     let c = config(1, space, principal, device, Mode::Mirror, now);
+    let mut public_repository = c.clone();
+    public_repository.id = RegistrationId::from_bytes([99; 16]);
+    public_repository.platform = Platform::Github;
+    public_repository.namespace = "owner/repo".into();
+    let mut public_checks = checks(principal, false);
+    public_checks.approved_text = Some(public_repository.approval_text());
+    public_checks.private_repository = false;
+    assert_eq!(
+        Registration::create(
+            public_repository,
+            public_checks,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
     assert_eq!(
         Registration::create(
             c.clone(),
