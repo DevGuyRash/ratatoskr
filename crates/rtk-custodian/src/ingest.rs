@@ -409,13 +409,6 @@ impl Custodian {
             return Err(Error::policy("issuer refused the exchange"));
         }
         let token = crate::issuer::decode(&response.body)?;
-        if token
-            .token_type
-            .as_ref()
-            .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bearer"))
-        {
-            return Err(Error::failed("unsupported issuer token type"));
-        }
         let scope = match (&token.subject, &token.scope) {
             (Some(subject), Some(scope))
                 if !subject.is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>

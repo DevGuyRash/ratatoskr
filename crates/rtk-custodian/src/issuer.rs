@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Token {
     pub value: Zeroizing<String>,
+    #[cfg_attr(not(feature = "adapter-cloud"), allow(dead_code))]
     pub token_type: Option<Zeroizing<String>>,
     pub expires_in: Option<u64>,
     #[cfg_attr(not(feature = "adapter-cloud"), allow(dead_code))]
@@ -91,12 +92,14 @@ fn string(raw: &str) -> Result<Zeroizing<String>> {
     }
     Ok(out)
 }
-fn integer(raw: &RawValue) -> Result<u64> {
+fn integer(raw: &RawValue) -> Option<u64> {
     let text = raw.get();
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(failed());
+    if text.starts_with('"') {
+        return string(text).ok()?.parse().ok();
     }
-    text.parse().map_err(|_| failed())
+    if let Ok(n) = text.parse() { return Some(n); }
+    let n: f64 = text.parse().ok()?;
+    (n.is_finite() && n >= 0.0 && n < u64::MAX as f64 && n.fract() == 0.0).then_some(n as u64)
 }
 
 /// Canonicalize only top-level member names, so even an escaped or credential-
@@ -171,11 +174,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Token> {
     let decode = |raw: &RawValue| string(raw.get());
     let token = Token {
         value: decode(reply.access_token)?,
-        token_type: reply.token_type.map(decode).transpose()?,
-        expires_in: reply.expires_in.map(integer).transpose()?,
-        ext_expires_in: reply.ext_expires_in.map(integer).transpose()?,
-        scope: reply.scope.map(decode).transpose()?,
-        subject: reply.subject.map(decode).transpose()?,
+        token_type: reply.token_type.and_then(|raw| decode(raw).ok()),
+        expires_in: reply.expires_in.and_then(integer),
+        ext_expires_in: reply.ext_expires_in.and_then(integer),
+        scope: reply.scope.and_then(|raw| decode(raw).ok()),
+        subject: reply.subject.and_then(|raw| decode(raw).ok()),
     };
     if token.value.is_empty() || token.value.len() > 16384 {
         return Err(failed());

@@ -2108,8 +2108,6 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
     let valid = serde_json::to_vec(&json!({"access_token":value,"expires_in":60,
         "refresh_token":data_encoding::HEXLOWER.encode(&random32()), "unknown":{"credential":value}})).unwrap();
     let invalid = vec![
-        serde_json::to_vec(&json!({"access_token":value,"token_type":"unsupported"})).unwrap(),
-        serde_json::to_vec(&json!({"access_token":value,"expires_in":value})).unwrap(),
         serde_json::to_vec(&json!({"access_token":"x".repeat(16385),"refresh_token":value}))
             .unwrap(),
         format!(r#"{{"access_token":"{value}","access_token":"{value}"}}"#).into_bytes(),
@@ -2119,6 +2117,12 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
             .to_vec();
     for (index, (body, expected_success)) in [(valid, true), (escaped, true)]
         .into_iter()
+        .chain([
+            json!({"access_token":value,"token_type":"bot","expires_in":"3599","scope":null}),
+            json!({"access_token":value,"expires_in":3600.0,"sub":null}),
+            json!({"access_token":value,"expires_in":null,"ext_expires_in":null}),
+            json!({"access_token":value,"expires_in":value,"scope":[]}),
+        ].into_iter().map(|body| (serde_json::to_vec(&body).unwrap(), true)))
         .chain(invalid.into_iter().map(|b| (b, false)))
         .enumerate()
     {
