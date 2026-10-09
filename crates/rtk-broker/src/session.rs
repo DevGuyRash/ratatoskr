@@ -150,6 +150,9 @@ struct Pending {
 /// lookups.
 type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 
+/// Back off empty catch-up pages while standing or storage is temporarily unavailable.
+pub(crate) const DELIVERY_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// An established session.
 pub(crate) struct Session {
     pub(crate) cluster_managed: bool,
@@ -797,6 +800,8 @@ impl Session {
         if let Some(reason) = self.ended(shared.now()) {
             return Err(BrokerError::refused(reason));
         }
+        rtk_env::failpoint!("broker.session_standing")
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
         match shared
             .is_revoked(self.caller.principal, self.caller.device)

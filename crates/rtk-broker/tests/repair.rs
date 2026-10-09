@@ -614,6 +614,7 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
         cancelled_send(Env::new(backend).await.unwrap()).await;
+        unavailable_poll(Env::new(backend).await.unwrap()).await;
         if let Some(env) = Env::new(backend).await {
             pending_e1_blocks_stale_writes(env).await;
         }
@@ -682,5 +683,30 @@ async fn cancelled_send(env: Env) {
     assert_eq!(next.annotation.statement.generation, before.annotation.statement.generation);
     assert_eq!(next.annotation.statement.seq.0, seq + 1);
     online.close().await;
+    broker.stop().await;
+}
+
+async fn unavailable_poll(env: Env) {
+    use rtk_proto::{Frame, Cursor, SessionResume};
+    use std::time::Duration;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    add_members(&mut client, space, 0, &[&env.org.device_of(id.principal)]).await;
+    send_text(&mut client, space, 1, b"pending catch-up").await;
+    client.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&id).await.unwrap();
+    https.frames(vec![Frame::wrap(1, &SessionResume { cursors: vec![Cursor { space, after: Seq(0) }] }).unwrap()]).await;
+    failpoints::set("broker.session_standing", Action::Error);
+    let page = tokio::time::timeout(Duration::from_secs(2), https.poll(100)).await.expect("an unavailable catch-up respects the long-poll deadline");
+    assert!(page.is_empty());
+    let mut events = https.events().await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+    failpoints::remove("broker.session_standing");
+    let frame = tokio::time::timeout(WAIT, events.recv()).await.unwrap().unwrap();
+    assert!(Item::from_frame(&frame).is_some(), "SSE retries after recovery");
+    drop(events);
     broker.stop().await;
 }

@@ -769,10 +769,9 @@ where
         if let Some(reason) = session.closer.reason() {
             return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
         }
-        if session.catching_up().await {
-            continue;
-        }
+        let catching_up = session.catching_up().await;
         tokio::select! {
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
@@ -842,10 +841,10 @@ where
                 }
                 return;
             }
-            if !frames.is_empty() || session.catching_up().await {
-                continue;
-            }
+            if !frames.is_empty() { continue; }
+            let catching_up = session.catching_up().await;
             tokio::select! {
+                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
                 _ = delivery_changed.changed() => {}
                 live = session.next_live() => match live {
                     Some(live) => session.absorb(live).await,
@@ -1420,6 +1419,9 @@ where
         let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
         for frame in &frames {
             ws_send(ws, frame, write_timeout).await?;
+        }
+        if frames.is_empty() && session.catching_up().await {
+            tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
         }
         if !frames.is_empty() || session.catching_up().await {
             // Keep catching up, but stay responsive to the client and to probes.

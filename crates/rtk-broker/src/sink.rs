@@ -119,10 +119,9 @@ async fn pump<P, J>(
                 Err(error) => break error.outcome(),
             }
         }
-        if session.catching_up().await {
-            continue;
-        }
+        let catching_up = session.catching_up().await;
         tokio::select! {
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,
