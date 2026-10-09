@@ -927,6 +927,7 @@ impl EffectRunner {
             system,
             effect_key,
             retries: 0,
+            artifact: None,
         };
 
         let step = async {
@@ -1387,11 +1388,33 @@ struct Run<'a, S> {
     system: &'a S,
     effect_key: EffectKey,
     retries: u32,
+    artifact: Option<ExternalResponse>,
 }
 
 type RunStep = std::ops::ControlFlow<EffectOutcome, Box<AttemptLog>>;
 
 impl<S: ExternalSystem> Run<'_, S> {
+    fn artifact_response(&self) -> bool {
+        self.system.disclosure().is_some_and(|d| {
+            matches!(
+                d.path,
+                rtk_proto::DisclosurePath::Archive | rtk_proto::DisclosurePath::Backup
+            )
+        })
+    }
+
+    fn retained_response(&self, response: &ExternalResponse) -> ExternalResponse {
+        if self.artifact_response() {
+            // The adapter owns artifact retention. Outcome history and the execution log
+            // retain a receipt, not an extra copy of encrypted exports and their key wraps.
+            ExternalResponse {
+                status: response.status,
+                body: rtk_crypto::sha256(&response.body).to_vec(),
+            }
+        } else {
+            response.clone()
+        }
+    }
     // Complete each attempt's future before polling its retry. Recursively awaiting retries
     // grows the poll stack across PB1-PB5 and can overflow even the bounded retry budget.
     async fn drive(&mut self, mut step: RunStep) -> Result<EffectOutcome> {
@@ -1746,7 +1769,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 log.thread,
                 Payload::Control(ControlPayload::OutcomeDetails {
                     attempt_id,
-                    details: rtk_codec::to_vec(response)?,
+                    details: rtk_codec::to_vec(&self.retained_response(response))?,
                 }),
             ))
             .await?;
@@ -1788,7 +1811,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         )?;
         log.outcome = Some(signed.clone());
         log.outcome_acked = false;
-        log.response = Some(response);
+        log.response = Some(self.retained_response(&response));
+        if self.artifact_response() {
+            self.artifact = Some(response);
+        }
         self.runner.save(&mut log).await?;
         let dedup = event.dedup_key()?;
         let journaled = self.runner.append(self.client, log.space, event).await?;
@@ -1944,7 +1970,27 @@ impl<S: ExternalSystem> Run<'_, S> {
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
     async fn finish(&mut self, mut log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
-        let response = log.response.clone().unwrap_or_else(ExternalResponse::none);
+        let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
+        let response = if let Some(response) = self.artifact.take() {
+            response
+        } else if self.artifact_response() && status == ResultStatus::Completed {
+            let machine = self
+                .runner
+                .machine(
+                    &log,
+                    self.runner
+                        .classification(&self.held.op, self.system.declaration())?,
+                )
+                .await?;
+            let permit = self.permit(&log, machine.external_key(&self.effect_key))?;
+            match self.system.lookup(&permit).await {
+                LookupAnswer::Found(response) => response,
+                LookupAnswer::NotFound => return Err(Outcome::TargetBurned.into()),
+                LookupAnswer::Unknown => return Err(Outcome::TargetUnavailable.into()),
+            }
+        } else {
+            receipt.clone()
+        };
         let id = match log.result {
             Some(id) => id,
             None => {
@@ -1955,7 +2001,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                         log.thread,
                         log.request,
                         status.clone(),
-                        response.body.clone(),
+                        receipt.body,
                     )
                     .await?;
                 log.result = Some(id);

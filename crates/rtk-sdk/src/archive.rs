@@ -72,6 +72,53 @@ const ENTRY: &str = "archive-entry";
 const SOURCE: &str = "archive-source";
 const ERASED: &str = "archive-erased";
 const DONE: &str = "archive-effect";
+
+// Completion stores an archive ID, never a second recoverable copy of its message keys.
+// Responses are rebuilt from the surviving entries in the current epoch (§7.9, §8.1).
+fn cached_response(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
+        return Ok(None);
+    };
+    let archive = match rtk_codec::from_slice::<ArchiveId>(&bytes) {
+        Ok(id) => id,
+        Err(_) => {
+            let old: Signed<ArchivePackage> = rtk_codec::from_slice(&bytes)?;
+            let id = old.statement.plan.archive;
+            ctx.tx.put(DONE, key, &rtk_codec::to_vec(&id)?)?;
+            id
+        }
+    };
+    let (epoch, mut plan): (u64, ArchivePlan) = ctx
+        .tx
+        .get(EPOCH, &archive.0)?
+        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let mut entries = Vec::new();
+    for (at, entry) in ctx
+        .tx
+        .scan_after::<ArchivedCiphertext>(ENTRY, &archive.0, None, 65)?
+    {
+        if entries.len() == 64 {
+            return Err(Outcome::Overloaded.into());
+        }
+        if entry.expires <= ctx.now {
+            ctx.tx.delete(ENTRY, &at)?;
+            erase_mark(ctx.tx, archive, &at)?;
+        } else {
+            entries.push(entry);
+        }
+    }
+    plan.sources = entries
+        .iter()
+        .map(|entry| entry.annotation.statement.message_ref())
+        .collect();
+    Ok(Some(rtk_codec::to_vec(&package(
+        ctx,
+        plan,
+        epoch,
+        &epoch_key(ctx.tx, archive)?,
+        entries,
+    )?)?))
+}
 fn key_name(id: ArchiveId, epoch: u64) -> String {
     format!(
         "rtk-sdk.archive.{}.{epoch}",
@@ -607,7 +654,7 @@ impl ExternalSystem for ArchiveSystem {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, &permit.ext_key.0)? {
+                if let Some(bytes) = cached_response(ctx, &permit.ext_key.0)? {
                     return Ok(bytes);
                 }
                 validate(ctx, &plan)?;
@@ -654,7 +701,11 @@ impl ExternalSystem for ArchiveSystem {
                 }
                 let sealed = package(ctx, plan, 1, &epoch, entries)?;
                 let bytes = rtk_codec::to_vec(&sealed)?;
-                ctx.tx.put(DONE, &permit.ext_key.0, &bytes)?;
+                ctx.tx.put(
+                    DONE,
+                    &permit.ext_key.0,
+                    &rtk_codec::to_vec(&sealed.statement.plan.archive)?,
+                )?;
                 Ok(bytes)
             })
             .await;
@@ -670,7 +721,7 @@ impl ExternalSystem for ArchiveSystem {
         let key = permit.ext_key;
         match self
             .endpoint
-            .run(move |ctx| ctx.tx.get::<Vec<u8>>(DONE, &key.0))
+            .run(move |ctx| cached_response(ctx, &key.0))
             .await
         {
             Ok(Some(body)) => LookupAnswer::Found(ExternalResponse {
@@ -683,6 +734,27 @@ impl ExternalSystem for ArchiveSystem {
     }
 }
 pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
+    // Upgrade pre-marker caches too: an endpoint opened on an older database must erase
+    // every stored copy, even before its first lookup under the new code.
+    let mut after = None;
+    loop {
+        let page = tx.scan_after::<Vec<u8>>(DONE, &[], after.as_deref(), 64)?;
+        if page.is_empty() {
+            break;
+        }
+        for (key, bytes) in page {
+            if let Ok(old) = rtk_codec::from_slice::<Signed<ArchivePackage>>(&bytes)
+                && old
+                    .statement
+                    .entries
+                    .iter()
+                    .any(|entry| entry.annotation.statement.message_ref() == source)
+            {
+                tx.put(DONE, &key, &rtk_codec::to_vec(&old.statement.plan.archive)?)?;
+            }
+            after = Some(key);
+        }
+    }
     let prefix = seq_key(source.space, source.seq);
     let mut after = None;
     loop {

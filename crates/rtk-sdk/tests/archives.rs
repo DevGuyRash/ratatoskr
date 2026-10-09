@@ -8,7 +8,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{
     ArchiveId, ArchivePackage, ArchivePlan, AuthorityRules, BrokerClient, Compose, EffectOutcome,
-    EffectRunner, RequestSpec, SdkError, SpaceKind,
+    EffectRunner, ExternalSystem, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -106,7 +106,10 @@ where
         retention,
         custodians: vec![consent_a, consent_b],
     };
-    let system = bob.endpoint.archive_system(plan.clone()).await.unwrap();
+    let system = ObservedArchive {
+        inner: bob.endpoint.archive_system(plan.clone()).await.unwrap(),
+        permit: std::sync::Mutex::new(None),
+    };
     let capability = alice
         .endpoint
         .grant_capability(
@@ -223,6 +226,27 @@ where
     );
     alice.endpoint.burn_local(sources[0]).await.unwrap();
     bob.endpoint.burn_local(sources[0]).await.unwrap();
+    let permit = system.permit.lock().unwrap().unwrap();
+    let rtk_sdk::LookupAnswer::Found(current) = system.lookup(&permit).await else {
+        panic!("the completed archive remains discoverable")
+    };
+    let current: Signed<ArchivePackage> = rtk_codec::from_slice(&current.body).unwrap();
+    assert_eq!(current.statement.entries.len(), 1);
+    assert_eq!(
+        current.statement.entries[0]
+            .annotation
+            .statement
+            .message_ref(),
+        sources[1]
+    );
+    let snapshot = bob.snapshot();
+    assert!(
+        !snapshot
+            .windows(original.statement.entries[0].wrapped_key.len())
+            .any(|bytes| bytes == original.statement.entries[0].wrapped_key),
+        "no cache, execution log or outcome message retains the burned wrapping"
+    );
+
     assert_eq!(
         bob.endpoint
             .archived_body(archive, sources[0])
@@ -295,4 +319,32 @@ async fn archives_on_postgresql() {
         return;
     };
     archives(&pki, &broker).await;
+}
+
+struct ObservedArchive {
+    inner: rtk_sdk::ArchiveSystem,
+    permit: std::sync::Mutex<Option<rtk_sdk::EffectPermit>>,
+}
+impl ExternalSystem for ObservedArchive {
+    fn declaration(&self) -> rtk_sdk::ExternalDeclaration {
+        self.inner.declaration()
+    }
+    fn target(&self) -> &str {
+        self.inner.target()
+    }
+    fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+        self.inner.disclosure()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        *self.permit.lock().unwrap() = Some(*permit);
+        self.inner.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.inner.lookup(permit).await
+    }
 }
