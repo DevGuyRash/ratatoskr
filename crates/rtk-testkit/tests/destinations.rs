@@ -8,6 +8,27 @@ use std::io::Read;
 use zeroize::Zeroizing;
 
 #[tokio::test]
+async fn generated_canaries_can_be_planted_in_http_headers() {
+    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+    use rtk_testkit::canary::{Canary, CanaryScanner, Encoding};
+
+    let canary = Canary::generate(&mut ChaCha20Rng::from_seed([3; 32]));
+    let ca = TestCa::new();
+    let fake = EchoingDestination::start(&ca, "x-secret".parse().unwrap()).await;
+    let value = std::str::from_utf8(canary.value()).unwrap();
+    let response = common::post(&ca, &fake.url("raw"), &[("x-secret", value)], b"").await;
+    assert_eq!(response.status, 200);
+    assert!(response.body.as_ref() == canary.value());
+    let scanner = CanaryScanner::new([canary]).unwrap();
+    assert!(
+        scanner
+            .scan(&response.body)
+            .iter()
+            .any(|leak| leak.encoding == Encoding::Raw)
+    );
+}
+
+#[tokio::test]
 async fn echoing_destination_supports_every_pass_through_extraction_form() {
     let ca = TestCa::new();
     let fake = EchoingDestination::start(&ca, "x-secret".parse().unwrap()).await;

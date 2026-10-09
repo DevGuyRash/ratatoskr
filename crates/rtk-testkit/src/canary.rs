@@ -15,14 +15,16 @@ use zeroize::Zeroizing;
 pub struct Canary(Zeroizing<Vec<u8>>);
 
 impl Canary {
-    /// Generate 256 bits from the caller's RNG; seeded RNGs make rehearsals reproducible.
+    /// Generate 256 bits as 64 ASCII hex characters suitable for headers and secret inputs.
+    /// Seeded RNGs make rehearsals reproducible.
     pub fn generate(rng: &mut impl CryptoRngCore) -> Self {
         let mut value = Zeroizing::new(vec![0; 32]);
         rng.fill_bytes(&mut value);
-        Self(value)
+        Self(Zeroizing::new(HEXLOWER.encode(&value).into_bytes()))
     }
 
     /// Track an existing planted value. Empty values would make every sink a match.
+    /// Short values are allowed for encoding probes; use `generate` for high-entropy canaries.
     pub fn new(value: impl Into<Vec<u8>>) -> Result<Self, ScanError> {
         let value = Zeroizing::new(value.into());
         if value.is_empty() {
@@ -124,13 +126,13 @@ impl CanaryScanner {
             // three byte alignments. Keep only complete interior characters: the first
             // and last characters can depend on the unknown neighboring bytes.
             for lead in 0..=2_usize {
-                let mut shifted = vec![0_u8; lead];
+                let mut shifted = Zeroizing::new(vec![0_u8; lead]);
                 shifted.extend_from_slice(canary.value());
                 let first = (lead * 8).div_ceil(6);
                 let last = shifted.len() * 8 / 6;
                 if last >= first + 8 {
                     for encoder in [BASE64_NOPAD, BASE64URL_NOPAD] {
-                        let encoded = encoder.encode(&shifted).into_bytes();
+                        let encoded = Zeroizing::new(encoder.encode(&shifted).into_bytes());
                         add(Encoding::Base64, encoded[first..last].to_vec());
                     }
                 }

@@ -48,7 +48,8 @@ fn seeded_canaries_replay_and_all_base64_padding_forms_are_found() {
     let first = Canary::generate(&mut ChaCha20Rng::from_seed([1; 32]));
     let second = Canary::generate(&mut ChaCha20Rng::from_seed([1; 32]));
     assert_eq!(first.value(), second.value());
-    assert_eq!(first.value().len(), 32);
+    assert_eq!(first.value().len(), 64);
+    assert!(first.value().iter().all(u8::is_ascii_hexdigit));
     let scanner = CanaryScanner::new([
         Canary::new(b"hello?".to_vec()).unwrap(),
         Canary::new(vec![251]).unwrap(),
