@@ -303,6 +303,9 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::delegate::CONTROL => {
+                crate::delegate::receive(ctx, record.space, sender, bytes)?;
+            }
             crate::rejoin::READMISSION_CONTROL if !history_only => {
                 crate::rejoin::record_readmission(
                     ctx,

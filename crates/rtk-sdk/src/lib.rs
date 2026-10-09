@@ -82,6 +82,7 @@ mod chain;
 mod client;
 mod conformance;
 mod consent;
+mod delegate;
 mod derivation;
 mod dispatch;
 mod effect;
@@ -130,6 +131,7 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use delegate::{DelegateAttribution, DelegateContext, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };

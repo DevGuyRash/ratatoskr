@@ -119,6 +119,7 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
+    pub(crate) delegate: Option<Arc<crate::DelegateContext>>,
     // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
     // make a worker drop and join the ComputePool thread it is currently running on.
     pub(crate) pool: Arc<ComputePool>,
@@ -132,6 +133,7 @@ pub(crate) struct Ctx<'a> {
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
+    pub delegate: Option<Arc<crate::DelegateContext>>,
 }
 
 impl Ctx<'_> {
@@ -355,6 +357,7 @@ impl Endpoint {
         let (changes, _) = watch::channel(0);
         Endpoint {
             pool: config.pool,
+            delegate: None,
             inner: Arc::new(Inner {
                 db,
                 keystore: config.keystore,
@@ -384,7 +387,15 @@ impl Endpoint {
         T: Send + 'static,
     {
         let inner = self.inner.clone();
-        self.pool.submit(move || inner.transact(apply))?.await?
+        let delegate = self.delegate.clone();
+        self.pool
+            .submit(move || {
+                inner.transact(|ctx| {
+                    ctx.delegate = delegate;
+                    apply(ctx)
+                })
+            })?
+            .await?
     }
 
     /// Like [`run`](Self::run), and wakes anyone watching [`changes`](Self::changes) afterwards.
@@ -713,6 +724,7 @@ impl Inner {
                 now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
+                delegate: None,
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
