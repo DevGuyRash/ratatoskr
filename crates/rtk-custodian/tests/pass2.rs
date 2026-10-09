@@ -734,7 +734,7 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     let mut config = env.config();
     config
         .reviewed_adapters
-        .extend(["jwt".into(), "webhook-verify".into()]);
+        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
