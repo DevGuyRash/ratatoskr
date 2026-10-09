@@ -192,6 +192,8 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0173", reason = "Unmaintained proc-macro-error2 2.0.1 is a build-time dependency of age 0.11.5 through mandatory i18n-embed-fl 0.9.4 (even with age defaults disabled), and biscuit-auth 6.0.0 through its required datalog-macro/biscuit-quote path. No patched release exists and it is not linked into the shipped runtime. Remove this exception when both adopted dependencies drop or update these paths; see docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2023-0071", reason = "Marvin timing leak in rsa 0.9's private-key operations, with no patched release. rsa comes in through pgp (OpenPGP controller keys, §4.11) and rtk-crypto names it to read a key's modulus size; Ratatoskr only verifies signatures with public keys and never decrypts or signs with an RSA key. Recorded in the rsa entry of docs/DEPENDENCIES.md." },
+    { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
+    { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
 ]
 
 [sources]

@@ -87,6 +87,7 @@ case "$*" in
   *) echo 'unexpected or online command' >&2; exit 7 ;;
 esac
 "#).unwrap();
+    std::fs::write(dir.path().join("deny.toml"), "[advisories]\nignore = []\n").unwrap();
     let failure = supply::auditable(&cargo, dir.path(), &dir.path().join("target")).unwrap_err();
     assert!(
         failure.contains("vulnerable-crate 1.0.0 RUSTSEC advisory details")
@@ -191,6 +192,11 @@ fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        root.join("deny.toml"),
+        "[advisories]\nignore = [{ id = 'RUSTSEC-2026-0001', reason = 'accepted fixture risk' }]\n",
+    )
+    .unwrap();
     let cargo = supply::cargo_path();
     supply::run(
         std::process::Command::new(&cargo)
@@ -244,11 +250,28 @@ This advisory exists only in the isolated test database.
 "#,
     )
     .unwrap();
+    assert_eq!(supply::auditable(&cargo, root, &target).unwrap().len(), 1);
+    std::fs::write(
+        advisories.join("RUSTSEC-2026-0002.md"),
+        r#"```toml
+[advisory]
+id = "RUSTSEC-2026-0002"
+package = "itoa"
+date = "2026-01-02"
+url = "https://example.invalid/advisory-2"
+[versions]
+patched = [">= 3.0.0"]
+```
+# Second fixture advisory
+This advisory is not accepted by the fixture deny list.
+"#,
+    )
+    .unwrap();
     let failure = supply::auditable(&cargo, root, &target).unwrap_err();
     assert!(
         failure.contains("itoa")
-            && failure.contains("RUSTSEC-2026-0001")
-            && failure.contains("2.0.0"),
+            && failure.contains("RUSTSEC-2026-0002")
+            && failure.contains("3.0.0"),
         "{failure}"
     );
 }

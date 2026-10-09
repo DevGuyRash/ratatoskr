@@ -61,6 +61,7 @@ pub fn tools(cargo: &Path, root: &Path) -> Result<(), String> {
 /// binaries. Returns the exact audited paths for release packaging and evidence binding.
 pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {
     tools(cargo, root)?;
+    let advisory_ignores = advisory_ignores(root)?;
     let output = run(Command::new(cargo)
         .current_dir(root)
         .args([
@@ -78,11 +79,15 @@ pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf
         .arg(target))?;
     let executables = executables(&output.stdout)?;
     for binary in &executables {
-        let audit = run(Command::new(cargo)
+        let mut command = Command::new(cargo);
+        command
             .current_dir(root)
             .env("CARGO_TERM_COLOR", "never")
-            .args(["audit", "--no-fetch", "--no-yanked", "bin"])
-            .arg(binary))?;
+            .args(["audit", "--no-fetch", "--no-yanked"]);
+        for advisory in &advisory_ignores {
+            command.args(["--ignore", advisory]);
+        }
+        let audit = run(command.arg("bin").arg(binary))?;
         let embedded = format!("Found 'cargo auditable' data in {} (", binary.display());
         if !String::from_utf8_lossy(&audit.stderr)
             .lines()
@@ -97,6 +102,38 @@ pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf
         }
     }
     Ok(executables)
+}
+
+fn advisory_ignores(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join("deny.toml");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let config: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let Some(entries) = config
+        .get("advisories")
+        .and_then(|value| value.get("ignore"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let id = entry
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "{} [advisories].ignore entry {index} has no nonempty id",
+                        path.display()
+                    )
+                })?;
+            Ok(id.to_owned())
+        })
+        .collect()
 }
 
 /// Extract Cargo's actual executable artifacts, rejecting successful-but-empty build output.
