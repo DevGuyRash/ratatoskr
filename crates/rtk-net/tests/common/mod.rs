@@ -63,6 +63,7 @@ impl Ca {
     }
 }
 
+#[allow(unused_imports)] // Also included by rtk-links tests that do not need DNS scripting.
 pub use rtk_testkit::FakeDns;
 
 pub async fn listener() -> TcpListener {
