@@ -108,8 +108,32 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
     let packages = [package];
     let out = root.join("release");
     license::stage(root, &packages, &out).unwrap();
+    let dependency = out.join("vendor/fixture-1.0.0");
+    std::fs::create_dir_all(dependency.join("legal")).unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='1.0.0'\n",
+    )
+    .unwrap();
     let archive = root.join("release.tar");
+    let missing = license::archive(root, &packages, &out, &archive).unwrap_err();
+    assert!(missing.contains("fixture-1.0.0"), "{missing}");
+    assert!(!archive.exists());
+    std::fs::write(dependency.join("legal/LICENSE"), "").unwrap();
+    assert!(license::archive(root, &packages, &out, &archive).is_err());
+    std::fs::write(dependency.join("legal/LICENSE"), "fixture license text").unwrap();
     license::archive(root, &packages, &out, &archive).unwrap();
+    let original = std::fs::read(&archive).unwrap();
+    std::fs::File::open(dependency.join("legal/LICENSE"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123456))
+        .unwrap();
+    license::archive(root, &packages, &out, &archive).unwrap();
+    assert_eq!(
+        original,
+        std::fs::read(&archive).unwrap(),
+        "release tar must ignore mtimes"
+    );
     assert!(license::archive(root, &packages, &out, &out.join("nested.tar")).is_err());
     for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
         assert_eq!(
@@ -149,4 +173,28 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
             .iter()
             .any(|p| p.contains("LICENSE-MIT"))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn own_license_symlinks_cannot_copy_host_contents_into_a_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nlicense='Apache-2.0 OR MIT'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("LICENSE-APACHE"), "apache text").unwrap();
+    let host = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(host.path(), "host-only content").unwrap();
+    std::os::unix::fs::symlink(host.path(), root.join("LICENSE-MIT")).unwrap();
+    assert!(
+        license::check(root, &[])
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("LICENSE-MIT must be a regular file"))
+    );
+    assert!(license::stage(root, &[], &root.join("stage")).is_err());
+    assert!(!root.join("stage/LICENSE-MIT").exists());
 }

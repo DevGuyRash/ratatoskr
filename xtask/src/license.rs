@@ -38,7 +38,12 @@ pub fn check(root: &Path, packages: &[Package]) -> Result<Vec<String>, String> {
         }
     }
     for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
-        match std::fs::read_to_string(root.join(name)) {
+        let path = root.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            problems.push(format!("{name} must be a regular file, not a symlink"));
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => {}
             _ => problems.push(format!("missing or empty {name}")),
         }
@@ -126,6 +131,29 @@ pub fn archive(
     output: &Path,
 ) -> Result<(), String> {
     stage(root, packages, staging)?;
+    let vendor = staging.join("vendor");
+    let mut missing = Vec::new();
+    for entry in std::fs::read_dir(&vendor)
+        .map_err(|e| format!("release requires a complete vendor notice set: {e}"))?
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            return Err(format!(
+                "vendor package must be a directory: {}",
+                entry.path().display()
+            ));
+        }
+        if !has_license_text(&entry.path())? {
+            missing.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(format!(
+            "incomplete dependency license/notice set; missing license text: {}",
+            missing.join(", ")
+        ));
+    }
     let staging = staging.canonicalize().map_err(|e| e.to_string())?;
     let parent = output
         .parent()
@@ -139,7 +167,14 @@ pub fn archive(
     let archive = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     crate::supply::run(
         Command::new("tar")
-            .arg("--create")
+            .args([
+                "--create",
+                "--sort=name",
+                "--mtime=@0",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+            ])
             .arg("--file")
             .arg(archive.path())
             .arg("--directory")
@@ -162,4 +197,35 @@ pub fn archive(
         .persist(output)
         .map_err(|e| format!("cannot publish release archive: {e}"))?;
     Ok(())
+}
+
+// A vendor tree preserves upstream files but cannot supply texts omitted from published crates.
+// Refuse incomplete packages until the release pipeline supplies a complete notice generator.
+fn has_license_text(dir: &Path) -> Result<bool, String> {
+    let mut found = false;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            return Err(format!(
+                "license scan refuses symlink {}",
+                entry.path().display()
+            ));
+        }
+        if kind.is_dir() {
+            found |= has_license_text(&entry.path())?;
+        } else if kind.is_file() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if ["license", "licence", "copying", "notice"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                found |= !std::fs::read_to_string(entry.path())
+                    .map_err(|e| e.to_string())?
+                    .trim()
+                    .is_empty();
+            }
+        }
+    }
+    Ok(found)
 }

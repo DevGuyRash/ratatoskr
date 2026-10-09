@@ -4,7 +4,7 @@
 
 ## License and contribution intake
 
-`cargo xtask license` requires the exact first-party expression `Apache-2.0 OR MIT` chosen by PRD §25 B1, either written explicitly in a member manifest or inherited from the workspace. Both `LICENSE-APACHE` and `LICENSE-MIT` must be present and nonempty, and release staging copies both.
+`cargo xtask license` requires the exact first-party expression `Apache-2.0 OR MIT` chosen by PRD §25 B1, either written explicitly in a member manifest or inherited from the workspace. Both `LICENSE-APACHE` and `LICENSE-MIT` must be regular, non-symlink files and nonempty, and release staging copies both.
 
 `cargo xtask dco <baseline>` checks author-matching `Signed-off-by` trailers in the explicit, exclusive range `<baseline>..HEAD`, including merges. The baseline must be an ancestor of HEAD. No baseline is selected by repository policy, and CI does not run this gate while the owner's legal decision on agent sign-offs is pending. Only an author who agrees to the DCO should use `git commit --amend --signoff` or `git rebase --signoff` for affected commits. SSH signing is separate and remains required.
 
@@ -30,7 +30,7 @@
 
 CI creates `builds.json` in `RTK_RESULTS_DIR` and supplies its path as `RTK_EVIDENCE_BUILDS`. Collectors use each binary's listed artifact path, hash, configuration, and private result directory; CI publishes a separate manifest per audited binary even after failed tests. The currently existing suite emits PostgreSQL skip markers but no capability-bound collector records, so those capabilities remain unproven until their owners wire these public collector seams. Legacy workspace PostgreSQL skips are retained in backend-gaps.json rather than copied onto unrelated binaries; collectors emit capability-specific skipped results, or place a skip marker only in the affected binary/configuration directory. Test summaries alone cannot grant coverage. Independent reviews require an authenticated release-authority collector outside this test directory.
 
-`cargo xtask release-archive <staging-dir> <output.tar>` stages the checked full vendor source tree, including original notices/licenses and MPL sources, alongside prepared build artifacts. It copies both first-party license texts, creates the tar outside the staging directory, verifies that both texts are in it, and publishes it only after tar succeeds. The input is a prepared artifact directory; the command does not claim that arbitrary binaries supplied there passed release qualification.
+`cargo xtask release-archive <staging-dir> <output.tar>` stages the checked full vendor source tree, including original notices/licenses and MPL sources, alongside prepared build artifacts. It refuses packages without a nonempty license/notice-like text and lists every missing package. The published dependency sources currently provide only a partial notice set (the review found 92 crates without root license text); release packaging therefore fails until a complete notice generator supplies the omitted texts. This check is a minimum presence check, not a license-compliance certification. The command copies both first-party license texts, creates the tar outside staging with sorted entries, zero timestamps and normalized owners, verifies both texts, and publishes only after tar succeeds. The input is a prepared artifact directory; the command does not claim that arbitrary binaries supplied there passed release qualification.
 
 ## GitHub Actions runner
 
