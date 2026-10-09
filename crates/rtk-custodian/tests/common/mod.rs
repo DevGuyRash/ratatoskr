@@ -194,6 +194,7 @@ pub fn device_key() -> SigningKey {
 /// no vendor attestation).
 pub fn conformance() -> ConformanceInput {
     ConformanceInput {
+        issued_at: START,
         facts: Conformance {
             claimed: CustodianClass::Sc1,
             signed_build_statement: true,

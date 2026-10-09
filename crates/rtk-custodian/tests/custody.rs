@@ -636,7 +636,18 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
     assert!(attested.attested);
     env.clock.advance(DurationMs::from_mins(11));
     let lapsed = custodian.conformance_statement(&input).unwrap().statement;
-    assert!(!lapsed.attested);
+    assert_eq!(
+        lapsed, attested,
+        "KT-published document does not change on reads"
+    );
+    assert_eq!(
+        input.facts.evaluate(env.now()).basis,
+        rtk_secrets::custody::ClassBasis::Declared
+    );
+    assert_eq!(custodian.statement().unwrap(), statement);
+    drop(custodian);
+    let custodian = env.open().await;
+    assert_eq!(custodian.statement().unwrap(), statement);
     input.facts.every_construction_listed = false;
     assert_eq!(
         custodian

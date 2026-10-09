@@ -20,6 +20,9 @@ pub const TEMPLATE_VERSION: u32 = 1;
 /// What the build and platform classifier supply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConformanceInput {
+    /// Fixed issuance time of the document published to KT. Persist with the
+    /// deployment's build/construction record; changing it requires a new KT binding.
+    pub issued_at: Timestamp,
     /// The verified construction facts (`rtk_secrets::custody::Conformance`).
     pub facts: Conformance,
     /// The exact build digest of the running custodian.
@@ -41,7 +44,7 @@ pub struct ConformanceStatement {
     pub constructions: Vec<String>,
     /// The class claimed.
     pub claimed: CustodianClass,
-    /// The class earned now.
+    /// The class earned at issuance; evaluate current attestation separately.
     pub earned: CustodianClass,
     /// `attested` (true) or `declared` (false).
     pub attested: bool,
@@ -68,12 +71,13 @@ impl ConformanceStatement {
 }
 
 impl Custodian {
-    /// This custodian's signed conformance statement, truthful about class and basis now.
+    /// Reproduce the published document, including its fixed issuance time. Current
+    /// custody is evaluated separately by `custody()` using the clock and expiry.
     pub fn conformance_statement(
         &self,
         input: &ConformanceInput,
     ) -> Result<Signed<ConformanceStatement>> {
-        let now = self.now();
+        let now = input.issued_at;
         let custody = input.facts.evaluate(now);
         Ok(Signed::sign(
             ConformanceStatement {
