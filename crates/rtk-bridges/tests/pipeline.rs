@@ -462,6 +462,23 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             .unwrap()
             .contains(canary)
     );
+    for origin in [mirror.config().id, RegistrationId::from_bytes([88; 16])] {
+        let mut incoming = input(Content::Text {
+            text: canary.into(),
+            files: vec![],
+        });
+        incoming.origin = MessageOrigin::BridgeAsserted {
+            registration: origin,
+        };
+        let delivery =
+            Delivery::mirror(&mirror, incoming, bridge_auth(), &projections, now).unwrap();
+        let request = delivery.platform_request(&mirror).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&request.body).contains(canary),
+            origin == mirror.config().id,
+            "a second Slack registration is not the originating bridge"
+        );
+    }
     let secret = Delivery::mirror(
         &mirror,
         input(Content::Secret),

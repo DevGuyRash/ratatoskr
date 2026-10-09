@@ -83,8 +83,9 @@ impl Content {
 }
 pub enum MessageOrigin {
     Native,
-    BridgeAsserted(Platform),
-    Linked(Platform),
+    BridgeAsserted {
+        registration: rtk_types::RegistrationId,
+    },
 }
 pub struct MirrorInput {
     pub message: MessageRef,
@@ -352,7 +353,7 @@ impl Delivery {
             Ok(_) => Err(Outcome::PolicyDenied),
             Err(e) => Err(rtk_types::HasOutcome::outcome(&e)),
         };
-        if matches!(input.origin,MessageOrigin::BridgeAsserted(p) if p!=registration.config.platform)
+        if matches!(input.origin, MessageOrigin::BridgeAsserted { registration: origin } if origin != registration.config.id)
         {
             checks.consent = Err(Outcome::PolicyDenied);
         }
