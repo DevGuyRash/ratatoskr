@@ -179,12 +179,18 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
 
 impl<'ast> Visit<'ast> for Checker {
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if test_only(&node.attrs) {
+            return;
+        }
         if let Some((_, alias)) = &node.rename {
             self.aliases
                 .insert(alias.to_string(), vec![node.ident.to_string()]);
         }
     }
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        if test_only(&node.attrs) {
+            return;
+        }
         if let syn::Type::Path(path) = &*node.ty {
             self.aliases.insert(
                 node.ident.to_string(),
@@ -199,7 +205,9 @@ impl<'ast> Visit<'ast> for Checker {
     }
     fn visit_file(&mut self, node: &'ast syn::File) {
         for item in &node.items {
-            if let syn::Item::Use(u) = item {
+            if let syn::Item::Use(u) = item
+                && !test_only(&u.attrs)
+            {
                 self.imports(&u.tree, Vec::new());
             }
         }
@@ -210,7 +218,9 @@ impl<'ast> Visit<'ast> for Checker {
             let aliases = self.aliases.clone();
             if let Some((_, items)) = &node.content {
                 for item in items {
-                    if let syn::Item::Use(u) = item {
+                    if let syn::Item::Use(u) = item
+                        && !test_only(&u.attrs)
+                    {
                         self.imports(&u.tree, Vec::new());
                     }
                 }

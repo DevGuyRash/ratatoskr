@@ -19,6 +19,11 @@ fn clocks_entropy_io_aliases_macros_and_inactive_platforms_fail() {
         "fn f() { println!(\"output\"); }",
         "include!(\"unchecked.rs\");",
         "use std::time::*; fn f() { Instant::now(); }",
+        "#[cfg(test)] use mock as std; fn f() { std::fs::read(\"x\"); }",
+        "mod m { #[cfg(test)] use mock as std; fn f() { std::fs::read(\"x\"); } }",
+        "#[cfg(test)] extern crate mock as std; fn f() { std::fs::read(\"x\"); }",
+        "#[cfg(test)] type std = Mock; fn f() { std::fs::read(\"x\"); }",
+        "fn f() { writeln!(std::io::stdout(), \"output\"); }",
     ] {
         assert!(
             !sans_io::check_source(source).unwrap().is_empty(),
