@@ -221,12 +221,18 @@ impl Custodian {
             let handle = issued.payload.handle.id();
             let usable = self
                 .read(|state, _| {
-                    Ok(state.handles.get(&issued.parent).is_some_and(|p| {
-                        !p.revoked && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
-                    }) && crate::PolicyBundle::decode(&issued.payload.policy)?
-                        .policy
-                        .expires
-                        > self.now())
+                    // A restored snapshot may predate acceptance and spending of this child.
+                    // Reaccepting it would create a fresh count slice; keep its sealed artifact
+                    // quarantined until authority recovery establishes an unspent allocation.
+                    Ok(state.meta.restored_at.is_none()
+                        && state.handles.get(&issued.parent).is_some_and(|p| {
+                            !p.revoked
+                                && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
+                        })
+                        && crate::PolicyBundle::decode(&issued.payload.policy)?
+                            .policy
+                            .expires
+                            > self.now())
                 })
                 .await?;
             if !usable {

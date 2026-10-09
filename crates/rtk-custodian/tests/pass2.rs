@@ -1795,6 +1795,35 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
             .await;
         assert!(matches!(answer.result, UseResult::Refused(_)));
     }
+    // The supported private-key grammar is explicit: another valid SSH algorithm must
+    // return the capability refusal, never silently load an unreviewed signer.
+    let other_path = env.dir.path().join("unsupported-ssh-key");
+    assert!(
+        std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f"])
+            .arg(&other_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other_value = zeroize::Zeroizing::new(std::fs::read(&other_path).unwrap());
+    let mut other_policy = policy.clone();
+    other_policy.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    other_policy.lineage = rtk_types::LineageId::from_bytes(random16());
+    import(&c, &creator, &other_policy, &other_value, env.now()).await;
+    let answer = gate
+        .call(cell.call(
+            &creator,
+            &other_policy,
+            &clause.name,
+            &params,
+            UseEffect::Internal,
+            Some(b"0000"),
+            env.now(),
+        ))
+        .await;
+    assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+    no_value(&answer, &other_value);
     let mut wrong_pin = policy.clone();
     wrong_pin.handle = rtk_types::SecretHandleId::from_bytes(random16());
     if let rtk_secrets::policy::Destination::Origin { identity_pin, .. } =
@@ -2566,6 +2595,16 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "custodian.issuance.after_seal",
             )
             .await;
+            // Snapshot the acknowledged sealed artifact before local acceptance. The key
+            // store remains outside this backup and will record the later acceptance/spend.
+            let backup = env.dir.path().join("before-accept");
+            std::fs::create_dir(&backup).unwrap();
+            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+                let source = env.dir.path().join(name);
+                if source.exists() {
+                    std::fs::copy(source, backup.join(name)).unwrap();
+                }
+            }
             env.key_store = key_file(env.dir.path());
             let mut config = env.config();
             config.network = Some(network(
@@ -2628,6 +2667,47 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         no_value(&used, token.as_bytes());
         assert_eq!(issuer.seen().len(), 1);
         gate.close().await;
+        if profile == "azure" {
+            drop(c);
+            let backup = env.dir.path().join("before-accept");
+            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
+                let target = env.dir.path().join(name);
+                if target.exists() {
+                    std::fs::remove_file(&target).unwrap();
+                }
+                let source = backup.join(name);
+                if source.exists() {
+                    std::fs::copy(source, target).unwrap();
+                }
+            }
+            let restored = Custodian::open(env.config()).await.unwrap();
+            assert_eq!(
+                restored
+                    .explain(p.handle)
+                    .await
+                    .unwrap()
+                    .handle
+                    .budget_remaining(),
+                Some(0)
+            );
+            let used = restored
+                .use_secret(cell.call(
+                    &creator,
+                    &child,
+                    &child_clause.name,
+                    &common::params(&[("order", text("order1"))]),
+                    UseEffect::Internal,
+                    None,
+                    env.now(),
+                ))
+                .await;
+            assert_eq!(
+                refusal(&used),
+                Outcome::NotFound,
+                "a restored pending child must not regain its original count slice"
+            );
+            assert_eq!(resource.seen().len(), 1);
+        }
     }
 }
 

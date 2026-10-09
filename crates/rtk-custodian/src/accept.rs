@@ -99,6 +99,25 @@ impl Custodian {
                     "no envelope sealed to this custodian",
                 )
             })?;
+        let recipient = policy
+            .recipients
+            .iter()
+            .find(|r| r.custodian == rtk_secrets::CustodianId::from(me))
+            .ok_or_else(|| Error::denied("this custodian is not a recipient of the policy"))?;
+        // The receiver's custody floor applies before opening the envelope, not just at
+        // its first use. The caller's actual execution class is checked again at use.
+        rtk_secrets::custody::check_recipient(
+            &self.observed_capabilities(&policy),
+            rtk_secrets::custody::RecipientPath {
+                mode: rtk_secrets::custody::CarryMode::S2Bound,
+                agent: recipient.agent,
+                enforcement: rtk_types::EnforcementClass::X1,
+                custody: self.custody(),
+                veiled: false,
+                signed_same_host_ack: policy.acknowledgments.same_host_custody,
+                require_attested: policy.require_attested,
+            },
+        )?;
         let value = self.open_envelope(envelope.clone(), policy.clone()).await?;
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))

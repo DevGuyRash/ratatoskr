@@ -802,3 +802,59 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
         Outcome::NotFound
     );
 }
+
+/// F2 applies when an envelope arrives, before this receiver can use or register its value.
+#[tokio::test]
+async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
+    let source_env = Env::new();
+    let source = source_env.open().await;
+    let receiver_env = Env::new();
+    let mut config = receiver_env.config();
+    config.conformance.facts.claimed = CustodianClass::Sc2;
+    let receiver = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut p = policy(
+        &creator,
+        receiver.identity().custodian_key,
+        SecretKind::Token,
+        vec![token_clause(api())],
+        None,
+        source_env.now(),
+    );
+    p.evidence.production = true;
+    let value = bearer();
+    let request = creator.request(
+        &p,
+        IngestOrigin::Import,
+        receiver.identity().custodian_key,
+        value.len(),
+        source_env.now(),
+    );
+    assert!(matches!(
+        source
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        rtk_custodian::protocol::IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirmation = creator.confirm(&device, p.handle, p.generation, source_env.now());
+    let payload = sealed(
+        source
+            .activate(
+                &creator.context(),
+                p.handle,
+                &confirmation,
+                &device.verifying_key(),
+            )
+            .await,
+    );
+    let error = receiver
+        .accept(payload, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome, Outcome::UnsupportedForRecipient);
+    assert_eq!(
+        receiver.explain(p.handle).await.unwrap_err().outcome,
+        Outcome::NotFound
+    );
+}
