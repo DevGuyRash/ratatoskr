@@ -30,15 +30,18 @@
 
 mod bin;
 pub mod canary;
+mod dns;
 mod external;
 mod https;
 mod pg;
 mod port;
+pub mod s3;
 mod sink;
 mod time;
 mod tls;
 
 pub use bin::bin_path;
+pub use dns::FakeDns;
 pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
 pub use pg::{PgCluster, PgNode, Skip};
 pub use port::free_port;

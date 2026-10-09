@@ -2,21 +2,11 @@
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rtk_env::ManualClock;
 use rtk_net::{
-    Destination, Dns, Error, ErrorKind, InternalDestination, Network, NetworkPolicy, Origin,
+    Destination, Dns, InternalDestination, Network, NetworkPolicy, Origin,
     tls::{ClientTls, SpkiPins, TlsIdentity, TrustRoots},
 };
 use rtk_types::Timestamp;
-use std::{
-    collections::VecDeque,
-    future::Future,
-    io,
-    net::IpAddr,
-    pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{io, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -73,36 +63,8 @@ impl Ca {
     }
 }
 
-pub struct FakeDns {
-    answers: Mutex<VecDeque<Vec<IpAddr>>>,
-    pub calls: AtomicUsize,
-}
-impl FakeDns {
-    pub fn new(answers: Vec<Vec<IpAddr>>) -> Arc<Self> {
-        Arc::new(Self {
-            answers: Mutex::new(answers.into()),
-            calls: AtomicUsize::new(0),
-        })
-    }
-    pub fn loopback() -> Arc<Self> {
-        Self::new(vec![vec!["127.0.0.1".parse().unwrap()]])
-    }
-}
-impl Dns for FakeDns {
-    fn resolve<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, Error>> + Send + 'a>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut answers = self.answers.lock().unwrap();
-        let result = if answers.len() > 1 {
-            answers.pop_front()
-        } else {
-            answers.front().cloned()
-        };
-        Box::pin(async move { result.ok_or_else(|| Error::new(ErrorKind::Dns)) })
-    }
-}
+pub use rtk_testkit::FakeDns;
+
 pub async fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }

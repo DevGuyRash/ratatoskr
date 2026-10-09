@@ -43,6 +43,7 @@ serde_json = { workspace = true, optional = true }
 rand_core = { workspace = true, optional = true }
 
 [dev-dependencies]
+rtk-testkit.workspace = true
 futures = { workspace = true, features = ["async-await"] }
 rcgen = { workspace = true, features = ["x509-parser"] }
 data-encoding.workspace = true
