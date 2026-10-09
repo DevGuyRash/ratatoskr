@@ -2,14 +2,13 @@
 //! subprocesses are errors, including on developer machines; nothing installs tools.
 
 use crate::workspace;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// SHA-256 of artifact bytes, encoded as lowercase hex.
 pub fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+    rtk_crypto::sha256(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -45,7 +44,9 @@ pub fn tools(cargo: &Path, root: &Path) -> Result<(), String> {
         let result = Command::new(cargo).current_dir(root).args(args).output();
         match result {
             Ok(output) if output.status.success() => {}
-            _ => failures.push(format!("missing required tool: {name}")),
+            _ => failures.push(format!(
+                "missing required tool: {name}; see xtask/README.md for cargo install commands"
+            )),
         }
     }
     if failures.is_empty() {
@@ -151,7 +152,7 @@ pub fn vet(cargo: &Path, root: &Path) -> Result<(), String> {
     run(Command::new(cargo)
         .current_dir(root)
         .args(["vet", "--version"]))
-    .map_err(|e| format!("missing required tool: cargo-vet: {e}"))?;
+    .map_err(|e| format!("missing required tool: cargo-vet; install with cargo install --locked cargo-vet --version 0.10.2: {e}"))?;
     let store = root.join("xtask/supply-chain");
     let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
     for name in ["config.toml", "audits.toml", "imports.lock"] {

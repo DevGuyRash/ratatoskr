@@ -115,7 +115,7 @@ skip = [
     { crate = "rand_chacha@0.3.1", reason = "follows rand 0.8 and rand_core 0.6 beside rand 0.10" },
     { crate = "getrandom@0.2.17", reason = "rand_core 0.6 uses getrandom 0.2; rand 0.10 uses getrandom 0.4" },
     { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 uses chacha20 0.9; rand 0.10 uses chacha20 0.10" },
-    { crate = "syn@2.0.119", reason = "build-time proc macros only: zeroize_derive, curve25519-dalek-derive and zerocopy-derive use syn 2; serde_derive and thiserror-impl use syn 3" },
+    { crate = "syn@2.0.119", reason = "xtask source inspection and zeroize_derive, curve25519-dalek-derive and zerocopy-derive use syn 2; serde_derive and thiserror-impl use syn 3" },
     # rtk-net's optional `ohttp` feature (RFC 9458) brings `hpke` 0.14, OHTTP's own HPKE beside the MLS
     # provider's `hpke-rs`, and with it a newer RustCrypto generation than the one `pgp` 0.21, `opaque-ke` 3,
     # `ssh-key` 0.6, `hpke-rs-rust-crypto` 0.7 and `rtk-crypto` fix; `ohttp` itself takes aead 0.6, aes-gcm 0.11

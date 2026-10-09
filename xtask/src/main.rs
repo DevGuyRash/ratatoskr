@@ -1,4 +1,4 @@
-//! `cargo xtask <ci|tiers|unsafe|deps|secrets|minimal>`: workspace checks (see the library docs).
+//! `cargo xtask <command>`: workspace, supply-chain and evidence gates (see the library docs).
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -16,17 +16,17 @@ const USAGE: &str = "usage: cargo xtask <command>
 commands:
   vet        frozen cargo-vet using only the committed xtask/supply-chain store
   release-archive <staging-dir> <output.tar>
-           package prepared artifacts with both verified first-party license texts
+           package artifacts with verified first-party texts and checked dependency notices
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
   auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
-  sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
+  sans-io  tier-1 dependencies/source and service machines have no ambient effects
   license  exact Apache-2.0 OR MIT license and both release license files
   dco <baseline>  check author Signed-off-by trailers after an explicit baseline
-  ci       every check below, plus fmt --check, clippy -D warnings, tests, and
+  ci       workspace gates (DCO policy pending), fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
