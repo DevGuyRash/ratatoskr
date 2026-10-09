@@ -1769,3 +1769,39 @@ mod untrusted_responses {
         }
     }
 }
+
+#[test]
+fn reflection_harness_checks_volatile_fields_released_by_twinless_reads() {
+    let adapter = rtk_custodian::adapter::harness::compiled("acme-http").unwrap();
+    let clause = get_order(
+        Destination::Origin {
+            origin: "https://api.acme.test".into(),
+            identity_pin: [0; 32],
+        },
+        MraClass::Mra3,
+        None,
+    );
+    let report = rtk_custodian::adapter::harness::check_reflection(
+        adapter.as_ref(),
+        "get_order",
+        &params(&[("order", text("o1"))]),
+        &clause,
+        [b"first-credential", b"second-credential"],
+        |request| {
+            let credential = &request
+                .headers
+                .iter()
+                .find(|(n, _)| n == "authorization")
+                .unwrap()
+                .1;
+            rtk_custodian::adapter::harness::FakeResponse {
+                status: 200,
+                body: serde_json::to_vec(&json!({"id":"o1", "status":"paid", "total_cents":42,
+                    "request_id": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(credential))}))
+                .unwrap(),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(report.broken, vec!["request_id"]);
+}

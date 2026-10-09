@@ -121,10 +121,9 @@ pub fn check_reflection(
     }
     let mut broken = Vec::new();
     for field in op.projection {
-        if !matches!(
-            field.rule,
-            FieldRuleSpec::Compared { .. } | FieldRuleSpec::Identifier { .. }
-        ) {
+        // Volatile and twin-variant fields still reach twinless reads. Only fields
+        // unconditionally removed by the generated projection can be excluded.
+        if matches!(field.rule, FieldRuleSpec::SecretDerived) {
             continue;
         }
         let values: Vec<_> = projections
