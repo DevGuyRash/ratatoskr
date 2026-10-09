@@ -400,6 +400,81 @@ fn log_key(space: SpaceId, request: RequestId) -> Vec<u8> {
     crate::request::key(space, request)
 }
 
+/// SDK-owned adapters verify the durable call state as well as the argument commitment;
+/// calling their public trait method directly cannot manufacture a journaled authorization.
+pub(crate) fn verify_local_permit(
+    ctx: &mut Ctx<'_>,
+    permit: &EffectPermit,
+    op: &str,
+    args: &[u8],
+    target: &str,
+) -> Result<()> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let key = log_key(permit.space, permit.request);
+    let log: AttemptLog = ctx
+        .tx
+        .get(kind::ATTEMPT, &key)?
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    let record = log
+        .record
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    if !log.record_acked
+        || log.call_started != Some(permit.attempt)
+        || log.effect != permit.effect
+        || record.statement.attempt_id != permit.attempt
+        || record.statement.executor != ctx.inner.device
+        || permit.executor != ctx.inner.device
+        || record.statement.disclosure_ref != permit.disclosure
+        || permit.disclosure.is_none()
+        || record.statement.claim_generation != permit.claim_generation
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    let request = crate::request::require(ctx.tx, permit.space, permit.request)?;
+    let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    if request.op != op
+        || claim.device != permit.executor
+        || claim.generation != permit.claim_generation
+        || claim.at.saturating_add(CLAIM_LEASE) <= ctx.now
+        || request.deadline <= ctx.now
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    let bytes = ctx
+        .tx
+        .get_secret(kind::EFFECT_KEY, &key)?
+        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let secret = EffectKey::from_bytes(
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+    );
+    let epoch = log
+        .resolutions
+        .iter()
+        .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
+        .count() as u64;
+    if rtk_crypto::ext_key(&secret, &permit.effect, epoch) != permit.ext_key.0
+        || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
+            != record.statement.args_commitment.0
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let space = space::load(ctx.tx, permit.space)?;
+    crate::approval::recheck(ctx, &space, &request, args, &log.approvals)?;
+    if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
+        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.engaged()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::dispatch::retention_gate(ctx, request.message())?.map_err(SdkError::Outcome)?;
+    crate::dispatch::revalidate(ctx, &space, request.message()).map_err(SdkError::Outcome)?;
+    Ok(())
+}
+
 fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     let tx = ctx.tx;
     let key = log_key(log.space, log.request);

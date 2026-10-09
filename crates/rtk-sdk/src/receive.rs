@@ -1311,7 +1311,7 @@ fn foreign_delivery(
 /// Burn a held copy: its plaintext, its ciphertext, every flag and everything derived from its
 /// content go, and quoting replies held here lose their excerpt of it; the metadata row stays
 /// for references (§8.5, §8.10, §6.7).
-pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
     if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && record.status != MessageStatus::Burned
@@ -1320,11 +1320,12 @@ pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
             .tx
             .get_secret(kind::MESSAGE, &key)?
             .and_then(|plaintext| SealedBody::from_plaintext(&plaintext).ok());
-        crate::burn::derived(ctx.tx, &record, body.as_ref())?;
+        let original = record.clone();
         record.status = MessageStatus::Burned;
         record.mls.clear();
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.
         ctx.next_generation()?;
@@ -1337,6 +1338,14 @@ pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
         }
     }
     crate::dispatch::burn_entry(ctx, space, seq)?;
+    Ok(())
+}
+
+pub(crate) fn burn_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    burn_copy_only(ctx, space, seq)?;
+    if let Some(record) = message(ctx.tx, space, seq)? {
+        crate::derivation::burn_sources(ctx, record.reference())?;
+    }
     Ok(())
 }
 

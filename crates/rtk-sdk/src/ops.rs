@@ -291,6 +291,7 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
+    crate::derivation::record(ctx, message, sender, &body.payload)?;
     crate::attachment::record(ctx.tx, message, body)?;
     crate::search::index(ctx.tx, message, body)?;
     crate::burn::track_quote(ctx.tx, message, body)?;
@@ -299,6 +300,9 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::derivation::CONSENT_CONTROL if !history_only => {
+                crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
+            }
             crate::mention::CONTROL if !history_only => {
                 crate::mention::apply(ctx, record, sender, bytes)?;
             }

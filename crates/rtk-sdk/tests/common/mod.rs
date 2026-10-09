@@ -727,6 +727,7 @@ async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: Pr
                     rule(ConsentAction::Mention),
                     rule(ConsentAction::ReplyNotification),
                     rule(ConsentAction::SpacePosture),
+                    rule(ConsentAction::Derivatives),
                 ],
                 issued_at: now,
             }),

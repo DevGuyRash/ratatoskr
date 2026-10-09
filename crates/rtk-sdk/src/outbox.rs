@@ -522,6 +522,12 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     {
         return Ok(SendGate::Refused);
     }
+    if let Some(bytes) = body(ctx.tx, entry)? {
+        let body = SealedBody::from_plaintext(&bytes)?;
+        if crate::derivation::send_check(ctx, &body.payload).is_err() {
+            return Ok(SendGate::Refused);
+        }
+    }
     send_gate(ctx, entry.space)
 }
 
@@ -842,6 +848,16 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         }
         let next = first_open(ctx.tx, space.space)?;
         if let Some(entry) = &next
+            && ctx.tx.exists("derived-burn-pending", &entry.id.0)?
+        {
+            unlink_refused(ctx, entry)?;
+            let mut burned = entry.clone();
+            burned.state = EntryState::Failed(Outcome::TargetBurned);
+            store(ctx.tx, &burned)?;
+            ctx.tx.delete("derived-burn-pending", &entry.id.0)?;
+            continue;
+        }
+        if let Some(entry) = &next
             && held_by_pre_send(entry)
         {
             match entry_gate(ctx, entry)? {
@@ -952,6 +968,28 @@ pub(crate) fn check_effect_key(effect_class: Option<EffectClass>, key: bool) -> 
     let external = matches!(effect_class, Some(EffectClass::E2 | EffectClass::E3));
     if external != key {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+    }
+    Ok(())
+}
+
+/// Pending managed derivatives lose their body immediately. A prepared item is retained as
+/// an immutable header until the sender drains it, where ordinary chain-unlinking runs.
+pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    let Some(mut entry) = load(ctx.tx, id)? else {
+        return Ok(());
+    };
+    if matches!(
+        entry.state,
+        EntryState::Accepted { .. } | EntryState::Failed(_)
+    ) {
+        return Ok(());
+    }
+    forget_body(ctx.tx, id.key())?;
+    if matches!(entry.state, EntryState::Queued) {
+        entry.state = EntryState::Failed(Outcome::TargetBurned);
+        store(ctx.tx, &entry)?;
+    } else {
+        ctx.tx.put("derived-burn-pending", &id.0, &())?;
     }
     Ok(())
 }

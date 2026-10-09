@@ -46,7 +46,7 @@ impl PreparedAttachment {
     }
 }
 /// Attachment metadata, without its key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentInfo {
     pub name: String,
     pub media_type: String,
@@ -308,4 +308,20 @@ pub(crate) fn global_burn(
         tx.delete(REFS, &key)?;
     }
     Ok(())
+}
+
+pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
+    let a = &value.attachment;
+    PreparedAttachment {
+        space: value.space,
+        attachment: Attachment {
+            name: a.name.clone(),
+            media_type: a.media_type.clone(),
+            size: a.size,
+            sealed: rtk_crypto::SealedAttachment {
+                key: rtk_crypto::AttachmentKey::from_bytes(*a.sealed.key.expose_secret()),
+                ciphertext_hash: a.sealed.ciphertext_hash,
+            },
+        },
+    }
 }

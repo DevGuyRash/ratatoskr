@@ -54,6 +54,7 @@ mod chain;
 mod client;
 mod conformance;
 mod consent;
+mod derivation;
 mod dispatch;
 mod effect;
 mod endpoint;
@@ -89,6 +90,7 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use derivation::{DerivedContent, ExportSelection, ExportSystem, ProjectionManifest};
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
