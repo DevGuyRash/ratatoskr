@@ -601,6 +601,12 @@ impl Custodian {
         let now = self.now();
         let bundle = PolicyBundle::decode(&request.policy)?;
         let policy = &bundle.policy;
+        let entropy = if request.origin == IngestOrigin::Generate {
+            estimated.unwrap_or(0)
+        } else {
+            rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, estimated)
+        };
+        let value = value.with_entropy(entropy);
         policy.validate(now)?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {
             return Err(Error::policy(

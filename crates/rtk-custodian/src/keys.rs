@@ -67,6 +67,7 @@ impl Seeds {
 
 /// The custodian's key material. No accessor returns a private key or seed.
 pub struct CustodianKeys {
+    namespace: Option<String>,
     hpke: X25519Secret,
     hpke_public: X25519Public,
     device: SigningKey,
@@ -176,6 +177,7 @@ impl CustodianKeys {
             KeyClass::Verifier,
         );
         Ok(Self {
+            namespace: None,
             hpke_public: hpke.public_key(),
             hpke,
             device,
@@ -184,6 +186,62 @@ impl CustodianKeys {
             state: AeadKey::from_bytes(derive(&seeds.state, b"state")?),
             seeds: Zeroizing::new(rtk_codec::to_vec(&seeds)?),
         })
+    }
+
+    /// A deployment shares only its register, fingerprint and anchoring material.
+    /// Envelope and statement keys remain in each member's own platform key store.
+    pub(crate) fn member(mut self, store: &dyn KeyStore, rng: &mut dyn Rng) -> Result<Self> {
+        let key = match store.agreement_key("rtk-custodian.identity")? {
+            Some(key) => key,
+            None => {
+                let key = X25519Secret::generate(rng);
+                store.put_agreement_key("rtk-custodian.identity", &key)?;
+                key
+            }
+        };
+        let shared = key.diffie_hellman(&key.public_key())?;
+        let mut seeds: Seeds = rtk_codec::from_slice(&self.seeds)?;
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr.custodian.identity",
+            shared.as_ref(),
+            b"hpke",
+            &mut seeds.hpke,
+        )?;
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr.custodian.identity",
+            shared.as_ref(),
+            b"device",
+            &mut seeds.device,
+        )?;
+        self = Self::from_seeds(seeds)?;
+        self.namespace = Some(format!(
+            "custodian/{}/",
+            data_encoding::HEXLOWER.encode(&self.custodian_id().0)
+        ));
+        Ok(self)
+    }
+
+    pub(crate) fn shared_deployment(&self) -> bool {
+        self.namespace.is_some()
+    }
+    fn global_record(name: &str) -> bool {
+        matches!(name, "registry" | "reflection") || name.starts_with("issuer-scope/")
+    }
+    pub(crate) fn record_key(&self, name: &str) -> String {
+        match &self.namespace {
+            Some(prefix) if !Self::global_record(name) => format!("{prefix}{name}"),
+            _ => name.to_owned(),
+        }
+    }
+    pub(crate) fn local_record<'a>(&self, name: &'a str) -> Option<&'a str> {
+        if Self::global_record(name) {
+            return Some(name);
+        }
+        match &self.namespace {
+            Some(prefix) => name.strip_prefix(prefix),
+            None if !name.starts_with("custodian/") => Some(name),
+            None => None,
+        }
     }
 
     /// The custodian's HPKE public key: secret envelopes are sealed to it (published in KT

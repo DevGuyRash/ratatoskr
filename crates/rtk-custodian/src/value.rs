@@ -4,15 +4,28 @@
 //! nor serialization, so it cannot be logged, copied out or encoded by accident.
 use zeroize::Zeroizing;
 
-pub(crate) struct SecretValue(Zeroizing<Vec<u8>>);
+pub(crate) struct SecretValue {
+    bytes: Zeroizing<Vec<u8>>,
+    entropy: Option<u32>,
+}
 
 impl SecretValue {
     pub(crate) fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
-        Self(bytes)
+        Self {
+            bytes,
+            entropy: None,
+        }
     }
     /// The bytes, for the custodian's own injection, signature, MAC, decryption or sealing.
     pub(crate) fn expose(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+    pub(crate) fn entropy(&self) -> Option<u32> {
+        self.entropy
+    }
+    pub(crate) fn with_entropy(mut self, bits: u32) -> Self {
+        self.entropy = Some(self.entropy.map_or(bits, |old| old.min(bits)));
+        self
     }
 }
 

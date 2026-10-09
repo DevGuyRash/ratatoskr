@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What the custodian needs from its process (`rtkd custodian` assembles it).
 pub struct CustodianConfig {
+    /// For a deployment with several custodians, every member uses the same `store`
+    /// and deployment key store. Its own `key_store` holds only its distinct identity
+    /// and known counter. None creates an independent, single-custodian deployment.
+    pub deployment_keys: Option<Arc<dyn KeyStore>>,
     /// Online V-set selected at first open; None is the explicitly labeled local bootstrap.
     pub verifier: Option<crate::verifier::VerifierConfig>,
     /// Where the anchored state lives.
@@ -89,6 +93,7 @@ impl Custodian {
     /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
         let CustodianConfig {
+            deployment_keys,
             verifier,
             store,
             key_store,
@@ -104,27 +109,45 @@ impl Custodian {
         rtk_types::Param::GateMintedAuthorityLifetime
             .check(defaults::Value::Duration(gate_minted_lifetime))?;
         let store = Store::open(store).await?;
+        let counter_store = deployment_keys.clone().unwrap_or_else(|| key_store.clone());
         // A concurrent writer may advance the counter after our read snapshot starts.
-        let known_counter = key_store.state_counter();
+        let known_counter = counter_store.state_counter();
         let loaded = store.load().await?;
         let keys = match &loaded.seeds {
             Some(wrapped) => {
                 let wrapped = rtk_codec::from_slice(wrapped)?;
-                CustodianKeys::unwrap(&wrapped, key_store.as_ref(), rng.as_mut())?
+                let keys = CustodianKeys::unwrap(
+                    &wrapped,
+                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                    rng.as_mut(),
+                )?;
+                if deployment_keys.is_some() {
+                    keys.member(key_store.as_ref(), rng.as_mut())?
+                } else {
+                    keys
+                }
             }
             None if loaded.head.is_none() => {
-                let (keys, wrapped) = CustodianKeys::generate(key_store.as_ref(), rng.as_mut())?;
-                let counter = key_store.state_counter() + 1;
+                let (keys, wrapped) = CustodianKeys::generate(
+                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                    rng.as_mut(),
+                )?;
+                let keys = if deployment_keys.is_some() {
+                    keys.member(key_store.as_ref(), rng.as_mut())?
+                } else {
+                    keys
+                };
+                let counter = counter_store.state_counter() + 1;
                 let (durable, head) =
                     Durable::genesis(&keys, counter, verifier.as_ref().map(|v| v.set.clone()))?;
                 durable
                     .init(&store, head, rtk_codec::to_vec(&wrapped)?)
                     .await?;
-                advance_counter(key_store.as_ref(), counter)?;
+                advance_counter(counter_store.as_ref(), counter)?;
                 let inner = Arc::new(Inner {
                     verifier,
                     keys: Arc::new(keys),
-                    key_store,
+                    key_store: counter_store,
                     store,
                     durable: tokio::sync::Mutex::new(durable),
                     clock,
@@ -145,7 +168,7 @@ impl Custodian {
         let head = loaded
             .head
             .ok_or_else(|| Error::malformed("custodian store has keys but no head"))?;
-        let durable = Durable::load(
+        let mut durable = Durable::load(
             &keys,
             head,
             loaded.records,
@@ -161,11 +184,14 @@ impl Custodian {
             return Err(Outcome::EpochStale.into());
         }
         let restored = durable.counter < known_counter;
+        if restored && keys.shared_deployment() {
+            durable.halted = Some(Outcome::PolicyDenied);
+        }
         let halted = durable.halted.is_some();
         let inner = Arc::new(Inner {
             verifier,
             keys: Arc::new(keys),
-            key_store,
+            key_store: counter_store,
             store,
             durable: tokio::sync::Mutex::new(durable),
             clock,
@@ -448,6 +474,7 @@ impl Custodian {
         decide: impl FnOnce(&mut Txn<'_>, &Durable) -> Result<T>,
     ) -> Result<T> {
         let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
@@ -478,6 +505,7 @@ impl Custodian {
         ) -> Result<T>,
     ) -> Result<T> {
         let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
@@ -502,11 +530,67 @@ impl Custodian {
 
     /// Read the committed state.
     pub(crate) async fn read<T>(&self, f: impl FnOnce(&State, &Durable) -> Result<T>) -> Result<T> {
-        let durable = self.inner.durable.lock().await;
+        let mut durable = self.inner.durable.lock().await;
+        self.refresh_deployment(&mut durable).await?;
         if let Some(outcome) = &durable.halted {
             return Err(Error::new(outcome.clone(), "custodian halted"));
         }
         f(&durable.state, &durable)
+    }
+
+    /// All members read the single anchored deployment register before deciding.
+    /// A losing CAS published nothing and can be retried from the new head; a
+    /// takeover or rollback still fences/halts the member permanently.
+    async fn refresh_deployment(&self, durable: &mut Durable) -> Result<()> {
+        if !self.inner.keys.shared_deployment() {
+            return Ok(());
+        }
+        if durable
+            .halted
+            .as_ref()
+            .is_some_and(|o| *o != Outcome::Fenced)
+        {
+            return Err(Error::new(
+                durable.halted.clone().unwrap_or(Outcome::PolicyDenied),
+                "custodian halted",
+            ));
+        }
+        let counter = self.inner.key_store.state_counter();
+        let loaded = self.inner.store.load().await?;
+        let head = loaded
+            .head
+            .ok_or_else(|| Error::malformed("deployment head missing"))?;
+        let known = durable.anchor.head();
+        if head.counter < durable.counter
+            || head.counter < counter
+            || head.anchored.sequence < known.sequence
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "deployment register rollback",
+            ));
+        }
+        if head.anchored.fencing != known.fencing {
+            durable.halted = Some(Outcome::Fenced);
+            return Err(Outcome::Fenced.into());
+        }
+        let fresh = Durable::load(
+            &self.inner.keys,
+            head,
+            loaded.records,
+            loaded
+                .verifier
+                .ok_or_else(|| Error::malformed("deployment V missing"))?,
+        )?;
+        if let Some(outcome) = fresh.halted.clone() {
+            durable.halted = Some(outcome.clone());
+            return Err(outcome.into());
+        }
+        *durable = fresh;
+        Ok(())
     }
 
     /// Run CPU-bound cryptography on the compute pool.

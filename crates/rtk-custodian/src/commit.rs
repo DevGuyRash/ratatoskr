@@ -554,7 +554,10 @@ impl Durable {
         name: &str,
         sealed: &[u8],
     ) -> Result<()> {
-        match name {
+        let Some(local) = keys.local_record(name) else {
+            return Ok(());
+        };
+        match local {
             key::META => state.meta = unseal(keys, name, sealed)?,
             key::REGISTRY => state.registry = unseal(keys, name, sealed)?,
             key::PASSPORTS => state.passports = unseal(keys, name, sealed)?,
@@ -562,14 +565,14 @@ impl Durable {
             key::REFLECTION => state.reflection = unseal(keys, name, sealed)?,
             key::ISSUANCE => state.issuance = unseal(keys, name, sealed)?,
             _ => {
-                if let Some(id) = name.strip_prefix(key::HANDLE) {
+                if let Some(id) = local.strip_prefix(key::HANDLE) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.handles.insert(id, unseal(keys, name, sealed)?);
-                } else if let Some(id) = name.strip_prefix(key::CELL) {
+                } else if let Some(id) = local.strip_prefix(key::CELL) {
                     state
                         .cells
                         .insert(CellId(parse_hex(id)?), unseal(keys, name, sealed)?);
-                } else if let Some(id) = name.strip_prefix(key::ATTEMPT) {
+                } else if let Some(id) = local.strip_prefix(key::ATTEMPT) {
                     let attempt =
                         unseal::<AttemptBinding>(keys, name, sealed).or_else(|current_error| {
                             unseal::<LegacyAttemptBinding>(keys, name, sealed)
@@ -577,26 +580,26 @@ impl Durable {
                                 .map_err(|_| current_error)
                         })?;
                     state.attempts.insert(parse_hex(id)?, attempt);
-                } else if let Some(id) = name.strip_prefix(key::TWIN) {
+                } else if let Some(id) = local.strip_prefix(key::TWIN) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.twins.insert(id, unseal(keys, name, sealed)?);
-                } else if let Some(id) = name.strip_prefix(key::ISSUER_SCOPE) {
+                } else if let Some(id) = local.strip_prefix(key::ISSUER_SCOPE) {
                     state.issuer_scopes.insert(
                         rtk_secrets::VersionId(parse_hex(id)?),
                         unseal(keys, name, sealed)?,
                     );
-                } else if let Some(id) = name.strip_prefix(key::PREFLIGHT) {
+                } else if let Some(id) = local.strip_prefix(key::PREFLIGHT) {
                     state
                         .preflights
                         .insert(parse_hex(id)?, unseal(keys, name, sealed)?);
-                } else if let Some(id) = name.strip_prefix(key::PENDING) {
+                } else if let Some(id) = local.strip_prefix(key::PENDING) {
                     let id = SecretHandleId::from_bytes(parse_hex(id)?);
                     state.pending.insert(id, unseal(keys, name, sealed)?);
-                } else if let Some(id) = name.strip_prefix(key::OPEN_RELEASE) {
+                } else if let Some(id) = local.strip_prefix(key::OPEN_RELEASE) {
                     state
                         .open_releases
                         .insert(ReleaseId(parse_hex(id)?), unseal(keys, name, sealed)?);
-                } else if let Some(seq) = name.strip_prefix(key::LEDGER) {
+                } else if let Some(seq) = local.strip_prefix(key::LEDGER) {
                     let seq =
                         u64::from_str_radix(seq, 16).map_err(|_| Error::malformed("record key"))?;
                     state.ledger.insert(seq, unseal(keys, name, sealed)?);
@@ -662,7 +665,9 @@ impl Durable {
         macro_rules! single {
             ($field:ident, $key:expr) => {
                 if let Some(value) = &changes.$field {
-                    put($key.to_owned(), seal(keys, $key, value, rng)?, &mut digests);
+                    let name = keys.record_key($key);
+                    let sealed = seal(keys, &name, value, rng)?;
+                    put(name, sealed, &mut digests);
                 }
             };
         }
@@ -676,7 +681,7 @@ impl Durable {
             ($field:ident, $prefix:expr, $name:expr) => {
                 for (id, value) in &changes.$field {
                     #[allow(clippy::redundant_closure_call)]
-                    let name = format!("{}{}", $prefix, ($name)(id));
+                    let name = keys.record_key(&format!("{}{}", $prefix, ($name)(id)));
                     match value {
                         Some(value) => {
                             let sealed = seal(keys, &name, value, rng)?;
@@ -711,7 +716,7 @@ impl Durable {
             |id: &ReleaseId| hex(&id.0)
         );
         for entry in &changes.ledger {
-            let name = format!("{}{:016x}", key::LEDGER, entry.statement.seq);
+            let name = keys.record_key(&format!("{}{:016x}", key::LEDGER, entry.statement.seq));
             let sealed = seal(keys, &name, entry, rng)?;
             put(name, sealed, &mut digests);
         }

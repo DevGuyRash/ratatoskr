@@ -15,6 +15,7 @@ use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind};
 use serde::{Deserialize, Serialize};
 
 const ENVELOPE_INFO: &[u8] = b"ratatoskr.secret.envelope/v1";
+const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
 
 /// The bytes a `secret` message carries as its creator-signed use policy: the policy metadata
 /// the capability token's audience commits to, the holder-bound token itself, and for a relayed
@@ -97,15 +98,16 @@ pub(crate) fn seal(
     recipient: &CustodianRecipient,
 ) -> Result<SecretEnvelope> {
     let aad = binding(policy, recipient.custodian_key, recipient.device)?;
+    // Carry the source's conservative H inside the authenticated envelope. Receipt
+    // or relay can lower it, never replace a creator's lower declaration with a
+    // higher estimate. This buffer, including its value bytes, is always zeroizing.
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(4 + value.expose().len()));
+    plain.extend_from_slice(&value.entropy().unwrap_or(0).to_be_bytes());
+    plain.extend_from_slice(value.expose());
     Ok(SecretEnvelope {
         device: recipient.device,
         custodian_key: recipient.custodian_key,
-        envelope: rtk_crypto::hpke_seal(
-            &recipient.custodian_key,
-            ENVELOPE_INFO,
-            &aad,
-            value.expose(),
-        )?,
+        envelope: rtk_crypto::hpke_seal(&recipient.custodian_key, ENVELOPE_INFO_V2, &aad, &plain)?,
     })
 }
 
@@ -123,6 +125,17 @@ pub(crate) fn open(
         ));
     }
     let aad = binding(policy, envelope.custodian_key, envelope.device)?;
+    if let Ok(plain) =
+        rtk_crypto::hpke_open(keys.hpke(), ENVELOPE_INFO_V2, &aad, &envelope.envelope)
+    {
+        let (entropy, value) = plain
+            .split_first_chunk::<4>()
+            .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
+        return Ok(SecretValue::new(zeroize::Zeroizing::new(value.to_vec()))
+            .with_entropy(u32::from_be_bytes(*entropy)));
+    }
+    // Historical envelopes remain readable; without source evidence a new
+    // deployment cannot grant them a high-entropy budget.
     let plain = rtk_crypto::hpke_open(keys.hpke(), ENVELOPE_INFO, &aad, &envelope.envelope)
         .map_err(|_| {
             Error::new(

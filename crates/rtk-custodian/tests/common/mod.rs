@@ -254,6 +254,7 @@ impl Env {
 
     pub fn config(&self) -> CustodianConfig {
         CustodianConfig {
+            deployment_keys: None,
             verifier: None,
             store: StoreConfig::Sqlite(self.db()),
             key_store: self.key_store.clone(),
@@ -824,6 +825,9 @@ pub async fn run_child() {
     let custodian = Custodian::open(config).await.unwrap();
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
+        ChildCall::Generate(args) => {
+            rtk_codec::to_vec(&custodian.generate(&args.0, args.1, args.2).await)
+        }
         ChildCall::Use(call) => rtk_codec::to_vec(&custodian.use_secret(*call).await),
         ChildCall::Exchange(call) => {
             let (creator, request, spec) = *call;
@@ -836,6 +840,13 @@ pub async fn run_child() {
 /// What a crash test's child process runs.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum ChildCall {
+    Generate(
+        Box<(
+            CreatorContext,
+            IngestRequest,
+            rtk_custodian::protocol::GenerateSpec,
+        )>,
+    ),
     Use(Box<UseCall>),
     Exchange(
         Box<(
@@ -849,6 +860,10 @@ pub enum ChildCall {
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
 pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> CustodianConfig {
     CustodianConfig {
+        deployment_keys: dir
+            .join("deployment")
+            .exists()
+            .then(|| key_file(&dir.join("deployment"))),
         verifier: None,
         store: StoreConfig::Sqlite(dir.join("custodian.db")),
         key_store: key_file(dir),
@@ -865,10 +880,7 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: BTreeSet::from([
-            reviewed("acme-http"),
-            reviewed("assertion-exchange"),
-        ]),
+        reviewed_adapters: BTreeSet::from([reviewed("acme-http"), reviewed("assertion-exchange")]),
     }
 }
 

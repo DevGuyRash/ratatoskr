@@ -152,13 +152,14 @@ impl Custodian {
                 ceremony_completed(facts.activation.as_ref(), &policy),
             )
         });
+        let fingerprint = keys.fingerprint(value.expose());
         let registration = Registration {
             version: version_id(policy.handle, policy.generation),
             slot: policy.handle,
             principal: policy.creator,
             proposed_lineage: policy.lineage,
-            origin: IngestOrigin::ImportFromDevice,
-            declared_entropy: None,
+            origin: facts.origin,
+            declared_entropy: value.entropy(),
             estimated_entropy: Some(entropy),
             independent: false,
             replaces: None,
@@ -187,6 +188,16 @@ impl Custodian {
                             state
                                 .registry
                                 .activation_command(registration.version, policy.creator)?,
+                            None,
+                        ));
+                    }
+                    if device_import.is_none() {
+                        commands.push((
+                            state.registry.receipt_command(
+                                &registration,
+                                &Fingerprint::from_hmac(fingerprint),
+                                verifier.epoch(),
+                            )?,
                             None,
                         ));
                     }
@@ -232,6 +243,23 @@ impl Custodian {
                             ));
                         }
                     }
+                    if device_import.is_none() {
+                        let mut verifier = txn
+                            .verifier
+                            .take()
+                            .unwrap_or_else(|| durable.verifier.clone());
+                        let (authorization, proof) = crate::verifier::next_grant(grants)?;
+                        let registered = txn.registry_mut().receive(
+                            registration.clone(),
+                            &Fingerprint::from_hmac(fingerprint),
+                            &mut verifier,
+                            &authorization,
+                            Some(&proof),
+                            now,
+                        );
+                        txn.verifier = Some(verifier);
+                        registered?;
+                    }
                     let slice = leak_slice(policy.lineage, my_id);
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
@@ -258,7 +286,7 @@ impl Custodian {
                                     / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
                             }
                         };
-                        ledger.allocate(slice, my_id, bits)?;
+                        ledger.allocate(slice, my_id, bits.min(ledger.unallocated_bits()))?;
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
@@ -358,8 +386,9 @@ impl Custodian {
                             &primary,
                             &twin,
                             primary.bundle.policy.creator,
-                            txn.issuer_scope(&primary.version)
-                                .is_some_and(|scope| Some(scope) == txn.issuer_scope(&twin.version)),
+                            txn.issuer_scope(&primary.version).is_some_and(|scope| {
+                                Some(scope) == txn.issuer_scope(&twin.version)
+                            }),
                             adapter,
                             op,
                         ) {
