@@ -297,6 +297,8 @@ async fn messages<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     drop(tx);
     for wrong in [
+        SequencedItem { generation: Generation(item.generation.0 + 1), ..item.clone() },
+        SequencedItem { dedup_key: DedupKey([122; 32]), ..item.clone() },
         SequencedItem {
             ciphertext: b"conflict".to_vec(),
             ..item.clone()
@@ -316,6 +318,21 @@ async fn messages<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
                 .is_err()
         );
     }
+    let mut tx = primary.begin_apply(JournalKind::Evidence, scope, Some(lease)).await.unwrap();
+    assert!(tx.apply_sequenced(item.clone(), vec![recipient], b"different acknowledgement".to_vec()).await.is_err());
+    drop(tx);
+    let mut tx = primary.begin_apply(JournalKind::Evidence, scope, Some(lease)).await.unwrap();
+    tx.burn_ciphertext(item.seq).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = primary.begin_apply(JournalKind::Evidence, scope, Some(lease)).await.unwrap();
+    tx.apply_sequenced(item.clone(), vec![recipient], b"accepted".to_vec()).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(primary.read_space_from(item.space, Seq(0), 8).await.unwrap().is_empty(),
+        "replaying a burned item cannot restore its ciphertext");
+    let mut tx = primary.sequenced(item.space, lease).await.unwrap();
+    assert!(tx.queue(recipient).await.unwrap().is_empty());
+    assert_eq!(tx.get_dedup(item.dedup_key).await.unwrap(), Some(b"accepted".to_vec()));
+    drop(tx);
     primary
         .advance_generation(item.space, Generation(2), lease.holder)
         .await
