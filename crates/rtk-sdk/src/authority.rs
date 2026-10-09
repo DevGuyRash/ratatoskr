@@ -24,6 +24,21 @@ pub struct ExportGrant {
     pub issued_at: Timestamp,
     pub expiry: Timestamp,
 }
+impl ExportGrant {
+    fn validate(&self, now: Timestamp) -> Result<()> {
+        if !matches!(self.right.as_str(), "project" | "declassify")
+            || self.issued_at > now
+            || self.expiry <= self.issued_at
+            || self.expiry.saturating_since(self.issued_at)
+                > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
+            || self.audience.is_empty()
+            || self.audience.len() > 1024
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+}
 
 /// Current scoped policy inputs. Missing class declarations confer no class-qualified rights.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +127,9 @@ pub(crate) fn verify(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    for grant in &value.rules.export_grants {
+        grant.validate(value.at)?;
+    }
     Ok(())
 }
 fn validate_rules(
@@ -148,16 +166,7 @@ fn validate_rules(
         granted.insert(grant.right.clone());
     }
     for grant in &rules.export_grants {
-        if !matches!(grant.right.as_str(), "project" | "declassify")
-            || grant.issued_at > ctx.now
-            || grant.expiry <= grant.issued_at
-            || grant.expiry.saturating_since(grant.issued_at)
-                > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
-            || grant.audience.is_empty()
-            || grant.audience.len() > 1024
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
+        grant.validate(ctx.now)?;
         granted.insert(grant.right.clone());
     }
     if !rules.revoked && record.policy.kind == crate::SpaceKind::Group {

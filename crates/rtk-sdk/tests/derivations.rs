@@ -351,15 +351,19 @@ where
         "burn removes the recipient's digest oracle as well as its message"
     );
 
-    let prior = alice.endpoint.space_info(destination).await.unwrap().cursor;
-    assert!(matches!(
-        runner.run(&a, source, request, &system).await.unwrap(),
-        EffectOutcome::Done { .. }
-    ));
+    let EffectOutcome::Done {
+        response: repeated, ..
+    } = runner.run(&a, source, request, &system).await.unwrap()
+    else {
+        panic!("export remains complete");
+    };
+    // The idempotency contract is the same destination copy. A concurrent erasure update
+    // from Carol may legitimately advance the space cursor without creating another copy.
     assert_eq!(
-        alice.endpoint.space_info(destination).await.unwrap().cursor,
-        prior
+        rtk_codec::from_slice::<rtk_sdk::OutboxId>(&repeated.body).unwrap(),
+        exported
     );
+    assert_eq!(alice.endpoint.sent_ref(exported).await.unwrap(), copy);
     alice.endpoint.burn_local(message).await.unwrap();
     assert_eq!(
         alice

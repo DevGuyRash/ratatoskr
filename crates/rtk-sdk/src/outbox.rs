@@ -899,12 +899,11 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     defer_held_prepared(ctx, space)?;
     // Drain earlier sends through the bounded send window before linking the update. Bulk
     // preparation here would encrypt the whole offline backlog inside one send transaction.
-    if let Some(entry) = first_open(ctx.tx, space)? {
-        if !matches!(entry.state, EntryState::Queued)
-            || !matches!(entry_gate(ctx, &entry)?, SendGate::Paused(_))
-        {
-            return Ok(());
-        }
+    if let Some(entry) = first_open(ctx.tx, space)?
+        && (!matches!(entry.state, EntryState::Queued)
+            || !matches!(entry_gate(ctx, &entry)?, SendGate::Paused(_)))
+    {
+        return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;

@@ -162,6 +162,58 @@ where
             .outcome(),
         Outcome::SeparationRequired
     );
+    // A co-located device cannot upgrade its class by signing a SeparateDevice label.
+    use rtk_crypto::KeyStore;
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let forged_channel = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: rendered.proposal.id,
+            class: rendered.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: bob.device,
+            confirmed_at: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    let original = bob
+        .endpoint
+        .posture(bob.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let mut colocated = original.clone();
+    colocated.generation = rtk_types::Generation(2);
+    colocated.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for controller in &mut colocated.controllers {
+        controller.separation = rtk_types::ControllerSeparation::Cc3;
+        controller.on_agent_host = true;
+    }
+    bob.endpoint
+        .record_posture(rtk_proto::Signed::sign(colocated, &pki.root).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .confirm_mention_pull(forged_channel)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    let mut restored = original;
+    restored.generation = rtk_types::Generation(3);
+    bob.endpoint
+        .record_posture(rtk_proto::Signed::sign(restored, &pki.root).unwrap())
+        .await
+        .unwrap();
     let confirmation = bob
         .endpoint
         .confirm_proposal(

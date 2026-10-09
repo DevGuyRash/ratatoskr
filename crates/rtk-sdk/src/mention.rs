@@ -280,6 +280,11 @@ impl Endpoint {
             }
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            crate::ceremony::separated_device(
+                ctx,
+                proposal.principal,
+                confirmation.statement.device,
+            )?;
             crate::ceremony::complete(
                 &proposal,
                 &confirmation,
