@@ -179,7 +179,7 @@ impl Endpoint {
             }
             ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)?;
             ctx.next_generation()?;
-            Ok(())
+            crate::receive::retry_waiting(ctx)
         })
         .await
     }

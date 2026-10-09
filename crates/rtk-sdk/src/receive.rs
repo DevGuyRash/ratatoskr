@@ -1286,7 +1286,7 @@ fn foreign_delivery(
         message,
     )?];
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
         Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),

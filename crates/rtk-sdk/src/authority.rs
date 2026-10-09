@@ -132,9 +132,27 @@ fn validate_rules(
         granted.insert(grant.right.clone());
     }
     if !rules.revoked && record.policy.kind == crate::SpaceKind::Group {
+        // A narrowing never needs renewed permission to remove authority. Check the floor
+        // only for newly conferred rights; expired local evidence must not veto restrictions.
+        let previous = record.policy.rights_of(principal);
+        granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
+        if !granted.iter().any(|right| {
+            record
+                .policy
+                .policy
+                .floor
+                .rights
+                .iter()
+                .any(|floor| right.covers(floor) || floor.covers(right))
+        }) {
+            return Ok(());
+        }
         let facts = crate::facts::load(ctx.tx, principal)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         for device in facts.device_set(ctx.now)?.active_devices() {
+            if crate::posture::current(ctx.tx, device, ctx.now)?.is_none() {
+                return Err(Outcome::PolicyInputStale.into());
+            }
             crate::posture::floor(
                 ctx.tx,
                 ctx.now,

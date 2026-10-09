@@ -491,3 +491,113 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
     s.a.close().await;
     s.b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_waits_for_missing_posture_without_skipping_the_snapshot() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7631, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7632, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 7633, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    // Carol knows Bob's identity, but has never received his deployment posture.
+    carol
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
+    c.close().await;
+    let before = carol.endpoint.space_info(space).await.unwrap().cursor;
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    [Right::new("send").unwrap(), Right::new("invite").unwrap()]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let grant_seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some([Right::new("send").unwrap()].into_iter().collect()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let narrow_seq = a.wait_accepted(id, WAIT).await.unwrap();
+    for delivery in
+        broker.log(space).await.into_iter().filter(|d| {
+            d.annotation.statement.seq > before && d.annotation.statement.seq <= narrow_seq
+        })
+    {
+        carol.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    let waiting = carol.endpoint.space_info(space).await.unwrap();
+    assert_eq!(waiting.policy_generation, Generation(1));
+    assert!(
+        waiting.cursor < grant_seq,
+        "an unapplied snapshot cannot advance the cursor"
+    );
+    carol
+        .endpoint
+        .record_posture(bob.endpoint.posture(bob.device).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    let applied = carol.endpoint.space_info(space).await.unwrap();
+    assert_eq!(applied.policy_generation, Generation(3));
+    assert!(
+        applied.cursor >= narrow_seq,
+        "both generations drain when posture arrives"
+    );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == Generation(3)
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        applied.policy_generation
+    );
+    a.close().await;
+    b.close().await;
+}
