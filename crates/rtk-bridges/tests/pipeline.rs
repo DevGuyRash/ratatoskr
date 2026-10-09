@@ -1078,7 +1078,7 @@ where
         assert!(headers.starts_with(b"GET /file "));
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nattachment plaintext").await.unwrap();
     });
-    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"a file","files":[{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
+    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"a file","files":[{"file_access":"check_file_info"},{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
     let mut receipt = None;
     for _ in 0..2 {
         let event = verifier
@@ -1123,6 +1123,19 @@ where
             .unwrap()
             .as_slice(),
         b"attachment plaintext"
+    );
+    let rtk_proto::Payload::External(body) = bob.endpoint.body(message).await.unwrap().payload
+    else {
+        panic!("external");
+    };
+    let content: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&body.content).unwrap();
+    assert_eq!(content.text, "a file");
+    assert_eq!(content.attachment_refusals.len(), 1);
+    assert_eq!(content.attachment_refusals[0].index, 0);
+    assert_eq!(
+        content.attachment_refusals[0].reason,
+        Outcome::CapabilityAbsent
     );
     assert!(!blobs.has_plaintext(b"attachment plaintext"));
     assert_eq!(source.calls.load(Ordering::SeqCst), 1);

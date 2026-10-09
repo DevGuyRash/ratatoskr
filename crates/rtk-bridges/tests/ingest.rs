@@ -283,8 +283,27 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     );
     let mut headers = http::HeaderMap::new();
     headers.insert("authorization", signed.parse().unwrap());
-    let body = br#"{"id":"activity"}"#;
+    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}}]}"#;
     let pool = pool();
+    let verified = verifier
+        .verify(
+            "teams",
+            &headers,
+            Zeroizing::new(body.to_vec()),
+            Timestamp::from_millis(1_000_000),
+            &Mac,
+            &pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(verified.message().unwrap().text, "human text");
+    let files = verified.files().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .into_iter()
+            .all(|file| file.err().unwrap().outcome() == Outcome::CapabilityAbsent)
+    );
     assert!(
         verifier
             .verify(

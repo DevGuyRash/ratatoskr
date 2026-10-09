@@ -59,6 +59,14 @@ pub struct InboundMessage {
     /// URLs are untrusted data. The attachment assembler fetches through rtk-net and calls
     /// Endpoint::prepare_attachment; URLs are never directly injected into a native command.
     pub attachment_urls: Vec<String>,
+    /// Per-attachment omissions; the human's text remains available.
+    #[serde(default)]
+    pub attachment_refusals: Vec<AttachmentRefusal>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AttachmentRefusal {
+    pub index: usize,
+    pub reason: Outcome,
 }
 impl InboundMessage {
     pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
@@ -82,7 +90,7 @@ pub struct VerifiedEvent {
 impl VerifiedEvent {
     /// Authenticated file metadata. Binary content is fetched separately through custody
     /// and re-encrypted with the SDK; platform URLs never become native attachment keys.
-    pub fn files(&self) -> Result<Vec<IncomingFile>> {
+    pub fn files(&self) -> Result<Vec<Result<IncomingFile>>> {
         let json = if self.platform == Platform::Slack {
             slack_json(&self.body)?
         } else {
@@ -94,7 +102,8 @@ impl VerifiedEvent {
                 json.pointer("/comment/body")
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
-            );
+            )
+            .map(|files| files.into_iter().map(Ok).collect());
         }
         let files = json
             .pointer("/event/files")
@@ -106,12 +115,22 @@ impl VerifiedEvent {
                 return Err(Outcome::Malformed.into());
             }
             for f in files {
-                let url = f
+                let content_type = f.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
+                if content_type == "text/html"
+                    || content_type.starts_with("application/vnd.microsoft.card.")
+                {
+                    result.push(Err(Outcome::CapabilityAbsent.into()));
+                    continue;
+                }
+                let Some(url) = f
                     .get("url_private_download")
                     .or_else(|| f.get("contentUrl"))
                     .or_else(|| f.get("url"))
                     .and_then(|v| v.as_str())
-                    .ok_or(Error(Outcome::Malformed))?;
+                else {
+                    result.push(Err(Outcome::CapabilityAbsent.into()));
+                    continue;
+                };
                 let destination = rtk_net::Destination::parse(url).map_err(mapped)?;
                 if destination.protocol() != rtk_net::Protocol::Https {
                     return Err(Outcome::PolicyDenied.into());
@@ -134,11 +153,11 @@ impl VerifiedEvent {
                 {
                     return Err(Outcome::Malformed.into());
                 }
-                result.push(IncomingFile {
+                result.push(Ok(IncomingFile {
                     url: url.into(),
                     name: name.into(),
                     media_type: media_type.into(),
-                });
+                }));
             }
         }
         Ok(result)
@@ -399,7 +418,17 @@ impl Ingest {
         }
         let mut prepared = Vec::new();
         let mut total = 0usize;
-        for file in event.files()? {
+        for (index, file) in event.files()?.into_iter().enumerate() {
+            let file = match file {
+                Ok(file) => file,
+                Err(error) => {
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                    continue;
+                }
+            };
             let bytes = files.fetch(&file).await?;
             total = total
                 .checked_add(bytes.len())
@@ -724,6 +753,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         operation,
         trust: Trust::BridgeAsserted,
         attachment_urls,
+        attachment_refusals: vec![],
     })
 }
 
@@ -1083,6 +1113,7 @@ impl Ingest {
             operation: mail.operation,
             trust: mail.trust,
             attachment_urls: vec![],
+            attachment_refusals: vec![],
         };
         message.account.validate()?;
         let mut files = vec![];
