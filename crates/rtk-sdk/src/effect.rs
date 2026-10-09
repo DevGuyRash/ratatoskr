@@ -788,11 +788,11 @@ impl EffectRunner {
         }
         self.endpoint
             .run(move |ctx| {
-                let principal = crate::facts::principal_of(ctx.tx, device)
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 Ok(SignerBinding {
                     device,
-                    key: crate::facts::device_key(ctx.tx, ctx.now, principal, device)?,
+                    // A retired executor's signature is still execution evidence. Current
+                    // claim and reconciliation authorization are checked independently.
+                    key: crate::evidence::historical_key(ctx, device)?,
                 })
             })
             .await

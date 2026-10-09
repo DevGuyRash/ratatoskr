@@ -106,6 +106,36 @@ where
         EffectOutcome::Done { .. }
     ));
     assert_eq!(fake.counts().requests, 1);
+    // Revoking the original executor cannot erase the attempts a replacement must consult.
+    use rtk_crypto::KeyStore;
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let removal = rtk_proto::Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: bob.principal,
+            device: bob.device,
+            removed_at: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    alice
+        .endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+    broker.replay_evidence(&alice.endpoint, space).await;
+    assert_eq!(
+        EffectRunner::new(alice.endpoint.clone())
+            .known_attempts(space, request)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     a.close().await;
     b.close().await;
 }

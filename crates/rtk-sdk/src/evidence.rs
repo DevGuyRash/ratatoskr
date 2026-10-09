@@ -65,7 +65,10 @@ pub(crate) fn covers(
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| head.claims.get(&request) == Some(&claim) && head.at <= ctx.now))
 }
-fn historical_key(ctx: &Ctx<'_>, device: rtk_types::DeviceId) -> Result<rtk_crypto::VerifyingKey> {
+pub(crate) fn historical_key(
+    ctx: &Ctx<'_>,
+    device: rtk_types::DeviceId,
+) -> Result<rtk_crypto::VerifyingKey> {
     let principal = crate::facts::principal_of(ctx.tx, device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let facts =
