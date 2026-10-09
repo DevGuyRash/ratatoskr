@@ -27,3 +27,80 @@ fn concurrent_callers_never_share_a_port() {
 
     assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), ports.len());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn server_ports_are_outside_linux_automatic_client_ports() {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let bounds: Vec<u16> = range
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let port = free_port();
+    assert!(!(bounds[0]..=bounds[1]).contains(&port));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_server_ports_are_distinct_across_processes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    // A test failure must not leave children waiting for the parent to release their leases.
+    struct Probe(Child);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut children = Vec::new();
+    let mut ports: Vec<_> = (0..32).map(|_| free_port()).collect();
+    for _ in 0..4 {
+        let mut child = Probe(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lease_probe", "--ignored", "--nocapture"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "probe exited before leasing ports"
+            );
+            if let Some(values) = line.trim().strip_prefix("leased:") {
+                let values: Vec<u16> = values
+                    .split(',')
+                    .map(|port| port.parse().unwrap())
+                    .collect();
+                assert_eq!(values.len(), 32);
+                ports.extend(values);
+                break;
+            }
+        }
+        children.push((child, output));
+    }
+    // Every child is still alive and none of its future servers is listening yet.
+    assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), ports.len());
+    for (mut child, _output) in children {
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by pending_server_ports_are_distinct_across_processes"]
+fn lease_probe() {
+    use std::io::{Read, Write};
+    let ports: Vec<_> = (0..32).map(|_| free_port().to_string()).collect();
+    println!("leased:{}", ports.join(","));
+    std::io::stdout().flush().unwrap();
+    let _ = std::io::stdin().read(&mut [0]);
+}
