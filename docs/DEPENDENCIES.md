@@ -520,6 +520,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
 - **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.
+- **Version convergence:** the reviewed `mdns-sd` 0.13.11 requires `socket2` 0.5 (resolved to 0.5.10) and `if-addrs` 0.13 (resolved to 0.13.4), which respectively require `windows-sys` 0.52.0 and 0.59.0. Tokio and hyper-util require `socket2` 0.6, and the current network stack uses `windows-sys` 0.61.2. These upstream requirements cannot unify within the adopted versions; `deny.toml` records only the three exact older versions, so additional duplicates still fail the policy. The Windows bindings are target-specific; the socket dependency is used by the optional LAN feature.
 
 ## Storage
 

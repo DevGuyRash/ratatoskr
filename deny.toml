@@ -51,6 +51,10 @@ wildcards = "deny"
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
 skip = [
+    # rtkd-core's reviewed mDNS dependency fixes older socket and Windows API generations.
+    { crate = "socket2@0.5.10", reason = "mdns-sd 0.13 requires socket2 0.5; tokio and hyper-util require socket2 0.6" },
+    { crate = "windows-sys@0.52.0", reason = "socket2 0.5 under mdns-sd 0.13 requires windows-sys 0.52; tokio and socket2 0.6 use windows-sys 0.61" },
+    { crate = "windows-sys@0.59.0", reason = "if-addrs 0.13 under mdns-sd 0.13 requires windows-sys 0.59; tokio and socket2 0.6 use windows-sys 0.61" },
     { crate = "rustc-hash@1.1.0", reason = "age 0.11.5 requires i18n-embed and fluent-bundle 0.15 with rustc-hash 1 beside the workspace's rustc-hash 2" },
     { crate = "toml@0.5.11", reason = "build-time only: age 0.11.5 requires i18n-embed's find-crate 0.6 with toml 0.5 beside the workspace's toml 0.9" },
     # The adopted native SSH transport fixes a newer key-format/crypto generation.
