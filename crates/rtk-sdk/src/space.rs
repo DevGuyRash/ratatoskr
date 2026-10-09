@@ -625,7 +625,7 @@ pub(crate) struct ThreadAnnouncement {
 
 pub(crate) const THREAD_CONTROL: &str = "rtk-sdk.thread";
 pub(crate) const ADMISSION_CONTROL: &str = "rtk-sdk.admission";
-const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
+pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

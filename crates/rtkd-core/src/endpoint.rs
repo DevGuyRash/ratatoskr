@@ -33,6 +33,8 @@ use tokio::sync::Mutex;
 const ROOT_KEY: &str = "daemon-org-root";
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
+const CONTROLLER_KEY: &str = "daemon-working-controller";
+const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const ORG_FILE: &str = "daemon.org";
 
 /// One persistent SDK endpoint owned by the `run` process.
@@ -90,6 +92,13 @@ impl EndpointRuntime {
             KeyClass::IdentityAuthority,
         )?;
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
+        let working_controller =
+            signing_key(keystore.as_ref(), CONTROLLER_KEY, KeyClass::Controller)?;
+        let recovery_controller = signing_key(
+            keystore.as_ref(),
+            RECOVERY_CONTROLLER_KEY,
+            KeyClass::Controller,
+        )?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
         let now = rtk_env::SystemClock.now();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
@@ -172,7 +181,20 @@ impl EndpointRuntime {
                     kind: PrincipalKind::Agent,
                     org,
                     handle: None,
-                    controller_set: None,
+                    controller_set: Some(
+                        rtk_proto::ControllerSet::new(
+                            1,
+                            vec![
+                                rtk_proto::KeyMaterial::Ed25519(working_controller.verifying_key()),
+                                rtk_proto::KeyMaterial::Ed25519(
+                                    recovery_controller.verifying_key(),
+                                ),
+                            ],
+                            1,
+                            2,
+                        )
+                        .map_err(domain)?,
+                    ),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
                             .saturating_sub(DurationMs::from_secs(1).as_millis()),

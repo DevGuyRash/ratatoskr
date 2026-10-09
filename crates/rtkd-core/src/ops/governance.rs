@@ -29,16 +29,26 @@ pub async fn dispatch(
             if input.principal != endpoint.principal() {
                 return crate::api::reported(operation, Outcome::NotVisible, None, None);
             }
-            let identity = endpoint.endpoint().identity().await.map_err(domain)?;
-            let Some(controller_set) = identity.credential.statement.controller_set else {
+            if !endpoint
+                .endpoint()
+                .controller_activity()
+                .await
+                .map_err(domain)?
+            {
                 return crate::api::reported(operation, Outcome::NotFound, None, None);
-            };
+            }
+            let controller_set = endpoint.endpoint().controller_set().await.map_err(domain)?;
+            let pending = endpoint
+                .endpoint()
+                .pending_controller_changes()
+                .await
+                .map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::ControllerView {
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
-                    pending: Vec::new(),
+                    pending,
                 },
             )
         }
@@ -158,13 +168,38 @@ pub async fn dispatch(
             crate::api::completed(operation, role_view(input.space, &input.role, view))
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
-            if input.principal != endpoint.principal() {
-                return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
-            }
-            // `CapabilityRef` contains the holder-bound Biscuit bytes. The API catalogue
-            // explicitly forbids returning that credential in JSON; this build has no separate
-            // credential channel for handing it to the caller, so do not mint an orphan token.
-            unavailable(operation, "grant credential channel")
+            let holder = if input.principal == endpoint.principal() {
+                endpoint.endpoint().device_key()
+            } else {
+                endpoint
+                    .endpoint()
+                    .member_device_key(input.space, input.principal)
+                    .await
+                    .map_err(domain)?
+            };
+            let capability = endpoint
+                .endpoint()
+                .issue_grant(
+                    input.space,
+                    input.principal,
+                    holder,
+                    input.rights.iter().cloned().collect(),
+                    input.expiry,
+                    input.thread,
+                    input.request,
+                )
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::GrantView {
+                    principal: input.principal,
+                    rights: input.rights,
+                    expiry: input.expiry,
+                    capability_ref: rtk_api::dto::Rce::new(&capability)
+                        .map_err(|_| Error::malformed("capability reference"))?,
+                },
+            )
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
             let Some(manifest) = endpoint
@@ -190,27 +225,93 @@ pub async fn dispatch(
             operation,
             super::thread::page(Vec::<rtk_api::dto::GrantView>::new(), &input)?,
         ),
-        (OperationId::Join, Request::Join(_)) => {
-            governance_refused(operation, Outcome::NotAdmitted)
+        (OperationId::Join, Request::Join(input)) => join(&endpoint, input).await,
+        (OperationId::JoinApprove, Request::JoinApprove(input)) => {
+            join_approve(&endpoint, input).await
         }
-        (OperationId::JoinApprove, Request::JoinApprove(_)) => {
-            governance_refused(operation, Outcome::NotFound)
+        (OperationId::RoleCreate, Request::RoleCreate(input)) => {
+            role_write(&endpoint, operation, input, rtk_sdk::RoleMutation::Create).await
         }
-        (OperationId::RoleCreate, Request::RoleCreate(_))
-        | (OperationId::RoleEdit, Request::RoleEdit(_))
-        | (OperationId::RoleReplaceAuthority, Request::RoleReplaceAuthority(_))
-        | (OperationId::GrantRevoke, Request::GrantRevoke(_))
-        | (OperationId::ConsentNarrow, Request::ConsentNarrow(_))
-        | (OperationId::ConsentLoosen, Request::ConsentLoosen(_))
-        | (OperationId::ConsentReplace, Request::ConsentReplace(_))
-        | (OperationId::ConsentBridgeOptIn, Request::ConsentBridgeOptIn(_))
-        | (OperationId::ConsentWithdraw, Request::ConsentWithdraw(_))
-        | (OperationId::ConsentAnswer, Request::ConsentAnswer(_))
-        | (OperationId::ConsentDerivativeRelax, Request::ConsentDerivativeRelax(_))
-        | (OperationId::ControllerChange, Request::ControllerChange(_))
-        | (OperationId::ControllerVeto, Request::ControllerVeto(_))
-        | (OperationId::ControllerRevert, Request::ControllerRevert(_)) => {
-            governance_refused(operation, Outcome::PolicyDenied)
+        (OperationId::RoleEdit, Request::RoleEdit(input)) => {
+            role_write(&endpoint, operation, input, rtk_sdk::RoleMutation::Edit).await
+        }
+        (OperationId::RoleReplaceAuthority, Request::RoleReplaceAuthority(input)) => {
+            role_write(
+                &endpoint,
+                operation,
+                input,
+                rtk_sdk::RoleMutation::ReplaceAuthority,
+            )
+            .await
+        }
+        (OperationId::GrantRevoke, Request::GrantRevoke(input)) => {
+            let capability = input
+                .capability_ref
+                .decode()
+                .map_err(|_| Error::malformed("capability reference"))?;
+            endpoint
+                .endpoint()
+                .revoke_grant(input.space, capability)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::ConsentNarrow, Request::ConsentNarrow(input)) => {
+            let manifest = narrow_manifest(&endpoint, &input).await?;
+            endpoint
+                .endpoint()
+                .narrow_consent(manifest)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::ConsentWithdraw, Request::ConsentWithdraw(input)) => {
+            let manifest = narrow_manifest(&endpoint, &input).await?;
+            endpoint
+                .endpoint()
+                .narrow_consent(manifest)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::ConsentLoosen, Request::ConsentLoosen(input))
+        | (OperationId::ConsentReplace, Request::ConsentReplace(input))
+        | (OperationId::ConsentBridgeOptIn, Request::ConsentBridgeOptIn(input))
+        | (OperationId::ConsentAnswer, Request::ConsentAnswer(input))
+        | (OperationId::ConsentDerivativeRelax, Request::ConsentDerivativeRelax(input))
+        | (OperationId::ControllerChange, Request::ControllerChange(input))
+        | (OperationId::ControllerVeto, Request::ControllerVeto(input))
+        | (OperationId::ControllerRevert, Request::ControllerRevert(input)) => {
+            let statement = input
+                .statement
+                .decode()
+                .map_err(|_| Error::malformed("controller statement"))?;
+            let result = endpoint
+                .endpoint()
+                .apply_controller_statement(statement)
+                .await
+                .map_err(domain)?;
+            match result {
+                rtk_sdk::ControllerWrite::Applied => {
+                    context
+                        .changes
+                        .send_modify(|value| *value = value.wrapping_add(1));
+                    crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+                }
+                rtk_sdk::ControllerWrite::Pending(change) => crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    Some(rtk_types::ProposalId::from_bytes(
+                        change.digest[..16]
+                            .try_into()
+                            .map_err(|_| Error::malformed("controller proposal"))?,
+                    )),
+                    None,
+                ),
+                rtk_sdk::ControllerWrite::Vetoed => {
+                    crate::api::reported(operation, Outcome::DeclinedByRecipientPolicy, None, None)
+                }
+            }
         }
         _ => unavailable(operation, "governance operation mismatch"),
     }
@@ -228,4 +329,201 @@ fn role_view(
         rights: view.rights.into_iter().collect(),
         parents: Vec::new(),
     }
+}
+
+async fn role_write(
+    endpoint: &Arc<EndpointRuntime>,
+    operation: OperationId,
+    input: rtk_api::dto::RoleWriteRequest,
+    mutation: rtk_sdk::RoleMutation,
+) -> Result<Value> {
+    let result = endpoint
+        .endpoint()
+        .write_role(
+            input.space,
+            input.role.clone(),
+            input.if_generation,
+            input.rights.iter().cloned().collect(),
+            input.parents,
+            input.expires,
+            mutation,
+        )
+        .await
+        .map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::RoleView {
+            space: input.space,
+            role: input.role,
+            version: result.generation,
+            rights: result.rights.into_iter().collect(),
+            parents: Vec::new(),
+        },
+    )
+}
+
+async fn narrow_manifest(
+    endpoint: &Arc<EndpointRuntime>,
+    input: &rtk_api::dto::ConsentNarrowRequest,
+) -> Result<rtk_proto::ConsentManifest> {
+    let principal = endpoint.principal();
+    let current = endpoint
+        .endpoint()
+        .consent_manifest(principal)
+        .await
+        .map_err(domain)?
+        .map(|signed| signed.statement)
+        .unwrap_or(rtk_proto::ConsentManifest {
+            principal,
+            version: 0,
+            base_version: None,
+            rules: Vec::new(),
+            issued_at: endpoint.endpoint().now(),
+        });
+    if current.version != input.base_version {
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "consent generation",
+        ));
+    }
+    let mut rules = current.rules.clone();
+    for change in &input.changes {
+        use rtk_api::dto::ConsentNarrowChange;
+        match change {
+            ConsentNarrowChange::AddDeny {
+                subject,
+                action,
+                scope,
+                bridge,
+            } => rules.push(
+                rtk_proto::ConsentRule::new(
+                    subject.clone(),
+                    *action,
+                    rtk_proto::ConsentDecision::Deny,
+                    None,
+                    *scope,
+                    None,
+                    false,
+                    bridge.clone(),
+                    None,
+                )
+                .map_err(domain)?,
+            ),
+            ConsentNarrowChange::ChangeDecision { rule, decision } => {
+                let Some(old) = rules.get(*rule as usize) else {
+                    return Err(Error::malformed("consent rule index"));
+                };
+                let decision = match decision {
+                    rtk_api::dto::NarrowDecision::Ask => rtk_proto::ConsentDecision::Ask,
+                    rtk_api::dto::NarrowDecision::Deny => rtk_proto::ConsentDecision::Deny,
+                };
+                rules[*rule as usize] = rtk_proto::ConsentRule::new(
+                    old.subject().clone(),
+                    old.action(),
+                    decision,
+                    old.ceiling(),
+                    old.scope(),
+                    old.expiry(),
+                    old.reveal(),
+                    old.bridge().cloned(),
+                    old.derivative().cloned(),
+                )
+                .map_err(domain)?;
+            }
+            ConsentNarrowChange::LowerCeiling { rule, ceiling } => {
+                let Some(old) = rules.get(*rule as usize) else {
+                    return Err(Error::malformed("consent rule index"));
+                };
+                rules[*rule as usize] = rtk_proto::ConsentRule::new(
+                    old.subject().clone(),
+                    old.action(),
+                    old.decision(),
+                    Some(old.ceiling().map_or(*ceiling, |old| old.min(*ceiling))),
+                    old.scope(),
+                    old.expiry(),
+                    old.reveal(),
+                    old.bridge().cloned(),
+                    old.derivative().cloned(),
+                )
+                .map_err(domain)?;
+            }
+            ConsentNarrowChange::ShortenExpiry { rule, expiry } => {
+                let Some(old) = rules.get(*rule as usize) else {
+                    return Err(Error::malformed("consent rule index"));
+                };
+                let expiry = old.expiry().map_or(*expiry, |old| old.min(*expiry));
+                rules[*rule as usize] = rtk_proto::ConsentRule::new(
+                    old.subject().clone(),
+                    old.action(),
+                    old.decision(),
+                    old.ceiling(),
+                    old.scope(),
+                    Some(expiry),
+                    old.reveal(),
+                    old.bridge().cloned(),
+                    old.derivative().cloned(),
+                )
+                .map_err(domain)?;
+            }
+            ConsentNarrowChange::RestrictAllow {
+                rule,
+                subject,
+                scope,
+            } => {
+                let Some(old) = rules.get(*rule as usize) else {
+                    return Err(Error::malformed("consent rule index"));
+                };
+                if old.decision() != rtk_proto::ConsentDecision::Allow {
+                    return Err(Error::refused(Outcome::PolicyDenied, "consent restriction"));
+                }
+                rules[*rule as usize] = rtk_proto::ConsentRule::new(
+                    subject.clone().unwrap_or_else(|| old.subject().clone()),
+                    old.action(),
+                    old.decision(),
+                    old.ceiling(),
+                    scope.unwrap_or_else(|| old.scope()),
+                    old.expiry(),
+                    old.reveal(),
+                    old.bridge().cloned(),
+                    old.derivative().cloned(),
+                )
+                .map_err(domain)?;
+            }
+            ConsentNarrowChange::WithdrawBridge { target, scope } => rules.push(
+                rtk_proto::ConsentRule::new(
+                    rtk_proto::ConsentSubject::ViaBridge,
+                    rtk_proto::ConsentAction::Derivatives,
+                    rtk_proto::ConsentDecision::Deny,
+                    None,
+                    *scope,
+                    None,
+                    false,
+                    Some(target.clone()),
+                    None,
+                )
+                .map_err(domain)?,
+            ),
+        }
+    }
+    Ok(rtk_proto::ConsentManifest {
+        principal,
+        version: current.version.saturating_add(1),
+        base_version: Some(current.version),
+        rules,
+        issued_at: endpoint.endpoint().now(),
+    })
+}
+
+async fn join(
+    _endpoint: &Arc<EndpointRuntime>,
+    _input: rtk_api::dto::JoinRequest,
+) -> Result<Value> {
+    unavailable(OperationId::Join, "join admission service assembly")
+}
+
+async fn join_approve(
+    _endpoint: &Arc<EndpointRuntime>,
+    _input: rtk_api::dto::JoinDecisionRequest,
+) -> Result<Value> {
+    unavailable(OperationId::JoinApprove, "join admission service assembly")
 }
