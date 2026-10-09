@@ -5,6 +5,7 @@ Ratatoskr is an end-to-end-encrypted, agent-first communication platform written
 ## Rules
 
 - Stay inside the crates you were assigned. You may add entries to the root `Cargo.toml` `[workspace.dependencies]` (reuse listed versions) and to `docs/DEPENDENCIES.md`.
+- Every change to `Cargo.lock` requires running `cargo vet regenerate exemptions --locked --frozen --store-path xtask/supply-chain` from the workspace root (offline) and committing the regenerated store with the lockfile change, because the vet gate checks every locked dependency.
 - Respect the tier order in `docs/ARCHITECTURE.md` §2 (`cargo xtask tiers` checks it). Tier-1 decision crates are sans-I/O: no clock reads, no randomness draws, no I/O; they take `now` and an injected RNG.
 - `#![forbid(unsafe_code)]` everywhere except `rtk-ffi`. Newtype IDs. Errors implement `rtk_types::HasOutcome` and map to the PRD's exact typed outcome strings. Secret material is zeroizing and never `Debug`/`Display`/`Serialize`. No panic reachable from untrusted input.
 - **Do not over-engineer.** Build what the PRD and specs require with the simplest correct design: no speculative traits, plugin systems, configuration knobs, or abstraction layers that nothing needs now. Do build the full required behavior; no stubs or placeholder TODOs for required features. Where the PRD says a capability is unavailable in this build, return its exact typed refusal.
