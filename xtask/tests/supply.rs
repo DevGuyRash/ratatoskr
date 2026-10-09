@@ -273,4 +273,18 @@ This advisory is not accepted by the fixture deny list.
             && failure.contains("3.0.0"),
         "{failure}"
     );
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { missing_function_for_fixture(); }\n",
+    )
+    .unwrap();
+    let failure = supply::auditable(&cargo, root, &target).unwrap_err();
+    assert!(
+        failure.contains("error[E0425]")
+            && failure.contains("missing_function_for_fixture")
+            && failure.contains("src/main.rs")
+            && failure.contains("could not compile"),
+        "{failure}"
+    );
+    assert!(!failure.contains("\"reason\":"), "{failure}");
 }

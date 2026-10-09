@@ -14,17 +14,39 @@ pub fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Execute a specific subprocess and preserve its failure diagnostic.
+/// Execute a specific subprocess and preserve its failure diagnostic. Failed Cargo JSON
+/// builds report rendered compiler messages instead of the artifact stream.
 pub fn run(command: &mut Command) -> Result<Output, String> {
     let description = format!("{command:?}");
     let output = command
         .output()
         .map_err(|e| format!("cannot run {description}: {e}"))?;
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let diagnostic = if command.get_args().any(|arg| arg == "--message-format=json") {
+            let mut diagnostic = String::new();
+            for line in stdout.lines() {
+                match serde_json::from_str::<serde_json::Value>(line) {
+                    Ok(message) if message["reason"] == "compiler-message" => {
+                        if let Some(rendered) = message["message"]["rendered"].as_str() {
+                            diagnostic.push_str(rendered);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        diagnostic.push_str(line);
+                        diagnostic.push('\n');
+                    }
+                }
+            }
+            diagnostic
+        } else {
+            stdout.into_owned()
+        };
         return Err(format!(
             "{description} failed ({}):\n{}{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
+            diagnostic,
             String::from_utf8_lossy(&output.stderr)
         ));
     }
