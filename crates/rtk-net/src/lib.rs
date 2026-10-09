@@ -12,6 +12,10 @@
 //! - [`Network::connect_websocket`], [`Network::connect_smtp`] and
 //!   [`Network::connect_imap`] use the same validated TLS path. Mail protocol handling
 //!   and authentication live in the custodian. All operation budgets are finite.
+//! - [`Network::connect_ssh`] applies the same DNS/IP/port policy; the custodian performs
+//!   host-key authentication before sending user authentication. [`Network::connect_postgres`]
+//!   requires SSLRequest followed by TLS 1.3; a server refusing TLS is never used in cleartext.
+//!   Both retain the common absolute deadline, byte bounds and send-progress tracking.
 //! - [`tls::ClientTls`], [`tls::TlsIdentity`], [`tls::SpkiPins`], [`tls::server_config`]
 //!   and [`tls::insert_hsts`] for the recorded aws-lc-rs TLS 1.3 profile.
 //! - Optional `acme` and `oblivious` modules provide ACME account/order/renewal APIs

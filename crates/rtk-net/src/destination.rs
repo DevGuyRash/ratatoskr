@@ -12,6 +12,10 @@ pub enum Protocol {
     Wss,
     Smtps,
     Imaps,
+    /// Native SSH; the custodian's SSH client authenticates the pinned host key.
+    Ssh,
+    /// PostgreSQL SSLRequest followed by mandatory TLS 1.3.
+    Postgres,
 }
 
 impl Protocol {
@@ -21,6 +25,8 @@ impl Protocol {
             Self::Wss => "wss",
             Self::Smtps => "smtps",
             Self::Imaps => "imaps",
+            Self::Ssh => "ssh",
+            Self::Postgres => "postgresql",
         }
     }
     pub fn default_port(self) -> u16 {
@@ -28,6 +34,8 @@ impl Protocol {
             Self::Https | Self::Wss => 443,
             Self::Smtps => 465,
             Self::Imaps => 993,
+            Self::Ssh => 22,
+            Self::Postgres => 5432,
         }
     }
 }
@@ -93,6 +101,8 @@ impl Destination {
             "wss" => Protocol::Wss,
             "smtps" => Protocol::Smtps,
             "imaps" => Protocol::Imaps,
+            "ssh" => Protocol::Ssh,
+            "postgresql" => Protocol::Postgres,
             "smtp" | "imap" => return Err(Error::new(ErrorKind::CapabilityAbsent)),
             _ => return Err(Error::new(ErrorKind::InvalidDestination)),
         };
@@ -191,8 +201,10 @@ impl Destination {
                 Param::SinkUrlMaxLength,
             ));
         }
-        if matches!(protocol, Protocol::Smtps | Protocol::Imaps)
-            && (url.query().is_some() || !matches!(url.path(), "" | "/"))
+        if matches!(
+            protocol,
+            Protocol::Smtps | Protocol::Imaps | Protocol::Ssh | Protocol::Postgres
+        ) && (url.query().is_some() || !matches!(url.path(), "" | "/"))
         {
             return Err(Error::new(ErrorKind::InvalidDestination));
         }
