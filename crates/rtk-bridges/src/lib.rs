@@ -19,6 +19,8 @@ pub mod registration;
 pub mod store;
 #[cfg(all(unix, feature = "custodian-http"))]
 pub mod transport;
+#[cfg(feature = "voice")]
+pub mod voice;
 
 pub use error::{Error, Result};
 pub use platform::Platform;

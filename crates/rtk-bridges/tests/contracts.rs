@@ -105,12 +105,20 @@ fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
             Outcome::CapabilityAbsent
         );
     }
-    for p in [Platform::Matrix, Platform::Telegram, Platform::Voice] {
+    {
+        let p = Platform::Voice;
         assert_eq!(
             p.require(Some(rtk_types::SecretHandleId::from_bytes([7; 16])))
                 .unwrap_err()
                 .outcome(),
             Outcome::CapabilityAbsent
+        );
+    }
+    for p in [Platform::Matrix, Platform::Telegram] {
+        assert_eq!(
+            p.require(Some(rtk_types::SecretHandleId::from_bytes([7; 16])))
+                .is_ok(),
+            p.compiled()
         );
     }
     assert_eq!(

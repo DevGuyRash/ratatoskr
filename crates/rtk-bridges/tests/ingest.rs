@@ -410,3 +410,64 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
     assert!(matches!(message.trust, Trust::BridgeAsserted));
     assert_eq!(message.wake(), rtk_types::WakeLevel::None);
 }
+
+#[cfg(feature = "slack")]
+#[tokio::test]
+async fn slack_buttons_are_authenticated_proposed_data_not_approval_authority() {
+    let payload = serde_json::json!({"type":"block_actions","team":{"id":"T"},"user":{"id":"U"},"channel":{"id":"C"},"actions":[{"action_id":"approve","value":"request-17"}]});
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("payload", &payload.to_string())
+        .finish()
+        .into_bytes();
+    let signed = [b"v0:1000:".as_slice(), body.as_slice()].concat();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-slack-request-timestamp", "1000".parse().unwrap());
+    headers.insert(
+        "x-slack-signature",
+        format!(
+            "v0={}",
+            data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &signed))
+        )
+        .parse()
+        .unwrap(),
+    );
+    let event = Verifier::Slack {
+        signing_secret: SecretHandleId::from_bytes([1; 16]),
+    }
+    .verify(
+        "slack/T",
+        &headers,
+        Zeroizing::new(body.clone()),
+        Timestamp::from_millis(1_000_000),
+        &Mac,
+        &pool(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        event.event_id(),
+        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&body))
+    );
+    let message = event.message().unwrap();
+    assert!(!message.can_approve());
+    let op = message.operation.unwrap();
+    assert_eq!(op.name, "slack.action");
+    assert_eq!(op.args["action_id"], "approve");
+}
+#[cfg(feature = "github")]
+#[test]
+fn github_markdown_files_are_managed_attachments_but_prose_links_are_not_fetched() {
+    let files=github_files("[plan.txt](https://github.com/user-attachments/files/17/plan.txt) ![image](https://github.com/user-attachments/assets/asset-id) [docs](https://example.test/docs) [trick](https://attacker.test/user-attachments/files/1/private)").unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].name, "plan.txt");
+    assert!(
+        github_files("[x](https://127.0.0.1/private)")
+            .unwrap()
+            .is_empty()
+    );
+}
+#[cfg(feature = "github")]
+proptest::proptest! {
+    #[test]
+    fn github_attachment_parser_is_total(text in ".{0,8192}") {let _=github_files(&text);}
+}

@@ -72,6 +72,19 @@ pub struct Config {
     pub placement: Placement,
     pub expires: Timestamp,
 }
+/// Sequenced member-visible declaration. Local platform credential handles are deliberately
+/// absent; they belong only to the endpoint/custodian configuration, never the space feed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Declaration {
+    pub registration: RegistrationId,
+    pub generation: Generation,
+    pub space: SpaceId,
+    pub registrant: PrincipalId,
+    pub device: DeviceId,
+    pub destination: Destination,
+    pub expires: Timestamp,
+    pub approval_text: String,
+}
 impl Config {
     pub fn approval_text(&self) -> String {
         match self.mode {
@@ -172,7 +185,7 @@ impl Registration {
         journal
             .declare(&ControlPayload::Domain {
                 name: "rtk-bridges.registration".into(),
-                body: rtk_codec::to_vec(&(&reg.config, reg.destination()?)).map_err(malformed)?,
+                body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
             })
             .await
             .map_err(mapped)?;
@@ -205,6 +218,18 @@ impl Registration {
     }
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    pub fn declaration(&self) -> Result<Declaration> {
+        Ok(Declaration {
+            registration: self.config.id,
+            generation: self.config.generation,
+            space: self.config.space,
+            registrant: self.config.registrant,
+            device: self.config.device,
+            destination: self.destination()?,
+            expires: self.config.expires,
+            approval_text: self.config.approval_text(),
+        })
     }
     pub fn destination(&self) -> Result<Destination> {
         let kind = match self.config.mode {
@@ -327,5 +352,37 @@ impl Registration {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Concrete endpoint half of the broker's registration-journal assembly. The declaration
+/// travels inside MLS and is acknowledged only after the endpoint observes sequencing.
+pub struct EndpointPublisher<'a> {
+    pub endpoint: &'a rtk_sdk::Endpoint,
+    pub client: &'a rtk_sdk::BrokerClient,
+}
+impl rtk_broker::registration::DeclarationPublisher for EndpointPublisher<'_> {
+    async fn publish(
+        &self,
+        space: SpaceId,
+        declaration: &ControlPayload,
+    ) -> rtk_broker::BrokerResult<rtk_types::MessageRef> {
+        use rtk_types::HasOutcome;
+        let convert = |e: rtk_sdk::SdkError| rtk_broker::BrokerError::refused(e.outcome());
+        let info = self.endpoint.space_info(space).await.map_err(convert)?;
+        let id = self
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                info.main_thread,
+                rtk_proto::Payload::Control(declaration.clone()),
+            ))
+            .await
+            .map_err(convert)?;
+        self.client
+            .wait_accepted(id, std::time::Duration::from_secs(30))
+            .await
+            .map_err(convert)?;
+        self.endpoint.sent_ref(id).await.map_err(convert)
     }
 }

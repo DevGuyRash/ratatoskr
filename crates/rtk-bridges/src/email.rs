@@ -425,3 +425,170 @@ pub fn protect(
         thread: MailThread { id, ancestors },
     })
 }
+
+/// Plain mirror MIME. The caller has already applied author consent and secret/burn filtering.
+pub fn mirror_mail(
+    from: &str,
+    to: &str,
+    text: &str,
+    files: &[crate::outbound::File],
+) -> Result<Vec<u8>> {
+    address(from)?;
+    address(to)?;
+    let boundary = "ratatoskr-mirror-part";
+    let mut message = format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        data_encoding::BASE64.encode(text.as_bytes())
+    );
+    if text.len() > 32768 || files.len() > 16 {
+        return Err(Outcome::Malformed.into());
+    }
+    for file in files {
+        if file.name.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.bytes.len() > rtk_custodian::adapter::platform::MAX_FILE
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",url::form_urlencoded::byte_serialize(file.name.as_bytes()).collect::<String>(),data_encoding::BASE64.encode(&file.bytes)));
+    }
+    message.push_str(&format!("--{boundary}--\r\n"));
+    Ok(message.into_bytes())
+}
+
+/// Parsed mail is data, not a verified platform event. Only the authenticated mailbox
+/// driver supplies an ingress event; a bound OpenPGP signature can raise its provenance.
+pub struct ReceivedMail {
+    pub(crate) bridge_origin: bool,
+    pub from: String,
+    pub text: String,
+    pub files: Vec<crate::outbound::File>,
+    pub operation: Option<crate::identity::Operation>,
+    pub trust: crate::ingest::Trust,
+}
+impl ReceivedMail {
+    pub fn parse(mime: &[u8]) -> Result<Self> {
+        use mailparse::MailHeaderMap;
+        if mime.len() > 512 * 1024
+            || mime
+                .split(|b| *b == b'\n')
+                .filter(|l| l.starts_with(b"--"))
+                .take(129)
+                .count()
+                > 128
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        let parsed = mailparse::parse_mail(mime).map_err(malformed)?;
+        let from = parsed
+            .headers
+            .get_first_value("From")
+            .ok_or(Error(Outcome::Malformed))?;
+        let addresses = mailparse::addrparse(&from).map_err(malformed)?;
+        let [mailparse::MailAddr::Single(from)] = &addresses[..] else {
+            return Err(Outcome::Malformed.into());
+        };
+        address(&from.addr)?;
+        let mut result = Self {
+            bridge_origin: parsed
+                .headers
+                .get_first_value("Message-ID")
+                .is_some_and(|id| id.trim().ends_with("@ratatoskr.invalid>")),
+            from: from.addr.clone(),
+            text: String::new(),
+            files: Vec::new(),
+            operation: None,
+            trust: crate::ingest::Trust::BridgeAsserted,
+        };
+        let subject = parsed
+            .headers
+            .get_first_value("Subject")
+            .unwrap_or_default();
+        if let Some(command) = subject.strip_prefix("rtk ") {
+            let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+            let op = crate::identity::Operation {
+                name: name.into(),
+                args: serde_json::json!({"text":args}),
+            };
+            op.validate()?;
+            result.operation = Some(op);
+        }
+        let mut total = 0;
+        collect_mail(&parsed, 0, &mut total, &mut result)?;
+        Ok(result)
+    }
+    #[cfg(feature = "openpgp")]
+    pub fn verify(
+        mut self,
+        mime: &[u8],
+        signer: &BoundEmailSigner,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        let parsed = mailparse::parse_mail(mime).map_err(malformed)?;
+        if parsed.ctype.mimetype != "multipart/signed"
+            || parsed.subparts.len() != 2
+            || parsed.subparts[1].ctype.mimetype != "application/pgp-signature"
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let signature = parsed.subparts[1].get_body().map_err(malformed)?;
+        self.trust = signer.verify_mime(parsed.subparts[0].raw_bytes, &signature, now)?;
+        // The enclosing From/Subject are not part of this signature. Only the signed
+        // entity supplies content and proposed operations at member-verified provenance.
+        self.text.clear();
+        self.files.clear();
+        self.operation = None;
+        let mut total = 0;
+        collect_mail(&parsed.subparts[0], 0, &mut total, &mut self)?;
+        Ok(self)
+    }
+}
+fn collect_mail(
+    mail: &mailparse::ParsedMail<'_>,
+    depth: usize,
+    total: &mut usize,
+    result: &mut ReceivedMail,
+) -> Result<()> {
+    if depth > 8 || mail.subparts.len() > 16 || result.files.len() > 16 {
+        return Err(Outcome::Malformed.into());
+    }
+    if !mail.subparts.is_empty() {
+        for part in &mail.subparts {
+            collect_mail(part, depth + 1, total, result)?;
+        }
+        return Ok(());
+    }
+    if mail.ctype.mimetype == "application/pgp-signature" {
+        return Ok(());
+    }
+    let bytes = mail.get_body_raw().map_err(malformed)?;
+    *total = total
+        .checked_add(bytes.len())
+        .ok_or(Error(Outcome::Malformed))?;
+    if *total > 512 * 1024 {
+        return Err(Outcome::Malformed.into());
+    }
+    let disposition = mail.get_content_disposition();
+    let name = disposition
+        .params
+        .get("filename")
+        .or_else(|| mail.ctype.params.get("name"));
+    if name.is_some() || disposition.disposition == mailparse::DispositionType::Attachment {
+        let name = name.map(String::as_str).unwrap_or("attachment");
+        if name.len() > 255 || name.chars().any(char::is_control) || result.files.len() >= 16 {
+            return Err(Outcome::Malformed.into());
+        }
+        result.files.push(crate::outbound::File {
+            name: name.into(),
+            media_type: mail.ctype.mimetype.clone(),
+            bytes,
+        });
+    } else if mail.ctype.mimetype == "text/plain" {
+        let text = mail.get_body().map_err(malformed)?;
+        if result.text.len() + text.len() > 32768 {
+            return Err(Outcome::Malformed.into());
+        }
+        result.text.push_str(&text);
+    }
+    Ok(())
+}

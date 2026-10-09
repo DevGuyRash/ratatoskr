@@ -56,7 +56,7 @@ impl Platform {
         }
     }
     pub fn require(self, credential: Option<SecretHandleId>) -> Result<SecretHandleId> {
-        if !self.compiled() || matches!(self, Self::Matrix | Self::Telegram | Self::Voice) {
+        if !self.compiled() || matches!(self, Self::Voice) {
             return Err(Outcome::CapabilityAbsent.into());
         }
         credential.ok_or(Error(Outcome::CapabilityAbsent))
@@ -73,6 +73,8 @@ impl Platform {
             Self::Email => "IMAP IDLE",
             Self::Slack => "Socket Mode",
             Self::Discord => "Gateway",
+            Self::Matrix => "sync",
+            Self::Telegram => "long polling",
             _ => "I-1",
         }
     }

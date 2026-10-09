@@ -215,6 +215,7 @@ fn slack_headers(body: &[u8], now: Timestamp) -> http::HeaderMap {
 }
 async fn slack_fake(
     ca: &rtk_testkit::TestCa,
+    path: &'static str,
 ) -> (
     tokio::task::JoinHandle<()>,
     u16,
@@ -234,7 +235,7 @@ async fn slack_fake(
         let mut stream = tokio::io::BufReader::new(tls);
         let mut first = String::new();
         stream.read_line(&mut first).await.unwrap();
-        assert!(first.starts_with("POST /api/chat.postMessage "));
+        assert!(first.starts_with(&format!("POST {path} ")));
         let mut length = 0;
         for _ in 0..64 {
             let mut line = String::new();
@@ -555,14 +556,18 @@ impl PlatformTransport for FakeTransport {
         request: PlatformRequest,
         permit: &rtk_sdk::EffectPermit,
     ) -> rtk_sdk::CallResult {
-        assert!(
-            self.endpoint
-                .disclosures(permit.space, None, 128)
-                .await
-                .unwrap()
-                .iter()
-                .any(|d| Some(d.intent.statement.ledger_id) == permit.disclosure)
-        );
+        if permit.disclosure.is_some() {
+            assert!(
+                self.endpoint
+                    .disclosures(permit.space, None, 128)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|d| Some(d.intent.statement.ledger_id) == permit.disclosure)
+            );
+        } else {
+            assert_eq!(request.path, "/api/chat.delete");
+        }
         self.seen.lock().await.push(request.body.clone());
         let request = rtk_net::HttpRequest::new(
             request.method.parse().unwrap(),
@@ -630,6 +635,14 @@ where
     )
     .await
     .unwrap();
+    let credential = rtk_codec::to_vec(&registration.config().credential.unwrap()).unwrap();
+    let declaration = rtk_codec::to_vec(&registration.declaration().unwrap()).unwrap();
+    assert!(
+        !declaration
+            .windows(credential.len())
+            .any(|w| w == credential),
+        "platform handles stay out of the sequenced declaration"
+    );
     let (source, _) = alice
         .endpoint
         .send_text(
@@ -703,7 +716,7 @@ where
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
-    let (server, port, received) = slack_fake(&ca).await;
+    let (server, port, received) = slack_fake(&ca, "/api/chat.postMessage").await;
     let url = url::Url::parse(&format!("https://127.0.0.1:{port}/hook")).unwrap();
     let origin = url.origin().ascii_serialization();
     let seen = Arc::new(tokio::sync::Mutex::new(vec![]));
@@ -736,6 +749,11 @@ where
             .unwrap()
             .is_empty()
     );
+    let original = plan.arguments().unwrap();
+    let plan = Delivery::restore(&registration, &runner, request)
+        .await
+        .unwrap();
+    assert_eq!(plan.arguments().unwrap(), original);
     let outcome = plan
         .run(
             &registration,
@@ -764,6 +782,78 @@ where
             .iter()
             .any(|entry| rtk_codec::from_slice::<rtk_proto::EvidenceEvent>(entry.body()).is_ok())
     );
+    let deletion = Delivery::burn_delete(&registration, message, pki.now())
+        .await
+        .unwrap();
+    let op = deletion.operation(Platform::Slack);
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            [rtk_policy::Right::new(&op).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (outbox, delete_request) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+            op,
+            args: deletion.arguments().unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    sdk::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.message.seq == seq)
+    })
+    .await;
+    runner
+        .claim(&b, space, delete_request, Generation(1))
+        .await
+        .unwrap();
+    let (delete_server, port, deleted) = slack_fake(&ca, "/api/chat.delete").await;
+    let deletion_transport = FakeTransport {
+        network: sdk::loopback_network(&ca, pki.clock.clone(), &[port]),
+        origin: format!("https://127.0.0.1:{port}"),
+        endpoint: bob.endpoint.clone(),
+        seen: Default::default(),
+    };
+    assert!(matches!(
+        deletion
+            .run(
+                &registration,
+                &runner,
+                &b,
+                delete_request,
+                &deletion_transport,
+                &Fresh,
+                &workers(),
+                pki.clock.clone()
+            )
+            .await
+            .unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&deleted.await.unwrap()).unwrap()["ts"],
+        "post-1"
+    );
+    delete_server.await.unwrap();
     registration.remove(&j).await.unwrap();
     let replay = plan
         .run(
@@ -861,6 +951,74 @@ where
             .unwrap(),
         first
     );
+    let blobs = sdk::blobs::Blobs::start(pki).await;
+    let ca = rtk_testkit::TestCa::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls = Arc::new(ca.issue_localhost().server_config());
+    let source = FileSource {
+        network: sdk::loopback_network(&ca, pki.clock.clone(), &[port]),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let (tcp,_)=listener.accept().await.unwrap();
+        let mut socket=tokio_rustls::TlsAcceptor::from(tls).accept(tcp).await.unwrap();
+        let mut headers=vec![];
+        while !headers.ends_with(b"\r\n\r\n") {headers.push(socket.read_u8().await.unwrap());assert!(headers.len()<8192);}
+        assert!(headers.starts_with(b"GET /file "));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nattachment plaintext").await.unwrap();
+    });
+    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"a file","files":[{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
+    let mut receipt = None;
+    for _ in 0..2 {
+        let event = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(&bytes, pki.now()),
+                zeroize::Zeroizing::new(bytes.clone()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let id = ingest
+            .accept_with_attachments(
+                &alice.endpoint,
+                event,
+                "team",
+                pki.now(),
+                group,
+                &source,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        if let Some(previous) = receipt {
+            assert_eq!(id, previous);
+        }
+        receipt = Some(id);
+    }
+    let id = receipt.unwrap();
+    a.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    sdk::eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(message, 0, 1024, &blobs)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"attachment plaintext"
+    );
+    assert!(!blobs.has_plaintext(b"attachment plaintext"));
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    tasks.join_next().await.unwrap().unwrap();
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier
         .verify(
@@ -904,8 +1062,25 @@ where
         rtk_bridges::identity::start_offer(None, false),
         rtk_bridges::identity::StartOffer::BridgedOnly
     ));
+    assert_eq!(
+        rtk_bridges::identity::start_bridged(
+            &alice.endpoint,
+            &account,
+            None,
+            bob.principal,
+            pki.template(rtk_policy::SpaceTemplate::Team)
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let bridge = enrollment::enroll_bridge(pki, 7803).await;
+    sdk::introduce(&bridge, &bob).await;
+    let bridge_client = BrokerClient::start(bridge.endpoint.clone(), broker.connector());
+    bridge_client.connected(sdk::WAIT).await.unwrap();
     let (bridged, invitation) = rtk_bridges::identity::start_bridged(
-        &alice.endpoint,
+        &bridge.endpoint,
         &account,
         None,
         bob.principal,
@@ -918,13 +1093,14 @@ where
         rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&bob, bridged).await,
         rtk_sdk::JoinDecision::Declined => panic!("fixture permits via-bridge contact"),
     };
-    // Upstream blocker: rtk-identity::MembershipLock::BridgedPair currently requires
-    // parties.len()==3, although a platform-only user holds no principal/MLS leaf (§6.11).
-    assert_eq!(
-        alice.endpoint.admit(offer).await.unwrap_err().outcome(),
-        Outcome::NotAdmitted
-    );
-    let info = alice.endpoint.space_info(bridged).await.unwrap();
+    let admission = bridge.endpoint.admit(offer).await.unwrap();
+    bridge_client
+        .wait_accepted(admission.commit, sdk::WAIT)
+        .await
+        .unwrap();
+    let welcome = bridge.endpoint.welcome(admission).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    let info = bridge.endpoint.space_info(bridged).await.unwrap();
     assert!(matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }));
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
@@ -933,7 +1109,7 @@ where
     );
     assert!(!info.label_text.contains("direct"));
     assert_eq!(
-        alice
+        bridge
             .endpoint
             .invite(bridged, PrincipalId::from_bytes([99; 16]))
             .await
@@ -941,6 +1117,7 @@ where
             .outcome(),
         Outcome::PolicyDenied
     );
+    bridge_client.close().await;
     a.close().await;
     b.close().await;
 }
@@ -956,4 +1133,33 @@ async fn notify_through_effect_runner_tls_and_postgres() {
         return;
     };
     pipeline(&pki, &broker).await;
+}
+
+struct FileSource {
+    network: rtk_net::Network,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl rtk_bridges::ingest::AttachmentSource for FileSource {
+    async fn fetch(
+        &self,
+        file: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(file.name, "plan.txt");
+        let request = rtk_net::HttpRequest::new(
+            http::Method::GET,
+            rtk_net::Destination::parse(&file.url).unwrap(),
+            zeroize::Zeroizing::new(vec![]),
+        );
+        Ok(self
+            .network
+            .send(
+                request,
+                rtk_net::Limits::default(),
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .unwrap()
+            .body)
+    }
 }

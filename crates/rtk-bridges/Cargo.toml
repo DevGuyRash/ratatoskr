@@ -10,16 +10,16 @@ publish.workspace = true
 
 [features]
 default = []
-email = []
+email = ["rtk-custodian/adapter-platform-email", "custodian-http", "dep:mailparse"]
 openpgp = ["email", "dep:pgp", "rtk-crypto/openpgp"]
-slack = ["custodian-http"]
-github = ["custodian-http"]
-discord = ["custodian-http"]
-sms = ["custodian-http"]
-teams = ["custodian-http", "dep:rsa"]
+slack = ["rtk-custodian/adapter-platform-slack", "custodian-http"]
+github = ["rtk-custodian/adapter-platform-github", "custodian-http", "dep:pulldown-cmark"]
+discord = ["rtk-custodian/adapter-platform-discord", "custodian-http"]
+sms = ["rtk-custodian/adapter-platform-twilio", "rtk-custodian/adapter-platform-sms", "custodian-http", "dep:time"]
+teams = ["rtk-custodian/adapter-platform-teams", "custodian-http", "dep:rsa"]
 custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc"]
-matrix = []
-telegram = []
+matrix = ["rtk-custodian/adapter-platform-matrix", "custodian-http"]
+telegram = ["rtk-custodian/adapter-platform-telegram", "custodian-http"]
 voice = []
 
 [dependencies]
@@ -35,10 +35,14 @@ rtk-net.workspace = true
 rtk-store.workspace = true
 rtk-webhooks.workspace = true
 rtk-sdk.workspace = true
-rtk-custodian = { workspace = true, optional = true, features = ["egress-proxy"] }
+rtk-custodian = { workspace = true, optional = true, features = ["egress-proxy", "adapter-platform"] }
+rtk-broker.workspace = true
 rtk-ipc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+mailparse = { workspace = true, optional = true }
+pulldown-cmark = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

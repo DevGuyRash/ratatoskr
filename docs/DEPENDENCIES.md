@@ -788,3 +788,19 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Alternatives considered:** reimplementing the provider's MAC or substituting SHA-256 would violate the provider protocol. The selected RustCrypto version is already in Cargo.lock through adopted SSH dependencies.
 - **Attack surface:** bounded webhook URL/form bytes and a custodian-owned secret. Only the verification verdict leaves custody; no raw MAC oracle is exposed.
 - **Features:** `default-features = false`; optional under `rtk-custodian/adapter-platform-twilio`.
+
+### `mailparse`
+
+- **Version · license:** 0.16.1 · `0BSD`.
+- **Why:** adopted RFC 5322/MIME parsing and transfer decoding for mailbox ingress and attachments. Only `rtk-bridges/email` enables it.
+- **Alternatives considered:** a local MIME parser would duplicate folded-header, multipart and transfer-encoding rules; an SMTP delivery library does not supply the needed parser.
+- **Attack surface:** untrusted MIME, capped before parsing, with bounded recursion, part count and aggregate decoded bytes. Parser errors become `malformed`; header identities remain bridge-asserted unless a currently bound signature verifies.
+- **Features:** `default-features = false`.
+
+### `pulldown-cmark`
+
+- **Version · license:** 0.13 · `MIT`.
+- **Why:** parse GitHub's issue/comment Markdown attachment links and images so authenticated files can enter through the SDK's STREAM attachment path.
+- **Alternatives considered:** a hand-written Markdown recognizer would mishandle escaped and nested link syntax. The adopted parser is used without an HTML renderer.
+- **Attack surface:** at most 32 KiB of authenticated but untrusted comment text; only HTTPS URLs on GitHub's attachment paths become files, and transfers still pass the custodian/network policy. No HTML or script is executed.
+- **Features:** `default-features = false`; optional under `rtk-bridges/github`.

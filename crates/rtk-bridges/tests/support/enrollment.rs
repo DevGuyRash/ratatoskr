@@ -12,6 +12,18 @@ use rtk_types::{ClientClass, DurationMs, KeyCustody, PrincipalId, Timestamp};
 use sdk::{Member, Pki};
 use std::sync::Arc;
 pub async fn enroll(pki: &Pki, seed: u64, kind: PrincipalKind) -> Member {
+    enroll_custody(pki, seed, kind, KeyCustody::PrincipalHeld).await
+}
+pub async fn enroll_bridge(pki: &Pki, seed: u64) -> Member {
+    enroll_custody(
+        pki,
+        seed,
+        PrincipalKind::Service,
+        KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
+    )
+    .await
+}
+async fn enroll_custody(pki: &Pki, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> Member {
     let dir = tempfile::tempdir().unwrap();
     let keystore = Arc::new(MemoryKeyStore::new());
     let db = dir.path().join("endpoint.db");
@@ -44,7 +56,7 @@ pub async fn enroll(pki: &Pki, seed: u64, kind: PrincipalKind) -> Member {
             &claim,
             principal,
             ClientClass::Native,
-            KeyCustody::PrincipalHeld,
+            custody,
             now,
             Some(claim.device),
         )

@@ -91,6 +91,10 @@ pub struct PlatformRequest {
 pub trait PlatformTransport: Send + Sync {
     /// Pinned service origin, included in the SDK's argument commitment.
     fn origin(&self) -> &str;
+    /// Select the credential-free grammar this custodian transport accepts.
+    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
+        delivery.platform_request(registration)
+    }
     fn send(
         &self,
         credential: SecretHandleId,
@@ -110,7 +114,7 @@ pub trait BoundaryChecks: Send + Sync {
         message: MessageRef,
     ) -> impl Future<Output = Result<()>> + Send;
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Body {
     Notice(Vec<u8>),
     Post {
@@ -119,6 +123,10 @@ enum Body {
     },
     Delete {
         post: String,
+    },
+    Mms {
+        text: String,
+        urls: Vec<String>,
     },
     #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
     Mail(Vec<u8>),
@@ -133,6 +141,142 @@ pub struct Delivery {
     body: Body,
 }
 impl Delivery {
+    /// Supply the URL results of separately journaled uploads to an operator-declared
+    /// media host for a URL-only MMS provider (Twilio). The files were already filtered
+    /// by `mirror`; withheld/secret/decision deliveries cannot acquire attachments here.
+    pub fn with_mms_media(
+        mut self,
+        registration: &Registration,
+        urls: Vec<String>,
+    ) -> Result<Self> {
+        if registration.config.platform != Platform::Sms
+            || self.registration != registration.config.id
+            || !self.content_allowed
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let Body::Post { text, files } = &self.body else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        if files.is_empty() || files.len() != urls.len() {
+            return Err(Outcome::Malformed.into());
+        }
+        for url in &urls {
+            if url.len() > 4096
+                || rtk_net::Destination::parse(url).map_err(mapped)?.protocol()
+                    != rtk_net::Protocol::Https
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        self.body = Body::Mms {
+            text: text.clone(),
+            urls,
+        };
+        Ok(self)
+    }
+    /// Reopen the SDK's signed, sealed plan, retaining its original enqueue time, body and
+    /// event identity. Current consent/burn/authority are still checked by `run` on every call.
+    pub async fn restore(
+        registration: &Registration,
+        runner: &EffectRunner,
+        request: RequestId,
+    ) -> Result<Self> {
+        #[derive(Serialize, Deserialize)]
+        struct Stored {
+            registration: rtk_types::RegistrationId,
+            generation: rtk_types::Generation,
+            message: MessageRef,
+            queued_at: Timestamp,
+            content_allowed: bool,
+            body: Body,
+        }
+        let args = runner
+            .outbound_arguments(registration.config.space, request)
+            .await
+            .map_err(mapped)?;
+        let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(&args).map_err(mapped)?;
+        let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
+        if stored.registration != registration.config.id
+            || stored.generation != registration.config.generation
+            || event.registration != stored.registration
+            || event.generation != stored.generation
+            || event.message != stored.message
+            || event.message.space != registration.config.space
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Ok(Self {
+            registration: stored.registration,
+            generation: stored.generation,
+            message: stored.message,
+            queued_at: stored.queued_at,
+            content_allowed: stored.content_allowed,
+            body: stored.body,
+        })
+    }
+    /// Native authenticated grammar, after the endpoint has filtered the disclosure.
+    #[cfg(feature = "custodian-http")]
+    pub fn bound_request(
+        &self,
+        registration: &Registration,
+        from: &str,
+    ) -> Result<PlatformRequest> {
+        use rtk_custodian::adapter::platform::{File as NativeFile, Request};
+        if self.registration != registration.config.id
+            || self.generation != registration.config.generation
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let target = registration.config.target.clone();
+        let native = match &self.body {
+            Body::Mms { text, urls } => Request::PostMedia {
+                target,
+                text: text.clone(),
+                urls: urls.clone(),
+            },
+            Body::Delete { post } => Request::Delete {
+                target,
+                post: post.clone(),
+            },
+            Body::Mail(mime) => Request::Mail {
+                from: from.into(),
+                to: target,
+                mime: mime.clone(),
+            },
+            Body::Notice(notice) => Request::Notify {
+                target,
+                notice: notice.clone(),
+            },
+            Body::Post { text, files } => {
+                if matches!(registration.config.mode, Mode::RelaySealed) {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
+                #[cfg(feature = "email")]
+                if registration.config.platform == Platform::Email {
+                    return native_request(Request::Mail {
+                        from: from.into(),
+                        to: target.clone(),
+                        mime: crate::email::mirror_mail(from, &target, text, files)?,
+                    });
+                }
+                Request::Post {
+                    target,
+                    text: text.clone(),
+                    files: files
+                        .iter()
+                        .map(|f| NativeFile {
+                            name: f.name.clone(),
+                            media_type: f.media_type.clone(),
+                            bytes: f.bytes.clone(),
+                        })
+                        .collect(),
+                }
+            }
+        };
+        native_request(native)
+    }
+
     pub fn notice(
         registration: &Registration,
         notice: Notice,
@@ -211,9 +355,6 @@ impl Delivery {
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
                     validate_content(&text, &files)?;
-                    if !files.is_empty() && !matches!(registration.config.mode, Mode::RelaySealed) {
-                        return Err(Outcome::CapabilityAbsent.into());
-                    }
                     Body::Post { text, files }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
@@ -308,7 +449,13 @@ impl Delivery {
         )
     }
     pub fn arguments(&self) -> Result<Vec<u8>> {
-        rtk_codec::to_vec(self).map_err(malformed)
+        rtk_sdk::OutboundEvent {
+            registration: self.registration,
+            message: self.message,
+            generation: self.generation,
+        }
+        .arguments(&rtk_codec::to_vec(self).map_err(malformed)?)
+        .map_err(mapped)
     }
     pub fn event_id(&self, request: RequestId) -> Result<rtk_types::EffectId> {
         outbound::outbound_event_id(self.registration, self.message, request, self.generation)
@@ -437,6 +584,13 @@ impl Delivery {
         let segment =
             |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
         let (text, files) = match &self.body {
+            Body::Mms { text, urls } => {
+                return request(
+                    "POST",
+                    "/v2/messages".into(),
+                    serde_json::json!({"to":target,"text":text,"media_urls":urls}),
+                );
+            }
             Body::Notice(bytes) => (
                 std::str::from_utf8(bytes).map_err(malformed)?.to_owned(),
                 &[][..],
@@ -532,6 +686,15 @@ impl Delivery {
         request("POST", path, body)
     }
 }
+#[cfg(feature = "custodian-http")]
+fn native_request(request: rtk_custodian::adapter::platform::Request) -> Result<PlatformRequest> {
+    Ok(PlatformRequest {
+        method: "BOUND".into(),
+        path: request.operation().into(),
+        content_type: "application/rtk-platform".into(),
+        body: request.encode().map_err(mapped)?,
+    })
+}
 fn request(method: &str, path: String, body: serde_json::Value) -> Result<PlatformRequest> {
     Ok(PlatformRequest {
         method: method.into(),
@@ -584,6 +747,13 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         &self.target
     }
     fn disclosure(&self) -> Option<Disclosure> {
+        if !self
+            .delivery
+            .kind(self.registration.config.platform)
+            .disclosure()
+        {
+            return None;
+        }
         Some(Disclosure {
             object: DisclosedObject::Message(self.delivery.message),
             path: match self.delivery.body {
@@ -617,7 +787,12 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         }
         if op != self.delivery.operation(self.registration.config.platform)
             || self.delivery.arguments().as_deref() != Ok(args)
-            || permit.disclosure.is_none()
+            || self.delivery.event_id(permit.request) != Ok(permit.effect)
+            || (self
+                .delivery
+                .kind(self.registration.config.platform)
+                .disclosure()
+                && permit.disclosure.is_none())
             || (matches!(self.delivery.body, Body::Notice(_))
                 && permit.executor != self.registration.config.device)
         {
@@ -640,7 +815,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         ) else {
             return CallResult::NotSent;
         };
-        let Ok(request) = self.delivery.platform_request(self.registration) else {
+        let Ok(request) = self.transport.request(self.delivery, self.registration) else {
             return failed(Outcome::CapabilityAbsent);
         };
         let Some(credential) = self.registration.config.credential else {
@@ -690,7 +865,9 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     }
     let value = match platform {
         Platform::Slack => json.get("ts"),
-        Platform::Sms => json.pointer("/data/id"),
+        Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
+        Platform::Matrix => json.get("event_id"),
+        Platform::Telegram => json.pointer("/result/message_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

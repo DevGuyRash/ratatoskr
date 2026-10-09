@@ -247,6 +247,34 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         rtk_bridges::ingest::Trust::MemberVerified { .. }
     ));
     assert!(signer.verify_mime(b"tampered", &sig, now).is_err());
+    let entity = b"Content-Type: text/plain\r\n\r\nsigned content";
+    let signature = pgp::composed::DetachedSignature::sign_binary_data(
+        &mut rng,
+        &secret.primary_key,
+        &Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+        &entity[..],
+    )
+    .unwrap()
+    .to_armored_string(Default::default())
+    .unwrap();
+    let signed_mail = format!(
+        "From: attacker@example.test\r\nSubject: rtk burn innocent\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; boundary=\"signed-boundary\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed-boundary\r\n{}\r\n--signed-boundary\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed-boundary--\r\n",
+        std::str::from_utf8(entity).unwrap()
+    );
+    let verified = rtk_bridges::email::ReceivedMail::parse(signed_mail.as_bytes())
+        .unwrap()
+        .verify(signed_mail.as_bytes(), &signer, now)
+        .unwrap();
+    assert_eq!(verified.text, "signed content");
+    assert!(
+        verified.operation.is_none(),
+        "an unsigned outer subject cannot inherit the signature"
+    );
+    assert!(matches!(
+        verified.trust,
+        rtk_bridges::ingest::Trust::MemberVerified { .. }
+    ));
     assert!(matches!(
         rtk_bridges::email::domain_authenticated_provenance(),
         rtk_bridges::ingest::Trust::BridgeAsserted
@@ -278,4 +306,37 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         rtk_bridges::email::EVIDENCE,
         rtk_types::EvidenceStatus::Unreviewed
     );
+}
+
+#[test]
+fn mailbox_mime_carries_native_files_and_subject_commands_remain_proposals() {
+    let files = vec![rtk_bridges::outbound::File {
+        name: "plan.txt".into(),
+        media_type: "text/plain".into(),
+        bytes: b"a file from email".to_vec(),
+    }];
+    let mime = rtk_bridges::email::mirror_mail(
+        "sender@example.test",
+        "bridge@example.test",
+        "hello",
+        &files,
+    )
+    .unwrap();
+    let parsed = rtk_bridges::email::ReceivedMail::parse(&mime).unwrap();
+    assert_eq!(parsed.from, "sender@example.test");
+    assert_eq!(parsed.text, "hello");
+    assert_eq!(parsed.files.len(), 1);
+    assert_eq!(parsed.files[0].name, "plan.txt");
+    assert_eq!(parsed.files[0].bytes, b"a file from email");
+    assert_eq!(parsed.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
+    let command=b"From: human@example.test\r\nTo: bridge@example.test\r\nSubject: rtk burn request-12\r\n\r\nconfirm this";
+    let parsed = rtk_bridges::email::ReceivedMail::parse(command).unwrap();
+    assert_eq!(parsed.operation.unwrap().name, "burn");
+    assert_eq!(parsed.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
+}
+proptest::proptest! {
+    #[test]
+    fn malformed_mail_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
+        let _=rtk_bridges::email::ReceivedMail::parse(&bytes);
+    }
 }

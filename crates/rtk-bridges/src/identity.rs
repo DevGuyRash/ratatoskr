@@ -343,13 +343,14 @@ pub async fn start_bridged(
     template: rtk_policy::TemplateDocument,
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     account.validate()?;
-    let bridge = endpoint
-        .identity()
-        .await
-        .map_err(mapped)?
-        .certificate
-        .statement
-        .principal;
+    let identity = endpoint.identity().await.map_err(mapped)?;
+    if !matches!(
+        identity.certificate.statement.key_custody,
+        rtk_types::KeyCustody::OperatedBy(_)
+    ) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let bridge = identity.certificate.statement.principal;
     let space = endpoint
         .create_space(
             template,

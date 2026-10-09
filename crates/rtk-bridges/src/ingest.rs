@@ -4,6 +4,7 @@ use crate::identity::{Account, Identities, Operation};
 use crate::store::{BridgeStore, check_id};
 use crate::{Error, Platform, Result};
 use rtk_crypto::{ComputePool, SigningKey};
+use rtk_proto::Signed;
 #[cfg(feature = "slack")]
 use rtk_types::SecretHandleId;
 use rtk_types::{Outcome, PrincipalId, RegistrationId, Timestamp};
@@ -79,6 +80,69 @@ pub struct VerifiedEvent {
     body: Zeroizing<Vec<u8>>,
 }
 impl VerifiedEvent {
+    /// Authenticated file metadata. Binary content is fetched separately through custody
+    /// and re-encrypted with the SDK; platform URLs never become native attachment keys.
+    pub fn files(&self) -> Result<Vec<IncomingFile>> {
+        let json = if self.platform == Platform::Slack {
+            slack_json(&self.body)?
+        } else {
+            serde_json::from_slice(&self.body).map_err(malformed)?
+        };
+        #[cfg(feature = "github")]
+        if self.platform == Platform::Github {
+            return github_files(
+                json.pointer("/comment/body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            );
+        }
+        let files = json
+            .pointer("/event/files")
+            .or_else(|| json.get("attachments"))
+            .or_else(|| json.pointer("/data/payload/media"));
+        let mut result = Vec::new();
+        if let Some(files) = files.and_then(|v| v.as_array()) {
+            if files.len() > 16 {
+                return Err(Outcome::Malformed.into());
+            }
+            for f in files {
+                let url = f
+                    .get("url_private_download")
+                    .or_else(|| f.get("contentUrl"))
+                    .or_else(|| f.get("url"))
+                    .and_then(|v| v.as_str())
+                    .ok_or(Error(Outcome::Malformed))?;
+                let destination = rtk_net::Destination::parse(url).map_err(mapped)?;
+                if destination.protocol() != rtk_net::Protocol::Https {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let name = f
+                    .get("name")
+                    .or_else(|| f.get("filename"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("attachment");
+                let media_type = f
+                    .get("mimetype")
+                    .or_else(|| f.get("contentType"))
+                    .or_else(|| f.get("content_type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream");
+                if name.len() > 255
+                    || media_type.len() > 255
+                    || name.chars().any(char::is_control)
+                    || media_type.chars().any(char::is_control)
+                {
+                    return Err(Outcome::Malformed.into());
+                }
+                result.push(IncomingFile {
+                    url: url.into(),
+                    name: name.into(),
+                    media_type: media_type.into(),
+                });
+            }
+        }
+        Ok(result)
+    }
     pub fn message(&self) -> Result<InboundMessage> {
         let json = if self.platform == Platform::Slack {
             slack_json(&self.body)?
@@ -93,6 +157,19 @@ impl VerifiedEvent {
     pub fn platform(&self) -> Platform {
         self.platform
     }
+}
+pub struct IncomingFile {
+    pub url: String,
+    pub name: String,
+    pub media_type: String,
+}
+/// The deployed custodian supplies the authenticated download, with its pinned origin and
+/// quota. The bridge receives file bytes only, never the credential used to retrieve them.
+pub trait AttachmentSource: Send + Sync {
+    fn fetch(
+        &self,
+        file: &IncomingFile,
+    ) -> impl std::future::Future<Output = Result<Zeroizing<Vec<u8>>>> + Send;
 }
 #[cfg(any(feature = "slack", feature = "discord", feature = "teams"))]
 fn header<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<&'a str> {
@@ -115,6 +192,8 @@ fn id_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
     let id = if let Some(s) = v.as_str() {
         s.to_owned()
     } else if let Some(n) = v.as_u64() {
+        n.to_string()
+    } else if let Some(n) = v.as_i64() {
         n.to_string()
     } else {
         return Err(Outcome::Malformed.into());
@@ -185,6 +264,9 @@ impl Verifier {
                     .await
                     .map_err(mapped)?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                if json.pointer("/comment/user/type").and_then(|v| v.as_str()) == Some("Bot") {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 (
                     Platform::Github,
                     verified.payload().event_id.clone(),
@@ -240,6 +322,9 @@ impl Verifier {
                 keys.verify(header(headers, "authorization")?, now, pool)
                     .await?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                if json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot") {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 let id = id_at(&json, "/id")?;
                 (Platform::Teams, id.clone(), id)
             }
@@ -262,6 +347,101 @@ pub struct Ingest {
     pub signer: Arc<SigningKey>,
 }
 impl Ingest {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        event: VerifiedEvent,
+        namespace: &str,
+        now: Timestamp,
+        space: rtk_types::SpaceId,
+        files: &F,
+        blobs: &B,
+    ) -> Result<rtk_sdk::OutboxId> {
+        let _ingest = self
+            .store
+            .gate(self.registration, false)?
+            .write_owned()
+            .await;
+        if self
+            .store
+            .is_own_post(event.platform, namespace, &event.post)
+            .await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut message = event.message()?;
+        if message.account.workspace != namespace {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let at = self
+            .store
+            .receive_time(
+                event.source.clone(),
+                event.id.clone(),
+                rtk_crypto::sha256(&event.body),
+                now,
+            )
+            .await?;
+        if let Some(receipt) = endpoint
+            .ingest_receipt(self.registration, event.id.clone())
+            .await
+            .map_err(mapped)?
+        {
+            return Ok(receipt);
+        }
+        if let Some(link) = self.identities.linked(&message.account).await? {
+            message.trust = Trust::Linked {
+                principal: link.principal,
+                via: "bridge".into(),
+                on_behalf_of: link.principal,
+            };
+        }
+        let mut prepared = Vec::new();
+        let mut total = 0usize;
+        for file in event.files()? {
+            let bytes = files.fetch(&file).await?;
+            total = total
+                .checked_add(bytes.len())
+                .ok_or(Error(Outcome::Overloaded))?;
+            if total > 512 * 1024 {
+                return Err(Outcome::Overloaded.into());
+            }
+            prepared.push(
+                endpoint
+                    .prepare_attachment(
+                        space,
+                        std::io::Cursor::new(bytes),
+                        file.name,
+                        file.media_type,
+                        512 * 1024,
+                        blobs,
+                    )
+                    .await
+                    .map_err(mapped)?,
+            );
+        }
+        let signed = Signed::sign(
+            rtk_sdk::IngestAttachments {
+                event: rtk_sdk::IngestEvent {
+                    registration: self.registration,
+                    event_id: event.id,
+                    received_at: at,
+                    content: serde_json::to_vec(&message).map_err(malformed)?,
+                },
+                attachments: prepared
+                    .iter()
+                    .map(rtk_sdk::PreparedAttachment::info)
+                    .collect(),
+            },
+            &self.signer,
+        )
+        .map_err(mapped)?;
+        endpoint
+            .ingest_attachments(signed, prepared)
+            .await
+            .map_err(mapped)
+    }
     pub async fn accept(
         &self,
         endpoint: &rtk_sdk::Endpoint,
@@ -317,7 +497,11 @@ fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
         if json.get("bridge_command").is_some() {
             return Err(Outcome::Malformed.into());
         }
-        return Ok(json);
+        return if json.get("type").and_then(|v| v.as_str()) == Some("block_actions") {
+            slack_action(&json, body)
+        } else {
+            Ok(json)
+        };
     }
     let mut fields = std::collections::BTreeMap::new();
     for (key, value) in url::form_urlencoded::parse(body) {
@@ -335,6 +519,10 @@ fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
             .filter(|v| !v.is_empty())
             .ok_or(Error(Outcome::Malformed))
     };
+    if let Some(payload) = fields.get("payload") {
+        let json = serde_json::from_str(payload).map_err(malformed)?;
+        return slack_action(&json, body);
+    }
     let command = field("command")?
         .strip_prefix('/')
         .ok_or(Error(Outcome::Malformed))?;
@@ -346,6 +534,27 @@ fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
     let id = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(body));
     Ok(
         serde_json::json!({"team_id":field("team_id")?,"event_id":id,"event":{"user":field("user_id")?,"channel":field("channel_id")?,"ts":id,"text":""},"bridge_command":operation}),
+    )
+}
+fn slack_action(json: &serde_json::Value, signed: &[u8]) -> Result<serde_json::Value> {
+    if json.get("type").and_then(|v| v.as_str()) != Some("block_actions") {
+        return Err(Outcome::Malformed.into());
+    }
+    let actions = json
+        .get("actions")
+        .and_then(|v| v.as_array())
+        .ok_or(Error(Outcome::Malformed))?;
+    let [action] = actions.as_slice() else {
+        return Err(Outcome::Malformed.into());
+    };
+    let id = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(signed));
+    let op = Operation {
+        name: "slack.action".into(),
+        args: serde_json::json!({"action_id":text_at(action,"/action_id")?,"value":action.get("value").cloned().unwrap_or(serde_json::Value::Null)}),
+    };
+    op.validate()?;
+    Ok(
+        serde_json::json!({"team_id":text_at(json,"/team/id")?,"event_id":id,"event":{"user":text_at(json,"/user/id")?,"channel":text_at(json,"/channel/id")?,"ts":id,"text":""},"bridge_command":op}),
     )
 }
 fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<InboundMessage> {
@@ -381,6 +590,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             let user = json
                 .pointer("/member/user/id")
                 .or_else(|| json.pointer("/user/id"))
+                .or_else(|| json.pointer("/author/id"))
                 .and_then(|v| v.as_str())
                 .ok_or(Error(Outcome::Malformed))?
                 .to_owned();
@@ -398,7 +608,10 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 id_at(json, "/guild_id")?,
                 user,
                 id_at(json, "/channel_id")?,
-                String::new(),
+                json.get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
                 op,
             )
         }
@@ -425,6 +638,48 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 args: args.clone(),
             }),
         ),
+        Platform::Matrix => (
+            id_at(json, "/bridge_workspace")?,
+            id_at(json, "/sender")?,
+            id_at(json, "/room_id")?,
+            json.pointer("/content/body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .into(),
+            None,
+        ),
+        Platform::Telegram => {
+            let message = json
+                .get("message")
+                .or_else(|| json.pointer("/callback_query/message"))
+                .ok_or(Error(Outcome::Malformed))?;
+            let user = json
+                .pointer("/callback_query/from/id")
+                .or_else(|| message.pointer("/from/id"))
+                .ok_or(Error(Outcome::Malformed))?;
+            let user = if let Some(s) = user.as_str() {
+                s.to_owned()
+            } else {
+                user.as_u64().ok_or(Error(Outcome::Malformed))?.to_string()
+            };
+            (
+                id_at(json, "/bridge_workspace")?,
+                user,
+                id_at(message, "/chat/id")?,
+                message
+                    .get("text")
+                    .or_else(|| message.get("caption"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                json.pointer("/callback_query/data")
+                    .and_then(|v| v.as_str())
+                    .map(|s| Operation {
+                        name: "telegram.action".into(),
+                        args: serde_json::json!({"data":s}),
+                    }),
+            )
+        }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     };
     let account = Account {
@@ -443,6 +698,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
     let files = json
         .pointer("/event/files")
         .or_else(|| json.get("attachments"))
+        .or_else(|| json.pointer("/data/payload/media"))
         .and_then(|v| v.as_array());
     let mut attachment_urls = Vec::new();
     if let Some(files) = files {
@@ -453,6 +709,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             if let Some(url) = f
                 .get("url_private_download")
                 .or_else(|| f.get("contentUrl"))
+                .or_else(|| f.get("url"))
                 .and_then(|v| v.as_str())
             {
                 rtk_net::Destination::parse(url).map_err(mapped)?;
@@ -586,4 +843,342 @@ impl TeamsKeys {
         }
         Ok(())
     }
+}
+
+/// Only the authenticated custodian IPC driver can construct a connection-authenticated
+/// event. Its caller never supplies a boolean asserting that a session is authenticated.
+#[cfg(all(unix, feature = "custodian-http"))]
+pub(crate) fn connection_event(
+    platform: Platform,
+    source: &str,
+    mut json: serde_json::Value,
+    envelope: Option<&str>,
+    now: Timestamp,
+) -> Result<VerifiedEvent> {
+    check_id(source)?;
+    let (id, post, body) = match platform {
+        Platform::Slack => {
+            if let Some(stamp) = json.get("event_time").and_then(|v| v.as_u64())
+                && !connection_fresh(i64::try_from(stamp).map_err(malformed)?, now)
+            {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            if json.pointer("/event/bot_id").is_some()
+                || json.pointer("/event/subtype").and_then(|v| v.as_str()) == Some("bot_message")
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if json.get("type").and_then(|v| v.as_str()) == Some("block_actions") {
+                let bytes = serde_json::to_vec(&json).map_err(malformed)?;
+                let action = slack_action(&json, &bytes)?;
+                (
+                    envelope.ok_or(Error(Outcome::Malformed))?.into(),
+                    id_at(&action, "/event/ts")?,
+                    bytes,
+                )
+            } else if json.get("command").is_some() {
+                let mut form = url::form_urlencoded::Serializer::new(String::new());
+                for field in ["team_id", "user_id", "channel_id", "command", "text"] {
+                    form.append_pair(
+                        field,
+                        json.get(field)
+                            .and_then(|v| v.as_str())
+                            .ok_or(Error(Outcome::Malformed))?,
+                    );
+                }
+                let bytes = form.finish().into_bytes();
+                let id = envelope.ok_or(Error(Outcome::Malformed))?.to_owned();
+                (id.clone(), id, bytes)
+            } else {
+                (
+                    id_at(&json, "/event_id")?,
+                    id_at(&json, "/event/ts")?,
+                    serde_json::to_vec(&json).map_err(malformed)?,
+                )
+            }
+        }
+        Platform::Discord => {
+            json = json.get("d").cloned().ok_or(Error(Outcome::Malformed))?;
+            if json.pointer("/author/bot").and_then(|v| v.as_bool()) == Some(true)
+                || json.get("webhook_id").is_some()
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let id = id_at(&json, "/id")?;
+            let snowflake: u64 = id.parse().map_err(malformed)?;
+            let at = Timestamp::from_millis((snowflake >> 22).saturating_add(1_420_070_400_000));
+            if !connection_fresh(
+                i64::try_from(at.as_millis() / 1000).map_err(malformed)?,
+                now,
+            ) {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            (
+                id.clone(),
+                id,
+                serde_json::to_vec(&json).map_err(malformed)?,
+            )
+        }
+        Platform::Matrix => {
+            if json.get("type").and_then(|v| v.as_str()) == Some("m.room.encrypted") {
+                return Err(Outcome::CapabilityAbsent.into());
+            }
+            let id = id_at(&json, "/event_id")?;
+            let at = json
+                .get("origin_server_ts")
+                .and_then(|v| v.as_u64())
+                .ok_or(Error(Outcome::Malformed))?
+                / 1000;
+            if !connection_fresh(i64::try_from(at).map_err(malformed)?, now) {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            (
+                id.clone(),
+                id,
+                serde_json::to_vec(&json).map_err(malformed)?,
+            )
+        }
+        Platform::Telegram => {
+            let message = json
+                .get("message")
+                .or_else(|| json.pointer("/callback_query/message"))
+                .ok_or(Error(Outcome::Malformed))?;
+            if json
+                .pointer("/callback_query/from/is_bot")
+                .or_else(|| message.pointer("/from/is_bot"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let stamp = if json.get("callback_query").is_some() {
+                i64::try_from(now.as_millis() / 1000).map_err(malformed)?
+            } else {
+                message
+                    .get("date")
+                    .and_then(|v| v.as_i64())
+                    .ok_or(Error(Outcome::Malformed))?
+            };
+            if !connection_fresh(stamp, now) {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            (
+                id_at(&json, "/update_id")?,
+                id_at(message, "/message_id")?,
+                serde_json::to_vec(&json).map_err(malformed)?,
+            )
+        }
+        _ => return Err(Outcome::CapabilityAbsent.into()),
+    };
+    if body.len() > MAX_EVENT {
+        return Err(Outcome::Malformed.into());
+    }
+    let event = VerifiedEvent {
+        platform,
+        source: source.into(),
+        id,
+        post,
+        body: Zeroizing::new(body),
+    };
+    event.message()?;
+    Ok(event)
+}
+
+#[cfg(all(unix, feature = "custodian-http"))]
+pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
+    // The authenticated live connection supplies attempt freshness. Creation time instead
+    // limits replay to the deployment's full E4 retention; delayed legitimate events are
+    // not confused with a five-minute-old HTTP request signature.
+    let Some(millis) = u64::try_from(created_seconds)
+        .ok()
+        .and_then(|v| v.checked_mul(1000))
+    else {
+        return false;
+    };
+    let created = Timestamp::from_millis(millis);
+    created <= now.saturating_add(rtk_types::defaults::SIGNATURE_FRESHNESS)
+        && now < created.saturating_add(rtk_types::defaults::DEDUP_RETENTION)
+}
+
+#[cfg(all(unix, feature = "email"))]
+impl Ingest {
+    /// Native attachments from the authenticated mailbox, deduplicated by account/UIDVALIDITY/
+    /// UID. From and DKIM alone remain bridge-asserted. Signature verification belongs on the
+    /// injected compute pool; only a current external-key binding may supply `signer`.
+    pub async fn accept_mail<B: rtk_sdk::BlobTransport>(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        event: crate::transport::MailboxEvent,
+        space: rtk_types::SpaceId,
+        now: Timestamp,
+        blobs: &B,
+    ) -> Result<rtk_sdk::OutboxId> {
+        let mail = crate::email::ReceivedMail::parse(&event.mime)?;
+        self.accept_mail_inner(endpoint, event, space, now, blobs, mail)
+            .await
+    }
+    #[cfg(feature = "openpgp")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_signed_mail<B: rtk_sdk::BlobTransport>(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        event: crate::transport::MailboxEvent,
+        space: rtk_types::SpaceId,
+        now: Timestamp,
+        blobs: &B,
+        signer: crate::email::BoundEmailSigner,
+        pool: &ComputePool,
+    ) -> Result<rtk_sdk::OutboxId> {
+        let mime = event.mime.clone();
+        let mail = pool
+            .submit(move || crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, now))
+            .map_err(mapped)?
+            .await
+            .map_err(mapped)??;
+        self.accept_mail_inner(endpoint, event, space, now, blobs, mail)
+            .await
+    }
+    async fn accept_mail_inner<B: rtk_sdk::BlobTransport>(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        event: crate::transport::MailboxEvent,
+        space: rtk_types::SpaceId,
+        now: Timestamp,
+        blobs: &B,
+        mail: crate::email::ReceivedMail,
+    ) -> Result<rtk_sdk::OutboxId> {
+        if mail.bridge_origin || mail.from.eq_ignore_ascii_case(&event.namespace) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let _ingest = self
+            .store
+            .gate(self.registration, false)?
+            .write_owned()
+            .await;
+        let at = self
+            .store
+            .receive_time(
+                event.source,
+                event.id.clone(),
+                rtk_crypto::sha256(&event.mime),
+                now,
+            )
+            .await?;
+        if let Some(receipt) = endpoint
+            .ingest_receipt(self.registration, event.id.clone())
+            .await
+            .map_err(mapped)?
+        {
+            return Ok(receipt);
+        }
+        let message = InboundMessage {
+            account: Account {
+                platform: Platform::Email,
+                workspace: event.namespace,
+                user: mail.from,
+            },
+            thread: "mailbox".into(),
+            text: mail.text,
+            operation: mail.operation,
+            trust: mail.trust,
+            attachment_urls: vec![],
+        };
+        message.account.validate()?;
+        let mut files = vec![];
+        for file in mail.files {
+            files.push(
+                endpoint
+                    .prepare_attachment(
+                        space,
+                        std::io::Cursor::new(file.bytes),
+                        file.name,
+                        file.media_type,
+                        512 * 1024,
+                        blobs,
+                    )
+                    .await
+                    .map_err(mapped)?,
+            );
+        }
+        let signed = Signed::sign(
+            rtk_sdk::IngestAttachments {
+                event: rtk_sdk::IngestEvent {
+                    registration: self.registration,
+                    event_id: event.id,
+                    received_at: at,
+                    content: serde_json::to_vec(&message).map_err(malformed)?,
+                },
+                attachments: files
+                    .iter()
+                    .map(rtk_sdk::PreparedAttachment::info)
+                    .collect(),
+            },
+            &self.signer,
+        )
+        .map_err(mapped)?;
+        endpoint
+            .ingest_attachments(signed, files)
+            .await
+            .map_err(mapped)
+    }
+}
+
+#[cfg(all(unix, feature = "sms"))]
+pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<VerifiedEvent> {
+    check_id(source)?;
+    let id = id_at(&json, "/data/payload/id")?;
+    let event = VerifiedEvent {
+        platform: Platform::Sms,
+        source: source.into(),
+        id: id.clone(),
+        post: id,
+        body: Zeroizing::new(serde_json::to_vec(&json).map_err(malformed)?),
+    };
+    event.message()?;
+    Ok(event)
+}
+
+/// GitHub's uploaded attachments are Markdown links/images, rather than a webhook files
+/// array. Only the forge's attachment paths qualify; ordinary prose links are not fetched.
+#[cfg(feature = "github")]
+pub fn github_files(markdown: &str) -> Result<Vec<IncomingFile>> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    if markdown.len() > 32768 {
+        return Err(Outcome::Malformed.into());
+    }
+    let mut files = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for event in Parser::new(markdown) {
+        let dest = match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
+            _ => continue,
+        };
+        let Ok(url) = url::Url::parse(&dest) else {
+            continue;
+        };
+        if url.scheme() != "https"
+            || url.host_str() != Some("github.com")
+            || !(url.path().starts_with("/user-attachments/") || url.path().starts_with("/files/"))
+        {
+            continue;
+        }
+        rtk_net::Destination::parse(&dest).map_err(mapped)?;
+        if !seen.insert(dest.to_string()) {
+            continue;
+        }
+        if files.len() == 16 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let name = url
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty() && s.len() <= 255)
+            .unwrap_or("attachment");
+        files.push(IncomingFile {
+            url: dest.to_string(),
+            name: name.into(),
+            media_type: "application/octet-stream".into(),
+        });
+    }
+    Ok(files)
 }
