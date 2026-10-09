@@ -112,6 +112,20 @@ Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
 
 - **APNs push** (`push.rs`): dispatch through `Network::send_http2` with ALPN `h2` and the APNs authorization, topic and push-type headers. Replace the stale “egress client has no HTTP/2” refusal rationale and add a conforming APNs HTTP/2 sink beside the FCM fixture.
 
+## rtkd-core
+
+Source review: `.git/verify-final-w4-rtkd-core.md` (round 2, minors 1 and 2 and the accepted install gate).
+
+- **Minor 1** (`sandbox.rs`, keeper cleanup after supervisor death): the keeper shares init's mount namespace, so `pivot_root` makes the absolute host `plan.root` path unresolvable and leaves an empty `rtkd-cell-*` directory after the supervisor is killed. The verifier confirmed the smallest fix: before spawning init, set the keeper's current directory to `plan.root.parent()` and retain `plan.root.file_name()`, then remove that relative name in the supervisor-death branch. Extend `sandbox_lifetime_follows_the_process` with a private `TMPDIR` for the `sandbox-parent` child and assert that it contains no `rtkd-cell-*` after `waitpid(keeper)`. The graceful `SandboxChild::drop` path already removes the directory.
+- **Minor 2** (`platform.rs`, class reports): `ClassReport` and `PlatformReport` lack the `construction_id` required by spec 14 §17.5. Add a stable construction identifier from the classifier table (for example `linux-userns-landlock-seccomp`, `linux-system-service-identity`, `remote-use-api` or `none`) to the serialized report and pin it in the existing serialization test; prose labels and `basis` alone do not identify the construction.
+- **Owned installation gap** (`service.rs`, **DMN-17.5-INSTALL-SYSTEM** and the install half of **DMN-17.5-LINUX-SYSTEM**): `SystemInstall::apply` and `uninstall` deliberately return `capability-absent` without mutation, including for root. Building the dedicated users, units and directories and their uninstall lifecycle remains owned by `rtkd-core`, with `rtk-cli` as caller. Until that implementation lands, a package or operator must provision the generated sysusers/tmpfiles/unit text, and Linux system SC-2 is earned only from observed authenticated service identity and 0700 store ownership, never from generated install artifacts.
+
+## rtk-custodian
+
+Source reviews: `.git/review-rtk-custodian-fixes-claude.md` n3, `.git/verify-final-w3-rtk-custodian.md` “n3 decline (issuer scope evidence): justified”, and `.git/verify-final-w3-rtk-custodian-r3.md` (merge verdict).
+
+- **PRD reading note (declined n3, twin issuer identity/scope evidence)**: PRD §7.11 MRA-2 defines a twin as the same principal with identical issuer-enforced scope and requires fallback to MRA-3 when no distinct independent twin exists. An authenticated token reply without subject or scope evidence does not prove those conditions; omitted OAuth fields must not be inferred from the request to label the pair twin-gated. Keep the safe MRA-3 fallback unless authenticated equality is established. The claimed recipient-availability defect was also disproved: `issuer-scope/` records are global within a shared deployment (`keys.rs::global_record`), not confined to the exchanging member. Commit `fd0736c` covers absent subject, absent scope and mismatched scope; this is a documented PRD reading, not an outstanding implementation defect.
+
 ## Remaining test timing budgets
 
 Source: the test-robustness worker's original audit, preserved in `.git/worktrees/fix-test-robustness/codex-fix-last.md`; `.git/worktrees/fix-test-robustness/fix-report.md` now contains the later U1–U3 fix report. `.git/verify-final-fix-test-robustness.md` confirms the audit. The following budgets were outside that worker's assigned crates. Review them in their owners without weakening the behavior they prove; these are risks, not observed failures in this integration.
