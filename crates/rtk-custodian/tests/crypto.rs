@@ -799,6 +799,31 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
         );
     }
 
+    // A public-key sender can authenticate a compressed bomb; ciphertext bounds
+    // alone do not bound the plaintext. The generated field permits 1,200,000
+    // encoded bytes, so two million plaintext bytes must fail without release.
+    let mut builder = MessageBuilder::from_bytes("", vec![b'x'; 2_000_000])
+        .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+    builder.compression(pgp::types::CompressionAlgorithm::ZLIB);
+    builder
+        .encrypt_to_key(&mut OsRng, &public_key.public_subkeys[0])
+        .unwrap();
+    let compressed = builder.to_vec(OsRng).unwrap();
+    assert!(compressed.len() < 900_000);
+    assert_eq!(
+        decrypt(
+            &custodian,
+            &cell,
+            &creator,
+            &pgp_policy,
+            "openpgp-decrypt",
+            &compressed,
+            &env
+        )
+        .await,
+        failed
+    );
+
     // The handle says what a decryption key's use is: a read right over everything to it.
     let explanation = custodian.explain(pgp_policy.handle).await.unwrap();
     assert_eq!(explanation.custody, CustodianClass::Sc1);
