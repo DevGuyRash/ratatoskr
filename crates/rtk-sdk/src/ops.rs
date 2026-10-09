@@ -396,10 +396,15 @@ pub(crate) fn apply_sequenced(
                 },
             )?;
         }
-        Payload::Control(ControlPayload::Attempt(attempt)) => {
+        Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {
             // The executor's sealed attempt copy (§10.3): non-authoritative, but what a
             // replacement executor consults when the journal is in doubt.
-            crate::effect::record_attempt_copy(ctx, attempt)?;
+            crate::effect::receive_attempt_copy(
+                ctx,
+                record.space,
+                header.statement.sender_device,
+                attempt,
+            )?;
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
             ctx.tx

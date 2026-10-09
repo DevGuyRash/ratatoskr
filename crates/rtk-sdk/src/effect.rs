@@ -845,7 +845,7 @@ impl EffectRunner {
             .await?;
         if complete {
             log.evidence_gap = false;
-            for record in self.attempt_copies(log.effect).await? {
+            for record in self.attempt_copies(log.effect, true).await? {
                 let attempt = record.statement.attempt_id;
                 let outcome: Option<Signed<OutcomeRecord>> = self
                     .endpoint
@@ -1017,7 +1017,21 @@ impl EffectRunner {
 
             // Nothing journaled by this executor: another executor's sealed attempt copies, or no
             // evidence at all.
-            let copies = self.attempt_copies(log.effect).await?;
+            let mut copies = self.attempt_copies(log.effect, complete).await?;
+            if !complete {
+                // Copies are a fallback, not evidence of journal equivocation (§10.3).
+                // A member can sign arbitrary bytes, even while holding a claim. Only a
+                // commitment to this actual operation can inform recovery of its effect.
+                let args = self.args(space, request).await?;
+                let expected = rtk_crypto::args_commitment(
+                    &run.effect_key,
+                    &run.held.op,
+                    args.as_slice(),
+                    system.target(),
+                    &log.effect,
+                )?;
+                copies.retain(|record| record.statement.args_commitment.0 == expected);
+            }
             if !copies.is_empty() {
                 let args = self.args(space, request).await?;
                 let mut action = RecoveryAction::Reconcile;
@@ -1082,15 +1096,31 @@ impl EffectRunner {
 
     /// The sealed attempt copies of `effect` this endpoint received (§10.3), each verified under
     /// its executor's certified device key; an unverifiable copy is ignored. Oldest first.
-    async fn attempt_copies(&self, effect: EffectId) -> Result<Vec<Signed<AttemptRecord>>> {
-        let copies: Vec<Signed<AttemptRecord>> = self
-            .endpoint
-            .run(move |ctx| {
-                let all: Vec<(Vec<u8>, Signed<AttemptRecord>)> =
-                    ctx.tx.scan(kind::ATTEMPT_COPY, effect.as_bytes())?;
-                Ok(all.into_iter().map(|(_, record)| record).collect())
-            })
-            .await?;
+    async fn attempt_copies(
+        &self,
+        effect: EffectId,
+        journal_only: bool,
+    ) -> Result<Vec<Signed<AttemptRecord>>> {
+        let copies: Vec<Signed<AttemptRecord>> =
+            self.endpoint
+                .run(move |ctx| {
+                    let mut all: std::collections::BTreeMap<Vec<u8>, Signed<AttemptRecord>> =
+                        if journal_only {
+                            Default::default()
+                        } else {
+                            ctx.tx
+                                .scan(kind::ATTEMPT_COPY, effect.as_bytes())?
+                                .into_iter()
+                                .collect()
+                        };
+                    // Authenticated journal records always supersede non-authoritative copies.
+                    all.extend(ctx.tx.scan::<Signed<AttemptRecord>>(
+                        crate::evidence::ATTEMPT,
+                        effect.as_bytes(),
+                    )?);
+                    Ok(all.into_values().collect())
+                })
+                .await?;
         let mut verified = Vec::new();
         for copy in copies {
             let Ok(signer) = self.binding(copy.statement.executor).await else {
@@ -1113,7 +1143,7 @@ impl EffectRunner {
     ) -> Result<Vec<AttemptId>> {
         let effect = rtk_crypto::effect_id(&space, &request, b"");
         let mut known: Vec<AttemptId> = self
-            .attempt_copies(effect)
+            .attempt_copies(effect, false)
             .await?
             .into_iter()
             .map(|record| record.statement.attempt_id)
@@ -1163,7 +1193,7 @@ impl EffectRunner {
         }
         let effect = rtk_crypto::effect_id(&space, &request, b"");
         let local = self.log(space, request).await.ok();
-        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect).await?;
+        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
         if let Some(record) = local.as_ref().and_then(|log| log.record.clone())
             && !prior.contains(&record)
         {
@@ -1290,10 +1320,43 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
 }
 
 /// Record an executor's sealed attempt copy, keyed by its effect.
-pub(crate) fn record_attempt_copy(ctx: &Ctx<'_>, attempt: &Signed<AttemptRecord>) -> Result<()> {
+pub(crate) fn record_attempt(
+    ctx: &Ctx<'_>,
+    kind: &str,
+    attempt: &Signed<AttemptRecord>,
+) -> Result<()> {
     let mut key = attempt.statement.effect_id.as_bytes().to_vec();
     key.extend_from_slice(attempt.statement.attempt_id.as_bytes());
-    ctx.tx.put(kind::ATTEMPT_COPY, &key, attempt)
+    ctx.tx.put(kind, &key, attempt)
+}
+
+pub(crate) fn receive_attempt_copy(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: DeviceId,
+    attempt: &Signed<AttemptRecord>,
+) -> Result<()> {
+    let record = &attempt.statement;
+    if record.executor != sender
+        || record.effect_id != rtk_crypto::effect_id(&space, &record.request_id, b"")
+    {
+        return Ok(());
+    }
+    let Some(request) = crate::request::load(ctx.tx, space, record.request_id)? else {
+        return Ok(());
+    };
+    if !request
+        .claim
+        .is_some_and(|claim| claim.device == sender && claim.generation == record.claim_generation)
+    {
+        return Ok(());
+    }
+    let principal = crate::facts::principal_of(ctx.tx, sender)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    attempt.verify(&crate::facts::device_key(
+        ctx.tx, ctx.now, principal, sender,
+    )?)?;
+    record_attempt(ctx, kind::ATTEMPT_COPY, attempt)
 }
 
 /// After a restore (§4.6 rules 97–98): every effect this endpoint touched with no recorded

@@ -13,6 +13,7 @@ const COMPLETE: &str = "evidence-complete";
 const LAST_COMPLETE: &str = "evidence-last-complete";
 const PENDING: &str = "evidence-pending";
 pub(crate) const OUTCOME: &str = "recovered-outcome";
+pub(crate) const ATTEMPT: &str = "recovered-attempt";
 pub(crate) fn outcome_key(space: SpaceId, attempt: rtk_types::AttemptId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(attempt.as_bytes());
@@ -232,7 +233,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
                 intent.verify(&historical_key(ctx, record.statement.executor)?)?;
                 crate::effect::record_disclosure(ctx.tx, intent)?;
             }
-            crate::effect::record_attempt_copy(ctx, record)?;
+            crate::effect::record_attempt(ctx, ATTEMPT, record)?;
             crate::approval::restore_consumption(
                 ctx.tx,
                 event.approvals(),

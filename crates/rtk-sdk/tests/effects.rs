@@ -2011,3 +2011,92 @@ async fn evidence_replay_completes_after_reconciler_loses_authority() {
         t.c.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invented_attempt_copies_cannot_contradict_the_space_or_block_a_call() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4131, PrincipalKind::Human).await;
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 7).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let thread = t
+        .carol
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    // Carol never held a claim. Also exercise a copy bearing Bob's signature but carried
+    // by Carol, and a claimant's own copy with an invented argument commitment.
+    for (ordinal, author, sender, client) in [
+        (1, &t.carol, &t.carol, &t.c),
+        (2, &t.bob, &t.carol, &t.c),
+        (3, &t.bob, &t.bob, &t.b),
+    ] {
+        let key = author
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let attempt = rtk_proto::Signed::sign(
+            rtk_proto::AttemptRecord {
+                attempt_id: rtk_types::AttemptId::from_bytes([ordinal; 16]),
+                effect_id: rtk_crypto::effect_id(&t.space, &request, b""),
+                request_id: request,
+                claim_generation: Generation(1),
+                effect_class: rtk_types::EffectClass::E3,
+                executor: author.device,
+                time: t.pki.now(),
+                disclosure_ref: None,
+                args_commitment: rtk_proto::ArgsCommitment([91; 32]),
+            },
+            &key,
+        )
+        .unwrap();
+        let id = sender
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                t.space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Attempt(attempt)),
+            ))
+            .await
+            .unwrap();
+        let seq = client.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&t.bob.endpoint, || async {
+            t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e3_target(&fake),
+    );
+    assert!(matches!(
+        runner.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(
+        t.bob.endpoint.space_info(t.space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    assert_eq!(fake.counts().requests, 1);
+    // A complete authenticated replay ignores all the unjournaled copies, even if one
+    // arrived from the real claimant. The actual journaled outcome wins.
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert!(matches!(
+        runner.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(fake.counts().requests, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
