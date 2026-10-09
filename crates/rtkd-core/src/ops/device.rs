@@ -40,10 +40,17 @@ pub async fn dispatch(
                 },
             )
         }
+        (OperationId::DeviceGet, Request::DeviceGet(_)) => {
+            unavailable(operation, "device-set service assembly")
+        }
         (OperationId::Enroll, Request::Enroll(_)) | (OperationId::Recover, Request::Recover(_)) => {
             unavailable(operation, "enrollment and recovery ceremony channel")
         }
-        _ => unavailable(operation, "device operation mismatch"),
+        (OperationId::DeviceRevoke, Request::DeviceRevoke(_))
+        | (OperationId::DeviceRotate, Request::DeviceRotate(_)) => {
+            unavailable(operation, "device admission ceremony channel")
+        }
+        _ => Err(Error::malformed("device operation mismatch")),
     }
 }
 
