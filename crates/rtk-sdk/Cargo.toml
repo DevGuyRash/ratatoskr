@@ -28,6 +28,9 @@ rtk-store.workspace = true
 rtk-net.workspace = true
 rtk-kt.workspace = true
 rtk-labels.workspace = true
+rtk-broker.workspace = true
+rcgen.workspace = true
+toml = { workspace = true, features = ["display"] }
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true
@@ -41,7 +44,6 @@ data-encoding.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-rtk-broker.workspace = true
 rtk-testkit.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-store-pg.workspace = true

@@ -1006,7 +1006,7 @@ fn own_delivery(
 /// A sequenced item from an older generation of its space's sequencer than this endpoint has
 /// seen is fenced; a newer one raises that space's high-water mark (§18.2, §5.1). Generations
 /// are per space: each space has its own sequencer.
-fn observe_generation(
+pub(crate) fn observe_generation(
     tx: &Tx<'_>,
     space: SpaceId,
     generation: rtk_types::Generation,

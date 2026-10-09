@@ -1488,7 +1488,7 @@ fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     }
 }
 
-fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     let snapshot = if record.state == SpaceState::Rejoining {
         None
