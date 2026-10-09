@@ -90,10 +90,10 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
     };
     let other_tls = support::TlsPools::configure(&mut other).await;
     let other_db = other.create_database().await;
-    let other_pool = other_tls.pool(other.config(&other_db), 2);
-    let journal = PostgresJournalStore::from_pool(other_pool.clone(), &primary)
-        .await
-        .unwrap();
+    let journal =
+        PostgresJournalStore::from_pool(other_tls.pool(other.config(&other_db), 2), &primary)
+            .await
+            .unwrap();
     assert!(matches!(
         journal.qualification(),
         Qualification::Independent { .. }
@@ -130,10 +130,6 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         )
         .await
         .unwrap();
-    // The journal pool otherwise keeps an established socket to the stopped primary. Closing
-    // it before the simulated outage makes the expected journal-unavailable outcome immediate
-    // instead of waiting on an orphaned connection.
-    other_pool.close();
     other.stop("primary").await;
     let error = rtk_store::commit_journal_first(
         &primary,
