@@ -68,6 +68,7 @@ mod evidence;
 mod facts;
 mod governance;
 mod handoff;
+mod join;
 mod keys;
 pub mod local_broker;
 mod mention;
@@ -127,6 +128,7 @@ pub use facts::{
 };
 pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
 pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
+pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{

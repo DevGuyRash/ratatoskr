@@ -1672,12 +1672,24 @@ where
                 })
                 .await?;
             }
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => {
             let denial: Denial = frame.open()?;
             forward_denial(shared, &caller, denial).await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
@@ -1724,7 +1736,13 @@ where
             for cursor in local {
                 outbox.subscribe(shared, session, cursor).await?;
             }
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
@@ -1750,7 +1768,10 @@ where
             let space = handle(shared, request.space);
             let accepted = ask_session(session, retry, space, |reply| Command::JoinRequest {
                 caller,
+                request: request.request,
                 sealed: request.sealed,
+                response: request.response,
+                recipient: request.recipient,
                 reply,
             })
             .await?;
@@ -1768,7 +1789,13 @@ where
             shared
                 .push_registrations
                 .insert(caller.device, register.platform);
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_PUT) => {
             let put: crate::blob::BlobPut = frame.open()?;
@@ -1777,7 +1804,13 @@ where
                 .blobs
                 .put(caller.device, &put, shared.limits.max_blob_chunks)
                 .await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_SEAL) => {
             let seal: crate::blob::BlobSeal = frame.open()?;
@@ -1786,7 +1819,13 @@ where
                 .blobs
                 .seal(caller.device, &seal, shared.limits.max_blob_chunks)
                 .await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
@@ -1807,7 +1846,13 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             shared.blobs.delete(delete.space, &delete.blob).await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             let append: AttemptAppend = frame.open()?;

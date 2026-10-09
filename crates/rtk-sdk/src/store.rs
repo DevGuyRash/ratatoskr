@@ -51,6 +51,7 @@ pub(crate) mod kind {
     pub const SPACE: &str = "space";
     pub const THREAD: &str = "thread";
     pub const JOIN: &str = "join";
+    pub const JOIN_REQUEST: &str = "join-request";
     pub const AIRLOCK: &str = "airlock";
     pub const DIRECT_PROPOSAL: &str = "direct-proposal";
     pub const THREAD_ORIGIN: &str = "thread-origin";

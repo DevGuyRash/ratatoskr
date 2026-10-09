@@ -227,24 +227,57 @@ impl Endpoint {
                 };
             }
             let mut record = crate::space::load(ctx.tx, annotation.space)?;
-            let rtk_broker::wire::Notice::Policy(policy) = &delivery.notice else {
-                return Err(Outcome::TargetUnavailable.into());
-            };
-            if annotation.seq != rtk_types::Seq(1)
-                || record.cursor != rtk_types::Seq(0)
-                || record.policy.generation != rtk_types::Generation(1)
-                || **policy != initial_policy(&record)?
-            {
-                return Err(Outcome::PolicyDenied.into());
+            match &delivery.notice {
+                rtk_broker::wire::Notice::Policy(policy) => {
+                    if annotation.seq != rtk_types::Seq(1)
+                        || record.cursor != rtk_types::Seq(0)
+                        || record.policy.generation != rtk_types::Generation(1)
+                        || **policy != initial_policy(&record)?
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let info = crate::space::info(ctx, record.space)?;
+                    if annotation.epoch != info.epoch {
+                        return Err(Outcome::EpochStale.into());
+                    }
+                    crate::receive::observe_generation(
+                        ctx.tx,
+                        record.space,
+                        annotation.generation,
+                    )?;
+                    record.cursor = annotation.seq;
+                    crate::space::store(ctx.tx, &record)?;
+                    ctx.tx.put("broker-notice", &key, &delivery)
+                }
+                rtk_broker::wire::Notice::JoinRequest {
+                    requester,
+                    request,
+                    sealed,
+                } => {
+                    if *requester == record.policy.creator {
+                        return Err(Outcome::NotAdmitted.into());
+                    }
+                    let signed: rtk_proto::Signed<crate::join::JoinRequestEnvelope> =
+                        rtk_codec::from_slice(sealed)?;
+                    if signed.statement.request != *request
+                        || signed.statement.space != annotation.space
+                        || signed.statement.requester != *requester
+                    {
+                        return Err(Outcome::NotAdmitted.into());
+                    }
+                    signed.verify(&signed.statement.certificate.statement.device_key)?;
+                    if !record.policy.holds(ctx.principal()?, "admit")
+                        && !record.policy.holds(ctx.principal()?, "invite")
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    crate::join::store_join_request(ctx, signed.statement.clone())?;
+                    record.cursor = record.cursor.max(annotation.seq);
+                    crate::space::store(ctx.tx, &record)?;
+                    ctx.tx.put("broker-notice", &key, &delivery)
+                }
+                _ => Err(Outcome::TargetUnavailable.into()),
             }
-            let info = crate::space::info(ctx, record.space)?;
-            if annotation.epoch != info.epoch {
-                return Err(Outcome::EpochStale.into());
-            }
-            crate::receive::observe_generation(ctx.tx, record.space, annotation.generation)?;
-            record.cursor = annotation.seq;
-            crate::space::store(ctx.tx, &record)?;
-            ctx.tx.put("broker-notice", &key, &delivery)
         })
         .await
     }

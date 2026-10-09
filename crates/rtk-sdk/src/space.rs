@@ -1589,7 +1589,11 @@ fn earned_label(
     Ok(rtk_labels::labels::evaluate(&inputs, ctx.now))
 }
 
-fn invite(ctx: &mut Ctx<'_>, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
+pub(crate) fn invite(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    invitee: PrincipalId,
+) -> Result<Signed<Invitation>> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     let record = load(ctx.tx, space)?;

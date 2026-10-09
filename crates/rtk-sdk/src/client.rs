@@ -293,6 +293,32 @@ impl BrokerClient {
         Ok(response.open()?)
     }
 
+    /// Submit or poll one authenticated admission handoff.  The broker keeps the response
+    /// opaque; only the requester that owns the session can retrieve it.
+    pub async fn join_request(
+        &self,
+        space: rtk_types::SpaceId,
+        request: rtk_types::RequestId,
+        sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<rtk_types::PrincipalId>,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        let accepted: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::wire::JoinRequestSubmit {
+                    space,
+                    sealed,
+                    request,
+                    response,
+                    recipient,
+                },
+                timeout,
+            )
+            .await?;
+        Ok(accepted.data)
+    }
+
     /// Whether the broker was found regressed.
     pub fn regressed(&self) -> bool {
         matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })

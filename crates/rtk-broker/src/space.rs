@@ -150,7 +150,10 @@ pub(crate) enum Command {
     },
     JoinRequest {
         caller: Caller,
+        request: rtk_types::RequestId,
         sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     Evidence {
@@ -496,6 +499,8 @@ struct Actor<P, J> {
     deposed: bool,
     /// The burns decided here, which no queued frame of a burned item gets past.
     burns: Arc<crate::hub::Burns>,
+    /// Admission handoffs waiting for the requester to poll over its authenticated broker session.
+    join_responses: BTreeMap<(PrincipalId, rtk_types::RequestId), Vec<u8>>,
 }
 
 impl<P, J> Actor<P, J>
@@ -568,6 +573,7 @@ where
             cycles: WakeCycleDetector::default(),
             deposed: false,
             burns: Arc::default(),
+            join_responses: BTreeMap::new(),
             shared,
         };
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
@@ -924,10 +930,15 @@ where
             }
             Command::JoinRequest {
                 caller,
+                request,
                 sealed,
+                response,
+                recipient,
                 reply,
             } => {
-                let result = self.join_request(caller, sealed).await;
+                let result = self
+                    .join_request(caller, request, sealed, response, recipient)
+                    .await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2692,8 +2703,32 @@ where
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
     /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
     /// receive it as an instruction.
-    async fn join_request(&mut self, caller: Caller, sealed: Vec<u8>) -> BrokerResult<Accepted> {
+    async fn join_request(
+        &mut self,
+        caller: Caller,
+        request: rtk_types::RequestId,
+        sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
+    ) -> BrokerResult<Accepted> {
         self.shared.journals.require_not_fail_closed()?;
+        if let Some(response) = response {
+            if response.len() > self.shared.limits.max_frame_bytes / 2 {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            self.join_responses
+                .insert((recipient.unwrap_or(caller.principal), request), response);
+            return Ok(Accepted {
+                seq: None,
+                data: None,
+            });
+        }
+        if sealed.is_empty() {
+            return Ok(Accepted {
+                seq: None,
+                data: self.join_responses.remove(&(caller.principal, request)),
+            });
+        }
         let now = self.now();
         if !self.exists() || self.policy.visibility == Discoverability::Private {
             return Err(BrokerError::not_found());
@@ -2712,6 +2747,7 @@ where
         }
         let notice = Notice::JoinRequest {
             requester: caller.principal,
+            request,
             sealed,
         };
         let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
@@ -2721,6 +2757,7 @@ where
         let seq = self.sequence_notices(vec![(key, notice)], None).await?;
         Ok(Accepted {
             seq: seq.first().copied(),
+            data: None,
         })
     }
 

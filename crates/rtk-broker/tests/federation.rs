@@ -1563,7 +1563,14 @@ async fn routing(env: Env) {
                     assert_eq!(route.hops_left, MAX_HOPS);
                     assert_eq!(origin.certificate, alice_id.certificate);
                     assert_eq!(origin.credential, alice_id.credential);
-                    let accepted = Frame::wrap(frame.corr, &Accepted { seq: None }).unwrap();
+                    let accepted = Frame::wrap(
+                        frame.corr,
+                        &Accepted {
+                            seq: None,
+                            data: None,
+                        },
+                    )
+                    .unwrap();
                     fake.send(&PeerMessage::Response {
                         id,
                         frames: vec![accepted],
@@ -1590,6 +1597,7 @@ async fn routing(env: Env) {
                 0,
                 &Accepted {
                     seq: Some(Seq(marker)),
+                    data: None,
                 },
             )
             .unwrap(),
@@ -2455,7 +2463,14 @@ proptest::proptest! {
                 hops_left,
             },
             device: rtk_types::DeviceId::from_bytes([7; 16]),
-            frame: Frame::wrap(id, &rtk_broker::wire::Accepted { seq: None }).unwrap(),
+            frame: Frame::wrap(
+                id,
+                &rtk_broker::wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )
+            .unwrap(),
         };
         let encoded = request.encode().unwrap();
         proptest::prop_assert_eq!(PeerMessage::decode(&encoded).unwrap(), request);
