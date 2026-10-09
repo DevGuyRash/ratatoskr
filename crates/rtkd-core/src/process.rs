@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{ffi::OsString, path::PathBuf};
+use std::ffi::OsString;
 
 /// Closed platform names prevent unit-name, command and role-identity injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -12,8 +12,6 @@ pub enum BridgePlatform {
     Discord,
     Sms,
     Teams,
-    Matrix,
-    Telegram,
     Voice,
 }
 impl BridgePlatform {
@@ -25,8 +23,6 @@ impl BridgePlatform {
             Self::Discord => "discord",
             Self::Sms => "sms",
             Self::Teams => "teams",
-            Self::Matrix => "matrix",
-            Self::Telegram => "telegram",
             Self::Voice => "voice",
         }
     }
@@ -83,29 +79,12 @@ impl ProcessRole {
                     "discord" => BridgePlatform::Discord,
                     "sms" => BridgePlatform::Sms,
                     "teams" => BridgePlatform::Teams,
-                    "matrix" => BridgePlatform::Matrix,
-                    "telegram" => BridgePlatform::Telegram,
                     "voice" => BridgePlatform::Voice,
                     _ => return Err(Error::malformed("bridge platform")),
                 };
                 Ok(Self::Bridge(platform))
             }
             _ => Err(Error::malformed("process role arguments")),
-        }
-    }
-}
-
-/// The same signed binary is re-executed for each role; no shell interpolation or ambient env.
-#[derive(Clone, Debug)]
-pub struct RoleCommand {
-    pub executable: PathBuf,
-    pub role: ProcessRole,
-}
-impl RoleCommand {
-    pub fn new(executable: impl Into<PathBuf>, role: ProcessRole) -> Self {
-        Self {
-            executable: executable.into(),
-            role,
         }
     }
 }

@@ -473,6 +473,29 @@ fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
 }
 
 #[test]
+fn bridge_roles_are_limited_to_the_specified_platforms() {
+    for platform in [
+        "email", "slack", "github", "discord", "sms", "teams", "voice",
+    ] {
+        let role = ProcessRole::parse(&["bridge".into(), platform.into()]).unwrap();
+        assert_eq!(role.name(), format!("bridge-{platform}"));
+        assert_eq!(
+            role.argv(),
+            vec![std::ffi::OsString::from("bridge"), platform.into()]
+        );
+    }
+    for platform in ["matrix", "telegram"] {
+        assert_eq!(
+            ProcessRole::parse(&["bridge".into(), platform.into()])
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+        assert!(serde_json::from_str::<BridgePlatform>(&format!("\"{platform}\"")).is_err());
+    }
+}
+
+#[test]
 fn process_form_contracts_use_fresh_placeholders_and_refuse_namespace_veiling() {
     let mut rng = rand_chacha::ChaCha20Rng::from_seed([1; 32]);
     let handle = SecretHandleId::from_bytes([3; 16]);
