@@ -260,7 +260,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 );
                 if platform == "slack" {
                     let request: rtk_custodian::adapter::platform::Request =
-                        serde_json::from_slice(call.content.as_ref().unwrap()).unwrap();
+                        rtk_codec::from_slice(call.content.as_ref().unwrap()).unwrap();
                     let rtk_custodian::adapter::platform::Request::Socket { acknowledge, .. } =
                         request
                     else {
