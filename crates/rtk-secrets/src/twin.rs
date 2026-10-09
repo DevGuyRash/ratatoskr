@@ -408,6 +408,32 @@ impl TwinGate {
         self.completed.insert(release);
         Ok(())
     }
+    /// Recover an interrupted call with no proof of non-observation. Retain every
+    /// charge, tombstone the release, and permit a fresh call. Never recompute it.
+    pub fn recover_pending(
+        &mut self,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<bool> {
+        let Some((release, capacity)) = self.pending else {
+            return Ok(false);
+        };
+        let mut next = ledgers.clone();
+        for id in [self.pair.primary, self.pair.twin] {
+            next.get_mut(&id)
+                .ok_or_else(|| Error::denied("missing twin lineage"))?
+                .consume(alarm_id(release))?;
+        }
+        if capacity.factor() > 1 {
+            next.get_mut(&self.pair.primary)
+                .ok_or_else(|| Error::denied("missing primary"))?
+                .consume(release)?;
+        }
+        *ledgers = next;
+        self.pending = None;
+        self.reissued = false;
+        self.completed.insert(release);
+        Ok(true)
+    }
     /// The driver runs both requests concurrently, in injected random order on independent
     /// connections. Call only after reserving any declared identifier capacity; a successful
     /// comparison is a release decision, not an I/O or durability acknowledgment.

@@ -355,7 +355,9 @@ impl UseState {
         self.revealed_agents.clear();
         Ok(())
     }
-    fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
+    /// Check current generation, revocation, expiry, burn and feed freshness without spending.
+    /// Used for a secondary twin credential before its envelope is opened.
+    pub fn live(&self, policy: &UsePolicy, now: Timestamp, as_of: Timestamp) -> Result<()> {
         if policy.handle != self.handle
             || policy.generation != self.generation
             || self.held != self.generation

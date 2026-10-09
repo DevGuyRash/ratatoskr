@@ -200,6 +200,7 @@ impl Custodian {
         if !halted {
             // CI-4′: a release reserved before a crash is settled before anything else runs.
             custodian.settle_open_releases().await?;
+            custodian.settle_pending_twins().await?;
             Box::pin(custodian.recover_issued()).await?;
         }
         Ok(custodian)

@@ -342,6 +342,9 @@ impl Custodian {
                     if let Some((primary_id, primary, twin)) = pair
                         && let Some(clause) = mra2_clause(&primary.bundle.policy)
                         && clause.twin == Some(twin.version)
+                        && !txn.twin(&primary_id).is_some_and(|gate| {
+                            gate.matches(clause, primary.lineage, primary.bundle.policy.creator)
+                        })
                         && let UseForm::Bound {
                             adapter, operation, ..
                         } = &clause.form

@@ -110,6 +110,20 @@ fn as_projection(fields: &BTreeMap<String, Vec<u8>>) -> rtk_secrets::twin::Proje
 }
 
 impl Custodian {
+    pub(crate) async fn settle_pending_twins(&self) -> Result<()> {
+        self.transact(|txn, _| {
+            for id in txn.handle_ids() {
+                if let Some(mut gate) = txn.twin(&id).cloned() {
+                    let (_, ledgers) = txn.releases_and_ledgers();
+                    if gate.recover_pending(ledgers)? {
+                        txn.put_twin(id, gate);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
     /// One twin-gated read. Returns the released projection (only matched fields) and whether
     /// scrubbing found the value, or `sealed` after a persistent mismatch.
     pub(crate) async fn twin_read(
@@ -132,14 +146,6 @@ impl Custodian {
                     .ok_or_else(|| Error::denied("twin missing"))
             })
             .await?;
-        let twin_value = self
-            .open_envelope(
-                twin.envelope
-                    .clone()
-                    .ok_or_else(|| Error::denied("twin burned"))?,
-                twin.bundle.policy.clone(),
-            )
-            .await?;
         let charge = TwinCharge {
             release: admitted.release(),
             primary_slice: record.leak_slice,
@@ -147,6 +153,16 @@ impl Custodian {
             custodian: self.inner.keys.custodian_id(),
         };
         self.transact(|txn, _| {
+            let current = txn
+                .handle(&twin_id)
+                .ok_or_else(|| Error::denied("twin missing"))?;
+            current.state.live(&current.bundle.policy, now, now)?;
+            if current.version != twin.version {
+                return Err(rtk_types::Outcome::EpochStale.into());
+            }
+            if txn.registry().version(twin.version).is_some() {
+                txn.registry().usable(twin.version, now)?;
+            }
             let mut gate = txn
                 .twin(&primary_id)
                 .cloned()
@@ -157,6 +173,15 @@ impl Custodian {
             Ok(())
         })
         .await?;
+        rtk_env::failpoint!("custodian.twin.after_prepare")?;
+        let twin_value = self
+            .open_envelope(
+                twin.envelope
+                    .clone()
+                    .ok_or_else(|| Error::denied("twin burned"))?,
+                twin.bundle.policy.clone(),
+            )
+            .await?;
         let adapter = prepared
             .adapter
             .clone()
@@ -174,7 +199,25 @@ impl Custodian {
                 let (t, p) = tokio::join!(run_twin, run_primary);
                 (p, t)
             };
-            let (primary, twin_projection) = (primary?, twin_projection?);
+            let (primary, twin_projection) = match (primary, twin_projection) {
+                (Ok(primary), Ok(twin)) => (primary, twin),
+                (Err(error), _) | (_, Err(error)) => {
+                    // No projection or alarm escaped this call. Resolve the reservation
+                    // before returning the value-free transport refusal.
+                    self.transact(|txn, _| {
+                        let mut gate = txn
+                            .twin(&primary_id)
+                            .cloned()
+                            .ok_or_else(|| Error::denied("twin gate missing"))?;
+                        let (_, ledgers) = txn.releases_and_ledgers();
+                        gate.abort_unobserved(ledgers)?;
+                        txn.put_twin(primary_id, gate);
+                        Ok(())
+                    })
+                    .await?;
+                    return Err(error);
+                }
+            };
             let primary_fields = primary.canonical_fields();
             let twin_fields = twin_projection.canonical_fields();
             let decision = self

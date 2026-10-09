@@ -30,6 +30,8 @@ struct Acme {
     hangup: bool,
     delay_ms: u64,
     orders: u64,
+    twin_scope: Option<String>,
+    omit_subject: bool,
 }
 
 fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
@@ -50,7 +52,7 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             s.keys.push(token.clone());
             return Reply::Json(
                 200,
-                json!({"access_token": token, "token_type": "bearer", "expires_in": 3600}),
+                json!({"access_token": token, "token_type": "bearer", "expires_in": 3600, "sub":if s.omit_subject { None } else { Some("account-1") }, "scope":if index == 1 { s.twin_scope.as_deref().unwrap_or("orders:read") } else { "orders:read" }}),
             );
         }
         let key = seen
@@ -61,6 +63,9 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
         let Some(key) = key.filter(|k| s.keys.contains(k)) else {
             return Reply::Json(401, json!({"error": "unauthorized"}));
         };
+        if s.hangup {
+            return Reply::Hangup;
+        }
         let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
             let cents = if s.reflect {
                 i64::from(key.as_bytes()[5] - b'0')
@@ -114,12 +119,21 @@ struct World {
 
 impl World {
     async fn start(reviewed: bool) -> Self {
-        let env = Env::new();
+        Self::with_store(reviewed, None).await
+    }
+    async fn with_store(reviewed: bool, store: Option<rtk_custodian::StoreConfig>) -> Self {
+        let mut env = Env::new();
+        env.key_store = key_file(env.dir.path());
         let state = Arc::new(Mutex::new(Acme::default()));
         let ca = rtk_testkit::TestCa::new();
         let fake = Fake::start(&ca, acme(state.clone())).await;
         let mut config = env.config();
+        if let Some(store) = store {
+            config.store = store;
+        }
         config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
+        std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
+        std::fs::write(env.dir.path().join("origin"), &fake.origin).unwrap();
         if reviewed {
             config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
         }
@@ -860,6 +874,18 @@ fn get_order(
 /// Exchange a primary and its twin at the fake issuer and hand both to the custodian, with the
 /// primary's `get_order` twin-gated (Appendix G AT-G0).
 async fn exchanged_pair(world: &World) -> (UsePolicy, UsePolicy) {
+    let (primary, twin, _, armed) = exchange_pair(world).await;
+    armed.unwrap();
+    (primary, twin)
+}
+async fn exchange_pair(
+    world: &World,
+) -> (
+    UsePolicy,
+    UsePolicy,
+    rtk_proto::SecretPayload,
+    rtk_custodian::Result<rtk_types::SecretHandle>,
+) {
     {
         let mut acme = world.acme.lock().unwrap();
         acme.issued = vec![
@@ -949,8 +975,8 @@ async fn exchanged_pair(world: &World) -> (UsePolicy, UsePolicy) {
         .unwrap();
     let mut facts = world.creator.facts(IngestOrigin::Exchange);
     facts.twin_of = Some(primary.handle);
-    world.custodian.accept(twin_payload, facts).await.unwrap();
-    (primary, twin)
+    let armed = world.custodian.accept(twin_payload.clone(), facts).await;
+    (primary, twin, twin_payload, armed)
 }
 
 /// SEC-7.11-CREATE-GEN-EXCH (exchange), APX-G-TWIN-GATED-READ (AT-G0, AT-G1): reads run under
@@ -1865,4 +1891,159 @@ async fn dot_segments_cannot_leave_the_reviewed_http_template() {
             .await,
     );
     assert_eq!(world.fake.seen()[0].path, "/v1/orders/order.1");
+}
+
+async fn twin_recovery_and_duplicate_checks(world: &World) {
+    let (primary, twin, envelope, armed) = exchange_pair(world).await;
+    armed.unwrap();
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let call = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    world.acme.lock().unwrap().hangup = true;
+    assert!(matches!(
+        world.custodian.use_secret(call()).await.result,
+        UseResult::Refused(_)
+    ));
+    world.acme.lock().unwrap().hangup = false;
+    done(&world.custodian.use_secret(call()).await);
+    assert_eq!(
+        world
+            .custodian
+            .explain(primary.handle)
+            .await
+            .unwrap()
+            .spent_bits,
+        0.0
+    );
+    world.acme.lock().unwrap().reflect = true;
+    assert_eq!(
+        done(&world.custodian.use_secret(call()).await),
+        rtk_custodian::protocol::SEALED
+    );
+    let reads = world.fake.seen().len();
+    let mut facts = world.creator.facts(IngestOrigin::Exchange);
+    facts.twin_of = Some(primary.handle);
+    world.custodian.accept(envelope, facts).await.unwrap();
+    let answer = world.custodian.use_secret(call()).await;
+    if let UseResult::Done { output, .. } = answer.result {
+        assert!(!String::from_utf8_lossy(&output).contains("total_cents"));
+    }
+    assert!(
+        world.fake.seen().len() <= reads + 1,
+        "duplicate never rearms the quarantined pair"
+    );
+    assert_eq!(
+        world
+            .custodian
+            .explain(twin.handle)
+            .await
+            .unwrap()
+            .spent_bits,
+        1.0
+    );
+}
+#[tokio::test]
+async fn twin_failures_resolve_and_duplicates_keep_quarantine_on_sqlite() {
+    twin_recovery_and_duplicate_checks(&World::start(true).await).await;
+}
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn twin_failures_resolve_and_duplicates_keep_quarantine_on_postgres() {
+    let cluster = rtk_testkit::PgCluster::start()
+        .await
+        .expect("PostgreSQL available");
+    let db = cluster.create_database().await;
+    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+        cluster.config(&db),
+        tokio_postgres::NoTls,
+    ))
+    .max_size(4)
+    .runtime(deadpool_postgres::Runtime::Tokio1)
+    .build()
+    .unwrap();
+    twin_recovery_and_duplicate_checks(
+        &World::with_store(true, Some(rtk_custodian::StoreConfig::Postgres(pool))).await,
+    )
+    .await;
+}
+#[tokio::test]
+async fn twin_is_checked_for_current_revocation_before_either_credential_is_sent() {
+    let world = World::start(true).await;
+    let (primary, twin) = exchanged_pair(&world).await;
+    world.custodian.revoke(twin.handle).await.unwrap();
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let before = world.fake.seen().len();
+    let answer = world
+        .custodian
+        .use_secret(cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        ))
+        .await;
+    assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
+    assert_eq!(world.fake.seen().len(), before);
+}
+#[tokio::test]
+async fn a_child_crash_with_a_pending_twin_retains_charge_and_allows_a_fresh_read() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let World {
+        mut env,
+        fake,
+        creator,
+        custodian,
+        acme: _,
+    } = world;
+    drop(custodian);
+    env.key_store = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let call = || {
+        cell.call(
+            &creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        )
+    };
+    crash_in_child(
+        env.dir.path(),
+        "crash_child",
+        &ChildCall::Use(Box::new(call())),
+        "custodian.twin.after_prepare",
+    )
+    .await;
+    let ca = std::fs::read(env.dir.path().join("ca.der")).unwrap();
+    let mut config = child_config(env.dir.path(), env.clock.clone());
+    config.network = Some(network_with_root(
+        ca.into(),
+        &[&fake.origin],
+        env.clock.clone(),
+    ));
+    let custodian = Custodian::open(config).await.unwrap();
+    assert_eq!(
+        custodian.explain(primary.handle).await.unwrap().spent_bits,
+        1.0
+    );
+    done(&custodian.use_secret(call()).await);
+    assert_eq!(
+        custodian.explain(primary.handle).await.unwrap().spent_bits,
+        1.0
+    );
 }
