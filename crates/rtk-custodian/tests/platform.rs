@@ -1253,7 +1253,7 @@ async fn twilio_message_lookup_uses_a_fixed_read_only_resource() {
     let profile = Profile {
         platform: "twilio".into(),
         account: "account".into(),
-        gateway: String::new(),
+        gateway: "https://callback.example.test/inbound".into(),
         gateway_pin: [0; 32],
     };
     let request = Request::TwilioMessage {
