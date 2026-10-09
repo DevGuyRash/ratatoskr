@@ -49,7 +49,7 @@ where
         .await
         .unwrap()
         .main_thread;
-    let rights = [
+    let rights: BTreeSet<Right> = [
         "read",
         "send",
         "claim",
@@ -67,7 +67,7 @@ where
             source,
             alice.principal,
             AuthorityRules {
-                rights: Some(rights),
+                rights: Some(rights.clone()),
                 ..Default::default()
             },
         )
@@ -130,6 +130,84 @@ where
         audience: [alice.principal, carol.principal].into_iter().collect(),
         projection: true,
     };
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(plan.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "bare project and declassify rights do not authorize an unscoped disclosure"
+    );
+    let id = bob
+        .endpoint
+        .publish_authority(
+            source,
+            alice.principal,
+            AuthorityRules {
+                rights: Some(rights),
+                export_grants: ["project", "declassify"]
+                    .into_iter()
+                    .map(|right| rtk_sdk::ExportGrant {
+                        right: Right::new(right).unwrap(),
+                        source_thread: Some(source_thread),
+                        destination,
+                        audience: plan.audience.clone(),
+                        issued_at: pki.now(),
+                        expiry: pki.now().saturating_add(DurationMs::from_mins(10)),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut wrong_audience = plan.clone();
+    wrong_audience.audience.remove(&carol.principal);
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(wrong_audience)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let other_thread = bob
+        .endpoint
+        .create_thread(source, "outside the grant".into())
+        .await
+        .unwrap();
+    let id = bob
+        .endpoint
+        .send_text(source, other_thread, "outside source scope".into())
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut wrong_source = plan.clone();
+    wrong_source.sources = vec![bob.endpoint.sent_ref(id).await.unwrap()];
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(wrong_source)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     assert_eq!(
         alice
             .endpoint

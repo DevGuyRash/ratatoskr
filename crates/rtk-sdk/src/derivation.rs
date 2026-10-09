@@ -229,11 +229,6 @@ fn prepare(
     crate::space::require_sendable(&record)?;
     crate::space::require_sendable(&dest)?;
     let me = ctx.principal()?;
-    if !record.policy.holds(me, "declassify")
-        || (plan.projection && !record.policy.holds(me, "project"))
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
     let members = crate::space::roster(ctx, plan.destination)?;
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
@@ -265,6 +260,40 @@ fn prepare(
         let held = crate::receive::message(ctx.tx, source, reference.seq)?
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        let permits = |right: &str| {
+            record.policy.authority.get(&me).is_some_and(|snapshot| {
+                let rules = &snapshot.statement.rules;
+                !rules.revoked
+                    && !rules.restrictions.pause_dispatch
+                    && !rules.restrictions.stop_execution
+                    && !rules
+                        .restrictions
+                        .denied_operations
+                        .contains(if plan.projection {
+                            "fork"
+                        } else {
+                            "cross-post"
+                        })
+                    && !rules
+                        .restrictions
+                        .denied_rights
+                        .iter()
+                        .any(|denied| denied.as_str() == right || denied.as_str() == "*")
+                    && rules.export_grants.iter().any(|grant| {
+                        grant.right.as_str() == right
+                            && grant
+                                .source_thread
+                                .is_none_or(|thread| thread == held.header.statement.thread)
+                            && grant.destination == plan.destination
+                            && grant.audience == plan.audience
+                            && grant.issued_at <= ctx.now
+                            && ctx.now < grant.expiry
+                    })
+            })
+        };
+        if !permits("declassify") || (plan.projection && !permits("project")) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
             .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
         total = total

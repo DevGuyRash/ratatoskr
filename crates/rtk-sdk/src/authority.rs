@@ -13,6 +13,18 @@ use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// A disclosure grant scoped to this snapshot's source space, an optional source thread,
+/// and an exact destination audience (§7.9). A bare role right does not supply this scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportGrant {
+    pub right: Right,
+    pub source_thread: Option<rtk_types::ThreadId>,
+    pub destination: SpaceId,
+    pub audience: BTreeSet<PrincipalId>,
+    pub issued_at: Timestamp,
+    pub expiry: Timestamp,
+}
+
 /// Current scoped policy inputs. Missing class declarations confer no class-qualified rights.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityRules {
@@ -20,6 +32,8 @@ pub struct AuthorityRules {
     pub rights: Option<BTreeSet<Right>>,
     /// Current scoped grants, checked by `rtk-policy` at use time.
     pub grants: Vec<ScopedGrant>,
+    #[serde(default)]
+    pub export_grants: Vec<ExportGrant>,
     /// Constraints inherited by all this member's delegated operations.
     pub inherited: InheritedConstraints,
     /// Mandatory restrictions, including policy revocations and andon.
@@ -41,6 +55,7 @@ impl Default for AuthorityRules {
         Self {
             rights: None,
             grants: Vec::new(),
+            export_grants: Vec::new(),
             inherited: InheritedConstraints::new(BTreeSet::new()),
             restrictions: MandatoryRestrictions::default(),
             member: None,
@@ -87,6 +102,7 @@ pub(crate) fn verify(
         || value.at > ctx.now
         || value.generation <= Generation(1)
         || value.rules.grants.len() > 1024
+        || value.rules.export_grants.len() > 1024
         || value.rules.contained_secret_uses.len() > 64
         || value
             .rules
@@ -129,6 +145,19 @@ fn validate_rules(
             grant.expiry,
             grant.authority_generation,
         )?;
+        granted.insert(grant.right.clone());
+    }
+    for grant in &rules.export_grants {
+        if !matches!(grant.right.as_str(), "project" | "declassify")
+            || grant.issued_at > ctx.now
+            || grant.expiry <= grant.issued_at
+            || grant.expiry.saturating_since(grant.issued_at)
+                > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
+            || grant.audience.is_empty()
+            || grant.audience.len() > 1024
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
         granted.insert(grant.right.clone());
     }
     if !rules.revoked && record.policy.kind == crate::SpaceKind::Group {
