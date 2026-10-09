@@ -496,7 +496,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             protected.platform_request(&mirror).unwrap(),
             protected.bound_request(&mirror, "team").unwrap(),
         ] {
-            let body = String::from_utf8(request.body).unwrap();
+            let body = String::from_utf8_lossy(&request.body);
             assert!(
                 !body.contains(canary),
                 "caller protection must survive content disagreement"
