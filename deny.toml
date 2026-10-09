@@ -51,6 +51,10 @@ wildcards = "deny"
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
 skip = [
+    # The reviewed broker Raft implementation and the adopted OpenPGP stack require
+    # incompatible derive-helper majors; skip only the exact older pair.
+    { crate = "derive_more@1.0.0", reason = "openraft 0.9.25 requires derive_more 1.0; pgp 0.21 requires derive_more 2" },
+    { crate = "derive_more-impl@1.0.0", reason = "proc-macro companion pinned exactly by derive_more 1.0 under openraft 0.9.25; pgp 0.21 requires derive_more 2" },
     # rtkd-core's reviewed mDNS dependency fixes older socket and Windows API generations.
     { crate = "socket2@0.5.10", reason = "mdns-sd 0.13 requires socket2 0.5; tokio and hyper-util require socket2 0.6" },
     { crate = "windows-sys@0.52.0", reason = "socket2 0.5 under mdns-sd 0.13 requires windows-sys 0.52; tokio and socket2 0.6 use windows-sys 0.61" },

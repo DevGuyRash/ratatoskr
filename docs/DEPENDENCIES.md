@@ -720,6 +720,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** PostgreSQL lease rows alone do not provide the specified broker-majority behavior; a local Raft implementation would duplicate a security-critical adopted protocol.
 - **Attack surface:** parses authenticated cluster RPCs, owns election/replication tasks and touches durable metadata. Broker admission bounds client writes, RPC sizes and snapshot offsets; outbound connections use rtk-net and pinned mutual TLS. The upstream dependency tree includes serialization, Tokio and command-configuration helpers; the broker does not expose an unauthenticated administrative API. No independent review status is claimed.
 - **Features:** `default-features = false`, `serde`, `storage-v2`; optional through rtk-broker's `raft` feature, absent from its minimal build.
+- **Version convergence:** OpenRaft 0.9.25 requires `derive_more` 1.0, which pins `derive_more-impl` exactly to 1.0.0; the adopted `pgp` 0.21 requires `derive_more` 2. Cargo cannot unify those upstream major-version requirements. `deny.toml` records only the exact older pair (`derive_more@1.0.0`, `derive_more-impl@1.0.0`), so additional versions still fail the duplicate-version policy.
 
 ### `vt100`
 
