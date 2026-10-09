@@ -1221,22 +1221,20 @@ where
     let connection = hyper::server::conn::http1::Builder::new()
         .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
         .with_upgrades();
-    let serving = shared.tracker.spawn({
-        let cancel = shared.cancel.clone();
-        async move {
-            tokio::select! {
-                _ = connection => {}
-                () = cancel.cancelled() => {}
-            }
-        }
-    });
-    let upgrade = within(cancel, deadline, "peer upgrade deadline", upgraded_rx)
-        .await?
-        .map_err(|_| BrokerError::Failed("peer upgrade"))?;
-    let upgraded = within(cancel, deadline, "peer upgrade deadline", upgrade)
-        .await?
-        .map_err(|_| BrokerError::Failed("peer upgrade"))?;
-    drop(serving);
+    // Hyper finishes this connection when it hands the socket to the upgrade. Keep the
+    // future here so timeout, shutdown and errors drop the socket before the inbound
+    // task releases its admission permit; a spawned connection would outlive that permit.
+    let upgraded = within(cancel, deadline, "peer upgrade deadline", async move {
+        connection
+            .await
+            .map_err(|_| BrokerError::Failed("peer HTTP connection"))?;
+        upgraded_rx
+            .await
+            .map_err(|_| BrokerError::Failed("peer upgrade"))?
+            .await
+            .map_err(|_| BrokerError::Failed("peer upgrade"))
+    })
+    .await??;
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));

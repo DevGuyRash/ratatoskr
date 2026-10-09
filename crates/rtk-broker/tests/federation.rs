@@ -34,6 +34,7 @@ on_both! {
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
+    a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
@@ -672,6 +673,96 @@ async fn peer_listener_bound(env: Env) {
     assert!(a.running.peered(fake.id), "the live link is unaffected");
     drop(fake);
     a.stop().await;
+}
+
+/// A pinned peer that completes TLS but withholds the HTTP upgrade cannot outlive the
+/// handshake deadline or consume tasks outside the admission bound (F2, §4.9 edge hardening).
+/// Exercise both an idle TLS socket and a partial HTTP header, through the library and the
+/// real binary, then prove a complete peer handshake still works and shutdown closes a stall.
+async fn peer_upgrade_deadline(env: Env) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let foreign = Org::new(false);
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [foreign.id].into(),
+        kt: peer_kt([foreign.id]),
+        handle_domains: BTreeSet::new(),
+    };
+    let stalled = || async {
+        // More connections than the four-place admission bound, without closing them from
+        // this end: every deadline must release its socket and make its place reusable.
+        let mut sockets = Vec::new();
+        for attempt in 0..6 {
+            let mut tls = peer_tls(&site, ca.root(), Some(&cert), None).await.unwrap();
+            if attempt % 2 != 0 {
+                tls.write_all(b"GET /v1/federation HTTP/1.1\r\nHost: a.peers.test\r\n")
+                    .await
+                    .unwrap();
+            }
+            let mut byte = [0];
+            let ended = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut byte))
+                .await
+                .expect("the broker closes the stalled upgrade at its deadline");
+            assert!(
+                matches!(ended, Ok(0) | Err(_)),
+                "socket remains open: {ended:?}"
+            );
+            sockets.push(tls);
+        }
+    };
+    let broker = site
+        .start(
+            &env,
+            vec![pin.clone()],
+            Start {
+                limits: rtk_broker::config::Limits {
+                    handshake_timeout_ms: 500,
+                    ..Start::default().limits
+                },
+                trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let baseline = broker.running.tasks();
+    stalled().await;
+    tokio::time::timeout(WAIT, async {
+        while broker.running.tasks() != baseline {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no HTTP task outlives its timed-out inbound connection");
+    let fake = FakePeer::connect(&site, &ca, &cert, key.clone(), None).await;
+    wait_peered(&broker, fake.id).await;
+    drop(fake);
+    broker.stop().await;
+
+    let config = site.config(
+        &env,
+        &ca,
+        &[pin],
+        &[&env.org.anchor, &foreign.anchor],
+        "handshake_timeout_ms = 500",
+    );
+    let process = Process::spawn(&config, None, false).await;
+    stalled().await;
+    let fake = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    drop(fake);
+    let mut tls = peer_tls(&site, ca.root(), Some(&cert), None).await.unwrap();
+    process.stop().await;
+    let ended = tokio::time::timeout(WAIT, tls.read(&mut [0]))
+        .await
+        .expect("shutdown closes a stalled upgrade too");
+    assert!(matches!(ended, Ok(0) | Err(_)));
 }
 
 /// A question to a peer (here a handle lookup through the peer hosting its domain) waits for

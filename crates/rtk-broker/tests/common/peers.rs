@@ -209,6 +209,46 @@ impl Site {
         env.start_with(&self.stores, self.seed, options, Some(settings))
             .await
     }
+
+    /// Configure this same site as a real broker process, keeping its keys and stores.
+    pub fn config(
+        &self,
+        env: &Env,
+        ca: &PeerCa,
+        peers: &[Peer],
+        anchors: &[&rtk_broker::TrustAnchor],
+        extra: &str,
+    ) -> std::path::PathBuf {
+        let state = env.path(&format!("{}-process", self.name));
+        std::fs::create_dir_all(&state).unwrap();
+        super::private_file(&state.join("broker.seed"), &self.seed);
+        super::private_file(&state.join("peer-key.pem"), self.cert.key_pem().as_bytes());
+        std::fs::write(state.join("peer-cert.pem"), &self.cert.cert_pem).unwrap();
+        std::fs::write(state.join("peer-ca.pem"), ca.root_pem()).unwrap();
+        let mut section = format!(
+            "{extra}\n[federation]\nlisten = \"{}\"\n\
+             tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n",
+            self.address()
+        );
+        for (index, peer) in peers.iter().enumerate() {
+            let kt = format!("peer-{index}-kt.rce");
+            std::fs::write(state.join(&kt), rtk_codec::to_vec(&peer.kt).unwrap()).unwrap();
+            section.push_str(&format!(
+                "[[federation.peers]]\nkey = \"{}\"\nname = {:?}\n\
+                 address = \"{}\"\nca = \"peer-ca.pem\"\n\
+                 orgs = {:?}\nhandle_domains = {:?}\nkt = {kt:?}\n",
+                data_encoding::HEXLOWER.encode(&peer.key.to_bytes()),
+                peer.name,
+                peer.address,
+                peer.orgs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                peer.handle_domains.iter().collect::<Vec<_>>(),
+            ));
+        }
+        super::write_config_for(env, &state, &self.stores, anchors, &section)
+    }
 }
 
 /// Wait until `broker` has a link to `peer`.
