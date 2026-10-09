@@ -11,6 +11,7 @@
 //! thread, never on a runtime worker, and may call client operations. There are no detached
 //! FFI workers: each client owns its runtime and SDK broker driver; free closes and joins it.
 
+mod driver;
 mod handles;
 mod operations;
 
@@ -22,7 +23,7 @@ use std::time::Duration;
 
 use handles::{Configuration, Resource};
 use rtk_identity::EnrollmentToken;
-use rtk_sdk::{BrokerClient, Connector, Endpoint, EndpointConfig, SdkError, WssConnector};
+use rtk_sdk::{Connector, Endpoint, EndpointConfig, SdkError, WssConnector};
 use rtk_store::EndpointStore;
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::json;
@@ -133,7 +134,7 @@ fn sdk_error(slot: handles::Reservation, error: SdkError) -> Result<RtkResult, O
 
 struct Session {
     endpoint: Endpoint,
-    broker: Option<BrokerClient>,
+    broker: Option<driver::Driver>,
 }
 
 struct Client {
@@ -203,7 +204,7 @@ pub fn prepare_existing(endpoint: Endpoint) -> Result<u64, Outcome> {
 /// Provision an outbound WSS connector built under the host's `rtk-net` network policy.
 /// The connector is consumed once by `rtk_client_connect`; its handle still needs freeing.
 pub fn prepare_connector(connector: WssConnector) -> Result<u64, Outcome> {
-    handles::insert(Resource::Connector(Mutex::new(Some(connector))))
+    handles::insert(Resource::Connector(Box::new(Mutex::new(Some(connector)))))
 }
 
 /// Provision a zeroizing enrollment token. C can use the handle for `enrollment-proof` and
@@ -223,7 +224,7 @@ pub fn connect<C: Connector>(client: u64, connector: C) -> Result<(), Outcome> {
         return Err(Outcome::CasConflict);
     }
     let _enter = client.runtime.enter();
-    session.broker = Some(BrokerClient::start(session.endpoint.clone(), connector));
+    session.broker = Some(driver::Driver::start(session.endpoint.clone(), connector));
     Ok(())
 }
 
@@ -294,9 +295,10 @@ pub extern "C" fn rtk_client_connect(client: u64, connector: u64) -> RtkResult {
 /// Execute a UTF-8 JSON frontend operation. `value`, when nonzero, is an owned JSON buffer.
 ///
 /// # Safety
-/// For nonzero `len <= MAX_BYTES`, `data` must point to `len` initialized readable bytes in
-/// one allocation, unchanged for this call. Null is accepted only for zero length. No pointer
-/// is retained. Invalid UTF-8/JSON, oversized input and null with nonzero length are refused.
+/// For non-null `data` and nonzero `len <= MAX_BYTES`, `data` must point to `len` initialized
+/// readable bytes in one allocation, unchanged for this call. Null with nonzero length and
+/// oversized ranges may be passed and are rejected before access. No pointer is retained.
+/// Invalid UTF-8/JSON is refused; zero length never accesses `data`.
 // SAFETY: Unique symbol; declaration matches include/rtk.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usize) -> RtkResult {
@@ -366,7 +368,8 @@ pub extern "C" fn rtk_buffer_len(buffer: u64) -> RtkResult {
 /// `malformed` and writes nothing. No terminator is written (embedded NUL is ordinary data).
 ///
 /// # Safety
-/// If capacity is sufficient and length is nonzero, `destination` must identify writable
+/// If the buffer exists, capacity is sufficient, and `destination` is non-null with nonzero
+/// length, `destination` must identify writable
 /// storage for at least the buffer's length, without concurrent readers or writers. Null or
 /// short capacity is rejected before access. The destination must not overlap library memory.
 // SAFETY: Unique symbol; declaration matches include/rtk.h.

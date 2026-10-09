@@ -12,7 +12,7 @@ use crate::{Client, EventStream};
 pub(crate) enum Resource {
     Configuration(Mutex<Option<Configuration>>),
     Client(Arc<Client>),
-    Connector(Mutex<Option<WssConnector>>),
+    Connector(Box<Mutex<Option<WssConnector>>>),
     Token(Arc<EnrollmentToken>),
     Stream(Arc<EventStream>),
     Buffer(Vec<u8>),

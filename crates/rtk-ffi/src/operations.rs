@@ -50,7 +50,7 @@ pub(crate) enum Request {
         invitee: PrincipalId,
     },
     ConsiderInvitation {
-        invitation: Signed<Invitation>,
+        invitation: Box<Signed<Invitation>>,
     },
     Admit {
         offer: Box<JoinOffer>,
@@ -137,7 +137,7 @@ pub(crate) async fn execute(
         }
         Request::Invite { space, invitee } => json!(endpoint.invite(space, invitee).await?),
         Request::ConsiderInvitation { invitation } => {
-            match endpoint.consider_invitation(invitation).await? {
+            match endpoint.consider_invitation(*invitation).await? {
                 JoinDecision::Offer(offer) => json!({"state":"offer", "offer":offer}),
                 JoinDecision::Held { until } => json!({"state":"held", "until":until}),
                 JoinDecision::Declined => return Err(Outcome::DeclinedByRecipientPolicy.into()),

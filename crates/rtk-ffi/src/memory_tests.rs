@@ -9,14 +9,14 @@ fn output_copy_checks_sizes_preserves_sentinels_and_rejects_stale_handles() {
         assert_eq!(rtk_buffer_len(handle).value, data.len() as u64);
         let mut dest = vec![0xa5; data.len() + 2];
         if !data.is_empty() {
-            // SAFETY: Short capacity is rejected without accessing dest.
             assert_eq!(
+                // SAFETY: Short capacity is rejected without accessing dest.
                 unsafe { rtk_buffer_copy(handle, dest.as_mut_ptr(), data.len() - 1) }.code,
                 2
             );
             assert!(dest.iter().all(|byte| *byte == 0xa5));
-            // SAFETY: Null is rejected before access to this nonempty buffer.
             assert_eq!(
+                // SAFETY: Null is rejected before access to this nonempty buffer.
                 unsafe { rtk_buffer_copy(handle, std::ptr::null_mut(), data.len()) }.code,
                 2
             );
@@ -29,8 +29,8 @@ fn output_copy_checks_sizes_preserves_sentinels_and_rejects_stale_handles() {
         assert_eq!(dest[0], 0xa5);
         assert_eq!(dest[data.len() + 1], 0xa5);
         assert_eq!(rtk_free(handle).code, 0);
-        // SAFETY: Stale handles fail before the null destination can be accessed.
         assert_eq!(
+            // SAFETY: Stale handles fail before the null destination can be accessed.
             unsafe { rtk_buffer_copy(handle, std::ptr::null_mut(), usize::MAX) }.code,
             2
         );
@@ -50,14 +50,14 @@ fn null_oversize_utf8_and_json_inputs_never_form_invalid_references() {
         b"{}\0",
         b"{\"op\":\"device\"}{}",
     ] {
-        // SAFETY: Borrowed bytes remain initialized and immutable throughout the call.
         assert_eq!(
+            // SAFETY: Borrowed bytes remain initialized and immutable throughout the call.
             unsafe { rtk_client_call(0, bytes.as_ptr(), bytes.len()) }.code,
             2
         );
     }
-    // SAFETY: Invalid stream handles/null callback are rejected; no context is dereferenced.
     assert_eq!(
+        // SAFETY: Invalid handles/null callback are rejected; no context is dereferenced.
         unsafe { rtk_stream_poll(0, 0, None, std::ptr::null_mut()) }.code,
         2
     );
