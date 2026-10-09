@@ -5,6 +5,143 @@
 
 mod common;
 
+async fn former_member_introduction_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 8201, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(pki, 8202, PrincipalKind::Human).await;
+    let other = bob.link_device(pki, 8203).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &other).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    let c = BrokerClient::start(other.endpoint.clone(), connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let shared = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &bob, shared).await;
+    join(pki, &alice, &a, &other, shared).await;
+    let removed = alice
+        .endpoint
+        .remove_device(shared, other.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removed, WAIT).await.unwrap();
+    let info = alice.endpoint.space_info(shared).await.unwrap();
+    assert!(info.members.contains(&bob.principal));
+    assert!(info.devices.contains(&bob.device));
+    assert!(!info.devices.contains(&other.device));
+    let DirectSpace::Proposed { invitation, .. } = bob
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            alice.principal,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("direct proposal");
+    };
+    assert!(
+        matches!(
+            alice
+                .endpoint
+                .consider_invitation(*invitation)
+                .await
+                .unwrap(),
+            JoinDecision::Offer(_)
+        ),
+        "a principal with a remaining leaf still shares a space"
+    );
+
+    let removed = alice
+        .endpoint
+        .remove_device(shared, bob.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removed, WAIT).await.unwrap();
+    assert!(
+        !alice
+            .endpoint
+            .space_info(shared)
+            .await
+            .unwrap()
+            .members
+            .contains(&bob.principal)
+    );
+    let DirectSpace::Proposed { space, invitation } = bob
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            alice.principal,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("new direct proposal");
+    };
+    assert!(
+        matches!(
+            alice
+                .endpoint
+                .consider_invitation(*invitation)
+                .await
+                .unwrap(),
+            JoinDecision::Held { .. }
+        ),
+        "retained rights cannot bypass a fresh introduction"
+    );
+    let airlock = alice.endpoint.airlock().await.unwrap();
+    let item = airlock.iter().find(|item| item.space == space).unwrap();
+    assert!(item.introduction && item.direct);
+    assert_eq!(item.inviter, bob.principal);
+    assert!(
+        alice.endpoint.space_info(space).await.is_err(),
+        "no direct space before the ceremony"
+    );
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn former_members_require_a_new_introduction_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    former_member_introduction_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn former_members_require_a_new_introduction_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    former_member_introduction_case(&pki, &broker).await;
+}
+
 use std::collections::BTreeSet;
 
 use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};

@@ -1654,17 +1654,31 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
 /// airlock unless denied (§12.9). Any other invitation is `admission`. Without a manifest the
 /// §12.9 defaults apply; an agent's allowances also need its operator's policy (F3).
 fn admission_consent(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
     let sender_org = facts::load(ctx.tx, invitation.inviter)?.map(|f| f.credential.statement.org);
-    // Any space both are still in, the invited one included (a further device of a member, or
-    // a restored device rejoining).
-    let shares_a_space = all(ctx.tx)?.iter().any(|record| {
-        record.state != SpaceState::Removed
-            && record.policy.rights.contains_key(&invitation.inviter)
-    });
+    // Rights can outlive the last MLS leaf. Only an authenticated current roster of an
+    // operational space establishes that both principals still share a space (§6.11).
+    let mut shares_a_space = false;
+    for record in all(ctx.tx)?.into_iter().filter(SpaceRecord::is_operational) {
+        shares_a_space = crate::endpoint::with_mls_read(ctx, |p, v| {
+            let snapshot = Group::from_space(record.space).info(p, v)?;
+            Ok(snapshot.active
+                && snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.principal == invitation.inviter)
+                && snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.principal == identity.certificate.statement.principal))
+        })?;
+        if shares_a_space {
+            break;
+        }
+    }
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
     let bridged = matches!(
         invitation.group.membership,
