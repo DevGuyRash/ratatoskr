@@ -25,6 +25,19 @@ where
             == bob.endpoint.space_info(space).await.unwrap().cursor
     })
     .await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "agreed pre-fork state".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let carried = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let agreed = alice.endpoint.checkpoint(space).await.unwrap();
     let view = bob.endpoint.comparison(space).await.unwrap();
     assert!(matches!(
         alice.endpoint.compare_peer(view.clone()).await.unwrap(),
@@ -36,6 +49,13 @@ where
         .signing_key(rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
+    let post = alice
+        .endpoint
+        .send_text(space, thread, "post-checkpoint state excluded".into())
+        .await
+        .unwrap();
+    a.wait_accepted(post, WAIT).await.unwrap();
+    let post = alice.endpoint.sent_ref(post).await.unwrap();
     let mut first = view.checkpoint.statement.clone();
     first.position = Seq(first.position.0 + 2);
     let id = bob
@@ -92,6 +112,96 @@ where
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
+    );
+    let plan = rtk_sdk::ReinitializationPlan {
+        source: space,
+        checkpoint: agreed,
+        survivors: [alice.principal].into_iter().collect(),
+        carry: vec![carried],
+        template: pki.template(rtk_policy::SpaceTemplate::Solo),
+    };
+    let mut bad = plan.clone();
+    bad.carry.push(post);
+    assert_eq!(
+        alice
+            .endpoint
+            .agree_reinitialization(bad, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let rtk_sdk::SdkError::CeremonyRequired(proposal) = alice
+        .endpoint
+        .agree_reinitialization(plan.clone(), None)
+        .await
+        .unwrap_err()
+    else {
+        panic!("reinitialization needs confirmation")
+    };
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = alice.endpoint.proposal(proposal).await.unwrap();
+    assert!(rendered.text.contains(&bob.principal.to_string()));
+    let confirmation = alice
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let agreement = alice
+        .endpoint
+        .agree_reinitialization(plan.clone(), Some(confirmation))
+        .await
+        .unwrap();
+    let fresh = alice
+        .endpoint
+        .reinitialize(plan, vec![agreement])
+        .await
+        .unwrap();
+    assert_ne!(fresh, space);
+    let history = alice.endpoint.recovered_history(fresh).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].0, carried);
+    assert!(matches!(&history[0].1, Payload::Text(t) if t.text == "agreed pre-fork state"));
+    assert_eq!(
+        alice
+            .endpoint
+            .invite(fresh, bob.principal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let fresh_thread = alice.endpoint.space_info(fresh).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(fresh, fresh_thread, "new independent group".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
+    alice.endpoint.burn_local(carried).await.unwrap();
+    assert!(
+        alice
+            .endpoint
+            .recovered_history(fresh)
+            .await
+            .unwrap()
+            .is_empty()
     );
     a.close().await;
     b.close().await;

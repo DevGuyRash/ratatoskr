@@ -114,6 +114,8 @@ pub struct SpacePolicy {
     pub auditor: Option<PrincipalId>,
     /// Signed current authority revisions, carried in invitations and sequenced controls.
     pub authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
+    #[serde(default)]
+    pub recovery: Option<crate::RecoveryMembership>,
 }
 
 impl SpacePolicy {
@@ -1327,6 +1329,7 @@ fn plan_space(
         approval_threshold: 1,
         auditor,
         authority: BTreeMap::new(),
+        recovery: None,
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
@@ -1522,6 +1525,14 @@ fn invite(ctx: &mut Ctx<'_>, space: SpaceId, invitee: PrincipalId) -> Result<Sig
     require_sendable(&record)?;
     if !record.policy.holds(me, "invite") {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if record
+        .policy
+        .recovery
+        .as_ref()
+        .is_some_and(|r| !r.participants.contains(&invitee) || r.excluded == invitee)
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let locked_out = match &record.group.membership {
         MembershipLock::Unlocked => false,
@@ -1861,6 +1872,11 @@ pub(crate) fn check_admission(
     consent: &Signed<JoinConsent>,
     committer: &DeviceCertificate,
 ) -> Result<()> {
+    if record.policy.recovery.as_ref().is_some_and(|r| {
+        !r.participants.contains(&candidate.principal) || r.excluded == candidate.principal
+    }) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let candidate_facts = facts::load(tx, candidate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     // An agents-only space (`swarm`) admits no human principal (§6.15).
@@ -2439,4 +2455,39 @@ pub(crate) fn record_thread(
         tx.put(kind::THREAD_ORIGIN, &key, &message)?;
     }
     Ok(())
+}
+
+pub(crate) fn create_reinitialized(
+    ctx: &mut Ctx<'_>,
+    template: TemplateDocument,
+    recovery: crate::RecoveryMembership,
+) -> Result<SpaceId> {
+    let kind = if recovery.participants.len() == 1 {
+        SpaceKind::Solo
+    } else if matches!(
+        load(ctx.tx, recovery.source)?.policy.kind,
+        SpaceKind::Direct { .. }
+    ) {
+        SpaceKind::Direct {
+            peer: recovery
+                .participants
+                .iter()
+                .copied()
+                .find(|p| Some(*p) != ctx.principal().ok())
+                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+        }
+    } else {
+        SpaceKind::Group
+    };
+    let mut plan = plan_space(ctx, template, kind, None)?;
+    plan.policy.recovery = Some(recovery);
+    plan.statement = Signed::sign(
+        PolicyStatement {
+            space: plan.space,
+            creator_device: ctx.inner.device,
+            digest: policy_digest(&plan.policy)?,
+        },
+        ctx.inner.keys.signing(),
+    )?;
+    materialize(ctx, plan)
 }

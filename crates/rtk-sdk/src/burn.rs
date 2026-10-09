@@ -69,6 +69,7 @@ pub(crate) fn derived(
     let message = record.reference();
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
+    crate::reinitialize::burned(tx, message)?;
     let key = seq_key(message.space, message.seq);
     let header = &record.header.statement;
     if header.kind == Kind::Request

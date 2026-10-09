@@ -73,6 +73,7 @@ mod qr;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
+mod reinitialize;
 mod rejoin;
 mod reporting;
 mod reputation;
@@ -126,6 +127,9 @@ pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
+};
+pub use reinitialize::{
+    RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
 };
 pub use rejoin::{RejoinState, StartupState};
 pub use reporting::{

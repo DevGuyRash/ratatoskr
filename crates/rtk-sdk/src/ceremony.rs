@@ -43,6 +43,7 @@ pub enum TypedDecision {
     IntroductionAccept(IntroductionDecision),
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
+    Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
 }
@@ -54,7 +55,9 @@ impl TypedDecision {
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
-            TypedDecision::AcknowledgeContradiction(_) => CeremonyClass::AcknowledgeContradiction,
+            TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
+                CeremonyClass::AcknowledgeContradiction
+            }
             TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
         }
     }
@@ -237,6 +240,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> String {
                  locked to you and them.\nAccept the introduction?\n",
                 intro.sender, org, intro.space
             ));
+        }
+        TypedDecision::Reinitialize(recovery) => {
+            text.push_str(&format!("Reinitialize space {} at checkpoint {} (epoch {}). Exclude principal {}. Evidence digest: {}.\nNew policy: {:?}. Participants: {:?}. Historical references: {:?}.\nThe old space stays contradicted. No execution authority or ratchet state carries forward.\n", recovery.plan.source, recovery.plan.checkpoint.statement.position.0, recovery.plan.checkpoint.statement.epoch, recovery.excluded, hex(&recovery.evidence), recovery.plan.template, recovery.plan.survivors, recovery.plan.carry));
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
