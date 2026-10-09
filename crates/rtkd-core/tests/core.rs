@@ -535,13 +535,8 @@ fn process_form_contracts_use_fresh_placeholders_and_refuse_namespace_veiling() 
         )
         .is_err()
     );
-    let veiled = VeiledPlan {
-        handle,
-        executable_digest: [0; 32],
-        delivery: ValueDelivery::Stdin,
-    };
     assert_eq!(
-        veiled.require_launch_support().unwrap_err().outcome(),
+        require_veiled_launch_support().unwrap_err().outcome(),
         Outcome::CapabilityAbsent
     );
 }

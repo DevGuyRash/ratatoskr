@@ -4,12 +4,6 @@ use crate::{Error, Result, sandbox::SandboxRequest};
 use rand_core::CryptoRngCore;
 use rtk_types::{MraClass, SecretHandleId, UseClass};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueDelivery {
-    Environment,
-    File,
-    Stdin,
-}
 #[derive(Debug)]
 pub struct PassThroughPlan {
     pub handle: SecretHandleId,
@@ -70,21 +64,10 @@ impl PassThroughPlan {
         })
     }
 }
-#[derive(Clone, Debug)]
-pub struct VeiledPlan {
-    pub handle: SecretHandleId,
-    pub executable_digest: [u8; 32],
-    pub delivery: ValueDelivery,
-}
-impl VeiledPlan {
-    pub const fn label(&self) -> &'static str {
-        "veiled: hardware-virtualized, no egress or persistent writes; releases through custodian declassifier"
-    }
-    /// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. This build has
-    /// no hypervisor backend and must refuse before value delivery, on every host.
-    pub fn require_launch_support(&self) -> Result<()> {
-        Err(Error::absent(
-            "T-CELL hardware-virtualized veiled execution is not built",
-        ))
-    }
+/// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. This build has
+/// no hypervisor backend and must refuse before accepting a launch plan or value delivery.
+pub fn require_veiled_launch_support() -> Result<()> {
+    Err(Error::absent(
+        "T-CELL hardware-virtualized veiled execution is not built",
+    ))
 }
