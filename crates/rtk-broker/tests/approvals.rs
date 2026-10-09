@@ -192,6 +192,10 @@ async fn e1_contention(env: Env) {
             digest,
         ));
     }
+    let mut excessive = operations[0].clone();
+    excessive.approvals = (0..33u8).map(|n| ApprovalDigest([n; 32])).collect();
+    assert_eq!(refused(&client.call(&excessive).await), Outcome::Malformed,
+        "one E1 settlement admits at most 32 approval digests");
     client.close().await;
     let mut https = Https::new(broker.addr, &env.ca);
     https.establish(&id).await.unwrap();

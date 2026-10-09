@@ -1309,7 +1309,7 @@ where
     ) -> BrokerResult<crate::wire::BudgetSettled> {
         if approvals
             .as_ref()
-            .is_some_and(|a| a.is_empty() || a.len() > 4096)
+            .is_some_and(|a| a.is_empty() || a.len() > 32)
         {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
