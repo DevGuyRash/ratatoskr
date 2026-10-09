@@ -1,0 +1,144 @@
+//! Public domain requests travel over the real broker's TLS/PoP session.
+mod common;
+use common::{Member, WAIT, loopback_network};
+use rtk_broker::config::OperatorConfig;
+use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_net::{Destination, Limits};
+use rtk_proto::{Frame, PrincipalKind, Signed};
+use rtk_sdk::{BrokerClient, WssConnector};
+use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+use rtk_testkit::TestCa;
+use rtk_types::{HasOutcome, Outcome};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+struct Probe(u64);
+impl rtk_proto::Statement for Probe {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.test.domain/1", KeyClass::Device)
+    }
+}
+struct Echo;
+impl rtk_broker::FrameService for Echo {
+    fn handle(&self, request: rtk_broker::ServiceRequest) -> rtk_broker::Pending<'_, Vec<Frame>> {
+        Box::pin(async move {
+            let signed: Signed<Probe> = rtk_codec::from_slice(&request.frame.body).unwrap();
+            signed.verify(&request.caller.key).unwrap();
+            vec![request.frame]
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
+    let mut pki = common::system_pki();
+    let mut seed = [0u8; 32];
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        &[19; 32],
+        b"ratatoskr.broker.signing",
+        &mut seed,
+    )
+    .unwrap();
+    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
+    let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let keys = BrokerKeys::from_seed(&[19; 32], "sdk-wss-test").unwrap();
+
+    let leases = Leases::single(keys.broker_id());
+    let broker = BrokerBuilder::new(
+        SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+        SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+        keys,
+        leases,
+        pki.clock.clone(),
+        Arc::new(ca.issue_localhost().server_config()),
+        "127.0.0.1:0".parse().unwrap(),
+        rtk_broker::operator_statement(&OperatorConfig {
+            operator: "SDK integration fixture".into(),
+            jurisdiction: "test".into(),
+            client_ip_retention: "test lifetime".into(),
+            session_log_retention: "test lifetime".into(),
+            audit_log_retention: "test lifetime".into(),
+            delivery_record_retention: "test lifetime".into(),
+            link_webhook_log_retention: "test lifetime".into(),
+            join_request_retention: "test lifetime".into(),
+            call_metadata_retention: "test lifetime".into(),
+            at_rest_encryption: "test fixture only".into(),
+            backup_retention_days: None,
+            legal_demand_policy: "test fixture only".into(),
+            transparency_report_cadence: "test fixture only".into(),
+            roles: Vec::new(),
+            inclusion: None,
+        }),
+        Arc::new(ProviderPush::new(None, None)),
+        dir.path().join("state"),
+    )
+    .trust(vec![TrustAnchor {
+        org: pki.org,
+        root: pki.root.verifying_key(),
+        authorities: vec![pki.authority_cert.clone()],
+        namespace: None,
+        probationary: false,
+    }])
+    .service(
+        rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        "test.domain",
+        Arc::new(Echo),
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+    let identity = alice.endpoint.identity().await.unwrap();
+    // A human's self-signed first-device certificate must be in the authority-published
+    // KT device set before the broker can authenticate it (§4.1, §4.3).
+    broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice.principal),
+            rtk_kt::KtEntry {
+                principal: alice.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            pki.now(),
+        )
+        .unwrap();
+
+    let port = broker.local_addr().port();
+    let client = BrokerClient::start(
+        alice.endpoint.clone(),
+        WssConnector::new(
+            loopback_network(&ca, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        ),
+    );
+    client.connected(WAIT).await.unwrap();
+    let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+    let reply = client
+        .domain_request(cap, "test.domain".into(), Probe(73))
+        .await
+        .unwrap();
+    let signed: Signed<Probe> = rtk_codec::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        signed.verify(&alice.endpoint.device_key()).unwrap(),
+        &Probe(73)
+    );
+    let error = client
+        .domain_request(
+            rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            "test.absent".into(),
+            Probe(74),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    client.close().await;
+    broker.shutdown().await;
+}
