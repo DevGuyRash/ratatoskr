@@ -460,6 +460,7 @@ pub fn mirror_mail(
 /// driver supplies an ingress event; a bound OpenPGP signature can raise its provenance.
 pub struct ReceivedMail {
     pub(crate) bridge_origin: bool,
+    pub(crate) signed_digest: Option<[u8; 32]>,
     pub from: String,
     pub text: String,
     pub files: Vec<crate::outbound::File>,
@@ -490,6 +491,7 @@ impl ReceivedMail {
         };
         address(&from.addr)?;
         let mut result = Self {
+            signed_digest: None,
             bridge_origin: parsed
                 .headers
                 .get_first_value("Message-ID")
@@ -533,6 +535,7 @@ impl ReceivedMail {
         }
         let signature = parsed.subparts[1].get_body().map_err(malformed)?;
         self.trust = signer.verify_mime(parsed.subparts[0].raw_bytes, &signature, now)?;
+        self.signed_digest = Some(rtk_crypto::sha256(parsed.subparts[0].raw_bytes));
         // The enclosing From/Subject are not part of this signature. Only the signed
         // entity supplies content and proposed operations at member-verified provenance.
         self.text.clear();

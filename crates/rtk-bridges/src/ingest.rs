@@ -1055,17 +1055,18 @@ impl Ingest {
             .gate(self.registration, false)?
             .write_owned()
             .await;
+        // The mailbox UID and outer headers are unsigned. Permanently deduplicate verified
+        // mail by its signed entity; the UID remains only a mailbox progress cursor.
+        let (event_id, digest) = match mail.signed_digest {
+            Some(digest) => (data_encoding::HEXLOWER.encode(&digest), digest),
+            None => (event.id, rtk_crypto::sha256(&event.mime)),
+        };
         let at = self
             .store
-            .receive_time(
-                event.source,
-                event.id.clone(),
-                rtk_crypto::sha256(&event.mime),
-                now,
-            )
+            .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
         if let Some(receipt) = endpoint
-            .ingest_receipt(self.registration, event.id.clone())
+            .ingest_receipt(self.registration, event_id.clone())
             .await
             .map_err(mapped)?
         {
@@ -1104,7 +1105,7 @@ impl Ingest {
             rtk_sdk::IngestAttachments {
                 event: rtk_sdk::IngestEvent {
                     registration: self.registration,
-                    event_id: event.id,
+                    event_id,
                     received_at: at,
                     content: serde_json::to_vec(&message).map_err(malformed)?,
                 },

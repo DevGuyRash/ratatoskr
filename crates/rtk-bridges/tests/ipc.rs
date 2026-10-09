@@ -328,3 +328,190 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         tokio::join!(server, client);
     }
 }
+
+#[cfg(feature = "openpgp")]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+
+#[cfg(feature = "openpgp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
+    use pgp::{
+        composed::{KeyType, SecretKeyParamsBuilder},
+        types::{KeyDetails, Password},
+    };
+    use rtk_bridges::{
+        email::BoundEmailSigner, ingest::Ingest, store::BridgeStore, transport::CustodianPlatform,
+    };
+    let pki = sdk::system_pki();
+    let member = sdk::Member::enroll(&pki, 9301, rtk_proto::PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let client = rtk_sdk::BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(sdk::WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let mut rng = SeededRng::from_u64(9302);
+    let signer = Arc::new(SigningKey::generate(&mut rng, KeyClass::Device));
+    let registration = RegistrationId::from_bytes([93; 16]);
+    member
+        .endpoint
+        .register_ingest_route(rtk_sdk::IngestRoute {
+            registration,
+            space,
+            thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+            verifier: signer.verifying_key(),
+            source: "email/bridge@example.test".into(),
+            host_operated: false,
+        })
+        .await
+        .unwrap();
+    let ingest = Ingest {
+        identities: rtk_bridges::identity::Identities::new(store.clone()),
+        store,
+        registration,
+        signer,
+    };
+    let secret = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Signer <human@example.test>".into())
+        .build()
+        .unwrap()
+        .generate(&mut rng)
+        .unwrap();
+    let public = secret.to_public_key();
+    let entity = b"Content-Type: text/plain\r\n\r\nsigned message";
+    let signature = pgp::composed::DetachedSignature::sign_binary_data(
+        &mut rng,
+        &secret.primary_key,
+        &Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+        &entity[..],
+    )
+    .unwrap()
+    .to_armored_string(Default::default())
+    .unwrap();
+    let socket = dir.path().join("custodian.sock");
+    let registry = rtk_ipc::TokenRegistry::new();
+    let token = Arc::new(registry.mint(&mut rng).unwrap());
+    let listener = rtk_ipc::UnixIpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(registry),
+    )
+    .await
+    .unwrap();
+    let transport = CustodianPlatform::new(
+        socket,
+        token,
+        rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
+        rtk_custodian::adapter::platform::Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: "".into(),
+            gateway_pin: [0; 32],
+        },
+        Gate {
+            key: SigningKey::generate(&mut rng, KeyClass::Session),
+        },
+    );
+    let server = async {
+        for uid in [1, 2] {
+            let mut stream = listener
+                .accept()
+                .await
+                .unwrap()
+                .authenticate()
+                .await
+                .unwrap();
+            let call: GateCall = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+            assert!(matches!(call, GateCall::Use(_)));
+            let mime = format!(
+                "From: envelope{uid}@example.test\r\nSubject: outer {uid}\r\nContent-Type: multipart/signed; boundary=\"signed\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed\r\n{}\r\n--signed\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed--\r\n",
+                std::str::from_utf8(entity).unwrap()
+            );
+            let body = serde_json::to_vec(&serde_json::json!({"uid":uid,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime.as_bytes())})).unwrap();
+            let output = serde_json::to_vec(
+                &serde_json::json!({"status":200,"body":data_encoding::BASE64.encode(&body)}),
+            )
+            .unwrap();
+            stream
+                .send(
+                    &rtk_codec::to_vec(&GateAnswer::Use(UseAnswer {
+                        result: UseResult::Done {
+                            output,
+                            echo_detected: false,
+                            ledger_ordinal: 1,
+                        },
+                        ledger: None,
+                        reserve: None,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let receive = async {
+        let blobs = sdk::blobs::Blobs::start(&pki).await;
+        let mut receipt = None;
+        for uid in [1, 2] {
+            let event = transport
+                .receive_mail(
+                    SecretHandleId::from_bytes([9; 16]),
+                    "INBOX".into(),
+                    uid - 1,
+                    Some(42),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.uid, uid);
+            let bound = BoundEmailSigner::parse(
+                &public.to_armored_string(Default::default()).unwrap(),
+                public.primary_key.fingerprint().as_bytes().to_vec(),
+                member.principal,
+                pki.now().saturating_add(DurationMs::from_hours(1)),
+            )
+            .unwrap();
+            let id = ingest
+                .accept_signed_mail(
+                    &member.endpoint,
+                    event,
+                    space,
+                    pki.now(),
+                    &blobs,
+                    bound,
+                    &pki.pool,
+                )
+                .await
+                .unwrap();
+            client.wait_accepted(id, sdk::WAIT).await.unwrap();
+            if let Some(first) = receipt {
+                assert_eq!(
+                    id, first,
+                    "the signed body, not the UID, identifies the message"
+                );
+            }
+            receipt = Some(id);
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(server, receive);
+    })
+    .await
+    .unwrap();
+    client.close().await;
+}
