@@ -15,8 +15,10 @@ pub trait DeclarationPublisher: Send + Sync {
     ) -> impl Future<Output = BrokerResult<MessageRef>> + Send;
 }
 
-/// A journal bound to exactly one authorized registration. Construct only after the owning
-/// service checks registrant identity, authority, space policy and required approval.
+/// A journal whose liveness checks and removals are bound to one authorized registration.
+/// The owning bridge/webhook service constructs the declaration payload; this publisher
+/// seals it in the bound space without interpreting its service-specific fields. Construct
+/// only after that service checks registrant identity, authority, policy and approval.
 pub struct RegistrationJournal<P> {
     authority: Authority,
     space: SpaceId,
