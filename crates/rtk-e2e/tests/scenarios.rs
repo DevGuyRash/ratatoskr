@@ -3,6 +3,8 @@
 // Reuse the service owners' PKI and wire-client fixtures, never their scenario assertions.
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/daemon.rs"]
+mod daemon;
 #[path = "support/journals.rs"]
 mod journals;
 mod support;
