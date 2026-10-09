@@ -828,6 +828,10 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
 }
 
 #[cfg(feature = "teams")]
+/// Pinned Bot Framework RS256 issuer/audience/key verification. This ingress verifier does
+/// not validate the `serviceurl` claim or channel endorsements. Activities cannot select a
+/// reply endpoint: outbound calls use only the creator-fixed custodian origin. Do not reuse
+/// this verifier to authorize activity-supplied service URLs or cross-channel bot routing.
 pub struct TeamsKeys {
     issuer: String,
     audience: String,
