@@ -1748,10 +1748,28 @@ fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDec
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     burn_lapsed_airlock(ctx)?;
+    let previous: Option<AirlockEntry> = ctx
+        .tx
+        .get(kind::AIRLOCK, invitation.statement.space.as_bytes())?;
     let (decision, introduction) = admission_consent(ctx, &invitation.statement)?;
+    if let Some(previous) = &previous {
+        ctx.tx
+            .delete(kind::PROPOSAL, previous.proposal.as_bytes())?;
+        ctx.tx
+            .delete(kind::AIRLOCK, invitation.statement.space.as_bytes())?;
+    }
     match rtk_identity::JoinState::invited(decision, ctx.now, rtk_types::defaults::AIRLOCK_WINDOW) {
         rtk_identity::JoinState::Ended => Ok(JoinDecision::Declined),
         rtk_identity::JoinState::AirlockHeld { until } => {
+            // Endpoint backpressure (§15.2): at most 128 pending introductions/asks.
+            if ctx
+                .tx
+                .scan_after::<AirlockEntry>(kind::AIRLOCK, &[], None, 128)?
+                .len()
+                >= 128
+            {
+                return Err(Outcome::Overloaded.into());
+            }
             // Held: nothing is signed and nothing reaches a model (§12.9 airlock). The
             // controller decides in a ceremony over the typed proposal kept here.
             let statement = &invitation.statement;
@@ -1837,11 +1855,20 @@ fn join_offer(
 /// The airlock's entries burn when their window lapses (§12.9: unaccepted introductions burn
 /// after the airlock window), with their proposals.
 fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
-    let entries: Vec<(Vec<u8>, AirlockEntry)> = ctx.tx.scan(kind::AIRLOCK, &[])?;
-    for (key, entry) in entries {
-        if entry.until <= ctx.now {
-            ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
-            ctx.tx.delete(kind::AIRLOCK, &key)?;
+    let mut after = None;
+    loop {
+        let entries =
+            ctx.tx
+                .scan_after::<AirlockEntry>(kind::AIRLOCK, &[], after.as_deref(), 64)?;
+        if entries.is_empty() {
+            break;
+        }
+        for (key, entry) in entries {
+            if entry.until <= ctx.now {
+                ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
+                ctx.tx.delete(kind::AIRLOCK, &key)?;
+            }
+            after = Some(key);
         }
     }
     Ok(())

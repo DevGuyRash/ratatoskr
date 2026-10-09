@@ -931,3 +931,57 @@ async fn an_agents_policy_that_refuses_a_growth_keeps_its_queued_content_out_of_
         client.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_airlock_applies_backpressure_and_releases_declined_capacity() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 7791, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7792, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let mut refused = None;
+    for i in 0..129 {
+        let DirectSpace::Proposed { invitation, .. } = alice
+            .endpoint
+            .open_direct(
+                pki.template(SpaceTemplate::Direct),
+                bob.principal,
+                true,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("new invitation")
+        };
+        let result = bob.endpoint.consider_invitation(*invitation.clone()).await;
+        if i < 128 {
+            assert!(matches!(result.unwrap(), JoinDecision::Held { .. }));
+        } else {
+            assert_eq!(result.unwrap_err().outcome(), Outcome::Overloaded);
+            refused = Some(*invitation);
+        }
+    }
+    let pending = bob.endpoint.airlock().await.unwrap();
+    assert_eq!(pending.len(), 128);
+    bob.endpoint
+        .decline_from_airlock(pending[0].space)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .proposal(pending[0].proposal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    assert!(matches!(
+        bob.endpoint
+            .consider_invitation(refused.unwrap())
+            .await
+            .unwrap(),
+        JoinDecision::Held { .. }
+    ));
+    assert_eq!(bob.endpoint.airlock().await.unwrap().len(), 128);
+    assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
+}

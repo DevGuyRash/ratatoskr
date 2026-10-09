@@ -499,6 +499,20 @@ impl Endpoint {
     }
 }
 
+fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
+    sources
+        .iter()
+        .map(|source| {
+            format!(
+                "  space {}, sequence {}, header {}\n",
+                source.space,
+                source.seq.0,
+                hex(source.header_digest.as_bytes())
+            )
+        })
+        .collect()
+}
+
 fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
     // Extension owners may use this fixed primitive schema. An unknown schema gets no
     // digest-only human confirmation; its owning surface must provide a conforming client.
@@ -510,12 +524,15 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
             Ok(format!(
-                "Sources: {:?}\nDestination space: {}; thread: {}\nAudience: {:?}\nSelection note (data): {:?}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
-                plan.sources,
+                "Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                render_sources(&plan.sources),
                 plan.destination,
                 plan.thread,
-                plan.audience,
-                plan.selection_rule,
+                plan.audience
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 plan.projection
             ))
         }
@@ -528,11 +545,15 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 .map(|c| c.statement.principal)
                 .collect();
             Ok(format!(
-                "Create archive {:?} from sources {:?}.\nArchive retention: {} milliseconds. Custodians: {:?}.\nOld-epoch erasure requires every custodian to destroy every old key copy; broker backups age out under their declared retention.\n",
-                plan.archive,
-                plan.sources,
+                "Create archive {}. Sources:\n{}Archive retention: {} milliseconds. Custodians: {}.\nOld-epoch erasure requires every custodian to destroy every old key copy; broker backups age out under their declared retention.\n",
+                hex(&plan.archive.0),
+                render_sources(&plan.sources),
                 plan.retention.as_millis(),
                 custodians
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         }
         _ => Err(Outcome::CapabilityAbsent.into()),

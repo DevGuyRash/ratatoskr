@@ -99,7 +99,12 @@ where
         panic!("a human must decide")
     };
     let rendered = bob.endpoint.proposal(proposal).await.unwrap();
-    assert!(rendered.text.contains("pending-approval-content-canary"));
+    assert!(
+        !rendered.text.contains("pending-approval-content-canary"),
+        "requester prose is not ceremony wording"
+    );
+    assert!(!rendered.text.contains("MessageRef {"));
+    assert!(rendered.text.contains("sequence "));
     assert!(rendered.text.contains(&dest.to_string()));
     assert!(rendered.text.contains("Resolved immutable scope"));
     bob.endpoint
@@ -229,6 +234,15 @@ where
         .unwrap()
         .proposal;
     assert_ne!(first_proposal, second_proposal);
+    assert_eq!(
+        carol
+            .endpoint
+            .proposal(first_proposal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
     assert_eq!(
         carol
             .endpoint
