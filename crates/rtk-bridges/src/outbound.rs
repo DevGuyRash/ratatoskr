@@ -309,7 +309,10 @@ impl Delivery {
             return Err(Outcome::PolicyDenied.into());
         };
         outbound::authorize_notify(authorization).map_err(mapped)?;
-        if !opt_ins.allows(notice.event()) || message.space != registration.config.space {
+        if !opt_ins.allows(notice.event())
+            || (notice.has_sender_alias() && !opt_ins.sender_alias)
+            || message.space != registration.config.space
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(Self::new(

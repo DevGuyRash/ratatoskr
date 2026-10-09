@@ -550,6 +550,29 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     .unwrap();
     let mut aliases = LocalAliases::default();
     aliases.set_space(space, "my space".into()).unwrap();
+    aliases.set_contact(principal, "Mom".into()).unwrap();
+    let notice = Notice::build(
+        &aliases,
+        space,
+        Event::NewMessage,
+        1,
+        locator(),
+        Some(principal),
+        OptIns {
+            sender_alias: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(notice.has_sender_alias());
+    assert_eq!(
+        Delivery::notice(&notify, notice, message, &notify_auth(), now)
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+
     let mut eligible = BTreeSet::new();
     for seq in 1..=3 {
         let message = MessageRef {

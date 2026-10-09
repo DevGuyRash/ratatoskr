@@ -176,6 +176,9 @@ impl Notice {
     pub fn event(&self) -> Event {
         self.event
     }
+    pub fn has_sender_alias(&self) -> bool {
+        self.sender_alias.is_some()
+    }
     pub fn locator(&self) -> &Locator {
         &self.locator
     }
