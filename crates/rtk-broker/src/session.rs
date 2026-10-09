@@ -153,10 +153,17 @@ type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 /// Back off empty catch-up pages while standing or storage is temporarily unavailable.
 pub(crate) const DELIVERY_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
+pub(crate) fn ended(closer: &Closer, expires: Timestamp, now: Timestamp) -> Option<Outcome> {
+    if closer.reason().is_none() && expires <= now {
+        closer.close(Outcome::TimedOut);
+    }
+    closer.reason()
+}
+
 /// An established session.
 pub(crate) struct Session {
     pub(crate) cluster_managed: bool,
-    pub(crate) ownership_until: AtomicU64,
+    pub(crate) ownership_until: Arc<AtomicU64>,
     /// Admission lasts for every reference to the session, including an outstanding request.
     _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) id: SessionId,
@@ -410,7 +417,7 @@ impl Sessions {
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
             cluster_managed: true,
-            ownership_until: AtomicU64::new(0),
+            ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
             id: verified.session,
             caller: caller.clone(),
@@ -546,7 +553,7 @@ impl Sessions {
         });
         let session = Arc::new(Session {
             cluster_managed: false,
-            ownership_until: AtomicU64::new(0),
+            ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),
@@ -821,10 +828,7 @@ impl Session {
     /// revoked, taken for a clone, ...) or it expired. Checked before every request is
     /// dispatched, so nothing runs on a session after it ends.
     pub(crate) fn ended(&self, now: Timestamp) -> Option<Outcome> {
-        if self.closer.reason().is_none() && self.expires <= now {
-            self.closer.close(Outcome::TimedOut);
-        }
-        self.closer.reason()
+        ended(&self.closer, self.expires, now)
     }
 
     /// Up to `max` frames ready to send: live items already received, then at most one store

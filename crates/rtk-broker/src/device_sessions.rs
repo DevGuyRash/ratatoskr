@@ -3,7 +3,10 @@
 //! the existing session before recording a duplicate. Expired owners cannot authorize work.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,6 +22,33 @@ use crate::{
     session::{Session, Sessions},
     wire::{decode, encode, state_key},
 };
+
+/// Maintenance holds ownership facts, never a session's connection-admission permit.
+struct Renewal {
+    id: SessionId,
+    principal: rtk_types::PrincipalId,
+    device: DeviceId,
+    expires: Timestamp,
+    closer: Arc<crate::hub::Closer>,
+    liveness: Arc<crate::hub::Liveness>,
+    ownership_until: Arc<AtomicU64>,
+}
+impl Renewal {
+    fn new(session: &Session) -> Self {
+        Self {
+            id: session.id,
+            principal: session.caller.principal,
+            device: session.caller.device,
+            expires: session.expires,
+            closer: session.closer.clone(),
+            liveness: session.liveness.clone(),
+            ownership_until: session.ownership_until.clone(),
+        }
+    }
+    fn ended(&self, now: Timestamp) -> Option<Outcome> {
+        crate::session::ended(&self.closer, self.expires, now)
+    }
+}
 
 fn lease<P, J>(shared: &Shared<P, J>) -> DurationMs {
     DurationMs::from_millis(shared.leases.renew_interval().map_or(5_000, |interval| {
@@ -38,8 +68,11 @@ enum Ownership {
     Duplicate,
 }
 
-fn key(device: DeviceId) -> rtk_proto::DedupKey {
-    state_key("live-device-owner", device.as_bytes())
+fn key(principal: rtk_types::PrincipalId, device: DeviceId) -> rtk_proto::DedupKey {
+    // Share the transaction scope without merging different principals' ownership keys.
+    let mut identity = principal.as_bytes().to_vec();
+    identity.extend_from_slice(device.as_bytes());
+    state_key("live-device-owner", &identity)
 }
 
 pub(crate) async fn claim<P, J>(
@@ -60,7 +93,7 @@ where
             .begin_apply(JournalKind::Authority, Scope::Deployment, None)
             .await?;
         let previous = tx
-            .get(key(session.caller.device))
+            .get(key(session.caller.principal, session.caller.device))
             .await?
             .map(|bytes| decode::<Ownership>(&bytes))
             .transpose()?;
@@ -75,7 +108,7 @@ where
                 ..
             }) if until > shared.now() => {
                 tx.put(
-                    key(session.caller.device),
+                    key(session.caller.principal, session.caller.device),
                     encode(&Ownership::Active {
                         broker,
                         session: owner,
@@ -103,7 +136,7 @@ where
                     .saturating_add(lease(shared))
                     .min(session.expires);
                 tx.put(
-                    key(session.caller.device),
+                    key(session.caller.principal, session.caller.device),
                     encode(&Ownership::Active {
                         broker: shared.broker_id(),
                         session: session.id,
@@ -141,7 +174,7 @@ where
         .state(
             JournalKind::Authority,
             Scope::Deployment,
-            key(session.caller.device),
+            key(session.caller.principal, session.caller.device),
         )
         .await?
         .map(|bytes| decode::<Ownership>(&bytes))
@@ -164,7 +197,7 @@ where
             // A clock jump or a suspended owner may renew only while the primary still
             // names it and no contender is probing it. The transaction rechecks ownership;
             // an owner that lost the row never comes back by renewing an old lease.
-            renew(shared, &[session]).await?;
+            renew(shared, &[Renewal::new(session)]).await?;
             if let Some(reason) = session.ended(shared.now()) {
                 return Err(BrokerError::refused(reason));
             }
@@ -179,7 +212,7 @@ where
 
 pub(crate) async fn release<P, J>(
     shared: &Shared<P, J>,
-    _principal: rtk_types::PrincipalId,
+    principal: rtk_types::PrincipalId,
     device: DeviceId,
     session_id: SessionId,
 ) -> BrokerResult<()>
@@ -193,13 +226,13 @@ where
         .begin_apply(JournalKind::Authority, Scope::Deployment, None)
         .await?;
     let state = tx
-        .get(key(device))
+        .get(key(principal, device))
         .await?
         .map(|bytes| decode::<Ownership>(&bytes))
         .transpose()?;
     if matches!(state, Some(Ownership::Active { broker, session: owner, .. }) if broker == shared.broker_id() && owner == session_id)
     {
-        tx.delete(key(device)).await?;
+        tx.delete(key(principal, device)).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -207,8 +240,8 @@ where
 
 async fn probe<'a, P, J>(
     shared: &Shared<P, J>,
-    session: &'a Session,
-) -> BrokerResult<(&'a Session, Option<bool>)>
+    session: &'a Renewal,
+) -> BrokerResult<(&'a Renewal, Option<bool>)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -219,7 +252,7 @@ where
         .state(
             JournalKind::Authority,
             Scope::Deployment,
-            key(session.caller.device),
+            key(session.principal, session.device),
         )
         .await?
         .map(|bytes| decode::<Ownership>(&bytes))
@@ -243,7 +276,7 @@ where
 }
 
 /// Probe outside the transaction, then renew every due owner in one primary commit.
-async fn renew<P, J>(shared: &Shared<P, J>, sessions: &[&Session]) -> BrokerResult<()>
+async fn renew<P, J>(shared: &Shared<P, J>, sessions: &[Renewal]) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -253,7 +286,7 @@ where
     }
     let mut probes = Vec::with_capacity(sessions.len());
     let mut pending = futures::stream::FuturesUnordered::new();
-    for &session in sessions {
+    for session in sessions {
         pending.push(probe(shared, session));
         if pending.len() == 16
             && let Some(result) = pending.next().await
@@ -276,7 +309,7 @@ where
     let mut dirty = false;
     for (session, alive) in probes {
         let state = tx
-            .get(key(session.caller.device))
+            .get(key(session.principal, session.device))
             .await?
             .map(|bytes| decode::<Ownership>(&bytes))
             .transpose()?;
@@ -301,11 +334,14 @@ where
             continue;
         }
         if session.ended(shared.now()).is_some() || (probe && alive == Some(false)) {
-            tx.delete(key(session.caller.device)).await?;
+            tx.delete(key(session.principal, session.device)).await?;
             ended.push((session, Outcome::TimedOut));
         } else if probe && alive == Some(true) {
-            tx.put(key(session.caller.device), encode(&Ownership::Duplicate)?)
-                .await?;
+            tx.put(
+                key(session.principal, session.device),
+                encode(&Ownership::Duplicate)?,
+            )
+            .await?;
             ended.push((session, Outcome::DeviceDuplicate));
         } else {
             let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
@@ -317,7 +353,7 @@ where
                 .saturating_add(lease(shared))
                 .min(session.expires);
             tx.put(
-                key(session.caller.device),
+                key(session.principal, session.device),
                 encode(&Ownership::Active {
                     broker,
                     session: owner,
@@ -350,10 +386,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     loop {
-        let local = sessions.cluster_sessions();
-        let refs: Vec<_> = local.iter().map(AsRef::as_ref).collect();
+        let local: Vec<_> = sessions
+            .cluster_sessions()
+            .iter()
+            .map(|session| Renewal::new(session))
+            .collect();
         let refresh = async {
-            if renew(&shared, &refs).await.is_err() {
+            if renew(&shared, &local).await.is_err() {
                 // A transient failure cannot revoke an otherwise valid ownership lease.
                 for session in &local {
                     if session.ownership_until.load(Ordering::Acquire) <= shared.now().as_millis() {
