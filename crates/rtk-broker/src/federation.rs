@@ -200,12 +200,11 @@ pub enum PeerMessage {
     AuthoritySynced,
     /// Resume the sender journal after the last fully applied batch in each scope.
     AuthorityResume {
-        positions: BTreeMap<rtk_proto::Scope, u64>,
+        positions: BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     },
     /// Everything through this source position precedes this checkpoint.
     AuthorityPosition {
-        scope: rtk_proto::Scope,
-        position: u64,
+        positions: BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     },
     /// The receiver durably applied that snapshot; ordinary traffic may follow.
     AuthorityReady,
@@ -1394,7 +1393,7 @@ where
 enum ForeignEvent {
     Change(Box<Signed<PrincipalCredential>>, Box<AuthorityEvent>, Route),
     Synced,
-    Position(rtk_proto::Scope, u64),
+    Position(BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>),
 }
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary
@@ -1407,26 +1406,45 @@ where
     let Some(federation) = shared.federation.clone() else {
         return;
     };
-    let checkpoint_key = rtk_proto::DedupKey(message_id(
-        "ratatoskr.federation.replay-checkpoint",
-        &[shared.broker_id().as_bytes(), peer.as_bytes()],
-    ));
+    let Some(pinned) = federation.peers.get(&peer) else {
+        return;
+    };
+    let Ok(orgs) = crate::wire::encode(&pinned.orgs) else {
+        return;
+    };
+    let checkpoint_prefix = message_id(
+        "ratatoskr.federation.replay-checkpoint-v2",
+        &[shared.broker_id().as_bytes(), peer.as_bytes(), &orgs],
+    );
     let loaded = async {
-        shared
-            .journals
-            .primary
-            .state(
-                JournalKind::Authority,
-                rtk_proto::Scope::Deployment,
-                checkpoint_key,
-            )
-            .await?
-            .map(|bytes| crate::wire::decode::<BTreeMap<rtk_proto::Scope, u64>>(&bytes))
-            .transpose()
+        let mut positions = BTreeMap::new();
+        // Each encoded scope/position/hash is smaller than 256 bytes. Bound the resume
+        // message even on huge deployments; omitted scopes safely replay from the start.
+        for scope in shared.journals.authority.scopes().await? {
+            let key = crate::wire::state_key(
+                "replay-position",
+                &crate::wire::encode(&(checkpoint_prefix, scope))?,
+            );
+            if let Some(bytes) = shared
+                .journals
+                .primary
+                .state(JournalKind::Authority, rtk_proto::Scope::Deployment, key)
+                .await?
+            {
+                positions.insert(
+                    scope,
+                    crate::wire::decode::<(u64, rtk_proto::EntryHash)>(&bytes)?,
+                );
+                if positions.len() == MAX_MESSAGE / 256 {
+                    break;
+                }
+            }
+        }
+        Ok::<_, BrokerError>(positions)
     }
     .await;
-    let mut positions = match loaded {
-        Ok(positions) => positions.unwrap_or_default(),
+    let positions = match loaded {
+        Ok(positions) => positions,
         Err(error) => {
             tracing::warn!(%error, ?peer, "peer replay checkpoint unavailable");
             return;
@@ -1463,7 +1481,7 @@ where
     }
     let (resume_tx, resume_rx) = oneshot::channel();
     let mut resume_tx = Some(resume_tx);
-    // Reconnect at the receiver's last applied batch, including filtered journal entries.
+    // Reconnect at the receiver's last applied batch, bound to journal content and pinned orgs.
     let replay = shared.clone();
     let excluded = federation
         .peers
@@ -1501,8 +1519,7 @@ where
             };
             let (credential, event, route) = match next {
                 Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
-                Some(ForeignEvent::Position(scope, position)) => {
-                    positions.insert(scope, position);
+                Some(ForeignEvent::Position(positions)) => {
                     // The checkpoint follows every preceding durable application. Losing a
                     // checkpoint may replay a batch; it can never skip an unapplied event.
                     let persisted: BrokerResult<()> = async {
@@ -1511,8 +1528,13 @@ where
                             .primary
                             .begin_apply(JournalKind::Authority, rtk_proto::Scope::Deployment, None)
                             .await?;
-                        tx.put(checkpoint_key, crate::wire::encode(&positions)?)
-                            .await?;
+                        for (scope, position) in positions {
+                            let key = crate::wire::state_key(
+                                "replay-position",
+                                &crate::wire::encode(&(checkpoint_prefix, scope))?,
+                            );
+                            tx.put(key, crate::wire::encode(&position)?).await?;
+                        }
                         tx.commit().await?;
                         Ok(())
                     }
@@ -1706,9 +1728,9 @@ where
     }
     match message {
         PeerMessage::AuthorityResume { .. } => return false,
-        PeerMessage::AuthorityPosition { scope, position } => {
+        PeerMessage::AuthorityPosition { positions } => {
             return authority
-                .send(ForeignEvent::Position(scope, position))
+                .send(ForeignEvent::Position(positions))
                 .await
                 .is_ok();
         }

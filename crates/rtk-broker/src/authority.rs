@@ -370,21 +370,32 @@ where
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
-    positions: &std::collections::BTreeMap<Scope, u64>,
+    positions: &std::collections::BTreeMap<Scope, (u64, rtk_proto::EntryHash)>,
     lane: &tokio::sync::mpsc::Sender<crate::federation::PeerMessage>,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let mut checkpoints = std::collections::BTreeMap::new();
+    let mut sent = 0;
     for scope in shared.journals.authority.scopes().await? {
-        let head = shared.journals.authority.head(scope).await?.position;
-        let applied = positions.get(&scope).copied().unwrap_or(0);
-        let mut position = if applied <= head {
-            applied.saturating_add(1)
-        } else {
-            1
-        };
+        let mut position = 1;
+        if let Some(&(applied, hash)) = positions.get(&scope) {
+            let entries = shared
+                .journals
+                .authority
+                .read_from(scope, applied, 1)
+                .await?;
+            if entries
+                .first()
+                .is_some_and(|entry| entry.position() == applied && entry.hash() == hash)
+            {
+                position = applied
+                    .checked_add(1)
+                    .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+            }
+        }
         loop {
             let entries = shared
                 .journals
@@ -425,17 +436,30 @@ where
                 lane.send(message)
                     .await
                     .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+                checkpoints.insert(scope, (entry.position(), entry.hash()));
+                sent += 1;
+                // One checkpoint transaction per batch of revocations, across scope/page
+                // boundaries. Filtered-only pages/scopes contribute neither keys nor writes.
+                if sent == shared.limits.catch_up_page {
+                    lane.send(crate::federation::PeerMessage::AuthorityPosition {
+                        positions: std::mem::take(&mut checkpoints),
+                    })
+                    .await
+                    .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+                    sent = 0;
+                }
             }
-            lane.send(crate::federation::PeerMessage::AuthorityPosition {
-                scope,
-                position: last,
-            })
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             position = last
                 .checked_add(1)
                 .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
         }
+    }
+    if !checkpoints.is_empty() {
+        lane.send(crate::federation::PeerMessage::AuthorityPosition {
+            positions: checkpoints,
+        })
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     }
     Ok(())
 }

@@ -294,7 +294,9 @@ pub async fn upgrades(site: &Site, tls: Tls) -> Option<WebSocketStream<Tls>> {
 /// A scripted peer: it completes the mutual TLS handshake and the signed hello like a broker,
 /// then sends and receives whatever the test says.
 pub struct FakePeer {
-    pub resumed: std::collections::BTreeMap<rtk_proto::Scope, u64>,
+    pub resumed: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
+    pub checkpoints: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
+    pub checkpoint_batches: usize,
     pub id: BrokerId,
     key: SigningKey,
     ws: WebSocketStream<Tls>,
@@ -337,7 +339,16 @@ impl FakePeer {
         key: SigningKey,
         receive_buffer: Option<u32>,
     ) -> Option<Self> {
-        Self::handshake(site, ca, cert, key, receive_buffer, true).await
+        Self::handshake(
+            site,
+            ca,
+            cert,
+            key,
+            receive_buffer,
+            true,
+            Default::default(),
+        )
+        .await
     }
 
     pub async fn connect_unsynced(
@@ -346,7 +357,19 @@ impl FakePeer {
         cert: &PeerCert,
         key: SigningKey,
     ) -> Self {
-        Self::handshake(site, ca, cert, key, None, false)
+        Self::handshake(site, ca, cert, key, None, false, Default::default())
+            .await
+            .unwrap()
+    }
+
+    pub async fn connect_resuming(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        positions: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
+    ) -> Self {
+        Self::handshake(site, ca, cert, key, None, true, positions)
             .await
             .unwrap()
     }
@@ -358,6 +381,7 @@ impl FakePeer {
         key: SigningKey,
         receive_buffer: Option<u32>,
         synced: bool,
+        positions: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     ) -> Option<Self> {
         let tls = peer_tls(site, ca.root(), Some(cert), receive_buffer)
             .await
@@ -375,6 +399,8 @@ impl FakePeer {
             ws,
             pending: Default::default(),
             resumed: Default::default(),
+            checkpoints: Default::default(),
+            checkpoint_batches: 0,
         };
         let hello = peer.hello(site.id(), exporter);
         peer.send(&hello).await;
@@ -386,10 +412,7 @@ impl FakePeer {
             }
             other => panic!("expected the broker's hello, got {other:?}"),
         }
-        peer.send(&PeerMessage::AuthorityResume {
-            positions: Default::default(),
-        })
-        .await;
+        peer.send(&PeerMessage::AuthorityResume { positions }).await;
         if !synced {
             return Some(peer);
         }
@@ -407,9 +430,11 @@ impl FakePeer {
                     peer.send(&PeerMessage::AuthorityReady).await;
                     break;
                 }
-                PeerMessage::AuthorityReady
-                | PeerMessage::Ping
-                | PeerMessage::AuthorityPosition { .. } => {}
+                PeerMessage::AuthorityReady | PeerMessage::Ping => {}
+                PeerMessage::AuthorityPosition { positions } => {
+                    peer.checkpoints.extend(positions);
+                    peer.checkpoint_batches += 1;
+                }
                 PeerMessage::AuthorityResume { positions } => {
                     peer.resumed = positions;
                 }
@@ -461,7 +486,11 @@ impl FakePeer {
                     PeerMessage::AuthoritySynced => {
                         self.send(&PeerMessage::AuthorityReady).await;
                     }
-                    PeerMessage::AuthorityReady | PeerMessage::AuthorityPosition { .. } => {}
+                    PeerMessage::AuthorityReady => {}
+                    PeerMessage::AuthorityPosition { positions } => {
+                        self.checkpoints.extend(positions);
+                        self.checkpoint_batches += 1;
+                    }
                     PeerMessage::AuthorityResume { positions } => {
                         self.resumed = positions;
                     }

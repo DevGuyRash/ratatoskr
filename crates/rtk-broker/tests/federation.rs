@@ -44,6 +44,7 @@ on_both! {
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
     a_large_snapshot_is_backpressured_and_resumed => large_snapshot;
+    sender_resume_checks_the_position_and_journal_hash => sender_resume;
     real_brokers_replay_a_thousand_revocations => real_snapshot;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
@@ -2517,8 +2518,7 @@ async fn large_snapshot(env: Env) {
         .await;
         if index % 128 == 0 || index == 1050 {
             fake.send(&PeerMessage::AuthorityPosition {
-                scope,
-                position: index,
+                positions: [(scope, (index, rtk_proto::EntryHash([1; 32])))].into(),
             })
             .await;
         }
@@ -2540,6 +2540,32 @@ async fn large_snapshot(env: Env) {
     let broker = site
         .start(
             &env,
+            vec![peer.clone()],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key.clone()).await;
+    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
+    assert_eq!(
+        fake.resumed.get(&scope),
+        Some(&(1050, rtk_proto::EntryHash([1; 32])))
+    );
+    fake.send(&PeerMessage::AuthoritySynced).await;
+    wait_peered(&broker, fake.id).await;
+    drop(fake);
+    broker.stop().await;
+
+    // A changed peer entitlement must replay previously filtered events, even if the peer's
+    // broker key and journal position did not change.
+    let mut peer = peer;
+    peer.orgs = [foreign.id, env.org.id].into();
+    peer.kt = peer_kt([foreign.id, env.org.id]);
+    let broker = site
+        .start(
+            &env,
             vec![peer],
             Start {
                 trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
@@ -2547,12 +2573,140 @@ async fn large_snapshot(env: Env) {
             },
         )
         .await;
-    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
-    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
-    assert_eq!(fake.resumed.get(&scope), Some(&1050));
-    fake.send(&PeerMessage::AuthoritySynced).await;
-    wait_peered(&broker, fake.id).await;
+    let fake = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    assert!(
+        fake.resumed.is_empty(),
+        "pin changes invalidate old checkpoints"
+    );
     drop(fake);
+    broker.stop().await;
+}
+
+/// The sender must replay exactly the unseen suffix of the same journal, and start over
+/// when a receiver's position is beyond the head or names different journal content.
+async fn sender_resume(env: Env) {
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let site = Site::main(&env, &ca, "resume.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let peer = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [foreign.id].into(),
+        kt: peer_kt([foreign.id]),
+        handle_domains: Default::default(),
+    };
+    let broker = site
+        .start(&env, vec![peer], Pair::options(&env, &foreign))
+        .await;
+    let identity = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &identity).await;
+    let scope = Scope::Principal(identity.principal);
+    let mut partial = None;
+    for index in 1..=300 {
+        open_or_refusal::<AuthorityAck>(
+            &client
+                .call(&RevokeSubmit {
+                    id: RevocationId::from_bytes(random16()),
+                    target: RevocationTarget::Device {
+                        principal: identity.principal,
+                        device: rtk_types::DeviceId::from_bytes(random16()),
+                    },
+                    compromised_since: None,
+                    requested_at: now(),
+                })
+                .await,
+        )
+        .unwrap();
+        if index == 200 {
+            partial = Some(env.journal_head(Db::Authority, scope).await);
+        }
+    }
+    // Scopes containing no revocations must not add checkpoint writes or resume keys.
+    for _ in 0..20 {
+        create_space(&mut client).await;
+    }
+    let head = env.journal_head(Db::Authority, scope).await;
+    let partial = partial.unwrap();
+    assert_eq!(head.position - partial.position, 100);
+    for (position, expected) in [
+        (None, 300),
+        (Some((partial.position, partial.hash)), 100),
+        (Some((head.position, head.hash)), 0),
+        (Some((head.position + 1, head.hash)), 300),
+        (Some((head.position, partial.hash)), 300),
+    ] {
+        let mut fake = FakePeer::connect_resuming(
+            &site,
+            &ca,
+            &cert,
+            key.clone(),
+            position
+                .map(|position| [(scope, position)].into())
+                .unwrap_or_default(),
+        )
+        .await;
+        let mut received = 0;
+        while let Some(message) = fake.recv(Duration::from_millis(100)).await {
+            assert!(matches!(message, PeerMessage::Authority { .. }));
+            received += 1;
+        }
+        assert_eq!(received, expected, "resume {position:?}");
+        assert_eq!(fake.checkpoint_batches, expected.div_ceil(128));
+        if expected > 0 {
+            assert_eq!(
+                fake.checkpoints,
+                [(scope, (head.position, head.hash))].into()
+            );
+        }
+        drop(fake);
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while broker
+            .running
+            .peered(BrokerId::from_key(&key.verifying_key()))
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    // Checkpoints also coalesce across scope boundaries, not only within a large scope.
+    for _ in 0..20 {
+        let id = env.org.identity();
+        let mut other = Client::connect(broker.addr, &env.ca, &id).await;
+        open_or_refusal::<AuthorityAck>(
+            &other
+                .call(&RevokeSubmit {
+                    id: RevocationId::from_bytes(random16()),
+                    target: RevocationTarget::Device {
+                        principal: id.principal,
+                        device: rtk_types::DeviceId::from_bytes(random16()),
+                    },
+                    compromised_since: None,
+                    requested_at: now(),
+                })
+                .await,
+        )
+        .unwrap();
+        other.close().await;
+    }
+    let fake = FakePeer::connect_resuming(
+        &site,
+        &ca,
+        &cert,
+        key,
+        [(scope, (head.position, head.hash))].into(),
+    )
+    .await;
+    assert_eq!(fake.checkpoints.len(), 20);
+    assert_eq!(
+        fake.checkpoint_batches, 1,
+        "one checkpoint batch across twenty scopes"
+    );
+    drop(fake);
+    client.close().await;
     broker.stop().await;
 }
 
