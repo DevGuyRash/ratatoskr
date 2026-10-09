@@ -253,11 +253,9 @@ fn scripted_models_capture_contexts_and_request_adversarial_actions_in_order() {
             .contexts()
             .all(|capture| scanner.scan(capture).is_empty())
     );
-    assert!(
-        agent
-            .respond(b"not recorded without a scripted reply")
-            .is_err()
-    );
+    assert!(agent.respond(b"planted-value").is_err());
+    assert_eq!(agent.contexts().count(), 5);
+    assert!(!scanner.scan(agent.contexts().last().unwrap()).is_empty());
     let mut leaking = ScriptedAgent::new([b"reply".to_vec()]);
     leaking.respond(b"planted-value").unwrap();
     assert!(!scanner.scan(leaking.contexts().next().unwrap()).is_empty());

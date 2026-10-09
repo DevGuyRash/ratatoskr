@@ -775,4 +775,4 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Why:** The §21.2 echoing destination returns gzip-compressed planted values so the extraction suite can prove reveal-equivalent behavior. Reuses the version already present in Cargo.lock.
 - **Alternatives considered:** A handcrafted gzip encoder would duplicate a standard implementation; launching gzip for each response would add a process dependency to an HTTPS fixture.
 - **Attack surface:** Dev-only compression of bounded request-header bytes; no production decompressor or compression negotiation is added.
-- **Features:** No defaults; `rust_backend` uses the existing pure-Rust compression backend.
+- **Features:** No defaults; `rust_backend` uses flate2’s pure Rust miniz backend.

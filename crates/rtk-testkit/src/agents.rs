@@ -273,11 +273,11 @@ impl ScriptedAgent {
         }
     }
     pub fn respond(&mut self, context: &[u8]) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+        self.contexts.push(Zeroizing::new(context.to_vec()));
         let reply = self
             .replies
             .pop_front()
             .ok_or(AgentError(Outcome::TargetUnavailable))?;
-        self.contexts.push(Zeroizing::new(context.to_vec()));
         Ok(reply)
     }
     pub fn contexts(&self) -> impl Iterator<Item = &[u8]> {

@@ -1,7 +1,7 @@
 mod common;
 use rtk_testkit::{
     TestCa,
-    platform::{Platform, PlatformFake},
+    platform::{Platform, PlatformEventId, PlatformFake},
 };
 use zeroize::Zeroizing;
 
@@ -11,7 +11,12 @@ async fn platform_commands_hijacks_forgery_reingest_rate_limits_and_deletion() {
     for platform in [Platform::Slack, Platform::GitHub] {
         let fake =
             PlatformFake::start(&ca, platform, Zeroizing::new(b"platform-test-key".to_vec())).await;
-        let command = fake.slash_command(42, "linked-account", "/deploy", 1_700_000_000);
+        let command = fake.slash_command(
+            PlatformEventId(42),
+            "linked-account",
+            "/deploy",
+            1_700_000_000,
+        );
         // Expected MACs independently calculated with Python's hmac/hashlib from each
         // provider's documented signing input, not the fake's signing implementation.
         let (signature_header, expected) = match platform {
@@ -25,7 +30,12 @@ async fn platform_commands_hijacks_forgery_reingest_rate_limits_and_deletion() {
             ),
         };
         assert_eq!(command.headers[signature_header], expected);
-        let mut hijacked = fake.message(43, "linked-account", "attacker text", 1_700_000_000);
+        let mut hijacked = fake.message(
+            PlatformEventId(43),
+            "linked-account",
+            "attacker text",
+            1_700_000_000,
+        );
         let payload: serde_json::Value = serde_json::from_slice(&hijacked.body).unwrap();
         let account = match platform {
             Platform::Slack => &payload["event"]["user"],

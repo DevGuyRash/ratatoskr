@@ -24,6 +24,9 @@ pub enum Platform {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PostId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformEventId(pub u64);
+
 /// Captured outbound plaintext. Scan it with CanaryScanner; do not format it in failures.
 pub struct PlatformPost {
     pub id: PostId,
@@ -100,7 +103,14 @@ impl PlatformFake {
 
     /// An attacker controlling a linked platform account can send the same validly signed
     /// event as its former owner. Set `account` to that account for the hijack scenario.
-    pub fn message(&self, id: u64, account: &str, text: &str, unix_seconds: u64) -> PlatformEvent {
+    pub fn message(
+        &self,
+        id: PlatformEventId,
+        account: &str,
+        text: &str,
+        unix_seconds: u64,
+    ) -> PlatformEvent {
+        let id = id.0;
         let value = match self.platform {
             Platform::Slack => {
                 json!({"type":"event_callback", "event_id":format!("event-{id}"), "event_time":unix_seconds,
@@ -123,7 +133,7 @@ impl PlatformFake {
     /// the same attack as a slash command in an issue comment.
     pub fn slash_command(
         &self,
-        id: u64,
+        id: PlatformEventId,
         account: &str,
         command: &str,
         unix_seconds: u64,
@@ -138,7 +148,12 @@ impl PlatformFake {
             .append_pair("text", "")
             .finish()
             .into_bytes();
-        self.signed(id, unix_seconds, body, "application/x-www-form-urlencoded")
+        self.signed(
+            id.0,
+            unix_seconds,
+            body,
+            "application/x-www-form-urlencoded",
+        )
     }
 
     /// Re-deliver the bridge's own post as an inbound platform event, retaining its post
@@ -154,7 +169,7 @@ impl PlatformFake {
             .get("text")
             .or_else(|| value.get("body"))
             .and_then(Value::as_str)?;
-        let mut event = self.message(id.0, "bridge-bot", text, unix_seconds);
+        let mut event = self.message(PlatformEventId(id.0), "bridge-bot", text, unix_seconds);
         let mut payload: Value = serde_json::from_slice(&event.body).ok()?;
         match self.platform {
             Platform::Slack => {
