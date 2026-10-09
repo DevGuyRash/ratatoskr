@@ -2382,6 +2382,36 @@ where
         EffectOutcome::Done { .. }
     ));
     assert_eq!(fake.counts().requests, 1);
+    // A newly admitted device has never received the request or its private arguments.
+    let mut phone = p.bob.link_device(&p.pki, 8733).await;
+    introduce(&p.alice, &phone).await;
+    let phone_client = BrokerClient::start(phone.endpoint.clone(), p.broker.connector());
+    phone_client.connected(WAIT).await.unwrap();
+    common::join(&p.pki, &p.alice, &p.a, &phone, p.space).await;
+    assert_eq!(
+        EffectRunner::new(phone.endpoint.clone())
+            .outbound_arguments(p.space, request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    phone_client.close().await;
+    phone.reopen(&p.pki).await;
+    let phone_client = BrokerClient::start(phone.endpoint.clone(), p.broker.connector());
+    phone_client.connected(WAIT).await.unwrap();
+    p.broker.replay_evidence(&phone.endpoint, p.space).await;
+    phone.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    phone.endpoint.complete_resync().await.unwrap();
+    assert_eq!(
+        EffectRunner::new(phone.endpoint.clone())
+            .outbound_arguments(p.space, request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    phone_client.close().await;
     p.a.close().await;
     b.close().await;
 }
