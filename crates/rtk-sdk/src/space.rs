@@ -2105,7 +2105,7 @@ fn remove_device(
     Ok(id)
 }
 
-fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
+pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     let identity = ctx.identity()?;
     let invitation = welcome.invitation.clone();
     // Only invitation expiry may be ignored here; signature/admission/policy failures never

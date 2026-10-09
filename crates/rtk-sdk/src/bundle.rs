@@ -74,13 +74,7 @@ fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
     })
 }
 
-fn export(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    after: Seq,
-    max_len: usize,
-    max_items: usize,
-) -> Result<Vec<Vec<u8>>> {
+fn stamp(ctx: &Ctx<'_>, space: SpaceId) -> Result<FreshnessStamp> {
     let record = space::load(ctx.tx, space)?;
     let marks = facts::marks(ctx.tx)?;
     let stamp = FreshnessStamp {
@@ -94,6 +88,17 @@ fn export(
         }),
         exported_at: ctx.now,
     };
+    Ok(stamp)
+}
+
+fn export(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    after: Seq,
+    max_len: usize,
+    max_items: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let stamp = stamp(ctx, space)?;
     let mut items = Vec::new();
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
@@ -105,18 +110,36 @@ fn export(
         // message, or one this endpoint held only as a header, travels as its authenticated
         // header alone: no content, but the importer's cursor and sender chains move past it.
         // A trigger that elapsed burns the copy here first: an export is a content boundary.
-        let burned_now = message.has_content()
+        let has_content = message.has_content();
+        let burned_now = has_content
             && dispatch::retention_gate(ctx, message.reference())? == Err(Outcome::TargetBurned);
         let mls = if message.status == MessageStatus::Burned || burned_now {
             Vec::new()
         } else {
             message.mls
         };
+        let secret = if !burned_now && has_content {
+            receive::message_body(ctx.tx, space, message.annotation.statement.seq)?
+                .map(|bytes| rtk_proto::SealedBody::from_plaintext(&bytes))
+                .transpose()?
+                .and_then(|body| {
+                    if let rtk_proto::Payload::Secret(payload) = body.payload {
+                        Some(payload)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         items.push(BundleItem::Sequenced(Deliver {
             annotation: message.annotation,
             header: message.header,
             mls,
         }));
+        if let Some(secret) = secret {
+            items.push(BundleItem::Secret(secret));
+        }
     }
     // Sends written while offline travel as outbound items addressed to the sequencer.
     let outbound = if crate::recovery_evidence::require_ready(ctx).is_ok() {
@@ -212,14 +235,45 @@ fn apply_item(
     ctx: &mut Ctx<'_>,
     item: &BundleItem,
     freshness: Option<&Outcome>,
+    bundle: [u8; 32],
+    index: usize,
+    bundle_space: SpaceId,
+    welcomes: &[crate::Welcome],
 ) -> Result<Option<Outcome>> {
     let deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
-        // A Welcome needs its invitation, a secret envelope the custodian, and an outbound item
-        // a sequencer: an endpoint carries them and applies none.
-        BundleItem::Welcome { .. } | BundleItem::Secret(_) | BundleItem::Outbound(_) => {
-            return Ok(Some(Outcome::CapabilityAbsent));
+        BundleItem::Welcome {
+            space,
+            invitee,
+            mls,
+        } => {
+            if freshness == Some(&Outcome::BundleStale) {
+                return Ok(Some(Outcome::BundleStale));
+            }
+            let welcome = welcomes
+                .iter()
+                .find(|w| w.invitation.statement.space == *space && w.welcome == *mls)
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            if *invitee != ctx.inner.device || *space != bundle_space {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            crate::space::accept_welcome(ctx, welcome.clone())?;
+            return Ok(None);
         }
+        BundleItem::Secret(payload) => {
+            if let Some(outcome) = freshness {
+                return Ok(Some(outcome.clone()));
+            }
+            let digest = rtk_proto::tagged_digest("ratatoskr.sdk.bundled-secret", payload)?;
+            ctx.tx.put(
+                "bundle-secret-handoff",
+                &progress_key(&bundle, index),
+                &(bundle_space, digest),
+            )?;
+            return Ok(None);
+        }
+        // These are carried for the sequencer and confer no authority at an endpoint.
+        BundleItem::Outbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
     let annotation = deliver.annotation.verify(&ctx.inner.trust.broker)?.clone();
     let message = annotation.message_ref();
@@ -273,26 +327,66 @@ impl Endpoint {
     /// `import.after_item` follows each item's commit). Oversized input is refused before
     /// anything is applied.
     pub async fn import_bundle(&self, bytes: Vec<u8>) -> Result<BundleImport> {
-        let (items, id, freshness) = self
+        self.import_bundle_with_welcomes(bytes, Vec::new()).await
+    }
+
+    /// MLS Welcomes travel in the core bundle unchanged. Their invitation, broker commit
+    /// annotation and checkpoint bindings accompany the file through this verified input
+    /// seam; no unsigned sequence field can establish the new cursor.
+    pub async fn import_bundle_with_welcomes(
+        &self,
+        bytes: Vec<u8>,
+        welcomes: Vec<crate::Welcome>,
+    ) -> Result<BundleImport> {
+        if welcomes.len() > 64
+            || welcomes
+                .iter()
+                .any(|w| w.welcome.len() > rtk_proto::MAX_FRAME_LEN)
+        {
+            return Err(Outcome::Overloaded.into());
+        }
+        let (items, id, freshness, bundle_space) = self
             .run(move |ctx| {
                 let (bundle, id, freshness) = open(ctx, &bytes)?;
-                Ok((bundle.items().to_vec(), id, freshness))
+                Ok((
+                    bundle.items().to_vec(),
+                    id,
+                    freshness,
+                    bundle.manifest().space,
+                ))
             })
             .await?;
         let mut report = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
             let freshness = freshness.clone();
+            let welcomes = welcomes.clone();
             let outcome = self
                 .run_changed(move |ctx| {
                     let key = progress_key(&id, index);
                     if let Some(progress) = ctx.tx.get::<Progress>(kind::IMPORT_PROGRESS, &key)? {
                         return Ok(progress.outcome);
                     }
-                    let outcome = match apply_item(ctx, &item, freshness.as_ref()) {
+                    let outcome = match apply_item(
+                        ctx,
+                        &item,
+                        freshness.as_ref(),
+                        id,
+                        index,
+                        bundle_space,
+                        &welcomes,
+                    ) {
                         Ok(outcome) => outcome,
                         Err(error) if receive::item_error(&error) => Some(error.outcome()),
                         Err(error) => return Err(error),
                     };
+                    if matches!(item, BundleItem::Welcome { .. } | BundleItem::Secret(_))
+                        && matches!(
+                            outcome,
+                            Some(Outcome::PolicyInputStale | Outcome::OfflineStale)
+                        )
+                    {
+                        return Ok(outcome);
+                    }
                     ctx.tx.put(
                         kind::IMPORT_PROGRESS,
                         &key,
@@ -332,5 +426,70 @@ impl Endpoint {
             Ok(released)
         })
         .await
+    }
+}
+
+impl Endpoint {
+    /// Export an HPKE-encrypted Welcome in the standard bundle format. Carry the returned
+    /// file together with the original `Welcome` binding into `import_bundle_with_welcomes`.
+    pub async fn export_welcome_bundle(
+        &self,
+        welcome: crate::Welcome,
+        invitee_device: rtk_types::DeviceId,
+    ) -> Result<Vec<u8>> {
+        self.run(move |ctx| {
+            let space = welcome.invitation.statement.space;
+            let principal = crate::facts::principal_of(ctx.tx, invitee_device)
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            if principal != welcome.invitation.statement.invitee {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            Ok(Bundle::seal(
+                ctx.inner.keys.signing(),
+                ctx.inner.device,
+                space,
+                stamp(ctx, space)?,
+                1,
+                1,
+                vec![BundleItem::Welcome {
+                    space,
+                    invitee: invitee_device,
+                    mls: welcome.welcome,
+                }],
+            )?
+            .encode()?)
+        })
+        .await
+    }
+    /// Bind a bundle envelope to its authenticated sequenced message before handing it to
+    /// the custodian. Identical envelopes in different messages never select a source by guess.
+    pub async fn bundle_secret_for_custodian(
+        &self,
+        bundle: [u8; 32],
+        index: usize,
+        message: rtk_types::MessageRef,
+        custodian: rtk_crypto::X25519Public,
+    ) -> Result<crate::VerifiedSecret> {
+        self.run(move |ctx| {
+            let (space, digest): (SpaceId, [u8; 32]) = ctx
+                .tx
+                .get("bundle-secret-handoff", &progress_key(&bundle, index))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if message.space != space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let bytes = receive::message_body(ctx.tx, space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+            let rtk_proto::Payload::Secret(payload) = body.payload else {
+                return Err(Outcome::TargetMismatch.into());
+            };
+            if rtk_proto::tagged_digest("ratatoskr.sdk.bundled-secret", &payload)? != digest {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            Ok(())
+        })
+        .await?;
+        self.secret_for_custodian(message, custodian).await
     }
 }
