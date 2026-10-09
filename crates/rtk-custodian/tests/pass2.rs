@@ -561,8 +561,20 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     })
     .await;
     let public = Fake::start(&ca, |seen| {
-        assert!(seen.authorization.is_none());
-        assert!(!seen.headers.iter().any(|(k, _)| k == "x-placeholder"));
+        if seen.path == "/own-auth" {
+            assert_eq!(
+                seen.authorization.as_deref(),
+                Some("Bearer tool-owned-credential")
+            );
+            assert!(
+                seen.headers
+                    .iter()
+                    .any(|(k, v)| k == "cookie" && v == "session=tool-owned")
+            );
+        } else {
+            assert!(seen.authorization.is_none());
+            assert!(!seen.headers.iter().any(|(k, _)| k == "x-placeholder"));
+        }
         Reply::Raw(200, vec![], b"public document".to_vec())
     })
     .await;
@@ -572,6 +584,32 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
         &[&fake.origin, &public.origin],
         env.clock.clone(),
     ));
+    struct PublicDns;
+    impl rtk_net::Dns for PublicDns {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(vec![
+                    if host == "unlisted.example" {
+                        "8.8.8.8"
+                    } else {
+                        "127.0.0.1"
+                    }
+                    .parse()
+                    .unwrap(),
+                ])
+            })
+        }
+    }
+    config.network.as_mut().unwrap().dns = Arc::new(PublicDns);
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
@@ -638,6 +676,14 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     .unwrap();
     let info = proxy.info().clone();
     assert!(!info.placeholder.contains(&value));
+    let (_, certificate) = x509_parser::parse_x509_certificate(&info.ca_der).unwrap();
+    let constraints = certificate.name_constraints().unwrap().unwrap();
+    let names = constraints.value.permitted_subtrees.as_ref().unwrap();
+    assert_eq!(names.len(), 1);
+    assert!(matches!(
+        names[0].base,
+        x509_parser::extensions::GeneralName::DNSName("localhost")
+    ));
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
@@ -706,7 +752,24 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     assert_eq!(status, 200);
     assert_eq!(body, b"public document");
     assert_eq!(public.seen().len(), 1);
-    drop((client, public_client));
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let own = http::Request::builder()
+        .uri("/own-auth")
+        .header("host", public.origin.strip_prefix("https://").unwrap())
+        .header("authorization", "Bearer tool-owned-credential")
+        .header("cookie", "session=tool-owned")
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    assert_eq!(public_client.send_request(own).await.unwrap().status(), 200);
+    let mut refused_connect = tokio::net::TcpStream::connect(info.address).await.unwrap();
+    refused_connect
+        .write_all(b"CONNECT unlisted.example:443 HTTP/1.1\r\nHost: unlisted.example:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut status = [0u8; 12];
+    refused_connect.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 403");
+    drop((client, public_client, refused_connect));
     let _ = stop.send(());
     tasks.shutdown().await;
 }

@@ -61,6 +61,8 @@ struct Session {
     use_name: String,
     cell_key: VerifyingKey,
     origin: String,
+    intercept: std::collections::BTreeSet<rtk_net::Origin>,
+    scrubber: crate::scrub::Scrubber,
     expires: Timestamp,
     placeholder: String,
     ca: Arc<Mutex<CertifiedIssuer<'static, KeyPair>>>,
@@ -86,7 +88,7 @@ impl EgressProxy {
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
-        let origin = custodian
+        let (origin, record) = custodian
             .read(|state, _| {
                 let record = state
                     .handles
@@ -115,14 +117,66 @@ impl EgressProxy {
                 let Destination::Origin { origin, .. } = &clause.destination else {
                     return Err(crate::adapter::schema::outside());
                 };
-                Ok(rtk_net::Origin::parse(origin)?.as_str().to_owned())
+                Ok((
+                    rtk_net::Origin::parse(origin)?.as_str().to_owned(),
+                    record.clone(),
+                ))
             })
             .await?;
+        let mut intercept = std::collections::BTreeSet::from([rtk_net::Origin::parse(&origin)?]);
+        if let Some(network) = &custodian.inner.network {
+            intercept.extend(network.policy.allowed_origins.iter().cloned());
+            intercept.extend(
+                network
+                    .policy
+                    .internal_destinations
+                    .iter()
+                    .map(|entry| entry.origin.clone()),
+            );
+        }
+        let mut hosts = std::collections::BTreeSet::new();
+        for origin in &intercept {
+            hosts.insert(
+                rtk_net::Destination::parse(origin.as_str())?
+                    .host()
+                    .to_owned(),
+            );
+        }
+        let permitted_subtrees: Vec<_> = hosts
+            .into_iter()
+            .map(|host| match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::from_addr_prefix(
+                    ip,
+                    if ip.is_ipv4() { 32 } else { 128 },
+                )),
+                Err(_) => rcgen::GeneralSubtree::DnsName(host),
+            })
+            .collect();
+        let mut excluded_subtrees = Vec::new();
+        if !permitted_subtrees
+            .iter()
+            .any(|name| matches!(name, rcgen::GeneralSubtree::IpAddress(_)))
+        {
+            excluded_subtrees.extend([
+                rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::from_v4_prefix([0; 4], 0)),
+                rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::from_v6_prefix([0; 16], 0)),
+            ]);
+        }
+        if !permitted_subtrees
+            .iter()
+            .any(|name| matches!(name, rcgen::GeneralSubtree::DnsName(_)))
+        {
+            excluded_subtrees.push(rcgen::GeneralSubtree::DnsName(String::new()));
+        }
         let issuer = custodian
-            .compute(|| {
+            .compute(move || {
                 let mut params = CertificateParams::new(Vec::<String>::new())
                     .map_err(|_| Error::failed("proxy CA parameters"))?;
                 params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+                params.name_constraints = Some(rcgen::NameConstraints {
+                    permitted_subtrees,
+                    excluded_subtrees,
+                });
                 params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
                 let key = KeyPair::generate().map_err(|_| Error::failed("proxy CA key"))?;
                 CertifiedIssuer::self_signed(params, key)
@@ -133,6 +187,17 @@ impl EgressProxy {
             "rtk-placeholder-{}",
             data_encoding::HEXLOWER.encode(&custodian.random::<16>())
         );
+        let value = custodian
+            .open_envelope(
+                record
+                    .envelope
+                    .ok_or_else(|| Error::denied("proxy credential burned"))?,
+                record.bundle.policy.clone(),
+            )
+            .await?;
+        let mut scrubber =
+            crate::scrub::Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
+        scrubber.extend(placeholder.as_bytes());
         let info = ProxyInfo {
             address: listener
                 .local_addr()
@@ -148,6 +213,8 @@ impl EgressProxy {
                 use_name,
                 cell_key,
                 origin,
+                intercept,
+                scrubber,
                 expires,
                 placeholder,
                 ca: Arc::new(Mutex::new(issuer)),
@@ -200,6 +267,7 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
             let Some(origin) = origin.filter(|o| {
                 request.method() == http::Method::CONNECT
                     && !o.as_str().contains(&session.placeholder)
+                    && session.intercept.contains(o)
             }) else {
                 return Ok::<_, Infallible>(refusal(Outcome::SecretUseDenied { reason: None }));
             };
@@ -432,17 +500,13 @@ async fn forward_public(
     request: HttpUse,
     permit: rtk_delivery::CallPermit,
 ) -> Result<HttpOutput> {
-    let scrubber = crate::scrub::Scrubber::new(session.placeholder.as_bytes());
+    let scrubber = &session.scrubber;
     let (body, _) = scrubber.scrub(&request.body, b"");
     let (path, _) = scrubber.scrub(request.path.as_bytes(), b"");
     let path = String::from_utf8(path).map_err(|_| Error::malformed("public proxy path"))?;
     let mut headers = Vec::new();
     for (name, value) in request.headers {
-        if matches!(
-            name.as_str(),
-            "authorization" | "cookie" | "proxy-authorization"
-        ) || crate::scrub::contains_encoded(value.as_bytes(), session.placeholder.as_bytes())
-        {
+        if scrubber.scrub(value.as_bytes(), b"").1 {
             continue;
         }
         headers.push((
