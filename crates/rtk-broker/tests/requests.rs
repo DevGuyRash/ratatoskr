@@ -1038,6 +1038,8 @@ async fn delivery_service(env: Env) {
             "rtk-broker",
             "-e",
             "normal",
+            "--depth",
+            "1",
             "--prefix",
             "none",
             "--manifest-path",
@@ -1056,7 +1058,31 @@ async fn delivery_service(env: Env) {
         !tree
             .lines()
             .any(|line| line.starts_with("openmls") || line.starts_with("rtk-mls ")),
-        "the broker links no MLS key-schedule code"
+        "the broker has no direct MLS implementation dependency"
+    );
+    // The L3 service reuses rtk-links, which also provides endpoint-side MLS APIs. A
+    // package graph includes those APIs even when the broker does not link or call them.
+    // Inspect the actual executable to keep the key-schedule boundary checked.
+    let symbols = std::process::Command::new("nm")
+        .args(["--demangle", "--defined-only"])
+        .arg(env!("CARGO_BIN_EXE_rtk-broker"))
+        .output()
+        .expect("binutils nm is required to inspect the broker's linked code");
+    assert!(
+        symbols.status.success(),
+        "{}",
+        String::from_utf8_lossy(&symbols.stderr)
+    );
+    let symbols = String::from_utf8_lossy(&symbols.stdout);
+    assert!(
+        symbols.contains("rtk_broker::"),
+        "the test needs an unstripped broker executable"
+    );
+    assert!(
+        !symbols.contains("openmls::schedule::")
+            && !symbols.contains("openmls::group::")
+            && !symbols.contains("rtk_mls::group::"),
+        "the broker links no MLS group or key-schedule code"
     );
 
     alice.close().await;
