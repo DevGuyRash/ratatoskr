@@ -64,6 +64,23 @@ pub enum Content {
     Decision,
     LocatorOnly,
 }
+impl Content {
+    /// Classify the native payload before adding any independently authorized files.
+    /// Secret metadata and approval bodies never become platform text.
+    pub fn from_payload(payload: &rtk_proto::Payload) -> Self {
+        match payload {
+            rtk_proto::Payload::Text(text) => Self::Text {
+                text: text.text.clone(),
+                files: vec![],
+            },
+            rtk_proto::Payload::Secret(_) => Self::Secret,
+            rtk_proto::Payload::ApprovalRequest(_) | rtk_proto::Payload::Approval(_) => {
+                Self::Decision
+            }
+            _ => Self::LocatorOnly,
+        }
+    }
+}
 pub enum MessageOrigin {
     Native,
     BridgeAsserted(Platform),
@@ -310,8 +327,8 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        checks.secret = matches!(input.content, Content::Secret);
-        checks.per_principal_burn = input.per_principal_burn;
+        checks.secret |= matches!(input.content, Content::Secret);
+        checks.per_principal_burn |= input.per_principal_burn;
         checks.consent = match evaluate_derivative_export_kind(
             now,
             input.author,

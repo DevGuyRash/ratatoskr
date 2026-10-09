@@ -433,6 +433,39 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             .unwrap()
             .contains(SECRET_PLACEHOLDER)
     );
+    for secret_flag in [true, false] {
+        let mut authorization = bridge_auth();
+        authorization.secret = secret_flag;
+        authorization.per_principal_burn = !secret_flag;
+        let protected = Delivery::mirror(
+            &mirror,
+            input(Content::from_payload(&rtk_proto::Payload::Text(
+                rtk_proto::TextPayload {
+                    text: canary.into(),
+                    supersedes: None,
+                },
+            ))),
+            authorization,
+            &projections,
+            now,
+        )
+        .unwrap();
+        for request in [
+            protected.platform_request(&mirror).unwrap(),
+            protected.bound_request(&mirror).unwrap(),
+        ] {
+            let body = String::from_utf8(request.body).unwrap();
+            assert!(
+                !body.contains(canary),
+                "caller protection must survive content disagreement"
+            );
+            assert!(body.contains(if secret_flag {
+                SECRET_PLACEHOLDER
+            } else {
+                WITHHELD_PLACEHOLDER
+            }));
+        }
+    }
     let stale = Delivery::mirror(
         &mirror,
         input(Content::Text {
