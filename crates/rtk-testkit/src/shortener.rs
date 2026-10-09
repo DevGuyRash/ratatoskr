@@ -82,9 +82,10 @@ impl ShortenerFake {
     }
 
     /// Simulate a malicious operator redirecting an existing slug to a different origin.
-    /// Returns false for an unknown slug or a non-HTTPS target.
+    /// Unlike the create/edit API, a hostile Location may use HTTP or carry a fragment.
+    /// Returns false for an unknown slug or a value invalid as an HTTP header.
     pub fn redirect_to(&self, slug: &str, target: &str) -> bool {
-        if !valid_url(target) {
+        if axum::http::HeaderValue::from_str(target).is_err() {
             return false;
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

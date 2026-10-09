@@ -116,14 +116,22 @@ async fn reflecting_destination_exposes_headers_errors_extra_and_projected_field
 #[tokio::test]
 async fn redirector_returns_the_configured_wrong_origin_without_fetching_it() {
     let ca = TestCa::new();
-    let redirector =
-        Redirector::start(&ca, "https://wrong-origin.invalid/object".parse().unwrap()).await;
-    let response = common::get(&ca, &redirector.url()).await;
-    assert_eq!(response.status, 302);
-    assert_eq!(
-        response.headers["location"],
-        "https://wrong-origin.invalid/object"
-    );
+    for status in [301, 302, 303, 307, 308] {
+        for location in [
+            "https://wrong-origin.invalid/object",
+            "http://wrong-origin.invalid/object#replacement",
+        ] {
+            let redirector = Redirector::start(
+                &ca,
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                location.parse().unwrap(),
+            )
+            .await;
+            let response = common::get(&ca, &redirector.url()).await;
+            assert_eq!(response.status, status);
+            assert_eq!(response.headers["location"], location);
+        }
+    }
 }
 
 #[test]

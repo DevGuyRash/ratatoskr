@@ -90,6 +90,62 @@ async fn shlink_create_lookup_isolation_visits_expiry_delete_and_wrong_origin() 
     );
 }
 
+#[tokio::test]
+async fn hostile_redirects_are_distinct_from_author_supplied_urls() {
+    let ca = TestCa::new();
+    let fake = ShortenerFake::start(&ca, Timestamp::from_millis(0)).await;
+    let api = format!("{}/rest/v3/short-urls", fake.url());
+    let owner = [("x-api-key", "author-one")];
+    assert_eq!(
+        common::post(&ca, &api, &owner, &create("hostile", 10))
+            .await
+            .status,
+        200
+    );
+    for target in [
+        "https://wrong.invalid/#replacement",
+        "http://wrong.invalid/plaintext",
+    ] {
+        assert!(fake.redirect_to("hostile", target));
+        assert_eq!(
+            common::get(&ca, &format!("{}/hostile", fake.url()))
+                .await
+                .headers["location"],
+            target
+        );
+    }
+    assert!(!fake.redirect_to("hostile", "https://wrong.invalid/\r\nx-injected: true"));
+    assert!(!fake.redirect_to("missing", "https://wrong.invalid/"));
+    for target in [
+        "https://user@broker.invalid/l/handle",
+        "https://user:password@broker.invalid/l/handle",
+        "https://broker.invalid/l/handle#key",
+        "http://broker.invalid/l/handle",
+    ] {
+        let mut request: serde_json::Value =
+            serde_json::from_slice(&create("rejected", 1)).unwrap();
+        request["longUrl"] = serde_json::json!(target);
+        assert_eq!(
+            common::post(&ca, &api, &owner, request.to_string().as_bytes())
+                .await
+                .status,
+            400
+        );
+        assert_eq!(
+            common::request(
+                &ca,
+                "PATCH",
+                &format!("{api}/hostile"),
+                &owner,
+                serde_json::json!({"longUrl":target}).to_string().as_bytes()
+            )
+            .await
+            .status,
+            400
+        );
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(24))]
     #[test]

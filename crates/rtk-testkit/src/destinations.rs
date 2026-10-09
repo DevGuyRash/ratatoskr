@@ -165,15 +165,10 @@ pub struct Redirector {
 }
 
 impl Redirector {
-    pub async fn start(ca: &TestCa, location: HeaderValue) -> Self {
+    pub async fn start(ca: &TestCa, status: StatusCode, location: HeaderValue) -> Self {
         let router = Router::new().fallback(move || {
             let location = location.clone();
-            async move {
-                (
-                    StatusCode::FOUND,
-                    [(axum::http::header::LOCATION, location)],
-                )
-            }
+            async move { (status, [(axum::http::header::LOCATION, location)]) }
         });
         Self {
             server: HttpsServer::start(ca, router).await,
