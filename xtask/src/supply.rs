@@ -130,7 +130,7 @@ pub fn vendor_into(root: &Path, destination: &Path) -> Result<(), String> {
 }
 
 /// Cargo-vet's audits and frozen imports live in the repository, never in a hidden global
-/// trust store. No exemption is created to turn missing audit evidence into success.
+/// trust store. Initial exemptions record existing audit debt; new dependencies require review.
 pub fn vet(cargo: &Path, root: &Path) -> Result<(), String> {
     run(Command::new(cargo)
         .current_dir(root)

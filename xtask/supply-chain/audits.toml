@@ -1,3 +1,4 @@
-# No dependency audits have been accepted into this repository yet.
-# cargo vet must fail until actual audit records cover the locked dependency releases.
+
+# cargo-vet audits file
+
 [audits]

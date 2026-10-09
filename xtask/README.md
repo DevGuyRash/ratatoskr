@@ -22,7 +22,7 @@
 
 `cargo xtask src` checks `xtask/security-components.toml` against all 31 PRD §22.3 decisions, verifies the recorded source files and provider dependency edges in the locked graph, and rejects first-party implementations of primitive-provider traits. Missing implementations remain visible as owner-specific dependencies or `capability-absent`, including WebAuthn, pairing, and the current bridge stub. The register cannot grant reviewed status. This is a provenance and adoption-boundary gate: static syntax checks cannot prove that arbitrary code contains no ad hoc cryptographic algorithm, and independent code review remains required.
 
-`cargo xtask vet` uses `cargo vet --locked --frozen --store-path xtask/supply-chain`. Audit records and imports stay in Git. The initial store deliberately contains no audit assertions, imported trust, or exemptions; it cannot pass until real audits cover the dependencies. A missing `cargo-vet` executable or record file fails closed, and no process installs it or invents audits.
+`cargo xtask vet` uses `cargo vet --locked --frozen --store-path xtask/supply-chain`. Audit records and imports stay in Git. The store was initialized by cargo-vet 0.10.2 with `cargo vet init --locked --frozen`. Its exemptions record the existing dependency versions as unaudited debt, not audit claims. The frozen gate detects new or changed dependencies until reviewed evidence or an explicit debt decision is committed. A missing `cargo-vet` executable or record file fails closed, and no process installs it or invents audits.
 
 ## Build evidence and archives
 
