@@ -2014,7 +2014,14 @@ async fn twin_scope_requires_authenticated_subject_and_scope_equality() {
 }
 #[tokio::test]
 async fn a_child_crash_with_a_pending_twin_retains_charge_and_allows_a_fresh_read() {
-    let world = World::start(true).await;
+    pending_twin_crash(None).await;
+}
+async fn pending_twin_crash(store: Option<(rtk_custodian::StoreConfig, String)>) {
+    let (store, connection) = store.map_or((None, None), |(s, c)| (Some(s), Some(c)));
+    let world = World::with_store(true, store).await;
+    if let Some(connection) = connection {
+        std::fs::write(world.env.dir.path().join("postgres-connection"), connection).unwrap();
+    }
     let (primary, _) = exchanged_pair(&world).await;
     let cell = Cell::register(&world.custodian, world.env.now()).await;
     let World {
@@ -2122,4 +2129,31 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
         let encoded = rtk_codec::to_vec(&answer).unwrap();
         assert!(!encoded.windows(value.len()).any(|w| w == value.as_bytes()));
     }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_postgres_child_crash_with_a_pending_twin_retains_charge_and_allows_a_fresh_read() {
+    let cluster = rtk_testkit::PgCluster::start()
+        .await
+        .expect("PostgreSQL available");
+    let db = cluster.create_database().await;
+    let config = cluster.config(&db);
+    let connection = format!(
+        "host=127.0.0.1 port={} user=postgres dbname={db}",
+        config.get_ports()[0]
+    );
+    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+        config,
+        tokio_postgres::NoTls,
+    ))
+    .max_size(4)
+    .runtime(deadpool_postgres::Runtime::Tokio1)
+    .build()
+    .unwrap();
+    pending_twin_crash(Some((
+        rtk_custodian::StoreConfig::Postgres(pool),
+        connection,
+    )))
+    .await;
 }

@@ -238,7 +238,13 @@ async fn deployment_crash_child() {
 
 #[tokio::test]
 async fn a_registration_committed_before_a_child_crash_cannot_mint_again() {
+    registration_crash(None).await;
+}
+async fn registration_crash(connection: Option<String>) {
     let env = Env::new();
+    if let Some(connection) = connection {
+        std::fs::write(env.dir.path().join("postgres-connection"), connection).unwrap();
+    }
     std::fs::create_dir(env.dir.path().join("deployment")).unwrap();
     let ca = rtk_testkit::TestCa::new();
     std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
@@ -295,4 +301,17 @@ async fn a_registration_committed_before_a_child_crash_cannot_mint_again() {
         matches!(answer, IngestAnswer::Refused(_)),
         "the persisted version cannot be minted again"
     );
+}
+
+#[tokio::test]
+async fn a_postgres_registration_committed_before_a_child_crash_cannot_mint_again() {
+    let cluster = rtk_testkit::PgCluster::start()
+        .await
+        .expect("PostgreSQL available");
+    let db = cluster.create_database().await;
+    registration_crash(Some(format!(
+        "host=127.0.0.1 port={} user=postgres dbname={db}",
+        cluster.config(&db).get_ports()[0]
+    )))
+    .await;
 }

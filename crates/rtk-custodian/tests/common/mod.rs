@@ -859,13 +859,30 @@ pub enum ChildCall {
 
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.
 pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> CustodianConfig {
+    let store = StoreConfig::Sqlite(dir.join("custodian.db"));
+    #[cfg(feature = "postgres")]
+    let store = if let Ok(connection) = std::fs::read_to_string(dir.join("postgres-connection")) {
+        let config: tokio_postgres::Config = connection.parse().unwrap();
+        StoreConfig::Postgres(
+            deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+                config,
+                tokio_postgres::NoTls,
+            ))
+            .max_size(4)
+            .runtime(deadpool_postgres::Runtime::Tokio1)
+            .build()
+            .unwrap(),
+        )
+    } else {
+        store
+    };
     CustodianConfig {
         deployment_keys: dir
             .join("deployment")
             .exists()
             .then(|| key_file(&dir.join("deployment"))),
         verifier: None,
-        store: StoreConfig::Sqlite(dir.join("custodian.db")),
+        store,
         key_store: key_file(dir),
         clock,
         network: None,
