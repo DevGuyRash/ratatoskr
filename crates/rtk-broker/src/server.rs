@@ -801,6 +801,7 @@ where
         let shared = pump_shared;
         let page = shared.limits.catch_up_page;
         let keepalive = Duration::from_secs(15);
+        let mut next_keepalive = tokio::time::Instant::now() + keepalive;
         let write = Duration::from_millis(shared.limits.write_timeout_ms);
         // A reader that stops reading fills the stream's channel: past the write deadline it is
         // dropped like any slow client, and shutdown never waits on it.
@@ -850,10 +851,11 @@ where
                     Some(live) => session.absorb(live).await,
                     None => return,
                 },
-                () = tokio::time::sleep(keepalive) => {
+                () = tokio::time::sleep_until(next_keepalive) => {
                     if !push(Bytes::from_static(b": keep-alive\n\n")).await {
                         return;
                     }
+                    next_keepalive = tokio::time::Instant::now() + keepalive;
                 }
                 () = session.closer.closed() => {}
                 () = shared.cancel.cancelled() => return,
