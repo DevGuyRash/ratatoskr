@@ -432,7 +432,7 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
     )
     .unwrap();
     let verifier = Verifier::Telnyx { registration };
-    let body=br#"{"data":{"id":"event","occurred_at":"1970-01-01T00:16:40Z","payload":{"id":"sms","messaging_profile_id":"profile","from":{"phone_number":"+12025550100"},"text":"hello"}}}"#;
+    let body=br#"{"data":{"id":"event","event_type":"message.received","occurred_at":"1970-01-01T00:16:40Z","payload":{"direction":"inbound","id":"sms","messaging_profile_id":"profile","from":{"phone_number":"+12025550100"},"text":"hello"}}}"#;
     let signed = [b"1000|".as_slice(), body].concat();
     let mut headers = http::HeaderMap::new();
     headers.insert("telnyx-timestamp", "1000".parse().unwrap());
