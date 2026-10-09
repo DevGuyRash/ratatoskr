@@ -72,6 +72,27 @@ pub(crate) fn derived(
     crate::reinitialize::burned(tx, message)?;
     let key = seq_key(message.space, message.seq);
     let header = &record.header.statement;
+    // A title is a controlled plaintext projection of its announcement. The origin used
+    // by thread locators is independent of the announcement supplying the current title.
+    let thread = tx.get::<rtk_types::ThreadId>(kind::THREAD_TITLE_INDEX, &key)?;
+    if let Some(thread) = thread {
+        let title_key = crate::space::thread_key(message.space, thread);
+        tx.delete(kind::THREAD, &title_key)?;
+        tx.delete(kind::THREAD_TITLE_SOURCE, &title_key)?;
+        tx.delete(kind::THREAD_TITLE_INDEX, &key)?;
+    } else if let Some(SealedBody {
+        payload: rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }),
+        ..
+    }) = body
+        && name == crate::space::THREAD_CONTROL
+    {
+        // Titles written before the source index existed still participate in erasure.
+        let announcement: crate::space::ThreadAnnouncement = rtk_codec::from_slice(body)?;
+        let title_key = crate::space::thread_key(message.space, announcement.thread);
+        if !tx.exists(kind::THREAD_TITLE_SOURCE, &title_key)? {
+            tx.delete(kind::THREAD, &title_key)?;
+        }
+    }
     if header.kind == Kind::Request
         && let Some(mut request) = crate::request::load(tx, message.space, header.request_id)?
         && request.message() == message
@@ -235,6 +256,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || !record.mls.is_empty()
         || request_left
         || outbox_left
+        || tx.exists(kind::THREAD_TITLE_INDEX, &key)?
         || !tx
             .scan_after::<(MessageRef, crate::OutboxId)>(kind::OUTBOX_QUOTE, &key, None, 1)?
             .is_empty()

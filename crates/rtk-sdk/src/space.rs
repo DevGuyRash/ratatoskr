@@ -849,9 +849,19 @@ impl Endpoint {
     /// The sealed title of a thread.
     pub async fn thread_title(&self, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
         self.run(move |ctx| {
+            let key = thread_key(space, thread);
+            let source =
+                ctx.tx.get(kind::THREAD_TITLE_SOURCE, &key)?.or(ctx
+                    .tx
+                    .get::<rtk_types::MessageRef>(kind::THREAD_ORIGIN, &key)?);
+            if let Some(source) = source
+                && crate::dispatch::retention_gate(ctx, source)?.is_err()
+            {
+                return Ok(None);
+            }
             Ok(ctx
                 .tx
-                .get::<ThreadAnnouncement>(kind::THREAD, &thread_key(space, thread))?
+                .get::<ThreadAnnouncement>(kind::THREAD, &key)?
                 .map(|a| a.title))
         })
         .await
@@ -2515,7 +2525,19 @@ pub(crate) fn record_thread(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     let key = thread_key(space, announcement.thread);
+    if let Some(previous) = tx.get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)? {
+        tx.delete(
+            kind::THREAD_TITLE_INDEX,
+            &crate::store::seq_key(space, previous.seq),
+        )?;
+    }
     tx.put(kind::THREAD, &key, &announcement)?;
+    tx.put(kind::THREAD_TITLE_SOURCE, &key, &message)?;
+    tx.put(
+        kind::THREAD_TITLE_INDEX,
+        &crate::store::seq_key(space, message.seq),
+        &announcement.thread,
+    )?;
     // The announcement locates the thread (§6.12); the first one stands.
     if !tx.exists(kind::THREAD_ORIGIN, &key)? {
         tx.put(kind::THREAD_ORIGIN, &key, &message)?;

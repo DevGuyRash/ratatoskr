@@ -54,6 +54,8 @@ pub(crate) mod kind {
     pub const AIRLOCK: &str = "airlock";
     pub const DIRECT_PROPOSAL: &str = "direct-proposal";
     pub const THREAD_ORIGIN: &str = "thread-origin";
+    pub const THREAD_TITLE_SOURCE: &str = "thread-title-source";
+    pub const THREAD_TITLE_INDEX: &str = "thread-title-index";
     pub const ANDON: &str = "andon";
     pub const WELCOME: &str = "welcome";
     pub const MESSAGE: &str = "message";

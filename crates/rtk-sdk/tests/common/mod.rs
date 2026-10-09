@@ -7,6 +7,7 @@ pub mod blobs;
 pub mod broker;
 pub mod kt;
 pub mod pg;
+pub mod process;
 pub mod raw;
 pub mod release;
 
@@ -253,13 +254,17 @@ impl Pki {
 
     /// A global burn of `message` authorized by its author's signed burn request, as the burn
     /// feed carries it: the broker-signed tombstone in authority feeds at `position`.
-    pub async fn global_burn(
+    pub async fn global_burn<P, J>(
         &self,
-        broker: &SqliteBroker,
+        broker: &TestBroker<P, J>,
         author: &Member,
         message: rtk_types::MessageRef,
         position: u64,
-    ) -> Signed<AuthorityFeeds> {
+    ) -> Signed<AuthorityFeeds>
+    where
+        P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+        J: rtk_store::JournalStore + Send + Sync + 'static,
+    {
         let request = author.endpoint.request_burn(message).await.unwrap();
         let header = broker
             .log(message.space)

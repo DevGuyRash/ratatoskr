@@ -6,6 +6,184 @@
 
 mod common;
 
+#[tokio::test]
+async fn thread_title_burn_process_child() {
+    let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let (endpoint, _pki) = common::process::open(&dir).await;
+    let (space, thread): (SpaceId, ThreadId) =
+        rtk_codec::from_slice(&std::fs::read(dir.join("title")).unwrap()).unwrap();
+    let point = std::env::var("RTK_SDK_PROCESS_FAILPOINT").unwrap();
+    rtk_env::failpoints::set(&point, rtk_env::failpoints::Action::Crash);
+    endpoint.thread_title(space, thread).await.unwrap();
+    panic!("the title read must reach the crash boundary");
+}
+
+async fn thread_titles_burn_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 7901, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 7902, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let canary = "sealed thread title erased with its announcement";
+    let thread = alice
+        .endpoint
+        .create_thread(space, canary.into())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .thread_title(space, thread)
+            .await
+            .unwrap()
+            .as_deref()
+            == Some(canary)
+    })
+    .await;
+    let source = broker
+        .log(space)
+        .await
+        .last()
+        .unwrap()
+        .annotation
+        .statement
+        .message_ref();
+    let feeds = pki.global_burn(broker, &alice, source, 2).await;
+    for member in [&alice, &bob] {
+        member.endpoint.apply_feeds(feeds.clone()).await.unwrap();
+        assert_eq!(
+            member.endpoint.thread_title(space, thread).await.unwrap(),
+            None
+        );
+        assert!(
+            !member
+                .snapshot()
+                .windows(canary.len())
+                .any(|bytes| bytes == canary.as_bytes())
+        );
+        erased(member, source).await;
+    }
+
+    // A later title has its own lifetime; the immutable locator origin stays the first one.
+    #[derive(serde::Serialize)]
+    struct Announcement {
+        thread: ThreadId,
+        title: String,
+    }
+    let timed = "time limited thread title canary";
+    let main = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send(within_a_minute(Compose::new(
+            space,
+            main,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.thread".into(),
+                body: rtk_codec::to_vec(&Announcement {
+                    thread,
+                    title: timed.into(),
+                })
+                .unwrap(),
+            }),
+        )))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let timed_source = alice.endpoint.sent_ref(id).await.unwrap();
+    held(&bob, timed_source).await;
+    assert_eq!(
+        bob.endpoint
+            .thread_title(space, thread)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(timed)
+    );
+    b.close().await;
+    // Kill a separate endpoint process at each side of the title-read transaction's commit.
+    // Before commit both copies survive; after commit both are gone; retry converges in either case.
+    for (point, committed) in [
+        ("endpoint.before_commit", false),
+        ("endpoint.after_commit", true),
+    ] {
+        let dir =
+            common::process::snapshot(&bob, pki.now().saturating_add(DurationMs::from_mins(2)));
+        std::fs::write(
+            dir.path().join("title"),
+            rtk_codec::to_vec(&(space, thread)).unwrap(),
+        )
+        .unwrap();
+        let output =
+            common::process::child("thread_title_burn_process_child", dir.path(), point).await;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(point),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (reopened, _pki) = common::process::open(dir.path()).await;
+        let status = reopened
+            .history(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.message == timed_source)
+            .unwrap()
+            .status;
+        assert_eq!(
+            status,
+            if committed {
+                HistoryStatus::Burned
+            } else {
+                HistoryStatus::Validated
+            }
+        );
+        assert_eq!(reopened.thread_title(space, thread).await.unwrap(), None);
+        let db = std::fs::read(dir.path().join("endpoint.db")).unwrap();
+        assert!(
+            !db.windows(timed.len())
+                .any(|bytes| bytes == timed.as_bytes())
+        );
+    }
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_titles_burn_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    thread_titles_burn_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_titles_burn_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    thread_titles_burn_case(&pki, &broker).await;
+}
+
 async fn pending_quotes<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
