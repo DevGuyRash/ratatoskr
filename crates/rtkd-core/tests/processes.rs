@@ -338,6 +338,30 @@ async fn supervisor_recovers_its_budget_after_a_stable_incarnation() {
         Outcome::OutcomeUnknown { reason: None }
     );
     supervisor.shutdown().await.unwrap();
+
+    // A duration below the clock's millisecond resolution must not round down to zero uptime
+    // and give a rapidly crashing role an unlimited restart budget.
+    let supervisor = Supervisor::start(
+        SupervisorPlan::user(std::env::current_exe().unwrap()),
+        RestartPolicy {
+            max_restarts: 1,
+            initial_backoff: Duration::from_micros(1),
+            max_backoff: Duration::from_micros(500),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::ManualClock::default()),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    role.wait_running().await.unwrap();
+    assert!(role.call(b"crash".to_vec()).await.is_err());
+    assert_eq!(
+        role.wait_running().await.unwrap_err().outcome(),
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    supervisor.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]

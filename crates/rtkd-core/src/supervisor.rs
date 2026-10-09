@@ -655,8 +655,8 @@ mod unix {
                         }
                     }
                 }
-                if u128::from(clock.now().saturating_since(running_at).as_millis())
-                    >= restart.max_backoff.as_millis()
+                if Duration::from_millis(clock.now().saturating_since(running_at).as_millis())
+                    >= restart.max_backoff
                 {
                     attempt = 0;
                 }
