@@ -38,6 +38,32 @@ where
         .unwrap();
     join(pki, &bridge, &c, &alice, space).await;
     join(pki, &bridge, &c, &bob, space).await;
+    let unlinked = bridge
+        .endpoint
+        .create_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::BridgedPair {
+                bridge: bridge.principal,
+                platform: "Example Chat".into(),
+                platform_user: "platform-only".into(),
+                linked_principal: None,
+                counterpart: bob.principal,
+            },
+        )
+        .await
+        .unwrap();
+    join(pki, &bridge, &c, &bob, unlinked).await;
+    let unlinked_info = bob.endpoint.space_info(unlinked).await.unwrap();
+    assert!(!unlinked_info.label_text.contains("direct"));
+    assert_eq!(
+        bridge
+            .endpoint
+            .invite(unlinked, stranger.principal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.kind, kind);
     assert_eq!(info.label, ConfidentialityLabel::Sealed);

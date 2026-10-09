@@ -1940,6 +1940,15 @@ fn admission_lock(group: &GroupPolicy) -> AdmissionLock {
         MembershipLock::Solo(owner) => AdmissionLock::Solo(*owner),
         MembershipLock::BridgedPair {
             bridge,
+            linked_principal: None,
+            counterpart,
+            ..
+        } => AdmissionLock::UnlinkedBridgedPair {
+            bridge: *bridge,
+            counterpart: *counterpart,
+        },
+        MembershipLock::BridgedPair {
+            bridge,
             linked_principal,
             counterpart,
             ..
