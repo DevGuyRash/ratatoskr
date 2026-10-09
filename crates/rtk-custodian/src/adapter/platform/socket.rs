@@ -189,12 +189,29 @@ impl Custodian {
                 .filter(|ms| (100..=120_000).contains(ms))
                 .ok_or_else(fixed_error)?;
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
-            let identify = if let Some(cursor) = resume {
-                json!({"op":6,"d":{"token":token,"session_id":cursor.session,"seq":cursor.sequence}})
+            // Serialize the borrowed token straight into a zeroizing frame; do not first
+            // clone it into a serde_json::Value or a second ordinary String.
+            let mut identify = Zeroizing::new(Vec::with_capacity(token.len() + 256));
+            identify.extend_from_slice(if resume.is_some() {
+                b"{\"op\":6,\"d\":{\"token\":"
             } else {
-                json!({"op":2,"d":{"token":token,"intents":37377,"properties":{"os":"linux","browser":"ratatoskr","device":"ratatoskr"}}})
-            };
-            send(&mut socket, &identify).await?;
+                b"{\"op\":2,\"d\":{\"token\":"
+            });
+            serde_json::to_writer(&mut *identify, token).map_err(|_| fixed_error())?;
+            if let Some(cursor) = resume {
+                identify.extend_from_slice(b",\"session_id\":");
+                serde_json::to_writer(&mut *identify, &cursor.session)
+                    .map_err(|_| fixed_error())?;
+                identify.extend_from_slice(format!(",\"seq\":{}}}}}", cursor.sequence).as_bytes());
+            } else {
+                identify.extend_from_slice(b",\"intents\":37377,\"properties\":{\"os\":\"linux\",\"browser\":\"ratatoskr\",\"device\":\"ratatoskr\"}}}");
+            }
+            let text = std::str::from_utf8(&identify).map_err(|_| fixed_error())?;
+            // tungstenite owns a non-zeroizing frame copy (documented adapter limitation).
+            socket
+                .send(WebSocketMessage::Text(text.into()), SendProgress::default())
+                .await?;
+            drop(identify);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(ms));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             heartbeat = Some(interval);

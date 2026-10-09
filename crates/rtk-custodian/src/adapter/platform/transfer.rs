@@ -150,7 +150,7 @@ impl Custodian {
         else {
             return Err(outside());
         };
-        let url = if plan.platform == "telegram" {
+        let url = Zeroizing::new(if plan.platform == "telegram" {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
             if token
                 .bytes()
@@ -165,7 +165,7 @@ impl Custodian {
             }
         } else {
             format!("{}{path}", origin.trim_end_matches('/'))
-        };
+        });
         let destination = rtk_net::Destination::parse(&url)?;
         if destination.protocol() != rtk_net::Protocol::Https
             || destination.origin() != rtk_net::Destination::parse(origin)?.origin()
