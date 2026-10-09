@@ -347,9 +347,12 @@ async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
     let sshsig = clause(
         "sshsig",
         "sign",
-        "release-artifacts@example.test",
+        "sshsig",
         MraClass::Mra1,
-        &[("content_sha256", ParameterRule::Text { max_bytes: 64 })],
+        &[
+            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+            ("namespace", enumeration("release-artifacts@example.test")),
+        ],
     );
     let (policy, public) = generated_key(&env, &custodian, &creator, vec![sshsig], None).await;
     let document = b"artifact digest list\n";
@@ -357,7 +360,10 @@ async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
         &creator,
         &policy,
         "bound:sshsig:sign",
-        &params(&[("content_sha256", text(&sha256_hex(document)))]),
+        &params(&[
+            ("content_sha256", text(&sha256_hex(document))),
+            ("namespace", text("release-artifacts@example.test")),
+        ]),
         UseEffect::Internal,
         Some(document),
         env.now(),
@@ -379,7 +385,10 @@ async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
         &creator,
         &policy,
         "bound:sshsig:sign",
-        &params(&[("content_sha256", text(&sha256_hex(b"something else")))]),
+        &params(&[
+            ("content_sha256", text(&sha256_hex(b"something else"))),
+            ("namespace", text("release-artifacts@example.test")),
+        ]),
         UseEffect::Internal,
         Some(document),
         env.now(),
@@ -426,7 +435,8 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
                     max: 17179869184,
                 },
             ),
-            ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
+            ("event", enumeration("order.created")),
+            ("subject", ParameterRule::Text { max_bytes: 256 }),
         ],
     );
     deliver.destination = sink.destination();
@@ -459,8 +469,8 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     );
     import(&custodian, &creator, &policy, &value, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
-    let payload = br#"{"type":"order.created"}"#;
-    let call = cell.call(
+    let payload = br#"{"subject":"order-1","type":"order.created"}"#;
+    let mut call = cell.call(
         &creator,
         &policy,
         "bound:webhook-v1:deliver",
@@ -468,16 +478,27 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
             ("path", text("/hooks")),
             ("msg_id", text("msg_1")),
             ("timestamp", Parameter::Integer(1_791_000_000)),
-            ("content_sha256", text(&sha256_hex(payload))),
+            ("event", text("order.created")),
+            ("subject", text("order-1")),
         ]),
         UseEffect::Journaled {
             class: ExternalClass::E3,
             attempt_id: AttemptId::from_bytes(random16()),
             ext_key: ExtKey(random32()),
         },
-        Some(payload),
+        None,
         env.now(),
     );
+    let mut raw_call = call.clone();
+    raw_call.content = Some(br#"{"admin":true}"#.to_vec().into());
+    assert_eq!(
+        refusal(&custodian.use_secret(raw_call).await),
+        rtk_custodian::adapter::schema::outside().outcome
+    );
+    assert!(sink.seen().is_empty());
+    let mut fresh = call.passport.statement.clone();
+    fresh.nonce = random32();
+    call.passport = rtk_proto::Signed::sign(fresh, &cell.key).unwrap();
     let output: serde_json::Value =
         serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
     assert_eq!(
@@ -503,7 +524,10 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
             .map(|(_, v)| v.clone())
             .unwrap()
     };
-    let expected = rtk_crypto::hmac_sha256(&raw, b"msg_1.1791000000.{\"type\":\"order.created\"}");
+    let expected = rtk_crypto::hmac_sha256(
+        &raw,
+        b"msg_1.1791000000.{\"subject\":\"order-1\",\"type\":\"order.created\"}",
+    );
     assert_eq!(
         header("webhook-signature"),
         format!("v1,{}", data_encoding::BASE64.encode(&expected))
@@ -1209,4 +1233,40 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .outcome,
         Outcome::SecretBudgetExhausted
     );
+}
+
+#[tokio::test]
+async fn cryptographic_domains_and_low_entropy_outputs_are_enforced_at_use() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let cell = Cell::register(&custodian, env.now()).await;
+    // The policy's single domain must also match the selected adapter's domain.
+    let mut cross_domain = jwt_clause();
+    if let rtk_secrets::policy::UseForm::Bound { domain, .. } = &mut cross_domain.form {
+        *domain = "git-commit".into();
+    }
+    let (domain_policy, _) =
+        generated_key(&env, &custodian, &creator, vec![cross_domain], None).await;
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &domain_policy, 60, &env))
+                .await
+        ),
+        rtk_custodian::adapter::schema::outside().outcome
+    );
+    let weak_policy = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &weak_policy, &[b'A'; 32], env.now()).await;
+    let answer = custodian
+        .use_secret(jwt_call(&cell, &creator, &weak_policy, 60, &env))
+        .await;
+    assert!(matches!(refusal(&answer), Outcome::SecretUseDenied { .. }));
 }

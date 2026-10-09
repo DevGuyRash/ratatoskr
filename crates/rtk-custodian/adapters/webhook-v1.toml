@@ -17,8 +17,9 @@ effect = "E3"
 class = "MRA-3"
 safe_idempotent = false
 output = "mac"
-content = { max = 900000 }
 params = [
+    { name = "event", type = "text", max = 128, charset = "id", fixed = true },
+    { name = "subject", type = "text", max = 256, charset = "id" },
     { name = "path", type = "text", max = 256, charset = "printable", fixed = true },
     { name = "msg_id", type = "text", max = 128, charset = "id" },
     { name = "timestamp", type = "integer", min = 0, max = 17179869184 },

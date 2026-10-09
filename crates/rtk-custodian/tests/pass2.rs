@@ -1567,6 +1567,8 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
     clause.response_alphabet = rtk_secrets::ledger::Charge::alphabet(502, 1).unwrap();
     clause.parameters = BTreeMap::from([
         ("path".into(), fixed("/events")),
+        ("event".into(), fixed("order.created")),
+        ("subject".into(), ParameterRule::Text { max_bytes: 256 }),
         ("msg_id".into(), ParameterRule::Text { max_bytes: 128 }),
         (
             "timestamp".into(),
@@ -1576,7 +1578,6 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
             },
         ),
     ]);
-    content_rule(&mut clause);
     let p = policy(
         &creator,
         custodian.identity().custodian_key,
@@ -1587,30 +1588,18 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
     );
     import(&custodian, &creator, &p, &key, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
-    let content = b"{}";
-    let args = content_params(
-        content,
-        &[
-            ("path", text("/events")),
-            ("msg_id", text("event-1")),
-            (
-                "timestamp",
-                Parameter::Integer((env.now().as_millis() / 1000) as i64),
-            ),
-        ],
-    );
+    let args = params(&[
+        ("path", text("/events")),
+        ("event", text("order.created")),
+        ("subject", text("order-1")),
+        ("msg_id", text("event-1")),
+        (
+            "timestamp",
+            Parameter::Integer((env.now().as_millis() / 1000) as i64),
+        ),
+    ]);
     let eff = effect();
-    let make = || {
-        cell.call(
-            &creator,
-            &p,
-            &clause.name,
-            &args,
-            eff,
-            Some(content),
-            env.now(),
-        )
-    };
+    let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
     let answer = custodian.use_secret(make()).await;
     let mut expected = [0u8; 16];
     expected[..8].copy_from_slice(&104u64.to_be_bytes());
@@ -1633,7 +1622,7 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
         &clause.name,
         &args,
         effect(),
-        Some(content),
+        None,
         env.now(),
     );
     assert_eq!(
@@ -2754,4 +2743,3 @@ async fn adapter_reviews_are_bound_to_the_exact_running_build() {
         assert_eq!(evidence.opacity_claim, review == reviewed("acme-http"));
     }
 }
-

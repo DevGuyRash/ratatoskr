@@ -63,7 +63,7 @@ fn output(operation: &'static str, field: &'static str, value: ProjectedValue) -
 /// The authority statement a key adapter's handle shows ("Can sign any git commit as …").
 pub(crate) fn signing_authority(
     manifest: &AdapterManifest,
-    domain: &str,
+    _domain: &str,
     clause: &UseClause,
 ) -> Option<(String, String)> {
     match manifest.id {
@@ -76,7 +76,10 @@ pub(crate) fn signing_authority(
             ),
         )),
         "sshsig" => Some((
-            format!("any document in sshsig namespace {domain}"),
+            format!(
+                "any document in sshsig namespace {}",
+                single(clause, "namespace")?
+            ),
             "this key".to_owned(),
         )),
         "jwt" => Some(("JWTs with typed claims".to_owned(), single(clause, "iss")?)),
@@ -233,7 +236,9 @@ impl BoundAdapter for Sshsig {
         &sshsig::MANIFEST
     }
     fn plan(&self, input: &PlanInput<'_>) -> Result<Plan> {
-        sshsig::Operation::parse(input.operation.name, input.params)?;
+        let sshsig::Operation::Sign(p) =
+            sshsig::Operation::parse(input.operation.name, input.params)?;
+        fixed(input.clause, "namespace", &p.namespace)?;
         Ok(Plan::Sign(input.content.ok_or_else(outside)?.to_vec()))
     }
     fn finish(&self, _input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {
@@ -295,9 +300,13 @@ struct Delivery {
     path: String,
     msg_id: String,
     timestamp: i64,
+    payload: Vec<u8>,
 }
 impl Webhook {
     fn delivery(&self, input: &PlanInput<'_>) -> Result<Delivery> {
+        if input.content.is_some() {
+            return Err(outside());
+        }
         let d = if self.version == "v1a" {
             let webhook_v1a::Operation::Deliver(p) =
                 webhook_v1a::Operation::parse(input.operation.name, input.params)?;
@@ -305,6 +314,10 @@ impl Webhook {
                 path: p.path,
                 msg_id: p.msg_id,
                 timestamp: p.timestamp,
+                payload: serde_json::to_vec(&serde_json::json!({
+                    "type": fixed(input.clause, "event", &p.event)?, "subject": p.subject,
+                }))
+                .map_err(|_| outside())?,
             }
         } else {
             let webhook_v1::Operation::Deliver(p) =
@@ -313,6 +326,10 @@ impl Webhook {
                 path: p.path,
                 msg_id: p.msg_id,
                 timestamp: p.timestamp,
+                payload: serde_json::to_vec(&serde_json::json!({
+                    "type": fixed(input.clause, "event", &p.event)?, "subject": p.subject,
+                }))
+                .map_err(|_| outside())?,
             }
         };
         fixed(input.clause, "path", &d.path)?;
@@ -336,7 +353,7 @@ impl BoundAdapter for Webhook {
         Ok(Plan::Sign(signed_content(
             &d.msg_id,
             d.timestamp,
-            input.content.ok_or_else(outside)?,
+            &d.payload,
         )))
     }
     fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {
@@ -366,7 +383,7 @@ impl BoundAdapter for Webhook {
                             ))?,
                         ),
                     ],
-                    body: input.content.ok_or_else(outside)?.to_vec(),
+                    body: d.payload,
                     credential: false,
                 }))
             }

@@ -17,5 +17,5 @@ class = "MRA-1"
 safe_idempotent = true
 output = "public-signature"
 content = { max = 900000 }
-params = []
+params = [{ name = "namespace", type = "text", max = 128, charset = "printable", fixed = true }]
 projection = [{ name = "signature", type = "text", max = 4096, rule = "compared" }]

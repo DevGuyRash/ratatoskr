@@ -314,6 +314,13 @@ impl Custodian {
         };
         prepared.domain = domain.clone();
         let manifest = bound.manifest();
+        if matches!(
+            manifest.kind,
+            crate::adapter::AdapterKind::Crypto | crate::adapter::AdapterKind::Decrypt
+        ) && domain != manifest.domain
+        {
+            prepared.plan_error = Some(outside());
+        }
         #[cfg(feature = "adapter-llm")]
         if matches!(manifest.id, "openai" | "anthropic") {
             if let Some(reservation) = prepared.model_reservation.as_ref() {
@@ -1204,7 +1211,17 @@ impl Custodian {
                 Plan::Sign(message) => {
                     let manifest = adapter.manifest();
                     let value = SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
-                    let (domain, message) = (prepared.domain.clone(), message.clone());
+                    let domain = if manifest.id == "sshsig" {
+                        match prepared.params.get("namespace") {
+                            Some(rtk_secrets::policy::Parameter::Text(namespace)) => {
+                                namespace.clone()
+                            }
+                            _ => return Err(outside()),
+                        }
+                    } else {
+                        prepared.domain.clone()
+                    };
+                    let message = message.clone();
                     let signature = self
                         .compute(move || crate::adapter::sign(manifest, &value, &domain, &message))
                         .await??;
