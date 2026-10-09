@@ -421,8 +421,10 @@ async fn drive<C: Connector>(
                     &mut commands,
                     &status,
                     &mut sending,
-                    explicit_cursor_reads,
-                    native,
+                    SessionMode {
+                        explicit_cursor_reads,
+                        native,
+                    },
                 )
                 .await;
                 match end {
@@ -598,6 +600,11 @@ struct Inflight {
     read_next: BTreeMap<SpaceId, Seq>,
 }
 
+struct SessionMode {
+    explicit_cursor_reads: bool,
+    native: bool,
+}
+
 async fn run_session<T: FrameTransport>(
     endpoint: &Endpoint,
     transport: T,
@@ -605,9 +612,12 @@ async fn run_session<T: FrameTransport>(
     commands: &mut mpsc::Receiver<Command>,
     status: &watch::Sender<ClientStatus>,
     sending: &mut bool,
-    explicit_cursor_reads: bool,
-    native: bool,
+    mode: SessionMode,
 ) -> Result<SessionEnd> {
+    let SessionMode {
+        explicit_cursor_reads,
+        native,
+    } = mode;
     let mut session = handshake(endpoint, transport, exporter).await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
