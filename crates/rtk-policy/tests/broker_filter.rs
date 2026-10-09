@@ -421,3 +421,39 @@ fn expired_filters_leave_dispatch_to_the_endpoint() {
             &ConsentWorld::default(), &[], now).unwrap());
     }
 }
+
+/// Forge no authority: the authenticated publisher signs this intentionally unsupported projection.
+fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilter {
+    use biscuit_auth::builder::{Algorithm, Term};
+    use std::collections::HashMap;
+    let private = biscuit_auth::PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
+    let pair = biscuit_auth::KeyPair::from(&private);
+    let holder = [2; 32];
+    let params = HashMap::from([
+        ("issuer".into(), Term::Str(manifest.principal.to_string())),
+        ("holder".into(), Term::Bytes(holder.to_vec())),
+        ("binding".into(), Term::Bytes(rtk_proto::tagged_digest("ratatoskr.broker-consent", &manifest).unwrap().to_vec())),
+    ]);
+    let token = biscuit_auth::Biscuit::builder().code_with_params(
+        r#"issuer({issuer}); audience("broker"); holder({holder});
+        issued_at(1970-01-01T00:00:00Z); expires(1970-01-01T01:00:00Z);
+        right("consent:dispatch"); right("consent:derivatives"); broker_consent({binding});"#,
+        params, HashMap::new()).unwrap().build(&pair).unwrap().to_vec().unwrap();
+    rtk_proto::BrokerConsentFilter { manifest, token, root: pair.public().to_bytes().try_into().unwrap(),
+        holder, audience: "broker".into() }
+}
+
+#[test]
+fn imported_bridge_and_derivative_rules_are_refused_like_issuance() {
+    let base = issue(Vec::new(), BTreeSet::new(), None).unwrap().to_wire().manifest;
+    let bridge = ConsentRule::new(ConsentSubject::Anyone, ConsentAction::Dispatch, ConsentDecision::Deny,
+        None, ConsentScope::Global, None, false,
+        Some(rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([3;16]))), None).unwrap();
+    let derivative = ConsentRule::new(ConsentSubject::Anyone, ConsentAction::Derivatives, ConsentDecision::Deny,
+        None, ConsentScope::Global, None, false, None, Some(rtk_proto::DerivativePolicy::default())).unwrap();
+    for rule in [bridge, derivative] {
+        assert!(issue(vec![rule.clone()], [RuleRef::from_rule(&rule)].into(), None).is_err());
+        let wire = signed_projection(ConsentManifest { rules: vec![rule], ..base.clone() });
+        assert!(BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder).is_err());
+    }
+}

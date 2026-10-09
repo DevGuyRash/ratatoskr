@@ -191,6 +191,28 @@ pub fn evaluate_published_consent(
     evaluate_consent(now, published, action, world, principal_kind, policy)
 }
 
+struct BrokerProjection {
+    actions: BTreeSet<ConsentAction>,
+    closed_to_introductions: bool,
+    wake_ceiling: Option<WakeLevel>,
+}
+fn broker_projection(manifest: &ConsentManifest) -> Result<BrokerProjection, PolicyError> {
+    if manifest.rules.iter().any(|rule| rule.bridge().is_some() || rule.derivative().is_some()) {
+        return Err(PolicyError::PolicyDenied);
+    }
+    Ok(BrokerProjection {
+        actions: manifest.rules.iter().map(ConsentRule::action).collect(),
+        closed_to_introductions: manifest.rules.iter().any(|rule| {
+            rule.action() == ConsentAction::Contact && *rule.subject() == ConsentSubject::Anyone
+                && rule.scope() == ConsentScope::Global && rule.decision() == ConsentDecision::Deny
+        }),
+        wake_ceiling: manifest.rules.iter().filter(|rule| {
+            rule.action() == ConsentAction::Wake && *rule.subject() == ConsentSubject::Anyone
+                && rule.scope() == ConsentScope::Global
+        }).filter_map(ConsentRule::ceiling).min(),
+    })
+}
+
 impl BrokerConsentFilter {
     /// Issue a broker filter for explicitly opted-in coarse rules. Named allow-lists remain
     /// endpoint-only unless their individual rule is deliberately selected by the caller.
@@ -217,30 +239,11 @@ impl BrokerConsentFilter {
                 .rules
                 .iter()
                 .any(|rule| RuleRef::from_rule(rule) == *reference)
-        }) || selected
-            .rules
-            .iter()
-            .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
+        })
         {
             return Err(PolicyError::PolicyDenied);
         }
-        let actions: BTreeSet<_> = selected.rules.iter().map(ConsentRule::action).collect();
-        let closed_to_introductions = selected.rules.iter().any(|rule| {
-            rule.action() == ConsentAction::Contact
-                && *rule.subject() == ConsentSubject::Anyone
-                && rule.scope() == ConsentScope::Global
-                && rule.decision() == ConsentDecision::Deny
-        });
-        let wake_ceiling = selected
-            .rules
-            .iter()
-            .filter(|rule| {
-                rule.action() == ConsentAction::Wake
-                    && *rule.subject() == ConsentSubject::Anyone
-                    && rule.scope() == ConsentScope::Global
-            })
-            .filter_map(ConsentRule::ceiling)
-            .min();
+        let BrokerProjection { actions, closed_to_introductions, wake_ceiling } = broker_projection(&selected)?;
         let mut rights = actions
             .iter()
             .map(|action| action_right(*action))
@@ -329,23 +332,10 @@ impl BrokerConsentFilter {
             return Err(PolicyError::PolicyDenied);
         }
         let manifest = wire.manifest.clone();
-        let actions = manifest.rules.iter().map(ConsentRule::action).collect();
-        let closed_to_introductions = manifest.rules.iter().any(|rule| {
-            rule.action() == ConsentAction::Contact
-                && *rule.subject() == ConsentSubject::Anyone
-                && rule.scope() == ConsentScope::Global
-                && rule.decision() == ConsentDecision::Deny
-        });
-        let wake_ceiling = manifest
-            .rules
-            .iter()
-            .filter(|rule| {
-                rule.action() == ConsentAction::Wake
-                    && *rule.subject() == ConsentSubject::Anyone
-                    && rule.scope() == ConsentScope::Global
-            })
-            .filter_map(ConsentRule::ceiling)
-            .min();
+        let BrokerProjection { actions, closed_to_introductions, wake_ceiling } = broker_projection(&manifest)?;
+        for action in &actions {
+            if !claims.rights.contains(&action_right(*action)?) { return Err(PolicyError::PolicyDenied); }
+        }
         let rate_limits: Vec<_> = claims
             .constraints
             .iter()
