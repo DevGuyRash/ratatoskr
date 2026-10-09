@@ -2133,7 +2133,9 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     use std::os::unix::fs::PermissionsExt;
     let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
     let password = data_encoding::HEXLOWER.encode(&random32());
-    pg.connect("postgres").await.batch_execute(&format!("SET password_encryption='scram-sha-256'; CREATE ROLE custodian_test LOGIN PASSWORD '{password}';")).await.unwrap();
+    // PgCluster::stop uses immediate shutdown; persist the role before that restart,
+    // even though standalone test clusters default to asynchronous commits.
+    pg.connect("postgres").await.batch_execute(&format!("SET synchronous_commit=on; SET password_encryption='scram-sha-256'; CREATE ROLE custodian_test LOGIN PASSWORD '{password}';")).await.unwrap();
     let ca = rtk_testkit::TestCa::new();
     let cert = ca.issue_localhost();
     let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
