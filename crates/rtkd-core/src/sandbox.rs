@@ -455,6 +455,17 @@ mod linux {
             fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")),
             "gid map",
         )?;
+        // init shares our mount namespace and pivots away from the host root. Keep a
+        // directory reference outside that root so cleanup still resolves after pivot_root.
+        let root_name = plan
+            .root
+            .file_name()
+            .ok_or_else(|| Error::malformed("cell root"))?;
+        std::env::set_current_dir(
+            plan.root
+                .parent()
+                .ok_or_else(|| Error::malformed("cell root parent"))?,
+        )?;
         let mut child = Command::new(executable)
             .args(["sandbox", "init", raw])
             .env_clear()
@@ -467,8 +478,8 @@ mod linux {
                 let killed = child.kill();
                 let status = child.wait()?;
                 // The supervisor cannot drop its TempDir after SIGKILL. The keeper has reaped
-                // PID 1, so its mount namespace is gone and this is just an empty mountpoint.
-                fs::remove_dir(&plan.root)?;
+                // PID 1. Our retained cwd still reaches the empty host mountpoint.
+                fs::remove_dir(root_name)?;
                 killed?;
                 break status;
             }

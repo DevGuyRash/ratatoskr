@@ -604,6 +604,7 @@ fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
     let mut parent = Command::new(std::env::current_exe().unwrap())
         .arg("sandbox-parent")
         .arg(&path)
+        .env("TMPDIR", directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -628,6 +629,16 @@ fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
     nix::sys::wait::waitpid(keeper, None).unwrap();
     nix::sys::prctl::set_child_subreaper(false).unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{keeper}")).exists());
+    assert!(
+        std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rtkd-cell-")
+        }),
+        "supervisor death must remove the host cell mountpoint"
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -271,6 +271,14 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         assert_eq!(remote.sc.class, CustodianClass::Sc1);
         assert_eq!(remote.sc.basis, Basis::Declared);
         let json = serde_json::to_value(&remote).unwrap();
+        assert_eq!(json["construction_id"], "remote-use-api");
+        assert_eq!(json["sc"]["construction_id"], "remote-use-api");
+        assert_eq!(json["x"]["construction_id"], "local-api-gate");
+        assert_eq!(
+            json["cc"]["construction_id"],
+            "separate-controller-device-or-service"
+        );
+        assert_eq!(json["delegate"]["construction_id"], "remote-scoped-gateway");
         for class in ["sc", "x", "cc", "delegate"] {
             assert_eq!(
                 json[class]["basis"], "declared",
