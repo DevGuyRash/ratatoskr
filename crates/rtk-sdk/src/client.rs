@@ -882,8 +882,11 @@ async fn handle_frame(
     frame: Frame,
     #[allow(unused_variables)] native: bool,
 ) -> Result<Option<SessionEnd>> {
-    if let Some(reply) = inflight.control.remove(&frame.corr) {}
-    if let Some(reply) = inflight.domains.remove(&frame.corr) {
+    if let Some(reply) = inflight
+        .control
+        .remove(&frame.corr)
+        .or_else(|| inflight.domains.remove(&frame.corr))
+    {
         let result = if frame.is::<Refused>() {
             Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
         } else if frame.is::<Overloaded>() {
@@ -894,11 +897,20 @@ async fn handle_frame(
         let _ = reply.send(result);
         return Ok(None);
     }
-    if let Some(reply) = inflight
-        .control
-        .remove(&frame.corr)
-        .or_else(|| inflight.domains.remove(&frame.corr))
-    {
+    if frame.is::<rtk_broker::wire::NoticeDeliver>() {
+        #[cfg(feature = "gateway")]
+        if native {
+            let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
+            endpoint
+                .run_changed(move |ctx| {
+                    receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)))?;
+                    Ok(())
+                })
+                .await?;
+            return Ok(None);
+        }
+        endpoint.apply_initial_broker_notice(frame.open()?).await?;
+    } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {
