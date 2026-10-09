@@ -189,11 +189,10 @@ async fn ingest_call(
             let len = request.value_len as usize;
             let mut value = Zeroizing::new(Vec::with_capacity(len));
             while value.len() < len {
-                let Ok(chunk) = stream.recv().await else {
+                let Ok(chunk) = stream.recv_secret(len - value.len()).await else {
                     return (IngestAnswer::Refused(Outcome::Malformed), false);
                 };
-                let chunk = Zeroizing::new(chunk);
-                if value.len() + chunk.len() > len {
+                if chunk.is_empty() {
                     return (IngestAnswer::Refused(Outcome::Malformed), false);
                 }
                 value.extend_from_slice(&chunk);

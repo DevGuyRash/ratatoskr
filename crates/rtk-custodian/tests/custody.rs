@@ -909,3 +909,33 @@ async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
         Outcome::NotFound
     );
 }
+
+#[tokio::test]
+async fn secret_frames_remain_bounded_on_partial_reads_and_disconnects() {
+    use tokio::io::AsyncWriteExt;
+    for len in [1usize, 8193, 65536] {
+        let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+        let payload = vec![0x99; len];
+        let send = async {
+            sender.write_all(&(len as u32).to_be_bytes()).await.unwrap();
+            sender.write_all(&payload).await.unwrap();
+        };
+        let receive = rtk_ipc::read_secret_frame(&mut receiver, len);
+        let (_, value) = tokio::join!(send, receive);
+        assert_eq!(value.unwrap().as_slice(), payload);
+    }
+    let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+    sender.write_all(&100u32.to_be_bytes()).await.unwrap();
+    sender.write_all(b"partial secret").await.unwrap();
+    sender.shutdown().await.unwrap();
+    assert!(matches!(
+        rtk_ipc::read_secret_frame(&mut receiver, 100).await,
+        Err(rtk_ipc::IpcError::UnexpectedEof)
+    ));
+    let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+    sender.write_all(&101u32.to_be_bytes()).await.unwrap();
+    assert!(matches!(
+        rtk_ipc::read_secret_frame(&mut receiver, 100).await,
+        Err(rtk_ipc::IpcError::FrameTooLarge { .. })
+    ));
+}
