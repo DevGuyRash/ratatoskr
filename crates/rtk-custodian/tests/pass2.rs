@@ -159,22 +159,24 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
         .set(rtk_types::Timestamp::from_millis(1_369_353_600_000));
     let access = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
     let secret = ["wJalrXUtnFEMI", "/K7MDENG/bPxRfiCY", "EXAMPLEKEY"].concat();
+    let session_token = data_encoding::BASE64.encode(&random32());
     let ca = rtk_testkit::TestCa::new();
     let fake=Fake::start(&ca,{
-        let (access,secret)=(access.clone(),secret.clone());
+        let (access,secret,session_token)=(access.clone(),secret.clone(),session_token.clone());
         move |seen| {
             let headers:BTreeMap<_,_>=seen.headers.iter().cloned().collect();
             assert_eq!(seen.method,"GET");assert_eq!(seen.path,"/examplebucket/test.txt");
             assert_eq!(headers["x-amz-date"],"20130524T000000Z");
+            assert_eq!(headers["x-amz-security-token"],session_token);
             let payload_hash=data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b""));
-            let canonical=format!("GET\n/examplebucket/test.txt\n\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:20130524T000000Z\n\nhost;x-amz-content-sha256;x-amz-date\n{}",headers["host"],payload_hash,payload_hash);
+            let canonical=format!("GET\n/examplebucket/test.txt\n\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:20130524T000000Z\nx-amz-security-token:{}\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-security-token\n{}",headers["host"],payload_hash,session_token,payload_hash);
             let scope="20130524/us-east-1/s3/aws4_request";
             let to_sign=format!("AWS4-HMAC-SHA256\n20130524T000000Z\n{scope}\n{}",data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(canonical.as_bytes())));
             let date=rtk_crypto::hmac_sha256(format!("AWS4{secret}").as_bytes(),b"20130524");
             let region=rtk_crypto::hmac_sha256(&date,b"us-east-1");let service=rtk_crypto::hmac_sha256(&region,b"s3");let key=rtk_crypto::hmac_sha256(&service,b"aws4_request");
-            let expected=format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}",data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&key,to_sign.as_bytes())));
+            let expected=format!("AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature={}",data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&key,to_sign.as_bytes())));
             assert_eq!(seen.authorization.as_deref(),Some(expected.as_str()));
-            Reply::Json(200,json!({"key_echo":secret,"ok":true}))
+            Reply::Json(200,json!({"key_echo":secret,"session_echo":session_token,"ok":true}))
         }
     }).await;
     let mut config = env.config();
@@ -204,7 +206,7 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
         env.now(),
     );
     p.acknowledgments.reveal_equivalent = true;
-    let value = format!("{access}\n{secret}").into_bytes();
+    let value = format!("{access}\n{secret}\n{session_token}").into_bytes();
     import(&custodian, &creator, &p, &value, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let gate = Gate::start(&env, custodian.clone(), &creator).await;
@@ -235,6 +237,7 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
     call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
     let answer = gate.call(call.clone()).await;
     let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    no_value(&answer, session_token.as_bytes());
     let decoded = data_encoding::BASE64
         .decode(output["body_base64"].as_str().unwrap().as_bytes())
         .unwrap();

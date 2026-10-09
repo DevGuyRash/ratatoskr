@@ -129,7 +129,7 @@ fn assertion(
     nonce: [u8; 16],
     lifetime: DurationMs,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let private = rustls::pki_types::PrivateKeyDer::try_from(value.expose().to_vec())
+    let private = rustls::pki_types::PrivateKeyDer::try_from(value.expose())
         .map_err(|_| Error::denied("RFC 7523 needs an RSA PKCS#8 key"))?;
     let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private)
         .map_err(|_| Error::denied("RFC 7523 key format"))?;

@@ -346,14 +346,17 @@ fn sign(mut plan: AwsPlan, value: &SecretValue) -> Result<HttpPlan> {
         ),
     ]);
     if let Some(token) = token {
-        let mut header = HeaderValue::from_str(token).map_err(|_| outside())?;
+        let mut header = HeaderValue::from_maybe_shared(bytes::Bytes::from_owner(Zeroizing::new(
+            token.as_bytes().to_vec(),
+        )))
+        .map_err(|_| outside())?;
         header.set_sensitive(true);
         plan.http
             .headers
             .push((HeaderName::from_static("x-amz-security-token"), header));
     }
     let mut canonical = BTreeMap::new();
-    canonical.insert("host".to_owned(), host.to_owned());
+    canonical.insert("host".to_owned(), Zeroizing::new(host.to_owned()));
     for (name, value) in &plan.http.headers {
         let value = value
             .to_str()
@@ -361,14 +364,14 @@ fn sign(mut plan: AwsPlan, value: &SecretValue) -> Result<HttpPlan> {
             .split_ascii_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        canonical.insert(name.to_string(), value);
+        canonical.insert(name.to_string(), Zeroizing::new(value));
     }
     let signed_headers = canonical.keys().cloned().collect::<Vec<_>>().join(";");
     // This string may contain a session token and must be erased on every return path.
     let mut header_block = Zeroizing::new(String::new());
     for (key, value) in &canonical {
         use std::fmt::Write;
-        writeln!(&mut *header_block, "{key}:{value}").map_err(|_| outside())?;
+        writeln!(&mut *header_block, "{key}:{}", value.as_str()).map_err(|_| outside())?;
     }
     for value in canonical.values_mut() {
         zeroize::Zeroize::zeroize(value);
