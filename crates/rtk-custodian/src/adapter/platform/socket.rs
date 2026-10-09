@@ -191,7 +191,14 @@ impl Custodian {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
             // Serialize the borrowed token straight into a zeroizing frame; do not first
             // clone it into a serde_json::Value or a second ordinary String.
-            let mut identify = Zeroizing::new(Vec::with_capacity(token.len() + 256));
+            // JSON can expand each token byte to six bytes. Reserve the complete bounded
+            // frame so reallocations cannot free a token-bearing intermediate allocation.
+            let capacity = token
+                .len()
+                .checked_mul(6)
+                .and_then(|n| n.checked_add(2048))
+                .ok_or_else(outside)?;
+            let mut identify = Zeroizing::new(Vec::with_capacity(capacity));
             identify.extend_from_slice(if resume.is_some() {
                 b"{\"op\":6,\"d\":{\"token\":"
             } else {
