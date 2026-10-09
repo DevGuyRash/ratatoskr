@@ -6026,15 +6026,22 @@ name = "rtk-testkit"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "data-encoding",
  "futures",
  "hyper",
  "hyper-util",
+ "proptest",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
  "rcgen",
+ "rtk-types",
  "rustls",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

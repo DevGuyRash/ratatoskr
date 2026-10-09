@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod bin;
+pub mod canary;
 mod external;
 mod https;
 mod pg;
