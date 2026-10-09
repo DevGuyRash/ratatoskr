@@ -950,3 +950,19 @@ async fn secret_frames_remain_bounded_on_partial_reads_and_disconnects() {
         Err(rtk_ipc::IpcError::FrameTooLarge { .. })
     ));
 }
+
+#[tokio::test]
+async fn recognizable_import_patterns_have_no_leakage_budget() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    for value in [
+        "Aa".repeat(16),
+        "Password123Password123Password123!".into(),
+        "Abcdefghijklmnopqrstuvwxyz0123456789".into(),
+    ] {
+        let policy = policy_for_token(&creator, custodian.identity().custodian_key, env.now());
+        import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+        assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, 0);
+    }
+}

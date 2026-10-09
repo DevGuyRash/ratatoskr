@@ -60,6 +60,11 @@ pub(crate) fn recognize(value: &[u8]) -> Option<&'static [SecretKind]> {
 
 /// Estimate min-entropy in bits. Generated values pass their exact entropy instead.
 pub(crate) fn estimate(value: &[u8]) -> u32 {
+    // Obvious structure is evidence against independent random characters, including
+    // binary seeds. Unknown provenance cannot turn a repeated pattern into entropy.
+    if patterned(value) {
+        return 0;
+    }
     let Ok(text) = std::str::from_utf8(value) else {
         // Binary: assume half the bits are guessable structure.
         return u32::try_from(value.len().saturating_mul(4)).unwrap_or(u32::MAX);
@@ -77,6 +82,9 @@ pub(crate) fn estimate(value: &[u8]) -> u32 {
         .iter()
         .find_map(|p| text.strip_prefix(p))
         .unwrap_or(text);
+    if patterned(body.as_bytes()) {
+        return 0;
+    }
     let len = body.chars().count() as u32;
     let lower = body.bytes().any(|b| b.is_ascii_lowercase());
     let upper = body.bytes().any(|b| b.is_ascii_uppercase());
@@ -97,9 +105,46 @@ pub(crate) fn estimate(value: &[u8]) -> u32 {
     } else if alnum {
         59
     } else {
-        65
+        return 0; // no recognized token alphabet supports an estimate
     };
     len.saturating_mul(per_char_x10) / 10
+}
+
+fn patterned(value: &[u8]) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let lower = zeroize::Zeroizing::new(value.to_ascii_lowercase());
+    if (1..=lower.len() / 2).any(|period| {
+        lower[period..]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == lower[i % period])
+    }) {
+        return true;
+    }
+    let dictionary: &[&[u8]] = &[
+        b"password",
+        b"passphrase",
+        b"qwerty",
+        b"letmein",
+        b"welcome",
+        b"changeme",
+        b"correcthorse",
+        b"administrator",
+    ];
+    if dictionary
+        .iter()
+        .any(|word| lower.windows(word.len()).any(|w| w == *word))
+    {
+        return true;
+    }
+    // Long alphabetical/numeric walks are human-visible patterns even when case or
+    // punctuation changes. Short coincidences in random tokens are allowed.
+    lower.windows(6).any(|w| {
+        w.windows(2).all(|p| p[0].checked_add(1) == Some(p[1]))
+            || w.windows(2).all(|p| p[1].checked_add(1) == Some(p[0]))
+    })
 }
 
 /// Login names are public structure, not password entropy. Unknown compound token encodings
@@ -126,8 +171,9 @@ mod tests {
     fn human_values_are_tier_l_and_random_tokens_are_not() {
         assert!(estimate(b"correct horse battery staple") < 80);
         assert!(estimate(b"Password123") < 80);
-        assert!(estimate(b"0123456789abcdef0123456789abcdef") >= 128);
-        let token = ["gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].concat();
+        assert!(estimate(b"0123456789abcdef0123456789abcdef") < 80);
+        assert!(estimate("Aa".repeat(16).as_bytes()) < 80);
+        let token = ["gh", "p_", "J2f6rFq98WtL4xmY5vcEeDA7huSNbgR3ZkUp"].concat();
         assert!(estimate(token.as_bytes()) >= 128);
     }
 
