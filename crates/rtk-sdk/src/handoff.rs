@@ -39,6 +39,8 @@ impl Statement for IngestEvent {
 pub struct IngestAttachments {
     pub event: IngestEvent,
     pub attachments: Vec<crate::AttachmentInfo>,
+    /// Linked principal mentions; ranges refer to UTF-8 bytes in event.content.
+    pub mentions: Vec<rtk_proto::Mention>,
 }
 impl Statement for IngestAttachments {
     fn statement_class(&self) -> StatementClass {
@@ -118,7 +120,14 @@ impl Endpoint {
             }
             let digest =
                 rtk_proto::tagged_digest("ratatoskr.sdk.ingest-attachments", &signed.statement)?;
-            queue_ingest(ctx, route, value, digest, attachments)
+            queue_ingest(
+                ctx,
+                route,
+                value,
+                digest,
+                attachments,
+                signed.statement.mentions.clone(),
+            )
         })
         .await
     }
@@ -158,7 +167,7 @@ impl Endpoint {
             event.verify(&route.verifier)?;
             let value = &event.statement;
             let digest = rtk_proto::tagged_digest("ratatoskr.sdk.ingest-event", value)?;
-            queue_ingest(ctx, route, value, digest, Vec::new())
+            queue_ingest(ctx, route, value, digest, Vec::new(), Vec::new())
         })
         .await
     }
@@ -192,6 +201,7 @@ fn queue_ingest(
     value: &IngestEvent,
     digest: [u8; 32],
     attachments: Vec<crate::PreparedAttachment>,
+    mentions: Vec<rtk_proto::Mention>,
 ) -> Result<OutboxId> {
     if value.event_id.is_empty()
         || value.event_id.len() > 512
@@ -208,6 +218,28 @@ fn queue_ingest(
             Err(Outcome::TargetMismatch.into())
         };
     }
+    if mentions.len() > 32 {
+        return Err(Outcome::Overloaded.into());
+    }
+    let mut resolved = Vec::new();
+    for mention in mentions {
+        let rtk_proto::MentionTarget::Principal(principal) = mention.target else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let content = std::str::from_utf8(&value.content)
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        if mention.start >= mention.end
+            || !content.is_char_boundary(mention.start as usize)
+            || !content.is_char_boundary(mention.end as usize)
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        if crate::mention::scoped(ctx, route.space, &[route.thread].into(), principal)?
+            == crate::MentionResult::Valid
+        {
+            resolved.push(mention);
+        }
+    }
     let mut compose = Compose::new(
         route.space,
         route.thread,
@@ -219,6 +251,7 @@ fn queue_ingest(
         }),
     );
     compose.attachments = attachments;
+    compose.mentions = resolved;
     let id = crate::outbox::queue(ctx, compose)?;
     ctx.tx.put(EVENT, &key, &(digest, id))?;
     Ok(id)

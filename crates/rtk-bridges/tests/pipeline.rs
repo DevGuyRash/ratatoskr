@@ -1144,6 +1144,71 @@ where
         registration: route,
         signer,
     };
+    let mut link_rng = rtk_crypto::SeededRng::from_u64(99);
+    let link_key = rtk_crypto::SigningKey::generate(&mut link_rng, rtk_crypto::KeyClass::Device);
+    let linked_account = rtk_bridges::identity::Account {
+        platform: Platform::Slack,
+        workspace: "team".into(),
+        user: "U123".into(),
+    };
+    let (proposal, code) = ingest
+        .identities
+        .challenge(linked_account, bob.principal, pki.now(), &mut link_rng)
+        .await
+        .unwrap();
+    let confirmation = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(
+                &proposal,
+                &rtk_bridges::identity::render(&proposal).unwrap(),
+            )
+            .unwrap(),
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: bob.device,
+            confirmed_at: pki.now(),
+        },
+        &link_key,
+    )
+    .unwrap();
+    ingest
+        .identities
+        .confirm_link(
+            proposal.id,
+            code.as_str(),
+            Some(&confirmation),
+            &rtk_bridges::identity::EnrolledDevice {
+                principal: bob.principal,
+                device: bob.device,
+                key: link_key.verifying_key(),
+                valid_until: pki.now().saturating_add(DurationMs::from_hours(1)),
+            },
+            pki.now(),
+        )
+        .await
+        .unwrap();
+    let presence = bob
+        .endpoint
+        .send_text(
+            group,
+            bob.endpoint.space_info(group).await.unwrap().main_thread,
+            "present in this thread".into(),
+        )
+        .await
+        .unwrap();
+    let presence_seq = b.wait_accepted(presence, sdk::WAIT).await.unwrap();
+    sdk::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.message.space == group && m.message.seq == presence_seq)
+    })
+    .await;
     let verifier = rtk_bridges::ingest::Verifier::Slack {
         signing_secret: SecretHandleId::from_bytes([21; 16]),
     };
@@ -1208,7 +1273,7 @@ where
         assert!(headers.starts_with(b"GET /file "));
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nattachment plaintext").await.unwrap();
     });
-    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"a file","files":[{"file_access":"check_file_info"},{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
+    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"quoted <@U123> <@U999> <!channel>","files":[{"file_access":"check_file_info"},{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
     let mut receipt = None;
     for _ in 0..2 {
         let event = verifier
@@ -1260,7 +1325,21 @@ where
     };
     let content: rtk_bridges::ingest::InboundMessage =
         serde_json::from_slice(&external.content).unwrap();
-    assert_eq!(content.text, "a file");
+    assert_eq!(content.mentions.len(), 1);
+    assert_eq!(
+        content.mentions[0].target,
+        rtk_proto::MentionTarget::Principal(bob.principal)
+    );
+    let sealed = bob.endpoint.body(message).await.unwrap();
+    assert_eq!(sealed.mentions.len(), 1);
+    assert_eq!(
+        sealed.mentions[0].target,
+        rtk_proto::MentionTarget::Principal(bob.principal)
+    );
+    assert_eq!(
+        &external.content[sealed.mentions[0].start as usize..sealed.mentions[0].end as usize],
+        b"<@U123>"
+    );
     assert_eq!(content.attachment_refusals.len(), 1);
     assert_eq!(content.attachment_refusals[0].index, 0);
     assert_eq!(

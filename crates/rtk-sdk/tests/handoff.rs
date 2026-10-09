@@ -107,6 +107,7 @@ where
             content: b"a data-only platform message".to_vec(),
         },
         attachments: vec![attachment.info()],
+        mentions: vec![],
     };
     let id = alice
         .endpoint
@@ -162,6 +163,7 @@ where
             content: vec![],
         },
         attachments: vec![info],
+        mentions: vec![],
     };
     assert_eq!(
         alice

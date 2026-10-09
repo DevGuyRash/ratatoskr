@@ -140,6 +140,45 @@ impl Identities {
             .await?;
         Ok(output)
     }
+    /// Exact Slack user tokens resolve only through a completed account-link ceremony.
+    /// Unlinked users, broadcast tokens and aliases remain ordinary text.
+    pub async fn slack_mentions(
+        &self,
+        workspace: &str,
+        text: &str,
+    ) -> Result<Vec<rtk_proto::Mention>> {
+        if text.len() > 32768 {
+            return Err(Outcome::Malformed.into());
+        }
+        let mut mentions = Vec::new();
+        for (start, _) in text.match_indices("<@") {
+            let Some(end) = text[start..].find('>') else {
+                continue;
+            };
+            let user = &text[start + 2..start + end];
+            if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if let Some(link) = self
+                .linked(&Account {
+                    platform: Platform::Slack,
+                    workspace: workspace.into(),
+                    user: user.into(),
+                })
+                .await?
+            {
+                mentions.push(rtk_proto::Mention {
+                    target: rtk_proto::MentionTarget::Principal(link.principal),
+                    start: start as u32,
+                    end: (start + end + 1) as u32,
+                });
+                if mentions.len() == 32 {
+                    break;
+                }
+            }
+        }
+        Ok(mentions)
+    }
     pub async fn linked(&self, account: &Account) -> Result<Option<LinkedAccount>> {
         account.validate()?;
         self.store.get(key("account", account)?).await

@@ -236,6 +236,21 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
         .confirm_link(p.id, code.as_str(), Some(&c), &device, now)
         .await
         .unwrap();
+    let mentions = ids
+        .slack_mentions("team", "hi <@human> <@unknown> <!channel>")
+        .await
+        .unwrap();
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(
+        mentions[0].target,
+        rtk_proto::MentionTarget::Principal(principal)
+    );
+    assert!(
+        ids.slack_mentions("other-team", "<@human>")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         ids.confirm_link(p.id, code.as_str(), Some(&c), &device, now)
             .await

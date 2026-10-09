@@ -62,6 +62,9 @@ pub struct InboundMessage {
     /// Per-attachment omissions; the human's text remains available.
     #[serde(default)]
     pub attachment_refusals: Vec<AttachmentRefusal>,
+    /// Linked Slack accounts only; offsets refer to this message's text.
+    #[serde(default)]
+    pub mentions: Vec<rtk_proto::Mention>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AttachmentRefusal {
@@ -69,6 +72,34 @@ pub struct AttachmentRefusal {
     pub reason: Outcome,
 }
 impl InboundMessage {
+    fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
+        let content = serde_json::to_vec(self).map_err(malformed)?;
+        let marker = b"\"text\":\"";
+        let offset = content
+            .windows(marker.len())
+            .position(|part| part == marker)
+            .ok_or(Error(Outcome::Malformed))?
+            + marker.len();
+        let mut mentions = self.mentions.clone();
+        for mention in &mut mentions {
+            let prefix = self
+                .text
+                .get(..mention.start as usize)
+                .ok_or(Error(Outcome::Malformed))?;
+            let through = self
+                .text
+                .get(..mention.end as usize)
+                .ok_or(Error(Outcome::Malformed))?;
+            mention.start =
+                u32::try_from(offset + serde_json::to_string(prefix).map_err(malformed)?.len() - 2)
+                    .map_err(malformed)?;
+            mention.end = u32::try_from(
+                offset + serde_json::to_string(through).map_err(malformed)?.len() - 2,
+            )
+            .map_err(malformed)?;
+        }
+        Ok((content, mentions))
+    }
     pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
         rtk_policy::guest_rights()
     }
@@ -418,6 +449,12 @@ impl Ingest {
         {
             return Ok(receipt);
         }
+        if message.account.platform == Platform::Slack {
+            message.mentions = self
+                .identities
+                .slack_mentions(&message.account.workspace, &message.text)
+                .await?;
+        }
         if let Some(link) = self.identities.linked(&message.account).await? {
             message.trust = Trust::Linked {
                 principal: link.principal,
@@ -459,13 +496,15 @@ impl Ingest {
                     .map_err(mapped)?,
             );
         }
+        let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
             rtk_sdk::IngestAttachments {
+                mentions,
                 event: rtk_sdk::IngestEvent {
                     registration: self.registration,
                     event_id: event.id,
                     received_at: at,
-                    content: serde_json::to_vec(&message).map_err(malformed)?,
+                    content,
                 },
                 attachments: prepared
                     .iter()
@@ -501,6 +540,12 @@ impl Ingest {
         if message.account.workspace != namespace {
             return Err(Outcome::TargetMismatch.into());
         }
+        if message.account.platform == Platform::Slack {
+            message.mentions = self
+                .identities
+                .slack_mentions(&message.account.workspace, &message.text)
+                .await?;
+        }
         if let Some(link) = self.identities.linked(&message.account).await? {
             message.trust = Trust::Linked {
                 principal: link.principal,
@@ -519,18 +564,25 @@ impl Ingest {
             .await?;
         // JSON is data inside the authenticated envelope. In particular commands cannot
         // become Payload::Request or gain wake authority through this handoff.
-        let content = serde_json::to_vec(&message).map_err(malformed)?;
+        let (content, mentions) = message.encoded()?;
         let event = rtk_proto::Signed::sign(
-            rtk_sdk::IngestEvent {
-                registration: self.registration,
-                event_id: event.id,
-                received_at: at,
-                content,
+            rtk_sdk::IngestAttachments {
+                attachments: vec![],
+                mentions,
+                event: rtk_sdk::IngestEvent {
+                    registration: self.registration,
+                    event_id: event.id,
+                    received_at: at,
+                    content,
+                },
             },
             &self.signer,
         )
         .map_err(mapped)?;
-        endpoint.ingest_event(event).await.map_err(mapped)
+        endpoint
+            .ingest_attachments(event, vec![])
+            .await
+            .map_err(mapped)
     }
 }
 fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
@@ -766,6 +818,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         trust: Trust::BridgeAsserted,
         attachment_urls,
         attachment_refusals: vec![],
+        mentions: vec![],
     })
 }
 
@@ -1124,6 +1177,7 @@ impl Ingest {
             trust: mail.trust,
             attachment_urls: vec![],
             attachment_refusals: vec![],
+            mentions: vec![],
         };
         message.account.validate()?;
         let mut files = vec![];
@@ -1142,13 +1196,15 @@ impl Ingest {
                     .map_err(mapped)?,
             );
         }
+        let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
             rtk_sdk::IngestAttachments {
+                mentions,
                 event: rtk_sdk::IngestEvent {
                     registration: self.registration,
                     event_id,
                     received_at: at,
-                    content: serde_json::to_vec(&message).map_err(malformed)?,
+                    content,
                 },
                 attachments: files
                     .iter()
