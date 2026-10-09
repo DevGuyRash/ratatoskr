@@ -90,6 +90,8 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+#[cfg(feature = "gateway")]
+mod gateway_read;
 mod handoff;
 mod keys;
 mod mention;
@@ -147,6 +149,8 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryBinding, RecoveryChange,
 };
+#[cfg(feature = "gateway")]
+pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};

@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 # B2: optional public service surfaces used by the separately built gateway.
-gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-links", "dep:rtk-custodian", "dep:rtk-webhooks"]
+gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-links", "dep:rtk-custodian", "dep:rtk-webhooks", "dep:serde_json"]
 
 [dependencies]
 rtk-api = { workspace = true, optional = true }
@@ -34,6 +34,7 @@ rtk-net.workspace = true
 rtk-kt.workspace = true
 rtk-labels.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

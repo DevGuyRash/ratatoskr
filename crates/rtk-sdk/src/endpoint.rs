@@ -788,6 +788,17 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
+    #[cfg(feature = "gateway")]
+    registry.register(rtk_policy::OperationDescriptor::new(
+        crate::GATEWAY_READ,
+        "rtk-sdk.gateway-read/1",
+        [rtk_policy::Right::new("read")?],
+        rtk_types::OpClass::Inform,
+        rtk_types::EffectClass::E1,
+        rtk_types::E3Stance::AtMostOnce,
+        false,
+        false,
+    )?)?;
     for (op, right) in [
         (crate::backup::BACKUP_OPERATION, "read"),
         (crate::reporting::REPORT_OPERATION, "report"),
