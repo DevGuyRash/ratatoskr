@@ -288,102 +288,118 @@ impl Custodian {
             },
         );
         let mut echo = false;
-        for hop in 0..=MAX_REDIRECTS {
-            let (mut headers, mut body) = substitute(plan, value)?;
-            if method == Method::GET && plan.request.method != "GET" {
-                body.clear();
-                headers.remove(http::header::CONTENT_TYPE);
-            }
-            let target = rtk_net::Destination::parse(&format!("{origin}{current}"))?;
-            if target.origin().as_str() != origin {
-                return Err(Error::denied("redirect left the pin"));
-            }
-            // Apply the creator's method/path constraints to every redirected request too.
-            let request = crate::adapter::HttpPlan {
-                method: method.clone(),
-                path: current.clone(),
-                headers: headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                body: Vec::new(),
-                credential: false,
-            };
-            let response =
-                tokio::time::timeout_at(deadline, send_raw(&network, target, &request, body))
-                    .await
-                    .map_err(|_| Error::unknown("egress deadline"))??;
-            let mut output = HttpOutput {
-                status: response.status.as_u16(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
-            for (name, value) in &response.headers {
-                if matches!(
-                    name.as_str(),
-                    "connection"
-                        | "transfer-encoding"
-                        | "content-length"
-                        | "set-cookie"
-                        | "set-cookie2"
-                ) {
-                    continue;
+        let mut sent = false;
+        let result = async {
+            for hop in 0..=MAX_REDIRECTS {
+                let (mut headers, mut body) = substitute(plan, value)?;
+                if method == Method::GET && plan.request.method != "GET" {
+                    body.clear();
+                    headers.remove(http::header::CONTENT_TYPE);
                 }
-                let (clean, found) =
-                    scrubber.scrub(value.as_bytes(), handle.to_string().as_bytes());
+                let target = rtk_net::Destination::parse(&format!("{origin}{current}"))?;
+                if target.origin().as_str() != origin {
+                    return Err(Error::denied("redirect left the pin"));
+                }
+                // Apply the creator's method/path constraints to every redirected request too.
+                let request = crate::adapter::HttpPlan {
+                    method: method.clone(),
+                    path: current.clone(),
+                    headers: headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    body: Vec::new(),
+                    credential: false,
+                };
+                let response =
+                    tokio::time::timeout_at(deadline, send_raw(&network, target, &request, body))
+                        .await
+                        .map_err(|_| Error::unknown("egress deadline"))??;
+                sent = true;
+                let mut output = HttpOutput {
+                    status: response.status.as_u16(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                for (name, value) in &response.headers {
+                    if matches!(
+                        name.as_str(),
+                        "connection"
+                            | "transfer-encoding"
+                            | "content-length"
+                            | "set-cookie"
+                            | "set-cookie2"
+                    ) {
+                        continue;
+                    }
+                    let (clean, found) =
+                        scrubber.scrub(value.as_bytes(), handle.to_string().as_bytes());
+                    echo |= found;
+                    output.headers.push((
+                        name.to_string(),
+                        String::from_utf8(clean).map_err(|_| outside())?,
+                    ));
+                }
+                let (body, found) = scrubber.scrub(&response.body, handle.to_string().as_bytes());
                 echo |= found;
-                output.headers.push((
-                    name.to_string(),
-                    String::from_utf8(clean).map_err(|_| outside())?,
-                ));
-            }
-            let (body, found) = scrubber.scrub(&response.body, handle.to_string().as_bytes());
-            echo |= found;
-            output.body = body;
-            if (300..400).contains(&output.status)
-                && let Some(location) = response
-                    .headers
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-            {
-                let base = url::Url::parse(&format!("{origin}{current}")).map_err(|_| outside())?;
-                let next = base.join(location).map_err(|_| outside())?;
-                let parsed = rtk_net::Destination::parse(next.as_str())?;
-                if parsed.origin().as_str() == origin {
-                    if hop == MAX_REDIRECTS {
-                        return Err(Error::unknown("redirect limit"));
-                    }
-                    let next_method = if output.status == 303
-                        || matches!(output.status, 301 | 302) && method == Method::POST
+                output.body = body;
+                if (300..400).contains(&output.status)
+                    && let Some(location) = response
+                        .headers
+                        .get(http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    // A redirect outside the creator's envelope is an HTTP response,
+                    // not a new request or a policy refusal after an effect was sent.
+                    let next = url::Url::parse(&format!("{origin}{current}"))
+                        .ok()
+                        .and_then(|base| base.join(location).ok());
+                    if let Some(next) = next
+                        && let Ok(parsed) = rtk_net::Destination::parse(next.as_str())
+                        && parsed.protocol() == rtk_net::Protocol::Https
+                        && parsed.origin().as_str() == origin
                     {
-                        Method::GET
-                    } else {
-                        method.clone()
-                    };
-                    // A redirect cannot broaden the original method/path envelope.
-                    if plan
-                        .method_constraint
-                        .as_deref()
-                        .is_some_and(|m| m != next_method.as_str())
-                        || plan
-                            .path_constraint
+                        let next_method = if output.status == 303
+                            || matches!(output.status, 301 | 302) && method == Method::POST
+                        {
+                            Method::GET
+                        } else {
+                            method.clone()
+                        };
+                        if !plan
+                            .method_constraint
                             .as_deref()
-                            .is_some_and(|p| !next.path().starts_with(p))
-                    {
-                        return Err(Error::denied("redirect outside contained constraints"));
+                            .is_some_and(|m| m != next_method.as_str())
+                            && !plan
+                                .path_constraint
+                                .as_deref()
+                                .is_some_and(|p| !next.path().starts_with(p))
+                        {
+                            if hop == MAX_REDIRECTS {
+                                return Err(Error::unknown("redirect limit"));
+                            }
+                            method = next_method;
+                            current = next
+                                .as_str()
+                                .strip_prefix(origin)
+                                .ok_or_else(outside)?
+                                .to_owned();
+                            continue;
+                        }
                     }
-                    method = next_method;
-                    current = next
-                        .as_str()
-                        .strip_prefix(origin)
-                        .ok_or_else(outside)?
-                        .to_owned();
-                    continue;
                 }
+                return Ok((rtk_codec::to_vec(&output)?, echo));
             }
-            return Ok((rtk_codec::to_vec(&output)?, echo));
+            Err(Error::unknown("redirect limit"))
         }
-        Err(Error::unknown("redirect limit"))
+        .await;
+        result.map_err(|error| {
+            if sent {
+                Error::unknown(error.reason)
+            } else {
+                error
+            }
+        })
     }
 }
 

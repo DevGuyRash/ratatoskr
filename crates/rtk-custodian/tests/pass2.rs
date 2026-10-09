@@ -2829,3 +2829,151 @@ async fn authenticated_preparation_and_token_refusals_are_durable_over_ipc() {
     );
     assert_eq!(panel.handle.budget_remaining(), Some(5));
 }
+
+/// PRD §7.11 redirects and §10.3: a response outside the grant is returned;
+/// once a hop was sent, a subsequent connection failure cannot authorize replay.
+#[cfg(feature = "egress-proxy")]
+#[tokio::test]
+async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
+    use rtk_custodian::sidecar::{HttpOutput, HttpUse};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct SwitchDns(Arc<AtomicBool>);
+    impl rtk_net::Dns for SwitchDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(vec![
+                    if self.0.load(Ordering::SeqCst) {
+                        "127.0.0.2"
+                    } else {
+                        "127.0.0.1"
+                    }
+                    .parse()
+                    .unwrap(),
+                ])
+            })
+        }
+    }
+    for location in [
+        "/outside",
+        "http://localhost/outside",
+        "https://[",
+        "/api/next",
+    ] {
+        let later_connect_failure = location == "/api/next";
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let switch = Arc::new(AtomicBool::new(false));
+        let fake = Fake::start(&ca, {
+            let switch = switch.clone();
+            move |_| {
+                if later_connect_failure {
+                    switch.store(true, Ordering::SeqCst);
+                }
+                Reply::Raw(
+                    303,
+                    vec![("location", location.into())],
+                    b"redirect response".to_vec(),
+                )
+            }
+        })
+        .await;
+        let mut config = env.config();
+        let mut net = network(&ca, &[&fake.origin], env.clock.clone());
+        net.dns = Arc::new(SwitchDns(switch));
+        net.policy.internal_destinations[0]
+            .addresses
+            .insert("127.0.0.2".parse().unwrap());
+        config.network = Some(net);
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = bound(
+            "none",
+            "none",
+            "none",
+            fake.destination(),
+            MraClass::Mra4,
+            EffectClass::E3,
+        );
+        clause.name = "http-header".into();
+        clause.form = UseForm::Contained {
+            form: ContainedForm::HttpHeader,
+            position: "authorization".into(),
+            method: Some("GET".into()),
+            path_prefix: Some("/api/".into()),
+        };
+        content_rule(&mut clause);
+        let mut p = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause.clone()],
+            Some(5),
+            env.now(),
+        );
+        p.acknowledgments.reveal_equivalent = true;
+        import(
+            &custodian,
+            &creator,
+            &p,
+            data_encoding::HEXLOWER.encode(&random32()).as_bytes(),
+            env.now(),
+        )
+        .await;
+        let cell = Cell::register(&custodian, env.now()).await;
+        let placeholder = "placeholder-for-redirect-test";
+        let content = HttpUse {
+            origin: fake.origin.clone(),
+            method: "GET".into(),
+            path: "/api/start".into(),
+            headers: vec![("authorization".into(), placeholder.into())],
+            body: vec![],
+            placeholder: placeholder.into(),
+        }
+        .encode()
+        .unwrap();
+        let mut call = cell.call(
+            &creator,
+            &p,
+            &clause.name,
+            &content_params(&content, &[]),
+            effect(),
+            Some(&content),
+            env.now(),
+        );
+        call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
+        let answer = custodian.use_secret(call.clone()).await;
+        if later_connect_failure {
+            assert!(
+                matches!(
+                    answer.result,
+                    UseResult::Refused(Outcome::OutcomeUnknown { .. })
+                ),
+                "{:?}",
+                answer.result
+            );
+        } else {
+            let output: HttpOutput = rtk_codec::from_slice(&done(&answer)).unwrap();
+            assert_eq!(output.status, 303);
+            assert_eq!(output.body, b"redirect response");
+        }
+        let mut retry = cell.call(&creator, &p, &clause.name, &content_params(&content, &[]), call.passport.statement.effect, Some(&content), env.now());
+        retry.facts.grant = call.facts.grant;
+        let replay = custodian.use_secret(retry).await;
+        assert_eq!(replay.result, answer.result);
+        assert_eq!(
+            fake.seen().len(),
+            1,
+            "no redirect outside the grant or E3 replay"
+        );
+    }
+}
