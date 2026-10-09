@@ -249,14 +249,14 @@ impl Custodian {
             Request::Poll { cursor } => {
                 let path = match plan.platform.as_str() {
                     "matrix" => format!(
-                        "/_matrix/client/v3/sync?timeout=10000{}",
+                        "/_matrix/client/v3/sync?timeout=5000{}",
                         cursor
                             .as_ref()
                             .map(|s| format!("&since={}", segment(s)))
                             .unwrap_or_default()
                     ),
                     "telegram" => format!(
-                        "/getUpdates?timeout=10&limit=16{}",
+                        "/getUpdates?timeout=5&limit=16{}",
                         cursor
                             .as_ref()
                             .map(|s| format!("&offset={}", segment(s)))

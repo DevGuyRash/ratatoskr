@@ -193,6 +193,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                     "/api/files.getUploadURLExternal"=>Reply::Json(200,json!({"ok":true,"file_id":"F123","upload_url":format!("{}/upload",origin.lock().unwrap())})),
                     "/api/files.completeUploadExternal"=>Reply::Json(200,json!({"ok":true,"files":[{"id":"F123"}]})),
                     "/api/chat.postMessage"=>Reply::Json(200,json!({"ok":true,"ts":"1.2"})),
+                    "/api/chat.delete"=>{assert_eq!(serde_json::from_slice::<serde_json::Value>(&seen.body).unwrap(),json!({"channel":"channel","ts":"1.2"}));Reply::Json(200,json!({"ok":true}))},
                     "/v3/conversations/channel/attachments"=>Reply::Json(200,json!({"id":"attachment"})),
                     "/v3/conversations/channel/activities"=>Reply::Json(200,json!({"id":"post"})),
                     "/api/v10/channels/channel/messages"=>{assert!(seen.body.windows(26).any(|w|w==b"file from a platform human"));Reply::Json(200,json!({"id":"post"}))},
@@ -268,6 +269,25 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         let (status, _) = output(&answer, value.as_bytes());
         assert!((200..300).contains(&status));
         assert!(!fake.seen().is_empty());
+        if platform == "slack" {
+            let delete = Request::Delete {
+                target: "channel".into(),
+                post: "1.2".into(),
+            };
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &delete,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            assert_eq!(output(&answer, value.as_bytes()).0, 200);
+            assert_eq!(fake.seen().last().unwrap().path, "/api/chat.delete");
+        }
         gate.close().await;
     }
 }
@@ -722,7 +742,7 @@ async fn only_a_new_journaled_duplicate_tolerant_attempt_can_repeat_an_ambiguous
             let count = count.clone();
             move |_| {
                 if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    Reply::Hangup
+                    Reply::Json(429, json!({"error":"ratelimited"}))
                 } else {
                     Reply::Json(200, json!({"ok":true,"ts":"posted"}))
                 }

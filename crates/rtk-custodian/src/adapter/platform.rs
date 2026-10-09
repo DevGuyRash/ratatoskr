@@ -536,6 +536,14 @@ impl Custodian {
             Request::VerifyTwilio { .. } => return Err(Outcome::CapabilityAbsent.into()),
             _ => self.platform_transfer(plan, destination, value).await?,
         };
+        // Match the SDK HTTP boundary's ambiguous statuses. Do not cache a transient
+        // refusal as a completed use: a later journaled chat/notify attempt must reach the
+        // provider again; an at-most-once mail/phone use remains unknown for reconciliation.
+        if matches!(plan.request.operation(), "send" | "notify" | "upload")
+            && (matches!(status, 408 | 425 | 429) || status >= 500)
+        {
+            return Err(Error::unknown("transient platform outcome"));
+        }
         // Scrub the raw response BEFORE its binary transport encoding (and again in usepath).
         let (body, _) =
             crate::scrub::Scrubber::new(value.expose()).scrub(&body, handle.to_string().as_bytes());
