@@ -35,7 +35,37 @@ fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
             .any(|label| label == "ratatoskr-ci-postgres18")
     );
     assert_eq!(job["env"]["RTK_ALLOW_SKIP_PG"], "0");
+    assert!(job["env"].get("CARGO_NET_OFFLINE").is_none());
+    assert_eq!(
+        job["if"],
+        "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    );
     let steps = job["steps"].as_array().unwrap();
+    let fetch = steps
+        .iter()
+        .position(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|s| s.contains("cargo fetch --locked"))
+        })
+        .unwrap();
+    let gate = steps
+        .iter()
+        .position(|s| s["run"] == "cargo xtask ci")
+        .unwrap();
+    assert!(fetch < gate);
+    assert!(
+        steps[fetch]["run"]
+            .as_str()
+            .unwrap()
+            .contains("cargo deny fetch db")
+    );
+    assert!(
+        steps.last().unwrap()["with"]["path"]
+            .as_str()
+            .unwrap()
+            .contains("${{ env.CARGO_TARGET_DIR }}")
+    );
     assert!(steps.iter().any(|s| s["run"] == "cargo xtask ci"));
     assert_eq!(steps[0]["with"]["fetch-depth"], 0);
     assert!(

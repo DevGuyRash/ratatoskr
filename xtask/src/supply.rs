@@ -128,7 +128,9 @@ pub fn cargo_path() -> PathBuf {
 /// Generate a complete offline vendor tree, verify it, and remove the temporary sources on
 /// success or failure. Release jobs may call `vendor::verify` on a retained staging tree.
 pub fn vendor(root: &Path) -> Result<(), String> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let target = workspace::target_dir(root);
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    let dir = tempfile::tempdir_in(&target).map_err(|e| e.to_string())?;
     let destination = dir.path().join("vendor");
     vendor_into(root, &destination)
 }

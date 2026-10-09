@@ -70,6 +70,7 @@ esac
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .arg(command)
             .env("CARGO", &cargo)
+            .env("CARGO_TARGET_DIR", dir.path().join("outputs"))
             .env(
                 "REAL_CARGO",
                 std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
@@ -77,10 +78,58 @@ esac
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
+        if matches!(command, "vendor" | "auditable") {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&dir.path().join("outputs").display().to_string())
+            );
+        }
+        if command == "vendor" {
+            assert_eq!(
+                std::fs::read_dir(dir.path().join("outputs"))
+                    .unwrap()
+                    .count(),
+                0,
+                "temporary vendor tree must be cleaned on failure"
+            );
+        }
         assert!(
             String::from_utf8_lossy(&output.stderr)
                 .contains(&format!("{expected} command reached")),
             "{command}: {output:?}"
         );
     }
+}
+
+#[test]
+fn inventory_honors_configured_pg_tools_skip_policy_and_target_directory() {
+    let target = tempfile::tempdir().unwrap();
+    let run = |skip| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("inventory")
+            .env("RTK_PG_BIN", target.path().join("missing-pg"))
+            .env("RTK_ALLOW_SKIP_PG", skip)
+            .env("CARGO_TARGET_DIR", target.path())
+            .output()
+            .unwrap()
+    };
+    let required = run("0");
+    assert!(!required.status.success());
+    assert!(
+        String::from_utf8_lossy(&required.stderr).contains("INV-8 missing required tool initdb")
+    );
+    let skipped = run("1");
+    assert!(skipped.status.success(), "{skipped:?}");
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("unproven in this build"));
+    let inventory: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(target.path().join("xtask-supply/inventory.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(inventory["postgres"].is_null());
+    assert!(
+        inventory["absent"]["INV-8"]
+            .as_str()
+            .unwrap()
+            .contains("unproven in this build")
+    );
 }

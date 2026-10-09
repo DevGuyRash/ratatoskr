@@ -202,10 +202,7 @@ fn ci() -> Step {
 
 /// An empty `xtask-results` directory in the Cargo target directory, for this run's tests.
 fn fresh_results_dir() -> Result<PathBuf, String> {
-    let target = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => workspace::root().join(dir),
-        None => workspace::root().join("target"),
-    };
+    let target = workspace::target_dir(&workspace::root());
     let dir = target.join("xtask-results");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
@@ -252,7 +249,7 @@ fn check_auditable() -> Result<Vec<PathBuf>, String> {
     let binaries = supply::auditable(
         &supply::cargo_path(),
         &workspace::root(),
-        &workspace::root().join("target/xtask-auditable"),
+        &workspace::target_dir(&workspace::root()).join("xtask-auditable"),
     )?;
     println!("xtask auditable: audited {} binaries", binaries.len());
     Ok(binaries)
@@ -263,7 +260,7 @@ fn check_inventory() -> Step {
     if let Some(reason) = inventory.absent.get("INV-8") {
         println!("xtask inventory: {reason}");
     }
-    let dir = workspace::root().join("target/xtask-supply");
+    let dir = workspace::target_dir(&workspace::root()).join("xtask-supply");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("inventory.json"),

@@ -145,3 +145,8 @@ struct MetaTarget {
     kind: Vec<String>,
     src_path: PathBuf,
 }
+
+/// Resolve disposable gate outputs alongside Cargo's configured build artifacts.
+pub fn target_dir(root: &Path) -> PathBuf {
+    root.join(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()))
+}
