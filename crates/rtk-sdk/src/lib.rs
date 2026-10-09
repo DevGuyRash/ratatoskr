@@ -70,6 +70,7 @@ mod handoff;
 mod keys;
 mod mention;
 mod ops;
+mod outbound;
 mod outbox;
 mod posture;
 mod qr;
@@ -131,6 +132,7 @@ pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
     ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
 };
+pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;

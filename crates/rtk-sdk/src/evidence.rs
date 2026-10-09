@@ -228,7 +228,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
             let record = event.record();
             record.verify(&historical_key(ctx, record.statement.executor)?)?;
             if record.statement.effect_id
-                != rtk_crypto::effect_id(&space, &record.statement.request_id, b"")
+                != crate::outbound::effect_id(ctx.tx, space, record.statement.request_id)?
             {
                 return Err(gap());
             }
@@ -247,7 +247,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
         EvidenceEvent::Outcome(outcome) => {
             outcome.verify(&historical_key(ctx, outcome.statement.executor)?)?;
             if outcome.statement.effect_id
-                != rtk_crypto::effect_id(&space, &outcome.statement.request_id, b"")
+                != crate::outbound::effect_id(ctx.tx, space, outcome.statement.request_id)?
             {
                 return Err(gap());
             }
