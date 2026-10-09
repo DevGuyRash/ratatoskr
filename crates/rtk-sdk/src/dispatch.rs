@@ -431,7 +431,7 @@ pub(crate) fn revalidate(
         .map_err(|e| e.outcome())?
         .ok_or(Outcome::NotFound)?;
     match held.status {
-        MessageStatus::Validated => {}
+        MessageStatus::Validated | MessageStatus::Own => {}
         // A stale bundle's content is history only: never dispatched, never executed (§5.1).
         MessageStatus::HistoryOnly => return Err(Outcome::BundleStale),
         _ => return Err(Outcome::NotVisible),

@@ -226,7 +226,8 @@ impl Endpoint {
     /// Create a new device in an empty endpoint database: generate its device key on this
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
     /// wrap key. Refused when the database already holds a device.
-    pub async fn create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
+    pub async fn create(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
+        install_operations(&mut config.operations)?;
         let EndpointConfig {
             pool,
             keystore,
@@ -286,7 +287,8 @@ impl Endpoint {
 
     /// Open an existing endpoint: reload the device key from the key store, rebuild the MLS
     /// signer from its sealed seed, and run the startup check of safe rejoin (§4.6).
-    pub async fn open(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
+    pub async fn open(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
+        install_operations(&mut config.operations)?;
         let pool = config.pool.clone();
         let keystore = config.keystore.clone();
         let clock = config.clock.clone();
@@ -704,5 +706,29 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
     while keystore.state_counter() < generation {
         keystore.advance_state_counter()?;
     }
+    Ok(())
+}
+
+fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
+    let descriptor = rtk_policy::OperationDescriptor::new(
+        crate::backup::BACKUP_OPERATION,
+        "rtk.sdk.backup/1",
+        [rtk_policy::Right::new("read")?],
+        rtk_types::OpClass::Act,
+        rtk_types::EffectClass::E2,
+        rtk_types::E3Stance::AtMostOnce,
+        false,
+        false,
+    )?;
+    if let Some(old) = registry
+        .descriptors()
+        .find(|d| d.op_name == descriptor.op_name)
+    {
+        if old != &descriptor {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(());
+    }
+    registry.register(descriptor)?;
     Ok(())
 }

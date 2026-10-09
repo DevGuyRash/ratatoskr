@@ -48,6 +48,7 @@ mod approval;
 mod archive;
 mod attachment;
 mod authority;
+mod backup;
 mod bundle;
 mod burn;
 mod ceremony;
@@ -82,9 +83,14 @@ mod verification;
 mod wss;
 
 pub use andon::{Andon, AndonScope};
-pub use archive::{ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext};
+pub use archive::{
+    ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
+};
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
 pub use authority::{AuthorityRules, AuthoritySnapshot};
+pub use backup::{
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+};
 pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
