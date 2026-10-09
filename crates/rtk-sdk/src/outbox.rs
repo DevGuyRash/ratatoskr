@@ -814,9 +814,9 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
         return Ok(());
     }
-    // Everything queued before the update is linked into the sender chain before it, so the
-    // send order is the chain order.
-    if !prepare_queued(ctx, space)? {
+    // Drain earlier sends through the bounded send window before linking the update. Bulk
+    // preparation here would encrypt the whole offline backlog inside one send transaction.
+    if first_open(ctx.tx, space)?.is_some() {
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;

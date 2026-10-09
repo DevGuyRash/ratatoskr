@@ -32,6 +32,17 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
     let member = Member::enroll(pki, 4201, PrincipalKind::Human).await;
     let space = member
         .endpoint
@@ -49,14 +60,15 @@ where
                 .unwrap(),
         );
     }
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), connector());
     client.connected(WAIT).await.unwrap();
     for id in &ids {
         client.wait_accepted(*id, WAIT).await.unwrap();
     }
     let first = member.endpoint.sent_ref(ids[0]).await.unwrap();
     client.close().await;
-    for i in 0..10 {
+    // A pending erasure update must also drain more than a preparation page in FIFO order.
+    for i in 0..80 {
         ids.push(
             member
                 .endpoint
@@ -66,7 +78,7 @@ where
         );
     }
     member.endpoint.burn_local(first).await.unwrap();
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), connector());
     client.connected(WAIT).await.unwrap();
     for id in ids.iter().skip(80) {
         client.wait_accepted(*id, WAIT).await.unwrap();
@@ -81,7 +93,7 @@ where
         .await
         .unwrap();
     assert!(
-        matches!(member.endpoint.body(last).await.unwrap().payload, Payload::Text(text) if text.text == "after burn 9")
+        matches!(member.endpoint.body(last).await.unwrap().payload, Payload::Text(text) if text.text == "after burn 79")
     );
     assert_eq!(
         member
@@ -92,7 +104,7 @@ where
             .iter()
             .filter(|entry| entry.kind == rtk_types::Kind::Text)
             .count(),
-        90
+        160
     );
     client.close().await;
 }
