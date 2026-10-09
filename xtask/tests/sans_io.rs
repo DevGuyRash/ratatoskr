@@ -103,7 +103,7 @@ fn scans_nested_tier_one_sources_and_service_machines_with_lines() {
         deps: vec![],
         roots: vec![],
     };
-    let violations = sans_io::check(&[package.clone()]).unwrap();
+    let violations = sans_io::check(std::slice::from_ref(&package)).unwrap();
     assert!(
         violations
             .iter()
@@ -111,9 +111,17 @@ fn scans_nested_tier_one_sources_and_service_machines_with_lines() {
         "{violations:?}"
     );
     package.name = "rtk-net".into();
-    assert!(sans_io::check(&[package.clone()]).unwrap().is_empty());
+    assert!(
+        sans_io::check(std::slice::from_ref(&package))
+            .unwrap()
+            .is_empty()
+    );
     package.name = "rtk-links".into();
-    assert!(sans_io::check(&[package.clone()]).unwrap().is_empty());
+    assert!(
+        sans_io::check(std::slice::from_ref(&package))
+            .unwrap()
+            .is_empty()
+    );
     std::fs::write(
         dir.path().join("src/machine.rs"),
         "fn f() { std::time::Instant::now(); }",
@@ -152,7 +160,7 @@ fn decision_dependencies_reject_ambient_providers_but_allow_injected_rngs() {
             format!("[dependencies]\nrenamed = {{ package = '{dep}', version = '1' }}\n"),
         )
         .unwrap();
-        let violations = sans_io::check(&[package.clone()]).unwrap();
+        let violations = sans_io::check(std::slice::from_ref(&package)).unwrap();
         assert!(
             violations.iter().any(|v| v.contains(dep)),
             "{dep}: {violations:?}"
@@ -160,10 +168,18 @@ fn decision_dependencies_reject_ambient_providers_but_allow_injected_rngs() {
     }
     for table in ["dependencies", "target.'cfg(windows)'.dependencies"] {
         std::fs::write(&package.manifest_path, format!("[workspace.dependencies]\nrand = {{ version = '0.9', default-features = false, features = ['os_rng'] }}\n[{table}]\nrand.workspace = true\n")).unwrap();
-        assert!(!sans_io::check(&[package.clone()]).unwrap().is_empty());
+        assert!(
+            !sans_io::check(std::slice::from_ref(&package))
+                .unwrap()
+                .is_empty()
+        );
     }
     std::fs::write(&package.manifest_path, "[workspace.dependencies]\nrand = { version='0.9', default-features=false }\n[dependencies]\nrand = { workspace=true, default-features=true }\n").unwrap();
-    assert!(!sans_io::check(&[package.clone()]).unwrap().is_empty());
+    assert!(
+        !sans_io::check(std::slice::from_ref(&package))
+            .unwrap()
+            .is_empty()
+    );
     std::fs::write(&package.manifest_path, "[dependencies]\nrand = { version='0.9', default-features=false }\n[dev-dependencies]\ntokio='1'\n").unwrap();
     assert!(sans_io::check(&[package]).unwrap().is_empty());
 }

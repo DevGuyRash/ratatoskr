@@ -207,7 +207,7 @@ fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
         std::process::Command::new(&cargo)
             .current_dir(root)
             .args(["audit", "--no-fetch", "--no-yanked", "bin"])
-            .arg(&ordinary),
+            .arg(ordinary),
     )
     .unwrap();
     assert!(String::from_utf8_lossy(&audit.stderr).contains("not built with 'cargo auditable'"));
