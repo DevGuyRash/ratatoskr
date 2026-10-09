@@ -2,7 +2,9 @@
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
-use rtk_types::{HasOutcome, Outcome};
+#[cfg(target_os = "linux")]
+use rtk_types::HasOutcome;
+use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -72,17 +74,22 @@ pub struct SandboxEvidence {
 
 #[derive(Clone, Debug)]
 pub struct SandboxLauncher {
+    #[cfg(target_os = "linux")]
     executable: PathBuf,
 }
 impl SandboxLauncher {
     /// The binary must dispatch `sandbox` through `reexec_entry` before starting any runtime.
     pub fn new(executable: impl Into<PathBuf>) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = executable;
         Self {
+            #[cfg(target_os = "linux")]
             executable: executable.into(),
         }
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -90,6 +97,7 @@ struct Plan {
     request: Option<SandboxRequest>,
     supervisor_pid: u32,
 }
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -142,11 +150,16 @@ pub use linux_or_unix::SandboxChild;
 #[cfg(unix)]
 mod linux_or_unix {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::{
         io::{Read, Write},
-        os::unix::{net::UnixStream, process::CommandExt},
-        process::{Child, Command, ExitStatus, Stdio},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
         time::Duration,
+    };
+    use std::{
+        os::unix::net::UnixStream,
+        process::{Child, ExitStatus},
     };
     use tempfile::TempDir;
 
@@ -271,7 +284,7 @@ mod linux_or_unix {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (request, gate, stage);
-                return Err(Error::absent("Linux sandbox"));
+                Err(Error::absent("Linux sandbox"))
             }
             #[cfg(target_os = "linux")]
             {
@@ -317,6 +330,7 @@ mod linux_or_unix {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     fn read_reply(reader: &mut impl Read) -> Result<Reply> {
         let mut length = [0; 4];
         reader.read_exact(&mut length).map_err(reply_io_error)?;
@@ -328,6 +342,7 @@ mod linux_or_unix {
         reader.read_exact(&mut bytes).map_err(reply_io_error)?;
         serde_json::from_slice(&bytes).map_err(|_| Error::malformed("sandbox reply"))
     }
+    #[cfg(target_os = "linux")]
     fn reply_io_error(error: std::io::Error) -> Error {
         let outcome = match error.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Outcome::TimedOut,
@@ -335,6 +350,7 @@ mod linux_or_unix {
         };
         Error::refused(outcome, "sandbox setup reply")
     }
+    #[cfg(target_os = "linux")]
     pub(super) fn write_reply(value: &Reply) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| Error::malformed("sandbox reply"))?;
         let mut stdout = std::io::stdout().lock();
@@ -692,7 +708,7 @@ mod linux {
             SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
             SeccompRule,
         };
-        let mut denied = vec![
+        let denied = vec![
             libc::SYS_ptrace,
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
@@ -726,10 +742,12 @@ mod linux {
             libc::SYS_mknodat,
         ];
         #[cfg(target_arch = "x86_64")]
-        {
+        let denied = {
+            let mut denied = denied;
             denied.push(libc::SYS_mknod);
             denied.extend((512..=547).map(|n| n | 0x4000_0000));
-        }
+            denied
+        };
         #[cfg(target_arch = "x86_64")]
         let denied: Vec<_> = denied
             .into_iter()
@@ -794,9 +812,13 @@ mod linux {
         rules.insert(libc::SYS_clone | 0x4000_0000, clone_rules.clone());
         rules.insert(libc::SYS_clone, clone_rules);
         // clone3 uses a pointer: refuse it with ENOSYS so libc falls back to filtered clone.
-        let mut clone3_calls = BTreeMap::from([(libc::SYS_clone3, vec![])]);
+        let clone3_calls = BTreeMap::from([(libc::SYS_clone3, vec![])]);
         #[cfg(target_arch = "x86_64")]
-        clone3_calls.insert(libc::SYS_clone3 | 0x4000_0000, vec![]);
+        let clone3_calls = {
+            let mut calls = clone3_calls;
+            calls.insert(libc::SYS_clone3 | 0x4000_0000, vec![]);
+            calls
+        };
         let clone3 = layer(
             SeccompFilter::new(
                 clone3_calls,

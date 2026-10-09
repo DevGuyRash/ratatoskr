@@ -1,10 +1,8 @@
 //! Separate role processes with per-incarnation IPC tokens, peer PID/UID checks, readiness,
 //! bounded restart backoff, and fail-closed required peers. No endpoint/custodian body lives here.
-use crate::{Error, Result, process::ProcessRole};
-use rtk_env::Clock;
+use crate::process::ProcessRole;
 use rtk_types::{Outcome, Timestamp};
-use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug)]
 pub struct RestartPolicy {
@@ -79,12 +77,15 @@ pub use unix::{
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::{Error, Result};
     use rand_core::{CryptoRng, RngCore};
+    use rtk_env::Clock;
     use rtk_ipc::{
         AuthenticatedUnixStream, ClientToken, PeerAuthorization, PeerRequired, TokenRegistry,
         UnixIpcListener,
     };
     use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
     use std::{collections::BTreeMap, io::Read, process::Stdio};
     use tokio::{
         io::AsyncWriteExt,
@@ -92,6 +93,7 @@ mod unix {
         sync::{mpsc, oneshot, watch},
         task::JoinSet,
     };
+    use tokio_util::sync::CancellationToken;
     use zeroize::{Zeroize, Zeroizing};
     const BOOT_LIMIT: usize = 4096;
     const READY: &[u8] = b"role-ready-v1";

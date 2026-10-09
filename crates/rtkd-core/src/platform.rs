@@ -6,6 +6,7 @@ use crate::{
 };
 use rtk_types::{ControllerSeparation, CustodianClass, DelegateClass, EnforcementClass, Outcome};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +214,9 @@ impl HostProbe {
     }
 }
 pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
-    let mut host = HostProbe::unsupported(Platform::current());
+    let host = HostProbe::unsupported(Platform::current());
+    #[cfg(target_os = "linux")]
+    let mut host = host;
     #[cfg(target_os = "linux")]
     {
         host.sandbox = launcher.probe()?;

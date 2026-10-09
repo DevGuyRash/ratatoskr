@@ -1,7 +1,12 @@
 //! Real binary entry, re-exec, kernel and IPC paths. Expectations come from PRD §17.5/§12.6.
 #![forbid(unsafe_code)]
-use rtk_types::{CustodianClass, DelegateClass, EnforcementClass, HasOutcome, Outcome};
-use rtkd_core::{Result, platform::*, process::ProcessRole, sandbox::*, supervisor::*};
+#[cfg(target_os = "linux")]
+use rtk_types::{CustodianClass, DelegateClass, EnforcementClass};
+use rtk_types::{HasOutcome, Outcome};
+#[cfg(unix)]
+use rtkd_core::{Result, process::ProcessRole, supervisor::*};
+use rtkd_core::{platform::*, sandbox::*};
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     sync::Arc,
@@ -25,6 +30,7 @@ fn main() {
         Ok(None) => {}
         Err(e) => panic!("reexec: {e}"),
     }
+    #[cfg(unix)]
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if service_identity::dispatch(&args) {
@@ -282,6 +288,7 @@ async fn supervisor_lifecycle() {
         Outcome::OutcomeUnknown { reason: None }
     );
     assert!(supervisor.require_peers().is_err());
+    #[cfg(target_os = "linux")]
     let broker_pid = match broker.state() {
         RoleState::Running { pid, .. } => pid,
         s => panic!("expected running broker: {s:?}"),
