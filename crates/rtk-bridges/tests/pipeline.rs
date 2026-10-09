@@ -427,7 +427,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         now,
     )
     .unwrap();
-    let rendered = String::from_utf8(hidden.platform_request(&mirror).unwrap().body).unwrap();
+    let rendered = String::from_utf8(slack_request(&hidden, &mirror).unwrap().body).unwrap();
     assert!(!rendered.contains(canary));
     assert!(rendered.contains(WITHHELD_PLACEHOLDER));
     projections
@@ -463,7 +463,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         .await
         .unwrap();
     let deletion = Delivery::burn_delete(&mirror, message, now).await.unwrap();
-    let delete_request = deletion.platform_request(&mirror).unwrap();
+    let delete_request = slack_request(&deletion, &mirror).unwrap();
     assert_eq!(delete_request.path, "/api/chat.delete");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&delete_request.body).unwrap()["ts"],
@@ -474,7 +474,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             .ends_with("deletion requested, not guaranteed.")
     );
     assert!(
-        String::from_utf8(visible.platform_request(&mirror).unwrap().body)
+        String::from_utf8(slack_request(&visible, &mirror).unwrap().body)
             .unwrap()
             .contains(canary)
     );
@@ -488,7 +488,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         };
         let delivery =
             Delivery::mirror(&mirror, incoming, bridge_auth(), &projections, now).unwrap();
-        let request = delivery.platform_request(&mirror).unwrap();
+        let request = slack_request(&delivery, &mirror).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&request.body).contains(canary),
             origin == mirror.config().id,
@@ -504,7 +504,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     )
     .unwrap();
     assert!(
-        String::from_utf8(secret.platform_request(&mirror).unwrap().body)
+        String::from_utf8(slack_request(&secret, &mirror).unwrap().body)
             .unwrap()
             .contains(SECRET_PLACEHOLDER)
     );
@@ -526,7 +526,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         )
         .unwrap();
         for request in [
-            protected.platform_request(&mirror).unwrap(),
+            slack_request(&protected, &mirror).unwrap(),
             protected.bound_request(&mirror, "team").unwrap(),
         ] {
             let body = String::from_utf8_lossy(&request.body);
@@ -553,7 +553,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     )
     .unwrap();
     assert!(
-        !String::from_utf8(stale.platform_request(&mirror).unwrap().body)
+        !String::from_utf8(slack_request(&stale, &mirror).unwrap().body)
             .unwrap()
             .contains(canary)
     );
@@ -751,6 +751,13 @@ struct FakeTransport {
 impl PlatformTransport for FakeTransport {
     fn origin(&self) -> &str {
         &self.origin
+    }
+    fn request(
+        &self,
+        delivery: &Delivery,
+        registration: &Registration,
+    ) -> rtk_bridges::Result<PlatformRequest> {
+        slack_request(delivery, registration)
     }
     async fn send(
         &self,
@@ -1445,4 +1452,40 @@ impl rtk_bridges::ingest::AttachmentSource for FileSource {
             .unwrap()
             .body)
     }
+}
+
+fn slack_request(
+    delivery: &Delivery,
+    registration: &Registration,
+) -> rtk_bridges::Result<PlatformRequest> {
+    use rtk_custodian::adapter::platform::Request;
+    let native = delivery.bound_request(registration, "team")?;
+    let (path, body) = match Request::decode(&native.body).unwrap() {
+        Request::Delete { target, post } => (
+            "/api/chat.delete",
+            serde_json::json!({"channel":target,"ts":post}),
+        ),
+        Request::Notify { target, notice } => (
+            "/api/chat.postMessage",
+            serde_json::json!({"channel":target,"text":std::str::from_utf8(&notice).unwrap()}),
+        ),
+        Request::Post {
+            target,
+            text,
+            files,
+        } => {
+            assert!(files.is_empty());
+            (
+                "/api/chat.postMessage",
+                serde_json::json!({"channel":target,"text":text}),
+            )
+        }
+        _ => panic!("Slack fixture accepts only chat deliveries"),
+    };
+    Ok(PlatformRequest {
+        method: "POST".into(),
+        path: path.into(),
+        content_type: "application/json".into(),
+        body: serde_json::to_vec(&body).unwrap(),
+    })
 }

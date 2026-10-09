@@ -110,9 +110,7 @@ pub trait PlatformTransport: Send + Sync {
     /// Pinned service origin, included in the SDK's argument commitment.
     fn origin(&self) -> &str;
     /// Select the credential-free grammar this custodian transport accepts.
-    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
-        delivery.platform_request(registration)
-    }
+    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest>;
     fn send(
         &self,
         credential: SecretHandleId,
@@ -592,124 +590,6 @@ impl Delivery {
             .await
             .map_err(mapped)
     }
-    /// Platform grammar without credentials, useful for custodian adapters and conformance.
-    pub fn platform_request(&self, registration: &Registration) -> Result<PlatformRequest> {
-        if self.registration != registration.config.id
-            || self.generation != registration.config.generation
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        if matches!(registration.config.mode, Mode::RelaySealed)
-            && !matches!(self.body, Body::Mail(_) | Body::Delete { .. })
-        {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        let platform = registration.config.platform;
-        let target = &registration.config.target;
-        let segment =
-            |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
-        let (text, files) = match &self.body {
-            Body::Mms { text, urls } => {
-                return request(
-                    "POST",
-                    "/v2/messages".into(),
-                    serde_json::json!({"to":target,"text":text,"media_urls":urls}),
-                );
-            }
-            Body::Notice(bytes) => (
-                std::str::from_utf8(bytes).map_err(malformed)?.to_owned(),
-                &[][..],
-            ),
-            Body::Post { text, files } => (text.clone(), files.as_slice()),
-            Body::Delete { post } => {
-                let (method, path, body) = match platform {
-                    Platform::Slack => (
-                        "POST",
-                        "/api/chat.delete".into(),
-                        serde_json::json!({"channel":target,"ts":post}),
-                    ),
-                    Platform::Github => (
-                        "DELETE",
-                        format!(
-                            "/repos/{}/issues/comments/{}",
-                            registration.config.namespace,
-                            segment(post)
-                        ),
-                        serde_json::Value::Null,
-                    ),
-                    Platform::Discord => (
-                        "DELETE",
-                        format!(
-                            "/api/v10/channels/{}/messages/{}",
-                            segment(target),
-                            segment(post)
-                        ),
-                        serde_json::Value::Null,
-                    ),
-                    Platform::Teams => (
-                        "DELETE",
-                        format!(
-                            "/v3/conversations/{}/activities/{}",
-                            segment(target),
-                            segment(post)
-                        ),
-                        serde_json::Value::Null,
-                    ),
-                    _ => return Err(Outcome::CapabilityAbsent.into()),
-                };
-                return request(method, path, body);
-            }
-            Body::Mail(mail) => {
-                return Ok(PlatformRequest {
-                    method: "SMTP".into(),
-                    path: target.clone(),
-                    content_type: "message/rfc822".into(),
-                    body: mail.clone(),
-                });
-            }
-        };
-        // Upload bytes travel through a separate platform attachment adapter. Inline base64
-        // is never silently substituted for an unsupported native attachment API.
-        if !files.is_empty() {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        let (path, body) = match platform {
-            Platform::Slack => (
-                "/api/chat.postMessage".into(),
-                serde_json::json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false}),
-            ),
-            Platform::Github => (
-                format!(
-                    "/repos/{}/issues/{}/comments",
-                    registration.config.namespace,
-                    segment(target)
-                ),
-                serde_json::json!({"body":text}),
-            ),
-            Platform::Discord => (
-                format!("/api/v10/channels/{}/messages", segment(target)),
-                serde_json::json!({"content":text,"allowed_mentions":{"parse":[]}}),
-            ),
-            Platform::Teams => (
-                format!("/v3/conversations/{}/activities", segment(target)),
-                serde_json::json!({"type":"message","text":text}),
-            ),
-            Platform::Sms => (
-                "/v2/messages".into(),
-                serde_json::json!({"to":target,"text":text}),
-            ),
-            Platform::Email => {
-                return Ok(PlatformRequest {
-                    method: "SMTP".into(),
-                    path: target.clone(),
-                    content_type: "text/plain; charset=utf-8".into(),
-                    body: text.into_bytes(),
-                });
-            }
-            _ => return Err(Outcome::CapabilityAbsent.into()),
-        };
-        request("POST", path, body)
-    }
 }
 #[cfg(feature = "custodian-http")]
 fn native_request(request: rtk_custodian::adapter::platform::Request) -> Result<PlatformRequest> {
@@ -718,18 +598,6 @@ fn native_request(request: rtk_custodian::adapter::platform::Request) -> Result<
         path: request.operation().into(),
         content_type: "application/rtk-platform".into(),
         body: request.encode().map_err(mapped)?,
-    })
-}
-fn request(method: &str, path: String, body: serde_json::Value) -> Result<PlatformRequest> {
-    Ok(PlatformRequest {
-        method: method.into(),
-        path,
-        content_type: "application/json".into(),
-        body: if body.is_null() {
-            vec![]
-        } else {
-            serde_json::to_vec(&body).map_err(malformed)?
-        },
     })
 }
 fn validate_content(text: &str, files: &[File]) -> Result<()> {
