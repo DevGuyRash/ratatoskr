@@ -178,7 +178,7 @@ impl CountBudget {
                 .filter(|old| old.owner == slice.owner)
                 .ok_or_else(|| Error::policy("count carry changes slice identity or owner"))?;
             let signed = basis.get(id).copied().unwrap_or(0);
-            if !old.discarded && old.committed() > slice.remaining.max(signed) {
+            if old.committed() > slice.remaining.max(signed) {
                 return Err(Error::policy(
                     "recorded spend exceeds the signed carry basis",
                 ));
@@ -194,7 +194,7 @@ impl CountBudget {
         }
         for (id, old) in &self.slices {
             if !next.slices.contains_key(id) {
-                if !old.discarded {
+                if !old.discarded || old.committed() != 0 {
                     return Err(Error::policy("count carry drops a slice"));
                 }
                 // Keep tombstones even when the new policy does not name them.

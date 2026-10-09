@@ -6,6 +6,61 @@ use rtk_proto::{ExtKey, ExternalClass, Signed, UseEffect};
 use rtk_secrets::{budget::*, ledger::*, machine::*, passport::*, policy::*, *};
 use rtk_types::*;
 use std::collections::BTreeMap;
+
+/// Review A4 / R-CONT: restoration removes allowance, never recorded spending.
+#[test]
+fn discarded_slice_spending_still_requires_a_signed_carry_basis() {
+    let mut p = policy();
+    p.budget.count = Some(5);
+    p.budget.slices[0].size = 5;
+    p.recipients.push(Recipient {
+        principal: principal(3),
+        agent: true,
+        custodian: CustodianId([2; 32]),
+    });
+    p.budget.slices.push(SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: CustodianId([2; 32]),
+        size: 0,
+    });
+    let d = destination();
+    let a = adapter();
+    let mut c = context(&d, &a);
+    let mut state = UseState::new(&p, now()).unwrap();
+    for n in 1..=5 {
+        c.release = ReleaseId([n; 16]);
+        run(&p, &mut state, &mut ledger(), &c, n, now()).unwrap();
+    }
+    state.discard_restored_slices(c.custodian);
+    let mut next = p.clone();
+    next.generation = Generation(2);
+    next.budget.slices[0].size = 0;
+    next.budget.slices[1].size = 5;
+    next.budget.carry = Some(BTreeMap::from([
+        (SliceId([1; 16]), 0),
+        (SliceId([2; 16]), 0),
+    ]));
+    // A cannot agree to B's five new uses on top of its five recorded uses.
+    assert_eq!(
+        state
+            .clone()
+            .rotate_policy(&next, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    // Omitting the discarded slice cannot erase its spending either.
+    next.budget.slices.remove(0);
+    next.budget
+        .carry
+        .as_mut()
+        .unwrap()
+        .remove(&SliceId([1; 16]));
+    assert_eq!(
+        state.rotate_policy(&next, now()).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+}
 fn run(
     p: &UsePolicy,
     s: &mut UseState,
