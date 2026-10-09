@@ -180,13 +180,10 @@ impl VClient {
         }
         let mut signers = BTreeSet::new();
         while let Some(result) = tasks.join_next().await {
-            match result {
-                Ok(Ok(principal)) => {
-                    signers.insert(principal);
-                }
-                // A malformed, mismatched, or incorrectly signed endpoint reply is
-                // not a vote. It cannot veto the independent members' quorum.
-                Ok(Err(_)) | Err(_) => {}
+            // A malformed, mismatched, or incorrectly signed endpoint reply is
+            // not a vote. It cannot veto the independent members' quorum.
+            if let Ok(Ok(principal)) = result {
+                signers.insert(principal);
             }
         }
         let proof = QuorumEvidence {
