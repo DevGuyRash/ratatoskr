@@ -60,7 +60,7 @@ async fn gateway_management(backend: Backend) {
     let mut kt = rtk_kt::TransparencyLog::open(
         "rtk.broker/kt/1",
         rtk_kt::VrfKey::from_secret(&vrf_seed),
-        rtk_kt::SqliteStore::open(&broker_state.join("kt.db")).unwrap(),
+        rtk_kt::SqliteStore::open(broker_state.join("kt.db")).unwrap(),
     )
     .unwrap();
     kt.append(
