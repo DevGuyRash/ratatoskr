@@ -72,6 +72,37 @@ struct Pieces<'a> {
     bytes: &'a [u8],
     size: usize,
 }
+
+#[test]
+fn url_encodings_can_mix_literal_percent_and_form_bytes_across_reads() {
+    let scanner = CanaryScanner::new([Canary::new(b"A*~ Z+".to_vec()).unwrap()]).unwrap();
+    for encoded in [
+        b"A*%7E+Z%2B".as_slice(),
+        b"%41*~%20Z%2b",
+        b"%41%2a%7e%20%5a%2b",
+    ] {
+        let leaks = scanner.scan(encoded);
+        assert!(
+            leaks
+                .iter()
+                .any(|leak| leak.offset == 0 && leak.encoding == Encoding::Url)
+        );
+        for size in 1..encoded.len() {
+            assert_eq!(
+                scanner
+                    .scan_reader(Pieces {
+                        bytes: encoded,
+                        size
+                    })
+                    .unwrap(),
+                leaks
+            );
+        }
+    }
+    for malformed in [b"%".as_slice(), b"%4", b"%4z", b"%ff"] {
+        assert!(scanner.scan(malformed).is_empty());
+    }
+}
 impl Read for Pieces<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.bytes.len().min(self.size).min(buffer.len());
@@ -105,5 +136,18 @@ proptest! {
         let direct = scanner.scan(&bytes);
         prop_assert!(direct.iter().any(|leak| leak.offset == prefix.len() as u64 && leak.encoding == Encoding::Raw));
         prop_assert_eq!(scanner.scan_reader(Pieces { bytes: &bytes, size }).unwrap(), direct);
+    }
+
+    #[test]
+    fn mixed_url_spellings_are_found_without_panics(value in prop::collection::vec(any::<u8>(), 1..80), size in 1_usize..100) {
+        let scanner = CanaryScanner::new([Canary::new(value.clone()).unwrap()]).unwrap();
+        let encoded: String = value.iter().enumerate().map(|(index, byte)| {
+            if index % 2 == 0 && byte.is_ascii_alphanumeric() { char::from(*byte).to_string() }
+            else if *byte == b' ' { "+".to_owned() }
+            else { format!("%{byte:02x}") }
+        }).collect();
+        let leaks = scanner.scan(encoded.as_bytes());
+        prop_assert!(leaks.iter().any(|leak| leak.offset == 0));
+        prop_assert_eq!(scanner.scan_reader(Pieces {bytes: encoded.as_bytes(), size}).unwrap(), leaks);
     }
 }

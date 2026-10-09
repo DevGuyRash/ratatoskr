@@ -6,7 +6,7 @@
 
 use std::{fs::File, io::Read, path::Path};
 
-use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER};
 use rand_core::CryptoRngCore;
 use rtk_types::{HasOutcome, Outcome};
 use zeroize::Zeroizing;
@@ -86,23 +86,6 @@ impl Pattern {
     fn matches(&self, candidate: &[u8]) -> bool {
         match self.encoding {
             Encoding::Hex => self.bytes.eq_ignore_ascii_case(candidate),
-            Encoding::Url => {
-                let mut escaped = 0;
-                self.bytes
-                    .iter()
-                    .zip(candidate)
-                    .all(|(&expected, &actual)| {
-                        if escaped > 0 {
-                            escaped -= 1;
-                            expected.eq_ignore_ascii_case(&actual)
-                        } else {
-                            if expected == b'%' {
-                                escaped = 2;
-                            }
-                            expected == actual
-                        }
-                    })
-            }
             _ => self.bytes.as_slice() == candidate,
         }
     }
@@ -120,10 +103,9 @@ impl CanaryScanner {
         for (index, canary) in canaries.into_iter().enumerate() {
             let mut add = |encoding, bytes: Vec<u8>| {
                 let bytes = Zeroizing::new(bytes);
-                if !patterns
-                    .iter()
-                    .any(|p| p.canary == CanaryId(index) && p.bytes == bytes)
-                {
+                if !patterns.iter().any(|p| {
+                    p.canary == CanaryId(index) && p.bytes == bytes && p.encoding == encoding
+                }) {
                     patterns.push(Pattern {
                         canary: CanaryId(index),
                         encoding,
@@ -139,15 +121,19 @@ impl CanaryScanner {
                 );
             }
             add(Encoding::Hex, HEXLOWER.encode(canary.value()).into_bytes());
-            // Percent-escaped bytes, RFC 3986 components, and HTML form values.
-            for form in [false, true] {
-                add(Encoding::Url, url_encode(canary.value(), form, false));
-            }
-            add(Encoding::Url, url_encode(canary.value(), false, true));
+            // Match percent escapes while scanning instead of enumerating just a few
+            // spellings: URL encoders may escape any subset of otherwise literal bytes.
+            add(Encoding::Url, canary.value().to_vec());
         }
         let longest = patterns
             .iter()
-            .map(|p| p.bytes.len())
+            .map(|p| {
+                if p.encoding == Encoding::Url {
+                    p.bytes.len().saturating_mul(3)
+                } else {
+                    p.bytes.len()
+                }
+            })
             .max()
             .ok_or(ScanError::Empty)?;
         Ok(Self { patterns, longest })
@@ -194,32 +180,57 @@ impl CanaryScanner {
 
     fn scan_window(&self, bytes: &[u8], start: u64, reported_through: u64, leaks: &mut Vec<Leak>) {
         for pattern in &self.patterns {
-            for (index, candidate) in bytes.windows(pattern.bytes.len()).enumerate() {
-                let offset = start + index as u64;
-                if offset + candidate.len() as u64 > reported_through && pattern.matches(candidate)
-                {
-                    leaks.push(Leak {
-                        canary: pattern.canary,
-                        encoding: pattern.encoding,
-                        offset,
-                    });
+            for index in 0..bytes.len() {
+                let candidate = &bytes[index..];
+                let length = if pattern.encoding == Encoding::Url {
+                    url_match(&pattern.bytes, candidate, false)
+                        .or_else(|| url_match(&pattern.bytes, candidate, true))
+                } else {
+                    candidate
+                        .get(..pattern.bytes.len())
+                        .filter(|candidate| pattern.matches(candidate))
+                        .map(<[u8]>::len)
+                };
+                if let Some(length) = length {
+                    let offset = start + index as u64;
+                    if offset + length as u64 > reported_through {
+                        leaks.push(Leak {
+                            canary: pattern.canary,
+                            encoding: pattern.encoding,
+                            offset,
+                        });
+                    }
                 }
             }
         }
     }
 }
 
-fn url_encode(value: &[u8], form: bool, all: bool) -> Vec<u8> {
-    let mut output = Vec::new();
-    for &byte in value {
-        if !all && (byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)) {
-            output.push(byte);
-        } else if form && byte == b' ' {
-            output.push(b'+');
+// Report byte offsets in the original capture. Only escaped matches are returned here;
+// the raw pattern already covers the unescaped spelling. Malformed escapes cannot panic.
+fn url_match(value: &[u8], input: &[u8], form: bool) -> Option<usize> {
+    let mut at = 0;
+    let mut escaped = false;
+    for &expected in value {
+        let &byte = input.get(at)?;
+        let actual = if byte == b'%' {
+            let hi = char::from(*input.get(at + 1)?).to_digit(16)?;
+            let lo = char::from(*input.get(at + 2)?).to_digit(16)?;
+            at += 3;
+            escaped = true;
+            (hi * 16 + lo) as u8
         } else {
-            output.push(b'%');
-            output.extend_from_slice(HEXUPPER.encode(&[byte]).as_bytes());
+            at += 1;
+            if form && byte == b'+' {
+                escaped = true;
+                b' '
+            } else {
+                byte
+            }
+        };
+        if actual != expected {
+            return None;
         }
     }
-    output
+    escaped.then_some(at)
 }
