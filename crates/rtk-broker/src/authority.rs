@@ -438,9 +438,22 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if submit.projection.principal != caller.principal {
+    if submit.projection.manifest.principal != caller.principal
+        || submit.projection.manifest.version != submit.version
+    {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    let wire = submit.projection.clone();
+    let principal = caller.principal;
+    let audience = data_encoding::HEXLOWER.encode(shared.broker_id().as_bytes());
+    let holder = caller.key.to_bytes();
+    let filter = shared
+        .journals
+        .compute()
+        .submit(move || {
+            rtk_policy::BrokerConsentFilter::from_wire(&wire, principal, &audience, holder)
+        })?
+        .await??;
     let event = AuthorityEvent::ConsentFilterChange {
         principal: caller.principal,
         version: submit.version,
@@ -477,7 +490,7 @@ where
             return Err(error);
         }
     };
-    consent.insert(caller.principal, Some(Arc::new(submit.projection)));
+    consent.insert(caller.principal, Some(Arc::new(filter)));
     Ok(ack(&outcome))
 }
 

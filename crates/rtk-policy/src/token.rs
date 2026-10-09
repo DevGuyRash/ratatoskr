@@ -78,6 +78,17 @@ impl CapabilityIssuer {
         claims: &CapabilityClaims,
         rng: &mut dyn Rng,
     ) -> Result<CapabilityToken, PolicyError> {
+        self.mint_bound(registry, now, claims, rng, None)
+    }
+
+    pub(crate) fn mint_bound(
+        &self,
+        registry: &OperationRegistry,
+        now: Timestamp,
+        claims: &CapabilityClaims,
+        rng: &mut dyn Rng,
+        consent: Option<[u8; 32]>,
+    ) -> Result<CapabilityToken, PolicyError> {
         validate_claims(registry, now, claims)?;
         let private = PrivateKey::from_bytes(self.seed.as_ref(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
@@ -124,6 +135,10 @@ impl CapabilityIssuer {
                     BearerClass::Gateway => "gateway",
                 }
             ));
+        }
+        if let Some(digest) = consent {
+            params.insert("consent".into(), Term::Bytes(digest.to_vec()));
+            source.push_str("broker_consent({consent});\n");
         }
         let builder = biscuit_auth::Biscuit::builder()
             .code_with_params(source, params, HashMap::new())
@@ -233,6 +248,23 @@ impl CapabilityToken {
         let public = PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
         Biscuit::from(self.bytes.as_slice(), public).map_err(|_| PolicyError::InvalidToken)
+    }
+
+    pub(crate) fn consent_claims(
+        &self,
+        root: CapabilityRoot,
+        digest: [u8; 32],
+    ) -> Result<CapabilityClaims, PolicyError> {
+        let biscuit = self.parse(root)?;
+        let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        if one_authority_bytes(&mut authorizer, "broker_consent($x)")? != digest {
+            return Err(PolicyError::InvalidToken);
+        }
+        let holders = token_holders(&mut authorizer, biscuit.block_count())?;
+        Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
     }
 
     /// Return the token's revocation identifiers after signature verification.

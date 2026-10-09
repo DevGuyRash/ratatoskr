@@ -411,6 +411,23 @@ fn all_vectors() -> Vectors {
         v.add(&format!("frame-{name}"), &frame);
     }
 
+    v.add(
+        "broker-consent-filter",
+        &BrokerConsentFilter {
+            manifest: ConsentManifest {
+                principal: principal(),
+                version: 1,
+                base_version: None,
+                rules: Vec::new(),
+                issued_at: rtk_types::Timestamp::UNIX_EPOCH,
+            },
+            token: vec![1, 2, 3],
+            root: [4; 32],
+            holder: [5; 32],
+            audience: "broker".into(),
+        },
+    );
+
     // Custodian protocol.
     v.add(
         "use-request",

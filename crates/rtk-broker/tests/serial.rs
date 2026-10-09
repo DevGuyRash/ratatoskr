@@ -268,13 +268,17 @@ async fn serial_commit_points(env: Env) {
     let filters = owners.iter_mut().enumerate().map(|(i, client)| {
         let submit = ConsentFilterSubmit {
             version: 1,
-            projection: ConsentManifest {
-                principal: owner_ids[0].principal,
-                version: 1,
-                base_version: None,
-                rules: Vec::new(),
-                issued_at: Timestamp::from_millis(now().as_millis() + i as u64),
-            },
+            projection: consent_filter(
+                &owner_ids[i],
+                broker.id,
+                ConsentManifest {
+                    principal: owner_ids[0].principal,
+                    version: 1,
+                    base_version: None,
+                    rules: Vec::new(),
+                    issued_at: Timestamp::from_millis(now().as_millis() + i as u64),
+                },
+            ),
         };
         async move { client.call(&submit).await }
     });

@@ -526,6 +526,20 @@ async fn consent_filters(env: Env) {
         rules,
         issued_at: now(),
     };
+    let projection = consent_filter(&member_id, broker.id, projection);
+    let mut tampered = projection.clone();
+    tampered.manifest.rules.clear();
+    assert_eq!(
+        refused(
+            &member
+                .call(&ConsentFilterSubmit {
+                    version: 1,
+                    projection: tampered
+                })
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
     let ack: AuthorityAck = open_or_refusal(
         &member
             .call(&ConsentFilterSubmit {
@@ -561,6 +575,73 @@ async fn consent_filters(env: Env) {
     for client in [owner, member, pest] {
         client.close().await;
     }
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    let mut pest = Client::connect(broker.addr, &env.ca, &pest_id).await;
+    let mut request = Spec::request(EffectClass::E1);
+    request.audience = Audience::Principals(BTreeSet::from([member_id.principal]));
+    assert_eq!(
+        refused(&send(&mut pest, space, &request, b"still denied after replay").await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let manifest = ConsentManifest {
+        principal: member_id.principal,
+        version: 2,
+        base_version: Some(1),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Dispatch,
+                ConsentDecision::Allow,
+                None,
+                ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        issued_at: now(),
+    };
+    let filter = rtk_policy::BrokerConsentFilter::issue(
+        &manifest,
+        &manifest
+            .rules
+            .iter()
+            .map(rtk_policy::RuleRef::from_rule)
+            .collect(),
+        &rtk_policy::CapabilityIssuer::from_bytes(&rtk_crypto::sha256(&random16())),
+        now(),
+        data_encoding::HEXLOWER.encode(broker.id.as_bytes()),
+        member_id.key.verifying_key().to_bytes(),
+        Some((2, DurationMs::from_secs(60))),
+        &mut rtk_crypto::OsRng,
+    )
+    .unwrap()
+    .to_wire();
+    open_or_refusal::<AuthorityAck>(
+        &member
+            .call(&ConsentFilterSubmit {
+                version: 2,
+                projection: filter,
+            })
+            .await,
+    )
+    .unwrap();
+    for index in 0..3 {
+        let mut request = Spec::request(EffectClass::E1);
+        request.audience = Audience::Principals(BTreeSet::from([member_id.principal]));
+        let reply = send(&mut pest, space, &request, b"limited dispatch").await;
+        if index < 2 {
+            open_or_refusal::<SendAccepted>(&reply).unwrap();
+        } else {
+            assert_eq!(refused(&reply), Outcome::DeclinedByRecipientPolicy);
+        }
+    }
+    member.close().await;
+    pest.close().await;
     broker.stop().await;
 }
 

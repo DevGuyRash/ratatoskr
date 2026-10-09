@@ -361,7 +361,7 @@ pub struct ConsentFilterSubmit {
     /// The filter's version; each change is the previous version plus one.
     pub version: u64,
     /// The opted-in projection.
-    pub projection: rtk_proto::ConsentManifest,
+    pub projection: rtk_proto::BrokerConsentFilter,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the

@@ -2697,3 +2697,27 @@ pub fn principal_card(
     )
     .unwrap()
 }
+
+/// Opt in all rules in this deliberately public fixture projection.
+pub fn consent_filter(
+    id: &Identity,
+    broker: rtk_proto::BrokerId,
+    manifest: rtk_proto::ConsentManifest,
+) -> rtk_proto::BrokerConsentFilter {
+    rtk_policy::BrokerConsentFilter::issue(
+        &manifest,
+        &manifest
+            .rules
+            .iter()
+            .map(rtk_policy::RuleRef::from_rule)
+            .collect(),
+        &rtk_policy::CapabilityIssuer::from_bytes(&rtk_crypto::sha256(&random16())),
+        now(),
+        data_encoding::HEXLOWER.encode(broker.as_bytes()),
+        id.key.verifying_key().to_bytes(),
+        None,
+        &mut rtk_crypto::OsRng,
+    )
+    .unwrap()
+    .to_wire()
+}

@@ -28,7 +28,8 @@ pub(crate) enum Subject {
 #[derive(Clone, Copy, Debug)]
 struct Window {
     started: Timestamp,
-    count: u32,
+    count: u64,
+    ends: Timestamp,
 }
 
 /// Bounded fixed-window counters.
@@ -61,7 +62,7 @@ impl RateLimiter {
                 .get(&(category, subject.clone()))
                 .filter(|w| fresh(w, *rate))
                 .map_or(0, |w| w.count);
-            if rate.count == 0 || used >= rate.count {
+            if rate.count == 0 || used >= u64::from(rate.count) {
                 return false;
             }
         }
@@ -70,7 +71,7 @@ impl RateLimiter {
             .filter(|(subject, _)| !windows.contains_key(&(category, subject.clone())))
             .count();
         if windows.len() + missing > self.capacity {
-            windows.retain(|(_, _), w| now.saturating_since(w.started).as_millis() < 86_400_000);
+            windows.retain(|(_, _), w| now < w.ends);
             if windows.len() + missing > self.capacity {
                 return false;
             }
@@ -81,16 +82,55 @@ impl RateLimiter {
                 .or_insert(Window {
                     started: now,
                     count: 0,
+                    ends: now.saturating_add(rtk_types::DurationMs::from_millis(rate.per_ms)),
                 });
             if !fresh(window, *rate) {
                 *window = Window {
                     started: now,
                     count: 0,
+                    ends: now.saturating_add(rtk_types::DurationMs::from_millis(rate.per_ms)),
                 };
             }
             window.count += 1;
         }
         true
+    }
+
+    /// Reserve one consent attempt and return the prior count atomically across all spaces.
+    pub(crate) fn consent_usage(
+        &self,
+        category: &'static str,
+        principal: PrincipalId,
+        maximum: u64,
+        duration: rtk_types::DurationMs,
+        now: Timestamp,
+    ) -> Option<u64> {
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (category, Subject::Principal(principal));
+        if !windows.contains_key(&key) && windows.len() >= self.capacity {
+            windows.retain(|_, w| now < w.ends);
+            if windows.len() >= self.capacity {
+                return None;
+            }
+        }
+        let entry = windows.entry(key).or_insert(Window {
+            started: now,
+            count: 0,
+            ends: now.saturating_add(duration),
+        });
+        if now >= entry.ends {
+            *entry = Window {
+                started: now,
+                count: 0,
+                ends: now.saturating_add(duration),
+            };
+        }
+        if entry.count >= maximum {
+            return None;
+        }
+        let prior = entry.count;
+        entry.count += 1;
+        Some(prior)
     }
 
     /// One identity-and-org check (§13.3).

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rtk_env::Clock;
-use rtk_policy::OperationRegistry;
-use rtk_proto::{BrokerId, ConsentManifest, Scope};
+use rtk_policy::{BrokerConsentFilter, OperationRegistry};
+use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
 use tokio_util::sync::CancellationToken;
@@ -61,7 +61,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
-    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<ConsentManifest>>>>,
+    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) kt: Arc<crate::kt::KtLog>,
@@ -129,7 +129,7 @@ where
     pub(crate) async fn consent_filter(
         &self,
         principal: PrincipalId,
-    ) -> BrokerResult<Option<Arc<ConsentManifest>>> {
+    ) -> BrokerResult<Option<Arc<BrokerConsentFilter>>> {
         if let Some(cached) = self
             .consent
             .lock()
@@ -145,7 +145,17 @@ where
         let filter = match stored {
             Some(bytes) => {
                 let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
-                Some(Arc::new(decode::<ConsentManifest>(&filter)?))
+                let wire: rtk_proto::BrokerConsentFilter = decode(&filter)?;
+                let audience = data_encoding::HEXLOWER.encode(self.broker_id().as_bytes());
+                // The authority journal authenticates the original publisher's holder.
+                let imported = self
+                    .journals
+                    .compute()
+                    .submit(move || {
+                        BrokerConsentFilter::from_wire(&wire, principal, &audience, wire.holder)
+                    })?
+                    .await??;
+                Some(Arc::new(imported))
             }
             None => None,
         };

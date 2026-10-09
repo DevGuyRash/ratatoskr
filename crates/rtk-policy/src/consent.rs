@@ -48,7 +48,8 @@ pub struct RuleRef {
 }
 
 impl RuleRef {
-    fn from_rule(rule: &ConsentRule) -> Self {
+    /// Name a rule for explicit selection in a broker-visible projection.
+    pub fn from_rule(rule: &ConsentRule) -> Self {
         Self {
             action: rule.action(),
             subject: format_subject(rule.subject()),
@@ -155,6 +156,7 @@ pub struct BrokerConsentFilter {
     root: CapabilityRoot,
     holder: [u8; 32],
     audience: String,
+    rate_limit: Option<(u64, rtk_types::DurationMs)>,
 }
 
 /// A manifest projection explicitly marked for publication by the caller.
@@ -261,7 +263,7 @@ impl BrokerConsentFilter {
             now.saturating_add(rtk_types::DurationMs::from_hours(1)),
         );
         let root = issuer.root()?;
-        let token = issuer.mint(
+        let token = issuer.mint_bound(
             &OperationRegistry::core(),
             now,
             &CapabilityClaims {
@@ -269,6 +271,10 @@ impl BrokerConsentFilter {
                 ..claims
             },
             rng,
+            Some(rtk_proto::tagged_digest(
+                "ratatoskr.broker-consent",
+                &selected,
+            )?),
         )?;
         Ok(Self {
             principal: manifest.principal,
@@ -281,7 +287,95 @@ impl BrokerConsentFilter {
             root,
             holder,
             audience,
+            rate_limit,
         })
+    }
+
+    /// Export only the selected projection, with its cryptographic binding in the Biscuit.
+    pub fn to_wire(&self) -> rtk_proto::BrokerConsentFilter {
+        rtk_proto::BrokerConsentFilter {
+            manifest: self.manifest.clone(),
+            token: self.token.to_bytes(),
+            root: *self.root.as_bytes(),
+            holder: self.holder,
+            audience: self.audience.clone(),
+        }
+    }
+
+    /// Authenticate the transported binding. The publisher's principal and holder must also
+    /// be authenticated by the caller; these parameters must not come from untrusted wire data.
+    pub fn from_wire(
+        wire: &rtk_proto::BrokerConsentFilter,
+        principal: PrincipalId,
+        audience: &str,
+        holder: [u8; 32],
+    ) -> Result<Self, PolicyError> {
+        if wire.manifest.principal != principal
+            || wire.holder != holder
+            || wire.audience != audience
+        {
+            return Err(PolicyError::PolicyDenied);
+        }
+        let root = CapabilityRoot::from_bytes(wire.root);
+        let token = CapabilityToken::from_bytes(wire.token.clone())?;
+        let digest = rtk_proto::tagged_digest("ratatoskr.broker-consent", &wire.manifest)?;
+        let claims = token.consent_claims(root, digest)?;
+        if claims.issuer != principal.to_string()
+            || claims.audience != audience
+            || claims.holder != holder
+        {
+            return Err(PolicyError::PolicyDenied);
+        }
+        let manifest = wire.manifest.clone();
+        let actions = manifest.rules.iter().map(ConsentRule::action).collect();
+        let closed_to_introductions = manifest.rules.iter().any(|rule| {
+            rule.action() == ConsentAction::Contact
+                && *rule.subject() == ConsentSubject::Anyone
+                && rule.scope() == ConsentScope::Global
+                && rule.decision() == ConsentDecision::Deny
+        });
+        let wake_ceiling = manifest
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.action() == ConsentAction::Wake
+                    && *rule.subject() == ConsentSubject::Anyone
+                    && rule.scope() == ConsentScope::Global
+            })
+            .filter_map(ConsentRule::ceiling)
+            .min();
+        let rate_limits: Vec<_> = claims
+            .constraints
+            .iter()
+            .filter_map(|c| match c {
+                crate::authority::Constraint::RateLimit { maximum, window } => {
+                    Some((*maximum, *window))
+                }
+                _ => None,
+            })
+            .collect();
+        // Issuance has at most one window; refuse attenuations requiring counters we cannot supply.
+        if rate_limits.len() > 1 {
+            return Err(PolicyError::PolicyDenied);
+        }
+        Ok(Self {
+            principal,
+            actions,
+            disclosed_to_host: true,
+            closed_to_introductions,
+            wake_ceiling,
+            manifest,
+            token,
+            root,
+            holder,
+            audience: audience.into(),
+            rate_limit: rate_limits.first().copied(),
+        })
+    }
+
+    /// The signed limit whose observations the broker injects into `ConsentWorld`.
+    pub fn rate_limit(&self) -> Option<(u64, rtk_types::DurationMs)> {
+        self.rate_limit
     }
 
     /// Whether the coarse filter can drop an inbound action before endpoint delivery.

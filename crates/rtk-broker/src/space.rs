@@ -1626,14 +1626,64 @@ where
         for target in targets {
             if let Some(filter) = self.shared.consent_filter(*target).await? {
                 let world = self.consent_world(caller, header);
-                let decided =
-                    broker_consent(&filter, now, rtk_proto::ConsentAction::Dispatch, &world);
-                if matches!(decided, Some(rtk_policy::ConsentResult::Deny { .. })) {
+                if self
+                    .consent_ceiling(filter, now, rtk_proto::ConsentAction::Dispatch, world)
+                    .await?
+                    .is_none()
+                {
                     return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
                 }
             }
         }
         Ok(())
+    }
+
+    async fn consent_ceiling(
+        &self,
+        filter: Arc<rtk_policy::BrokerConsentFilter>,
+        now: Timestamp,
+        action: rtk_proto::ConsentAction,
+        mut world: rtk_policy::ConsentWorld,
+    ) -> BrokerResult<Option<WakeLevel>> {
+        if !filter.applies(action) {
+            return Ok(Some(WakeLevel::Interrupt));
+        }
+        if let Some((maximum, window)) = filter.rate_limit() {
+            let category = if action == rtk_proto::ConsentAction::Wake {
+                "consent-wake"
+            } else {
+                "consent-dispatch"
+            };
+            let Some(used) =
+                self.shared
+                    .limiter
+                    .consent_usage(category, filter.principal, maximum, window, now)
+            else {
+                return Ok(None);
+            };
+            world.rate_usage = Some((window, used));
+        }
+        self.shared
+            .journals
+            .compute()
+            .submit(move || {
+                for wake in [
+                    WakeLevel::Interrupt,
+                    WakeLevel::Urgent,
+                    WakeLevel::Normal,
+                    WakeLevel::None,
+                ] {
+                    if filter.permits(now, action, wake, &world, &[], now)? {
+                        return Ok(Some(wake));
+                    }
+                    if action != rtk_proto::ConsentAction::Wake {
+                        break;
+                    }
+                }
+                Ok::<_, rtk_policy::PolicyError>(None)
+            })?
+            .await?
+            .map_err(BrokerError::from)
     }
 
     /// Compute each woken principal's grant (§11.2) from the sender's role rights, wake budgets,
@@ -1672,14 +1722,9 @@ where
             let consent_ceiling = match self.shared.consent_filter(*target).await? {
                 Some(filter) => {
                     let world = self.consent_world(caller, header);
-                    match broker_consent(&filter, now, rtk_proto::ConsentAction::Wake, &world) {
-                        Some(rtk_policy::ConsentResult::Allow { ceiling }) => {
-                            ceiling.unwrap_or(WakeLevel::Interrupt)
-                        }
-                        Some(rtk_policy::ConsentResult::Deny { .. }) => WakeLevel::None,
-                        // An `ask`, or no published rule deciding: the endpoint decides.
-                        _ => WakeLevel::Interrupt,
-                    }
+                    self.consent_ceiling(filter, now, rtk_proto::ConsentAction::Wake, world)
+                        .await?
+                        .unwrap_or(WakeLevel::None)
                 }
                 None => WakeLevel::Interrupt,
             };
@@ -2644,57 +2689,6 @@ fn ack(outcome: &rtk_store::AppendOutcome) -> AuthorityAck {
             deduplicated: true,
         },
     }
-}
-
-/// The broker-enforced part of a principal's published consent filter for `action` (§12.9).
-/// Only the rules the principal opted into that match what the broker sees decide here, and
-/// `rtk-policy` combines them; when none does, the decision is the endpoint's (`None`), never a
-/// default applied at the broker.
-fn broker_consent(
-    filter: &rtk_proto::ConsentManifest,
-    now: Timestamp,
-    action: rtk_proto::ConsentAction,
-    world: &rtk_policy::ConsentWorld,
-) -> Option<rtk_policy::ConsentResult> {
-    use rtk_proto::{ConsentDecision, ConsentScope, ConsentSubject};
-    let applies = |rule: &&rtk_proto::ConsentRule| {
-        let subject = match rule.subject() {
-            ConsentSubject::Principal(principal) => world.sender == Some(*principal),
-            ConsentSubject::Org(org) => world.sender_org == Some(*org),
-            ConsentSubject::Role { space, role } => {
-                world.sender_roles.contains(&(*space, role.clone()))
-            }
-            ConsentSubject::Anyone => true,
-            // Bridged and unknown senders never reach the broker through a member session.
-            ConsentSubject::ViaBridge | ConsentSubject::Unknown => false,
-        };
-        let scope = match rule.scope() {
-            ConsentScope::Global => true,
-            ConsentScope::Space(space) => world.space == Some(space),
-            ConsentScope::Thread(space, thread) => {
-                world.space == Some(space) && world.thread == Some(thread)
-            }
-        };
-        let lapsed_allow = rule.decision() == ConsentDecision::Allow
-            && rule.expiry().is_some_and(|expiry| now >= expiry);
-        rule.action() == action && subject && scope && !lapsed_allow
-    };
-    let rules: Vec<rtk_proto::ConsentRule> = filter.rules.iter().filter(applies).cloned().collect();
-    if rules.is_empty() {
-        return None;
-    }
-    let matched = rtk_proto::ConsentManifest {
-        rules,
-        ..filter.clone()
-    };
-    Some(rtk_policy::evaluate_published_consent(
-        now,
-        Some(rtk_policy::PublishedConsent::new(Some(&matched))),
-        action,
-        world,
-        rtk_proto::PrincipalKind::Agent,
-        None,
-    ))
 }
 
 /// Acquire `space`'s sequencer lease and advance every store's fence to it (§18.3, §19).

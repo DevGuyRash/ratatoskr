@@ -323,3 +323,86 @@ fn sender_class_ceilings_and_signed_rate_constraints_are_enforced() {
         );
     }
 }
+
+#[test]
+fn transported_filter_binds_projection_and_authenticated_context() {
+    let filter = issue(
+        vec![rule(
+            ConsentSubject::Anyone,
+            ConsentDecision::Deny,
+            ConsentAction::Dispatch,
+            None,
+        )],
+        [reference("anyone", ConsentAction::Dispatch)].into(),
+        None,
+    )
+    .unwrap();
+    let wire = filter.to_wire();
+    let encoded = rtk_codec::to_vec(&wire).unwrap();
+    let decoded: rtk_proto::BrokerConsentFilter = rtk_codec::from_slice(&encoded).unwrap();
+    let import = |wire: &rtk_proto::BrokerConsentFilter| {
+        BrokerConsentFilter::from_wire(wire, decoded.manifest.principal, "broker", decoded.holder)
+    };
+    assert!(
+        !import(&decoded)
+            .unwrap()
+            .permits(
+                Timestamp::UNIX_EPOCH,
+                ConsentAction::Dispatch,
+                WakeLevel::None,
+                &ConsentWorld::default(),
+                &[],
+                Timestamp::UNIX_EPOCH
+            )
+            .unwrap()
+    );
+    let mut changed = decoded.clone();
+    changed.manifest.rules.clear();
+    assert!(
+        import(&changed).is_err(),
+        "a valid token cannot authenticate an unbound manifest"
+    );
+    let mut changed = decoded.clone();
+    changed.manifest.version += 1;
+    assert!(import(&changed).is_err());
+    let mut changed = decoded.clone();
+    changed.root[0] ^= 1;
+    assert!(import(&changed).is_err());
+    let mut changed = decoded.clone();
+    changed.audience.push('x');
+    assert!(import(&changed).is_err());
+    let mut changed = decoded.clone();
+    changed.holder[0] ^= 1;
+    assert!(import(&changed).is_err());
+    assert!(
+        BrokerConsentFilter::from_wire(
+            &decoded,
+            PrincipalId::from_bytes([9; 16]),
+            "broker",
+            decoded.holder
+        )
+        .is_err()
+    );
+    assert!(
+        import(&decoded)
+            .unwrap()
+            .permits(
+                Timestamp::from_millis(3_600_001),
+                ConsentAction::Dispatch,
+                WakeLevel::None,
+                &ConsentWorld::default(),
+                &[],
+                Timestamp::from_millis(3_600_001)
+            )
+            .is_ok_and(|allowed| !allowed)
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn malformed_filter_token_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048)) {
+        let mut wire = issue(Vec::new(), BTreeSet::new(), None).unwrap().to_wire();
+        wire.token = bytes;
+        let _ = BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder);
+    }
+}
