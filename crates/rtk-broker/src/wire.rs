@@ -93,6 +93,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    pub const BUDGET_SETTLE: &str = "budget.settle";
+    pub const BUDGET_SETTLED: &str = "budget.settled";
 }
 
 /// The capability authority submissions travel under.
@@ -164,6 +166,12 @@ pub struct NoticeDeliver {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Notice {
+    /// A monetary reservation settled in this space's order (§14.3).
+    BudgetSettled {
+        request: rtk_types::RequestId,
+        ledger: String,
+        settlement: crate::budget::Settlement,
+    },
     /// A new policy generation is in force from this position (role changes, visibility,
     /// listing; §12.2, §13.9).
     Policy(Box<SpacePolicy>),
@@ -203,6 +211,26 @@ pub struct PolicyChange {
     pub space: SpaceId,
     /// The new policy, at the current generation plus one.
     pub policy: SpacePolicy,
+}
+
+/// Settle the caller's reservation using provider usage, or retain its maximum on ambiguity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSettle {
+    pub space: SpaceId,
+    pub ledger: String,
+    pub request: rtk_types::RequestId,
+    pub settlement: crate::budget::Settlement,
+    pub idempotency_key: rtk_proto::IdempotencyKey,
+}
+
+/// The durable settlement and the slice's resulting totals in ledger units.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSettled {
+    pub seq: Seq,
+    pub reserved: u64,
+    pub settled: u64,
+    pub disputed: u64,
+    pub deduplicated: bool,
 }
 
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
@@ -405,6 +433,8 @@ frame_body!(MembershipCommit, caps::SIGNATURE_BINDING, ops::COMMIT);
 frame_body!(WelcomeDeliver, caps::SIGNATURE_BINDING, ops::WELCOME);
 frame_body!(NoticeDeliver, caps::SIGNATURE_BINDING, ops::NOTICE);
 frame_body!(PolicyChange, caps::SIGNATURE_BINDING, ops::POLICY);
+frame_body!(BudgetSettle, caps::SIGNATURE_BINDING, ops::BUDGET_SETTLE);
+frame_body!(BudgetSettled, caps::SIGNATURE_BINDING, ops::BUDGET_SETTLED);
 frame_body!(
     JoinRequestSubmit,
     caps::SIGNATURE_BINDING,

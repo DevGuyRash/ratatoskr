@@ -81,6 +81,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BLOB_GET
                 | wire::ops::BLOB_CHUNK
                 | wire::ops::BLOB_DELETE
+                | wire::ops::BUDGET_SETTLE
+                | wire::ops::BUDGET_SETTLED
         ),
         caps::EVIDENCE_JOURNAL => matches!(op, core_ops::ATTEMPT_APPEND | core_ops::ATTEMPT_ACK),
         caps::TYPED_OUTCOMES => true,
@@ -1482,6 +1484,17 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
+            let settle: wire::BudgetSettle = frame.open()?;
+            let space = handle(shared, settle.space);
+            let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
+                caller,
+                settle,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
             let message: SendMessage = frame.open()?;
             let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
@@ -1897,6 +1910,9 @@ where
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
         (caps::SIGNATURE_BINDING, wire::ops::POLICY) => {
             frame.open::<wire::PolicyChange>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
+            frame.open::<wire::BudgetSettle>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space

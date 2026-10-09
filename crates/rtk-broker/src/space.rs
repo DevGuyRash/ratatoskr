@@ -62,6 +62,11 @@ use crate::wire::{
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
+    BudgetSettle {
+        caller: Caller,
+        settle: crate::wire::BudgetSettle,
+        reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
+    },
     /// A session owns this request even while it waits in the actor mailbox.
     Session {
         session: Arc<crate::session::Session>,
@@ -337,6 +342,7 @@ where
 
 fn refuse(command: Command, error: BrokerError) {
     match command {
+        Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
@@ -606,7 +612,8 @@ where
 
     async fn handle(&mut self, mut command: Command) {
         let caller = match &mut command {
-            Command::Create { caller, .. }
+            Command::BudgetSettle { caller, .. }
+            | Command::Create { caller, .. }
             | Command::Send { caller, .. }
             | Command::Commit { caller, .. }
             | Command::Subscribe { caller, .. }
@@ -648,6 +655,15 @@ where
             return;
         }
         match command {
+            Command::BudgetSettle {
+                caller,
+                settle,
+                reply,
+            } => {
+                let result = self.settle_budget(caller, settle).await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
             Command::Deliver {
                 recipient,
                 seq,
@@ -1123,6 +1139,12 @@ where
                 Some(claim.ledger.clone()),
                 now,
             )?;
+            let slice = self
+                .policy
+                .budgets
+                .get(&claim.ledger)
+                .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
+            crate::budget::reserve(&mut txn, slice, &header, caller.principal, now).await?;
         }
         if header.kind == Kind::Request {
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
@@ -1195,6 +1217,84 @@ where
         let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
         self.publish(acceptance.seq, lease.generation, record).await;
         reply
+    }
+
+    async fn settle_budget(
+        &mut self,
+        caller: Caller,
+        settle: crate::wire::BudgetSettle,
+    ) -> BrokerResult<crate::wire::BudgetSettled> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let shared = self.shared.clone();
+        let now = self.now();
+        let mut tx = shared.journals.primary.sequenced(self.space, lease).await?;
+        let mut state = self.sync(&mut tx).await?;
+        self.member(&caller)?;
+        let role_rights = self.policy.rights_of(caller.principal);
+        authorize(
+            &shared.registry,
+            caller.principal,
+            &role_rights,
+            "spend",
+            self.space,
+            Some(settle.ledger.clone()),
+            now,
+        )?;
+        let key = state_key(
+            "budget-settlement",
+            &encode(&(caller.device, settle.idempotency_key))?,
+        );
+        let digest = rtk_proto::tagged_digest("ratatoskr.broker.budget-settlement", &settle)?;
+        if let Some(bytes) = tx.get_dedup(key).await? {
+            let (prior, mut result): ([u8; 32], crate::wire::BudgetSettled) = decode(&bytes)?;
+            if prior != digest {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            result.deduplicated = true;
+            return Ok(result);
+        }
+        let slice = self
+            .policy
+            .budgets
+            .get(&settle.ledger)
+            .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
+        let (reserved, settled, disputed) = crate::budget::settle(
+            &mut tx,
+            slice,
+            &settle.ledger,
+            settle.request,
+            caller.principal,
+            &settle.settlement,
+        )
+        .await?;
+        let record = LogRecord::Notice(NoticeRecord {
+            accepted_at: now,
+            epoch: state.epoch,
+            notice: Notice::BudgetSettled {
+                request: settle.request,
+                ledger: settle.ledger,
+                settlement: settle.settlement,
+            },
+        });
+        let item = tx.append_ciphertext(key, record.encode()?).await?;
+        state.next_seq = Seq(item.seq.0 + 1);
+        let result = crate::wire::BudgetSettled {
+            seq: item.seq,
+            reserved,
+            settled,
+            disputed,
+            deduplicated: false,
+        };
+        tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
+            .await?;
+        tx.put_dedup(key, encode(&(digest, &result))?).await?;
+        self.queue_pointers(&mut tx, &record, item.seq, caller.device)
+            .await?;
+        tx.commit().await?;
+        self.state = state;
+        self.publish(item.seq, item.generation, record).await;
+        Ok(result)
     }
 
     /// The `send.accepted` result for the item at `seq`, re-derived from the stored record.
@@ -2031,6 +2131,7 @@ where
             policy: encode(&policy)?,
         };
         let expected = current.generation;
+        let budget_slices = policy.budgets.clone();
         let outcome = shared
             .journals
             .commit_authority(lease, &event, move |tx| {
@@ -2044,7 +2145,7 @@ where
                     if generation != Some(expected) {
                         return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                     }
-                    Ok(())
+                    crate::budget::validate_slices(tx, &budget_slices).await
                 })
             })
             .await?;

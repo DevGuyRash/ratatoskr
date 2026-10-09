@@ -86,6 +86,8 @@ pub struct SpacePolicy {
     pub card: Option<Signed<Card>>,
     /// The largest request hop count (§6.4); bounded by the broker's own limit too.
     pub max_hops: u32,
+    /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
+    pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
 }
 
 impl SpacePolicy {
@@ -133,6 +135,7 @@ impl SpacePolicy {
             join_mode: JoinMode::InviteOnly,
             card: None,
             max_hops: 8,
+            budgets: BTreeMap::new(),
         }
     }
 
@@ -173,6 +176,13 @@ impl SpacePolicy {
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok
+            || self.budgets.len() > 128
+            || self.budgets.iter().any(|(name, slice)| {
+                name.is_empty()
+                    || name.len() > 128
+                    || slice.concurrency == 0
+                    || slice.concurrency > 4096
+            })
             || (locked && self.visibility != Discoverability::Private)
             || self.max_hops == 0
             || self
@@ -197,6 +207,14 @@ impl SpacePolicy {
         let held = current.rights_of(principal);
         if !holds(&held, rights::ADMIN) || self.lock != current.lock {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        // Removing a slice must not erase its outstanding or settled charges.
+        if current
+            .budgets
+            .keys()
+            .any(|name| !self.budgets.contains_key(name))
+        {
+            return Err(BrokerError::refused(Outcome::BudgetDenied));
         }
         let listing_step = (self.visibility == Discoverability::Listed)
             != (current.visibility == Discoverability::Listed);

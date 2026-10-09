@@ -43,6 +43,7 @@
 mod authority;
 pub mod blob;
 mod broker;
+pub mod budget;
 pub mod config;
 mod context;
 mod delivery_outcome;
