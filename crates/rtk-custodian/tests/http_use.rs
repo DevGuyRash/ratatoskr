@@ -2370,3 +2370,83 @@ async fn assert_mediated_label(
         "replayed/resumed output must label its receiving cell"
     );
 }
+
+#[tokio::test]
+async fn a_failed_charged_commit_settles_without_leaving_a_cell_barrier() {
+    const CHILD: &str = "RTK_FIX2_RELEASE_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_failed_charged_commit_settles_without_leaving_a_cell_barrier",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let world = World::start(true).await;
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let p = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![predicate(world.fake.destination())],
+        None,
+        world.env.now(),
+    );
+    import(
+        &world.custodian,
+        &world.creator,
+        &p,
+        &value,
+        world.env.now(),
+    )
+    .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let make = || {
+        cell.call(
+            &world.creator,
+            &p,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text("a"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    rtk_env::failpoints::set(
+        "custodian.release.after_reserve",
+        rtk_env::failpoints::Action::Error,
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(make()).await),
+        Outcome::Failed
+    );
+    rtk_env::failpoints::remove("custodian.release.after_reserve");
+    assert_eq!(world.fake.seen().len(), 0);
+    assert_eq!(
+        world.custodian.explain(p.handle).await.unwrap().spent_bits,
+        1.0
+    );
+    done(&world.custodian.use_secret(make()).await);
+    assert_eq!(world.fake.seen().len(), 1);
+    assert_eq!(
+        world.custodian.explain(p.handle).await.unwrap().spent_bits,
+        2.0
+    );
+}

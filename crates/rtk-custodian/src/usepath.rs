@@ -101,7 +101,7 @@ fn bound(request: &UseRequest) -> Option<Bound> {
 }
 
 /// A same-process retry cannot overtake the owner between admission and the Calling write.
-/// Dropping/cancelling the use releases this guard; the persisted stage governs later retries.
+/// The owned use task releases this guard on completion; the persisted stage governs later retries.
 struct InFlight {
     inner: Arc<crate::custodian::Inner>,
     key: [u8; 32],
@@ -238,7 +238,6 @@ impl Custodian {
     }
 
     async fn use_inner(&self, call: &UseCall) -> Result<UseAnswer> {
-        let now = self.now();
         let request = call.passport.statement.clone();
         let _in_flight = if let Some(bound) = bound(&request) {
             let mut active = self
@@ -276,6 +275,7 @@ impl Custodian {
             }
         };
         let _cell_use = cell_lock.lock().await;
+        let now = self.now();
         let content = call.content.as_ref().map(|c| c.as_slice());
         let (record, cell_id) = self
             .read(|state, _| {

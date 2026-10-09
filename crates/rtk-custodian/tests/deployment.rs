@@ -106,6 +106,29 @@ async fn shared_register(store: Option<StoreConfig>) {
         .accept(payload, creator.facts(IngestOrigin::Import))
         .await
         .unwrap();
+    // An unchanged anchor is a cache hit. Temporarily make the records table
+    // unavailable; public reads must need only the head row, on both backends.
+    first.explain(p.handle).await.unwrap();
+    match &store {
+        StoreConfig::Sqlite(path) => {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("ALTER TABLE custodian_records RENAME TO cached_records_probe")
+                .unwrap();
+            first.explain(p.handle).await.unwrap();
+            db.execute_batch("ALTER TABLE cached_records_probe RENAME TO custodian_records")
+                .unwrap();
+        }
+        StoreConfig::Postgres(pool) => {
+            let db = pool.get().await.unwrap();
+            db.batch_execute("ALTER TABLE custodian_records RENAME TO cached_records_probe")
+                .await
+                .unwrap();
+            first.explain(p.handle).await.unwrap();
+            db.batch_execute("ALTER TABLE cached_records_probe RENAME TO custodian_records")
+                .await
+                .unwrap();
+        }
+    }
     for (index, custodian) in [&first, &second].into_iter().enumerate() {
         let key =
             rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Session);
@@ -523,6 +546,12 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
         );
     }
     assert_eq!(fake.seen().len(), successes + 2);
+    second.take_over().await.unwrap();
+    assert_eq!(
+        first.explain(p.handle).await.unwrap_err().outcome,
+        rtk_types::Outcome::Fenced
+    );
+    assert_eq!(first.halted().await, Some(rtk_types::Outcome::Fenced));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

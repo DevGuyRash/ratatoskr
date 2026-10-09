@@ -455,9 +455,16 @@ impl Custodian {
         let Some(prepared) = prepared else {
             return Ok(());
         };
-        durable
+        if let Err(error) = durable
             .write(&self.inner.store, prepared.authorize(self).await?)
-            .await?;
+            .await
+        {
+            if error.reason == crate::store::HEAD_MOVED && !self.inner.keys.shared_deployment() {
+                durable.halted = Some(Outcome::Fenced);
+                return Err(Outcome::Fenced.into());
+            }
+            return Err(error);
+        }
         self.advance_key_store(counter);
         Ok(())
     }

@@ -133,8 +133,8 @@ impl Store {
         }
     }
 
-    /// One atomic commit. `Fenced` when the head moved under the caller (another custodian
-    /// took over, or this one's view is stale); nothing is written in that case.
+    /// One atomic commit. A changed fence is `Fenced`; a same-fence head race is
+    /// retryable contention. Neither writes anything. The driver reruns its decision.
     pub(crate) async fn commit(&self, write: Write) -> Result<()> {
         rtk_env::failpoint!("custodian.store.before_commit")?;
         match self {
@@ -241,7 +241,16 @@ fn commit_sqlite(conn: &mut rusqlite::Connection, write: Write) -> Result<()> {
         })
         .map_err(store_error("read custodian head"))?;
     if current != write.expected {
-        return Err(Error::new(Outcome::Fenced, HEAD_MOVED));
+        return Err(
+            if current
+                .zip(write.expected)
+                .is_some_and(|(current, expected)| current.1 == expected.1)
+            {
+                Error::new(Outcome::Overloaded, HEAD_MOVED)
+            } else {
+                Error::new(Outcome::Fenced, "anchored head superseded")
+            },
+        );
     }
     let head = rtk_codec::to_vec(&write.head)?;
     tx.execute(

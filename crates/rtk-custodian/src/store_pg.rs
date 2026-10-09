@@ -162,7 +162,16 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
         None => None,
     };
     if current != expected {
-        return Err(Error::new(Outcome::Fenced, crate::store::HEAD_MOVED));
+        return Err(
+            if current
+                .zip(expected)
+                .is_some_and(|(current, expected)| current.1 == expected.1)
+            {
+                Error::new(Outcome::Overloaded, crate::store::HEAD_MOVED)
+            } else {
+                Error::new(Outcome::Fenced, "anchored head superseded")
+            },
+        );
     }
     let head = rtk_codec::to_vec(&write.head)?;
     let sequence = signed(write.head.anchored.sequence.0)?;
