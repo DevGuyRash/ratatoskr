@@ -190,6 +190,80 @@ async fn scenario(env: Env) {
         rtk_codec::from_slice::<LinkId>(&created.body).unwrap(),
         declaration.link
     );
+    let state = rtk_broker::gateway::DeviceState {
+        device: identity.device,
+        generation: 7,
+        epochs: vec![(space, 0)],
+    };
+    let state = Signed::sign(state, &identity.key).unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.register".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&state).unwrap(),
+    });
+    let ack = client.call_frame(frame).await;
+    assert!(!ack.is::<rtk_proto::Refused>());
+    let query = Signed::sign(
+        rtk_broker::gateway::StartupQuery {
+            nonce: [17; 32],
+            local: state,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.startup".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = client.call_frame(frame).await;
+    let evidence: Signed<rtk_broker::gateway::StartupEvidence> =
+        rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(evidence.verify(&broker.key).unwrap().generation, 7);
+    assert_eq!(evidence.statement.nonce, [17; 32]);
+    let query = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [18; 32],
+            after: 0,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = client.call_frame(frame).await;
+    let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [18; 32]);
+    assert_eq!(evidence.entries.len(), 1);
+    assert!(
+        rtk_broker::gateway::evidence_event(&evidence.entries[0])
+            .unwrap()
+            .is_some()
+    );
+    let lookup = Signed::sign(
+        rtk_broker::gateway::LinkLookup {
+            space,
+            link: declaration.link,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::INSPECT.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&lookup).unwrap(),
+    });
+    let answer = client.call_frame(frame).await;
+    let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(current.declaration(), &declaration);
     let request = rtk_links::gateway::ReadRequest {
         link: declaration.link,
         space,

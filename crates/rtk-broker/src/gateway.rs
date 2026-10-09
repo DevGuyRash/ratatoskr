@@ -19,6 +19,7 @@ pub const CAPABILITY: &str = "link.l3";
 pub const READ: &str = "gateway.read";
 pub const POST: &str = "gateway.post";
 pub const CREATE: &str = "link.create";
+pub const INSPECT: &str = "gateway.inspect";
 
 /// A device-signed package transports the claim, receiver-encrypted deposit and receiver's
 /// signed screening. It contains neither the reader's bearer nor plaintext. The receiver
@@ -48,7 +49,15 @@ where
         shared: OnceLock::new(),
         pending: PendingDeposits::default(),
     });
-    for op in [READ, POST, CREATE] {
+    for op in [
+        READ,
+        POST,
+        CREATE,
+        INSPECT,
+        "gateway.register",
+        "gateway.startup",
+        "gateway.evidence",
+    ] {
         router.register(
             CAPABILITY
                 .parse()
@@ -82,6 +91,15 @@ where
         {
             return Err(BrokerError::not_found());
         }
+        if matches!(
+            request.frame.op.as_str(),
+            "gateway.register" | "gateway.startup"
+        ) {
+            return endpoint_state(&shared, request).await;
+        }
+        if request.frame.op == "gateway.evidence" {
+            return sync_evidence(&shared, request).await;
+        }
         let (space, link) = match request.frame.op.as_str() {
             READ => {
                 let r: Signed<ReadRequest> = crate::wire::decode(&request.frame.body)?;
@@ -93,6 +111,11 @@ where
                     r.statement.claim.statement.space,
                     r.statement.claim.statement.link,
                 )
+            }
+            INSPECT => {
+                let r: Signed<LinkLookup> = crate::wire::decode(&request.frame.body)?;
+                r.verify(&request.caller.key)?;
+                (r.statement.space, r.statement.link)
             }
             CREATE => {
                 let r: Signed<rtk_links::wire::CreateRequest> =
@@ -143,6 +166,22 @@ where
             compute: shared.journals.compute().clone(),
         };
         let body = match request.frame.op.as_str() {
+            INSPECT => {
+                let row = store
+                    .inspect(link)
+                    .await
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                if row.declaration().level != rtk_types::LinkLevel::L3
+                    || row
+                        .declaration()
+                        .gateway
+                        .as_ref()
+                        .is_none_or(|g| g.principal != request.caller.principal)
+                {
+                    return Err(BrokerError::not_found());
+                }
+                rtk_codec::to_vec(&row)?
+            }
             CREATE => {
                 let signed: Signed<rtk_links::wire::CreateRequest> =
                     crate::wire::decode(&request.frame.body)?;
@@ -333,5 +372,301 @@ where
                 .collect(),
             }
         })
+    }
+}
+
+// SDK-owned wire statements. The broker is earlier in tier 3, so it consumes their
+// canonical schema here without linking the SDK. The SDK's process integration verifies
+// these signatures as its public DeviceState/StartupEvidence types.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeviceState {
+    pub device: rtk_types::DeviceId,
+    pub generation: u64,
+    pub epochs: Vec<(SpaceId, u64)>,
+}
+impl Statement for DeviceState {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.device-state", KeyClass::Device)
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct StartupQuery {
+    pub nonce: [u8; 32],
+    pub local: Signed<DeviceState>,
+}
+impl Statement for StartupQuery {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.startup-query", KeyClass::Device)
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct EpochObservation {
+    pub space: SpaceId,
+    pub epoch: u64,
+    pub queued_handshakes: u64,
+}
+#[derive(Serialize, Deserialize)]
+pub struct StartupEvidence {
+    pub device: rtk_types::DeviceId,
+    pub nonce: [u8; 32],
+    pub generation: u64,
+    pub at: rtk_types::Timestamp,
+    pub epochs: Vec<EpochObservation>,
+}
+impl Statement for StartupEvidence {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.startup-evidence", KeyClass::Broker)
+    }
+}
+
+async fn endpoint_state<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    request: &ServiceRequest,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let state_key = crate::wire::state_key("sdk-device-state", request.caller.device.as_bytes());
+    let scope = Scope::Principal(request.caller.principal);
+    let lock = shared.scope_lock(scope);
+    let _guard = lock.lock().await;
+    let body = if request.frame.op == "gateway.register" {
+        let signed: Signed<DeviceState> = crate::wire::decode(&request.frame.body)?;
+        let state = signed.verify(&request.caller.key)?;
+        if state.device != request.caller.device || state.epochs.len() > 1024 {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let mut tx = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        let prior = tx
+            .get(state_key)
+            .await?
+            .map(|b| crate::wire::decode::<Signed<DeviceState>>(&b))
+            .transpose()?;
+        if prior
+            .as_ref()
+            .is_some_and(|p| p.statement.generation > state.generation)
+        {
+            return Ok(Frame {
+                cap: request.frame.cap.clone(),
+                op: request.frame.op.clone(),
+                corr: request.frame.corr,
+                body: rtk_codec::to_vec(&())?,
+            });
+        }
+        tx.put(state_key, rtk_codec::to_vec(&signed)?).await?;
+        tx.commit().await?;
+        rtk_codec::to_vec(&())?
+    } else {
+        let signed: Signed<StartupQuery> = crate::wire::decode(&request.frame.body)?;
+        let query = signed.verify(&request.caller.key)?;
+        let local = query.local.verify(&request.caller.key)?;
+        if local.device != request.caller.device || local.epochs.len() > 1024 {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let mut tx = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        let prior: Signed<DeviceState> = crate::wire::decode(
+            &tx.get(state_key)
+                .await?
+                .ok_or(BrokerError::refused(Outcome::PolicyInputStale))?,
+        )?;
+        drop(tx);
+        let mut epochs = Vec::new();
+        for (space, _) in &local.epochs {
+            let roster = roster(shared, *space).await?;
+            if !roster.members.contains_key(&request.caller.device) {
+                return Err(BrokerError::not_found());
+            }
+            epochs.push(EpochObservation {
+                space: *space,
+                epoch: roster.epoch,
+                queued_handshakes: 0,
+            });
+        }
+        let evidence = StartupEvidence {
+            device: local.device,
+            nonce: query.nonce,
+            generation: prior.statement.generation,
+            at: shared.now(),
+            epochs,
+        };
+        let key = shared.keys.signing().clone();
+        let signed = shared
+            .journals
+            .compute()
+            .submit(move || Signed::sign(evidence, &key))?
+            .await??;
+        rtk_codec::to_vec(&signed)?
+    };
+    Ok(Frame {
+        cap: request.frame.cap.clone(),
+        op: request.frame.op.clone(),
+        corr: request.frame.corr,
+        body,
+    })
+}
+
+/// A bounded sync request, authenticated by the member's session and device signature.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub space: SpaceId,
+    pub nonce: [u8; 32],
+    pub after: u64,
+}
+impl Statement for SyncRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.sync-request/1", KeyClass::Device)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidenceHead {
+    pub space: SpaceId,
+    pub nonce: [u8; 32],
+    pub head: rtk_proto::JournalHead,
+    pub at: rtk_types::Timestamp,
+    pub claims: std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation>,
+}
+impl Statement for EvidenceHead {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.evidence-head", KeyClass::Broker)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidencePage {
+    pub entries: Vec<rtk_proto::JournalEntry>,
+    pub head: Signed<EvidenceHead>,
+}
+
+/// Decode the broker's recorded evidence domains without inventing a second effect evaluator.
+/// E1 ledger settlements contain no external attempt; their approvals remain broker-owned.
+pub fn evidence_event(
+    entry: &rtk_proto::JournalEntry,
+) -> BrokerResult<Option<rtk_proto::EvidenceEvent>> {
+    if let Ok(event) = rtk_proto::EvidenceEvent::from_body(entry.body()) {
+        if event.dedup_key()? != entry.dedup_key() {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        return Ok(Some(event));
+    }
+    let envelope: crate::e1::Envelope = crate::wire::decode(entry.body())?;
+    if crate::e1::key(envelope.e1.item.dedup_key) != entry.dedup_key() {
+        return Err(BrokerError::refused(Outcome::Malformed));
+    }
+    Ok(None)
+}
+async fn sync_rights<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: crate::Caller,
+    space: SpaceId,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (reply, response) = tokio::sync::oneshot::channel();
+    crate::space::handle(shared, space).submit(
+        crate::space::Command::Rights { caller, reply },
+        rtk_types::DurationMs::from_secs(1),
+    )?;
+    let rights = response
+        .await
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+    if !crate::policy::holds(&rights, "read") {
+        return Err(BrokerError::not_found());
+    }
+    Ok(())
+}
+async fn sync_evidence<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    request: &ServiceRequest,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        }));
+    }
+    let signed: Signed<SyncRequest> = crate::wire::decode(&request.frame.body)?;
+    let query = signed.verify(&request.caller.key)?;
+    sync_rights(shared, request.caller.clone(), query.space).await?;
+    let head = shared
+        .journals
+        .evidence
+        .head(Scope::Space(query.space))
+        .await?;
+    if query.after > head.position {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    let entries = shared
+        .journals
+        .evidence
+        .read_from(
+            Scope::Space(query.space),
+            query.after.saturating_add(1),
+            128,
+        )
+        .await?
+        .into_iter()
+        .take_while(|e| e.position() <= head.position)
+        .collect();
+    let mut claims = std::collections::BTreeMap::new();
+    for (space, claim) in shared
+        .journals
+        .primary
+        .claims_since(rtk_types::Timestamp::UNIX_EPOCH)
+        .await?
+    {
+        if space == query.space {
+            claims
+                .entry(claim.request)
+                .and_modify(|generation: &mut rtk_types::Generation| {
+                    *generation = (*generation).max(claim.generation)
+                })
+                .or_insert(claim.generation);
+        }
+    }
+    if claims.len() > 4096 {
+        return Err(BrokerError::refused(Outcome::Overloaded));
+    }
+    let head = EvidenceHead {
+        space: query.space,
+        nonce: query.nonce,
+        head,
+        at: shared.now(),
+        claims,
+    };
+    let key = shared.keys.signing().clone();
+    let head = shared
+        .journals
+        .compute()
+        .submit(move || Signed::sign(head, &key))?
+        .await??;
+    Ok(Frame {
+        cap: request.frame.cap.clone(),
+        op: request.frame.op.clone(),
+        corr: request.frame.corr,
+        body: rtk_codec::to_vec(&EvidencePage { entries, head })?,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkLookup {
+    pub space: SpaceId,
+    pub link: rtk_types::LinkId,
+}
+impl Statement for LinkLookup {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.gateway.link-lookup/1", KeyClass::Device)
     }
 }
