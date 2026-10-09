@@ -3,10 +3,8 @@ use super::*;
 /// Dispatch the secret family through the endpoint/custodian boundary.
 ///
 /// A handle explanation is the one secret operation assembled by the daemon today: it asks the
-/// real custodian for its current, value-free panel. All other operations need a seam that is not
-/// present in this build (creator policy signing, the effect runner, a sequencer, or a ceremony
-/// channel), so they return the operation's typed capability refusal rather than pretending that a
-/// request was committed.
+/// real custodian for its current, value-free panel. Unassembled service paths are unavailable
+/// targets, not optional capabilities: the PRD does not gate them out of this build.
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -32,6 +30,7 @@ pub async fn dispatch(
         | Request::SecretRevoke(_)
         | Request::SecretReveal(_)
         | Request::Run(_) => {
+            context.endpoint()?;
             let reason = match operation {
                 OperationId::SecretPut => "secret ingest policy and creator handoff",
                 OperationId::SecretList => "custodian handle inventory",
@@ -41,10 +40,10 @@ pub async fn dispatch(
                 OperationId::SecretPolicy => "controller policy ceremony",
                 OperationId::SecretRevoke => "endpoint revocation journal",
                 OperationId::SecretReveal => "separated ceremony channel",
-                OperationId::Run => "veiled execution cell and sidecar",
+                OperationId::Run => "custodian proxy lifecycle is not exposed by the managed peer",
                 _ => return Err(Error::malformed("secret operation mismatch")),
             };
-            crate::api::reported(operation, Outcome::CapabilityAbsent, None, Some(reason))
+            unavailable(operation, reason)
         }
         _ => Err(Error::malformed("secret operation mismatch")),
     }
