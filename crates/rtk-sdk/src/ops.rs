@@ -303,6 +303,9 @@ pub(crate) fn apply_sequenced(
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
             }
+            crate::reporting::CONTROL if !history_only => {
+                crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            }
             crate::mention::CONTROL if !history_only => {
                 crate::mention::apply(ctx, record, sender, bytes)?;
             }

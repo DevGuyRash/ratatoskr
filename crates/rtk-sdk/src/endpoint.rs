@@ -710,25 +710,30 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
-    let descriptor = rtk_policy::OperationDescriptor::new(
-        crate::backup::BACKUP_OPERATION,
-        "rtk.sdk.backup/1",
-        [rtk_policy::Right::new("read")?],
-        rtk_types::OpClass::Act,
-        rtk_types::EffectClass::E2,
-        rtk_types::E3Stance::AtMostOnce,
-        false,
-        false,
-    )?;
-    if let Some(old) = registry
-        .descriptors()
-        .find(|d| d.op_name == descriptor.op_name)
-    {
-        if old != &descriptor {
-            return Err(Outcome::PolicyDenied.into());
+    for (op, right) in [
+        (crate::backup::BACKUP_OPERATION, "read"),
+        (crate::reporting::REPORT_OPERATION, "report"),
+    ] {
+        let descriptor = rtk_policy::OperationDescriptor::new(
+            op,
+            format!("{op}/1"),
+            [rtk_policy::Right::new(right)?],
+            rtk_types::OpClass::Act,
+            rtk_types::EffectClass::E2,
+            rtk_types::E3Stance::AtMostOnce,
+            false,
+            false,
+        )?;
+        if let Some(old) = registry
+            .descriptors()
+            .find(|d| d.op_name == descriptor.op_name)
+        {
+            if old != &descriptor {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            continue;
         }
-        return Ok(());
+        registry.register(descriptor)?;
     }
-    registry.register(descriptor)?;
     Ok(())
 }

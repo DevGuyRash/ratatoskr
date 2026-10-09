@@ -1800,3 +1800,15 @@ impl Endpoint {
         .await
     }
 }
+
+pub(crate) fn local_disclosure(
+    ctx: &Ctx<'_>,
+    permit: &EffectPermit,
+) -> Result<Signed<DisclosureIntent>> {
+    let log: AttemptLog = ctx
+        .tx
+        .get(kind::ATTEMPT, &log_key(permit.space, permit.request))?
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+    log.disclosure
+        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))
+}
