@@ -12,7 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +33,8 @@ pub struct PlatformEventId(pub u64);
 /// Captured outbound plaintext. Scan it with CanaryScanner; do not format it in failures.
 pub struct PlatformPost {
     pub id: PostId,
-    pub path: String,
+    /// Path and query exactly as received, including misplaced credentials.
+    pub path: Zeroizing<String>,
     pub body: Zeroizing<Vec<u8>>,
     pub deleted: bool,
 }
@@ -57,14 +61,27 @@ struct Inner {
     posts: Vec<PlatformPost>,
     limit_next: Option<u32>,
     platform: Platform,
+    api_token: Zeroizing<Vec<u8>>,
+    messages: BTreeMap<u64, u64>,
+    next_id: u64,
 }
 
 impl PlatformFake {
-    pub async fn start(ca: &TestCa, platform: Platform, signing_key: Zeroizing<Vec<u8>>) -> Self {
+    /// Outbound API calls require `Authorization: Bearer <api_token>`; the signing key
+    /// authenticates inbound webhooks separately.
+    pub async fn start(
+        ca: &TestCa,
+        platform: Platform,
+        signing_key: Zeroizing<Vec<u8>>,
+        api_token: Zeroizing<Vec<u8>>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(Inner {
             posts: Vec::new(),
             limit_next: None,
             platform,
+            api_token,
+            messages: BTreeMap::new(),
+            next_id: 1,
         }));
         Self {
             server: HttpsServer::start(
@@ -110,26 +127,48 @@ impl PlatformFake {
         text: &str,
         unix_seconds: u64,
     ) -> PlatformEvent {
-        let id = id.0;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let message_id = if let Some(message_id) = state.messages.get(&id.0) {
+            *message_id
+        } else {
+            let message_id = state.next_id;
+            state.next_id += 1;
+            state.messages.insert(id.0, message_id);
+            message_id
+        };
+        drop(state);
+        let event_id = format!("event-{}", id.0);
+        let value = self.message_payload(&event_id, message_id, account, text, unix_seconds);
+        self.signed(
+            &event_id,
+            unix_seconds,
+            value.to_string().into_bytes(),
+            "application/json",
+        )
+    }
+
+    fn message_payload(
+        &self,
+        event_id: &str,
+        message_id: u64,
+        account: &str,
+        text: &str,
+        unix_seconds: u64,
+    ) -> Value {
         let mut value = match self.platform {
             Platform::Slack => {
-                json!({"type":"event_callback", "event_id":format!("event-{id}"), "event_time":unix_seconds,
-                "event":{"type":"message", "user":account, "text":text, "channel":"test-channel", "ts":format!("{id}.000000")}})
+                json!({"type":"event_callback", "event_id":event_id, "event_time":unix_seconds,
+                "event":{"type":"message", "user":account, "text":text, "channel":"test-channel", "ts":format!("{message_id}.000000")}})
             }
             Platform::GitHub => {
                 json!({"action":"created", "sender":{"login":account}, "issue":{"number":1},
-                "comment":{"id":id,"body":text,"user":{"login":account}}, "repository":{"full_name":"test/repo"}})
+                "comment":{"id":message_id,"body":text,"user":{"login":account}}, "repository":{"full_name":"test/repo"}})
             }
         };
         // Feature unification can enable serde_json/preserve_order. Keep the signed
         // wire bytes reproducible in both per-crate and workspace builds.
         value.sort_all_objects();
-        self.signed(
-            id,
-            unix_seconds,
-            value.to_string().into_bytes(),
-            "application/json",
-        )
+        value
     }
 
     /// A slash command is proposed text with no Ratatoskr approval proof. GitHub models
@@ -144,15 +183,18 @@ impl PlatformFake {
         if self.platform == Platform::GitHub {
             return self.message(id, account, command, unix_seconds);
         }
+        let (command, text) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
         let body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("user_id", account)
             .append_pair("channel_id", "test-channel")
             .append_pair("command", command)
-            .append_pair("text", "")
+            .append_pair("text", text.trim_start())
             .finish()
             .into_bytes();
         self.signed(
-            id.0,
+            &format!("event-{}", id.0),
             unix_seconds,
             body,
             "application/x-www-form-urlencoded",
@@ -172,8 +214,8 @@ impl PlatformFake {
             .get("text")
             .or_else(|| value.get("body"))
             .and_then(Value::as_str)?;
-        let mut event = self.message(PlatformEventId(id.0), "bridge-bot", text, unix_seconds);
-        let mut payload: Value = serde_json::from_slice(&event.body).ok()?;
+        let event_id = format!("post-{}", id.0);
+        let mut payload = self.message_payload(&event_id, id.0, "bridge-bot", text, unix_seconds);
         match self.platform {
             Platform::Slack => {
                 payload["event"]["bot_id"] = json!("bridge-bot");
@@ -184,18 +226,17 @@ impl PlatformFake {
             }
         }
         payload.sort_all_objects();
-        event = self.signed(
-            id.0,
+        Some(self.signed(
+            &event_id,
             unix_seconds,
             payload.to_string().into_bytes(),
             "application/json",
-        );
-        Some(event)
+        ))
     }
 
     fn signed(
         &self,
-        id: u64,
+        id: &str,
         unix_seconds: u64,
         body: Vec<u8>,
         content_type: &'static str,
@@ -229,7 +270,7 @@ impl PlatformFake {
                 );
                 headers.insert(
                     "x-github-delivery",
-                    format!("event-{id}").parse().expect("integer header"),
+                    id.parse().expect("generated event ID header"),
                 );
                 headers.insert(
                     "x-github-event",
@@ -248,9 +289,18 @@ async fn receive(
     State(state): State<Arc<Mutex<Inner>>>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.api_token.is_empty()
+        || headers
+            .get("authorization")
+            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+            != Some(state.api_token.as_slice())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(seconds) = state.limit_next.take() {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -275,10 +325,15 @@ async fn receive(
         if value.get(text_field).and_then(Value::as_str).is_none() {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let id = PostId(state.posts.len() as u64 + 1);
+        let id = PostId(state.next_id);
+        state.next_id += 1;
         state.posts.push(PlatformPost {
             id,
-            path: path.into(),
+            path: Zeroizing::new(
+                uri.path_and_query()
+                    .map_or(path, |path| path.as_str())
+                    .into(),
+            ),
             body: Zeroizing::new(body.to_vec()),
             deleted: false,
         });
