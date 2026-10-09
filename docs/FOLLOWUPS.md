@@ -134,6 +134,20 @@ Source reviews: `.git/review-rtk-custodian-fixes-claude.md` n3, `.git/verify-fin
 
 - **PRD reading note (declined n3, twin issuer identity/scope evidence)**: PRD §7.11 MRA-2 defines a twin as the same principal with identical issuer-enforced scope and requires fallback to MRA-3 when no distinct independent twin exists. An authenticated token reply without subject or scope evidence does not prove those conditions; omitted OAuth fields must not be inferred from the request to label the pair twin-gated. Keep the safe MRA-3 fallback unless authenticated equality is established. The claimed recipient-availability defect was also disproved: `issuer-scope/` records are global within a shared deployment (`keys.rs::global_record`), not confined to the exchanging member. Commit `fd0736c` covers absent subject, absent scope and mismatched scope; this is a documented PRD reading, not an outstanding implementation defect.
 
+## rtk-calls
+
+Source review: `.git/review-c-calls-audio.md`, with fix dispositions in `.git/worktrees/c-calls-audio/fix-report.md`. The fix round resolved M1, m1–m4 and n1–n3; the orchestrator verified the timing regression (mutant fails 3/3, real implementation passes 3/3). Wave-4a integration corrected n4's stale codec note and process-test timing references. The remaining evidence limitation from m1 is non-blocking.
+
+- **m1 allocation-guard evidence** (`src/signaling.rs`, `check_size`): the new ingress tests pin context binding and the SDP bounds, but do not independently prove the frame-size check's pre-decode allocation effect because the SDP bound rejects the same oversized inputs. Retain this as an accepted coverage gap; any future allocation probe must distinguish pre-decode rejection from the later SDP refusal.
+
+## rtk-testkit
+
+Source review: `.git/verify-final-c-testkit-fakes.md`. The first review's major, minor and nit findings are resolved or accepted as documented scope; N1–N3 below are the final verification's non-blocking findings.
+
+- **N1** (`src/canary.rs`, duplicate leak reports): overlapping padded, unpadded and interior base64 patterns can emit identical `Leak` entries for one occurrence. Include the encoding in each sort key and deduplicate the sorted results, including directory-scan tuples; a non-empty result already signals a leak correctly, but callers must not assume one entry per occurrence until this is fixed.
+- **N2** (`README.md`, `src/lib.rs`, scanner scope): qualify embedded base64 detection at any byte alignment as applying to values of at least seven bytes, matching the eight-character interior-pattern guard, and include directories in the module's list of supported scan sources.
+- **N3** (`tests/canary.rs`, unreadable-directory test): mode `0o000` does not deny reads to root. After setting permissions, skip only the unreadable-entry half if `File::open` still succeeds, while preserving the symlink refusal check; the current suite assumes an unprivileged test user.
+
 ## Remaining test timing budgets
 
 Source: the test-robustness worker's original audit, preserved in `.git/worktrees/fix-test-robustness/codex-fix-last.md`; `.git/worktrees/fix-test-robustness/fix-report.md` now contains the later U1–U3 fix report. `.git/verify-final-fix-test-robustness.md` confirms the audit. The following budgets were outside that worker's assigned crates. Review them in their owners without weakening the behavior they prove; these are risks, not observed failures in this integration.
