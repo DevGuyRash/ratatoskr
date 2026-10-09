@@ -1361,3 +1361,106 @@ async fn an_uncertain_journal_append_retries_the_same_event_on_postgresql() {
     };
     uncertain_append(pair_at(pki, broker, CHARGE_E2, 7553).await).await;
 }
+
+async fn restored_broker<P, J>(p: Pair<P, J>)
+where
+    P: rtk_store::PrimaryStore
+        + rtk_store::JournalApplier
+        + rtk_store::RestoreStore
+        + Send
+        + Sync
+        + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e2_target(&fake),
+    );
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    p.broker
+        .restore_gate(&rtk_store::RestoreDecision::FailClosed {
+            failures: vec![(
+                rtk_store::JournalKind::Evidence,
+                rtk_store::RestoreFailure::LocalOnly,
+            )],
+            evidence_gaps: Vec::new(),
+        })
+        .await;
+    let thread = p
+        .alice
+        .endpoint
+        .space_info(p.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = p
+        .alice
+        .endpoint
+        .send_text(
+            p.space,
+            thread,
+            "ordinary messaging after local restore".into(),
+        )
+        .await
+        .unwrap();
+    p.a.wait_accepted(id, WAIT).await.unwrap();
+    assert_eq!(
+        runner
+            .run(&p.b, p.space, p.request, &system)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "a restore gap is preserved, never reclassified as an uncertain append retry"
+    );
+    assert_eq!(fake.counts().requests, 0);
+    p.broker
+        .restore_gate(&rtk_store::RestoreDecision::FailClosed {
+            failures: vec![(
+                rtk_store::JournalKind::Authority,
+                rtk_store::RestoreFailure::Unavailable,
+            )],
+            evidence_gaps: Vec::new(),
+        })
+        .await;
+    let id = p
+        .alice
+        .endpoint
+        .send_text(p.space, thread, "cannot send under a full gate".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        p.a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+    assert_eq!(fake.counts().requests, 0);
+    p.a.close().await;
+    p.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_restore_levels_keep_messaging_and_effect_refusals_distinct_on_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    restored_broker(pair(CHARGE_E2, 7561).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_restore_levels_keep_messaging_and_effect_refusals_distinct_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    restored_broker(pair_at(pki, broker, CHARGE_E2, 7563).await).await;
+}

@@ -223,6 +223,17 @@ where
             .store(true, Ordering::SeqCst);
     }
 
+    pub async fn restore_gate(&self, decision: &rtk_store::RestoreDecision)
+    where
+        P: rtk_store::RestoreStore,
+    {
+        self.inner
+            .primary
+            .set_restore_decision(decision)
+            .await
+            .unwrap();
+    }
+
     pub async fn evidence_entries(&self, space: SpaceId) -> Vec<rtk_proto::JournalEntry> {
         self.inner
             .journal
