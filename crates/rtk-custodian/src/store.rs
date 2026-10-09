@@ -145,6 +145,11 @@ fn open_sqlite(path: &Path) -> Result<rusqlite::Connection> {
 }
 
 fn load_sqlite(conn: &rusqlite::Connection) -> Result<Loaded> {
+    // One WAL snapshot, including commits made by other connections/processes.
+    let snapshot = conn
+        .unchecked_transaction()
+        .map_err(store_error("begin custodian read"))?;
+    let conn = &snapshot;
     let head: Option<Vec<u8>> = conn
         .query_row("SELECT head FROM custodian_head WHERE id = 1", [], |r| {
             r.get(0)
@@ -171,6 +176,10 @@ fn load_sqlite(conn: &rusqlite::Connection) -> Result<Loaded> {
         .map_err(store_error("read custodian records"))?;
     let verifier = optional_blob(conn, "SELECT state FROM custodian_verifier WHERE id = 1")?;
     let seeds = optional_blob(conn, "SELECT wrapped FROM custodian_seeds WHERE id = 1")?;
+    drop(stmt);
+    snapshot
+        .commit()
+        .map_err(store_error("finish custodian read"))?;
     Ok(Loaded {
         head,
         records,

@@ -91,3 +91,40 @@ async fn racing_custodians_and_takeovers_are_fenced_on_postgres() {
     assert!(reopened.halted().await.is_none());
     assert!(reopened.explain(policy.handle).await.unwrap().burned);
 }
+
+#[tokio::test]
+async fn takeover_rejects_a_consistent_postgres_rollback() {
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let custodian = open(&env, &pool).await;
+    let creator = Creator::new(1);
+    let policy = token_policy(&creator, &custodian, env.now());
+    import(&custodian, &creator, &policy, &random32(), env.now()).await;
+    let conn = pool.get().await.unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.batch_execute(&format!(
+            "CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}"
+        ))
+        .await
+        .unwrap();
+    }
+    custodian.revoke(policy.handle).await.unwrap();
+    conn.batch_execute("BEGIN").await.unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.batch_execute(&format!(
+            "DELETE FROM {table}; INSERT INTO {table} SELECT * FROM saved_{table}"
+        ))
+        .await
+        .unwrap();
+    }
+    conn.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(
+        custodian.take_over().await.unwrap_err().outcome,
+        Outcome::PolicyDenied
+    );
+    assert_eq!(custodian.halted().await, Some(Outcome::PolicyDenied));
+}

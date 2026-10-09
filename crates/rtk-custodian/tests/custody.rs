@@ -725,6 +725,57 @@ async fn a_takeover_fences_the_previous_holder_on_sqlite() {
     );
 }
 
+#[tokio::test]
+async fn takeover_rejects_a_consistent_sqlite_rollback() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let policy = policy_for_token(&creator, custodian.identity().custodian_key, env.now());
+    import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}"
+        ))
+        .unwrap();
+    }
+    custodian.revoke(policy.handle).await.unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for table in ["custodian_head", "custodian_records", "custodian_verifier"] {
+        conn.execute_batch(&format!(
+            "DELETE FROM {table}; INSERT INTO {table} SELECT * FROM saved_{table}"
+        ))
+        .unwrap();
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        custodian.take_over().await.unwrap_err().outcome,
+        Outcome::PolicyDenied
+    );
+    assert_eq!(custodian.halted().await, Some(Outcome::PolicyDenied));
+}
+
+#[tokio::test]
+async fn sqlite_startup_reads_one_snapshot_while_another_instance_commits() {
+    let env = Env::new();
+    let writer = env.open().await;
+    let creator = Creator::new(1);
+    let policy = policy_for_token(&creator, writer.identity().custodian_key, env.now());
+    import(&writer, &creator, &policy, &bearer(), env.now()).await;
+    let writes = async {
+        for _ in 0..40 {
+            writer.revoke(policy.handle).await.unwrap();
+        }
+    };
+    let reads = async {
+        for _ in 0..40 {
+            let reader = env.open().await;
+            assert_eq!(reader.halted().await, None);
+        }
+    };
+    tokio::join!(writes, reads);
+}
+
 /// SEC-7.11-REVOKE-BURN: revoke stops further uses and burn deletes the envelope; neither
 /// un-discloses, and every lifecycle event is in the signed use ledger.
 #[tokio::test]

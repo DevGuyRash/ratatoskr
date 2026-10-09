@@ -104,6 +104,8 @@ impl Custodian {
         rtk_types::Param::GateMintedAuthorityLifetime
             .check(defaults::Value::Duration(gate_minted_lifetime))?;
         let store = Store::open(store).await?;
+        // A concurrent writer may advance the counter after our read snapshot starts.
+        let known_counter = key_store.state_counter();
         let loaded = store.load().await?;
         let keys = match &loaded.seeds {
             Some(wrapped) => {
@@ -158,7 +160,7 @@ impl Custodian {
         if durable.verifier.epoch().config != expected_set {
             return Err(Outcome::EpochStale.into());
         }
-        let restored = durable.counter < key_store.state_counter();
+        let restored = durable.counter < known_counter;
         let halted = durable.halted.is_some();
         let inner = Arc::new(Inner {
             verifier,
@@ -343,6 +345,20 @@ impl Custodian {
         let head = loaded
             .head
             .ok_or_else(|| Error::malformed("custodian store has no head"))?;
+        let known = durable.anchor.head();
+        if head.counter < durable.counter
+            || head.counter < self.inner.key_store.state_counter()
+            || head.anchored.sequence < known.sequence
+            || head.anchored.fencing < known.fencing
+            || head.anchored.epoch < known.epoch
+            || (head.anchored.sequence == known.sequence && head.anchored != *known)
+        {
+            durable.halted = Some(Outcome::PolicyDenied);
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "rollback or fork below known anchor",
+            ));
+        }
         let mut fresh = Durable::load(
             &self.inner.keys,
             head,
