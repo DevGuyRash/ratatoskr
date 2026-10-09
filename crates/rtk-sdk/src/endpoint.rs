@@ -119,6 +119,7 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
+    pub(crate) delegate: Option<Arc<crate::DelegateContext>>,
     // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
     // make a worker drop and join the ComputePool thread it is currently running on.
     pub(crate) pool: Arc<ComputePool>,
@@ -132,6 +133,7 @@ pub(crate) struct Ctx<'a> {
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
+    pub delegate: Option<Arc<crate::DelegateContext>>,
 }
 
 impl Ctx<'_> {
@@ -214,6 +216,10 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         {
             ids.insert(def.capability_id());
         }
+    }
+    #[cfg(feature = "gateway")]
+    if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
+        ids.insert(def.capability_id());
     }
     ids
 }
@@ -355,6 +361,7 @@ impl Endpoint {
         let (changes, _) = watch::channel(0);
         Endpoint {
             pool: config.pool,
+            delegate: None,
             inner: Arc::new(Inner {
                 db,
                 keystore: config.keystore,
@@ -384,7 +391,15 @@ impl Endpoint {
         T: Send + 'static,
     {
         let inner = self.inner.clone();
-        self.pool.submit(move || inner.transact(apply))?.await?
+        let delegate = self.delegate.clone();
+        self.pool
+            .submit(move || {
+                inner.transact(|ctx| {
+                    ctx.delegate = delegate;
+                    apply(ctx)
+                })
+            })?
+            .await?
     }
 
     /// Like [`run`](Self::run), and wakes anyone watching [`changes`](Self::changes) afterwards.
@@ -420,6 +435,12 @@ impl Endpoint {
     /// The decision time now.
     pub fn now(&self) -> Timestamp {
         self.inner.clock.now()
+    }
+
+    /// Share the endpoint's injected clock with public service drivers, without retaining
+    /// the endpoint's compute-pool owner inside one of that pool's jobs.
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.inner.clock.clone()
     }
 
     /// The state the startup check of safe rejoin left the endpoint in.
@@ -713,6 +734,7 @@ impl Inner {
                 now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
+                delegate: None,
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
@@ -776,6 +798,17 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
+    #[cfg(feature = "gateway")]
+    registry.register(rtk_policy::OperationDescriptor::new(
+        crate::GATEWAY_READ,
+        "rtk-sdk.gateway-read/1",
+        [rtk_policy::Right::new("read")?],
+        rtk_types::OpClass::Inform,
+        rtk_types::EffectClass::E1,
+        rtk_types::E3Stance::AtMostOnce,
+        false,
+        false,
+    )?)?;
     for (op, right) in [
         (crate::backup::BACKUP_OPERATION, "read"),
         (crate::reporting::REPORT_OPERATION, "report"),

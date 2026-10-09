@@ -32,6 +32,11 @@ pub struct StartupChallenge {
     /// Device-signed local state for registration and comparison.
     pub local: Signed<DeviceState>,
 }
+impl Statement for StartupChallenge {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.startup-query", KeyClass::Device)
+    }
+}
 /// A broker's explanation of an epoch gap, checked before using the local ratchet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochObservation {

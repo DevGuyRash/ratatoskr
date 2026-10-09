@@ -279,7 +279,10 @@ where
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
-        let router = Arc::new(self.router);
+        let mut routes = self.router;
+        #[cfg(feature = "gateway-links")]
+        let gateway = crate::gateway::register::<P, J>(&mut routes)?;
+        let router = Arc::new(routes);
         let federation = match self.federation {
             Some(settings) => {
                 let id = self.keys.broker_id();
@@ -338,6 +341,8 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        #[cfg(feature = "gateway-links")]
+        gateway.attach(&shared)?;
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases

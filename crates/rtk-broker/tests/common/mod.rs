@@ -2564,7 +2564,11 @@ impl Process {
         command
             .arg("-c")
             .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-            .arg(env!("CARGO_BIN_EXE_rtk-broker"));
+            .arg(
+                option_env!("CARGO_BIN_EXE_rtk-broker")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
+            );
         if restore {
             command.arg("--restore");
         }
@@ -2618,12 +2622,16 @@ impl Process {
     pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
-                .arg(config)
-                .env("RUST_LOG", "warn")
-                .env_remove("RTK_FAILPOINTS")
-                .kill_on_drop(true)
-                .output(),
+            tokio::process::Command::new(
+                option_env!("CARGO_BIN_EXE_rtk-broker")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
+            )
+            .arg(config)
+            .env("RUST_LOG", "warn")
+            .env_remove("RTK_FAILPOINTS")
+            .kill_on_drop(true)
+            .output(),
         )
         .await
         .expect("the broker exits within the wait")

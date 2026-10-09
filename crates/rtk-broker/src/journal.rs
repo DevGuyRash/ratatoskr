@@ -1078,7 +1078,10 @@ fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
 }
 
 /// The authority apply handler: derive the primary's view from one committed entry.
-fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
+pub(crate) fn apply_authority<'a, T: ApplyTxn>(
+    tx: &'a mut T,
+    entry: &'a JournalEntry,
+) -> ApplyFuture<'a> {
     Box::pin(async move {
         if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
             let key = crate::authority::principal_status_key(record.status.statement.org);

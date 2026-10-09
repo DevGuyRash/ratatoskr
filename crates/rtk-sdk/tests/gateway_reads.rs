@@ -1,0 +1,221 @@
+//! §17.4/D2: plaintext leaves only after current authority, burn and consent checks and
+//! a durable disclosure. The same public endpoint APIs are exercised on both broker stores.
+#![cfg(feature = "gateway")]
+mod common;
+use common::{Member, Pki, WAIT};
+use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
+use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
+use rtk_sdk::{BrokerClient, Compose, DelegateContext, GatewayRecipients, SpaceKind};
+use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId};
+use std::collections::BTreeSet;
+
+async fn reads<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let member = Member::enroll(pki, 734, PrincipalKind::Human).await;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "gateway test operator".into(),
+        kind: rtk_labels::inventory::DestinationKind::Gateway,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some("gateway test operator".parse().unwrap()),
+            infrastructure: Some("gateway test account".parse().unwrap()),
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let inventory = member
+        .endpoint
+        .publish_gateway_inventory(space, vec![destination.clone()], BTreeSet::new())
+        .await
+        .unwrap();
+    client.wait_accepted(inventory, WAIT).await.unwrap();
+    let inventories = member.endpoint.gateway_inventories(space).await.unwrap();
+    assert_eq!(inventories.len(), 1);
+    assert_eq!(
+        inventories[0].declaration.statement.destinations,
+        vec![destination]
+    );
+    inventories[0]
+        .declaration
+        .verify(&member.endpoint.device_key())
+        .unwrap();
+    let id = member
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "the authorized source".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = DerivativeValue::Allow;
+    let id = member.endpoint.send(compose).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let message = member.endpoint.sent_ref(id).await.unwrap();
+    member
+        .endpoint
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, message.seq))
+        .await
+        .unwrap();
+    let capability = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            BTreeSet::from([Right::new("read").unwrap()]),
+            DurationMs::from_mins(20),
+        )
+        .await
+        .unwrap();
+    let context = DelegateContext::new(
+        PrincipalId::from_bytes([75; 16]),
+        CapabilityToken::from_bytes(capability.0).unwrap(),
+        member.endpoint.device_key(),
+        false,
+        RequestId::from_bytes([76; 16]),
+    );
+    let delegate = member.endpoint.delegate(context);
+    let recipients = GatewayRecipients {
+        gateway: rtk_policy::GatewayDeclaration {
+            operator: Some("independent gateway".into()),
+            infrastructure: Some("separate account".into()),
+            host_independent: true,
+        },
+        services: vec!["delegate fetch and model provider; outside Ratatoskr control".into()],
+    };
+    let prepared = delegate
+        .prepare_read(message, recipients.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(prepared.payload, Payload::Text(ref text) if text.text == "the authorized source")
+    );
+    assert_eq!(prepared.author, member.principal);
+    assert_eq!(prepared.thread, thread);
+    assert_eq!(prepared.reply_to, None);
+    let ledger = member
+        .endpoint
+        .gateway_disclosures(space, 10)
+        .await
+        .unwrap();
+    assert_eq!(ledger, vec![prepared.disclosure]);
+    assert!(ledger[0].possible);
+    assert_eq!(ledger[0].recipients, recipients);
+    let denied = member
+        .endpoint
+        .send_text(space, thread, "default author restriction".into())
+        .await
+        .unwrap();
+    client.wait_accepted(denied, WAIT).await.unwrap();
+    let denied = member.endpoint.sent_ref(denied).await.unwrap();
+    assert_eq!(
+        delegate
+            .prepare_read(denied, recipients.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert_eq!(
+        member
+            .endpoint
+            .gateway_disclosures(space, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let declaration = rtk_sdk::services::links::machine::Declaration {
+        link: rtk_types::LinkId::from_bytes([81; 16]),
+        space,
+        creator: member.principal,
+        device: member.device,
+        creator_revocation_ids: vec![vec![1]],
+        ledger: rtk_proto::LedgerId::from_bytes([82; 16]),
+        level: rtk_types::LinkLevel::L3,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        scope: rtk_proto::ApprovalScope::Resolved(vec![(message.seq, message.header_digest)]),
+        skipped: Vec::new(),
+        created_at: pki.now(),
+        expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
+        uses: None,
+        gateway: Some(rtk_sdk::services::links::machine::NamedGateway {
+            principal: member.principal,
+            origin: "https://gateway.example".into(),
+            declaration: recipients.gateway.clone(),
+        }),
+        shortener: None,
+        approve_on_redeem: false,
+        join_target: None,
+        guest_threads: BTreeSet::new(),
+        enrollment_org: None,
+        receiver: None,
+        source_label: rtk_types::ConfidentialityLabel::Sealed,
+        serving_only: true,
+        admission_key: None,
+    };
+    delegate
+        .prepare_l3_read(declaration, recipients.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .gateway_disclosures(space, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    member.endpoint.burn_local(message).await.unwrap();
+    assert_eq!(
+        delegate
+            .prepare_read(message, recipients)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    assert_eq!(
+        member
+            .endpoint
+            .gateway_disclosures(space, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    client.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_disclosure_precedes_plaintext_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    reads(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_disclosure_precedes_plaintext_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    reads(&pki, &broker).await;
+}

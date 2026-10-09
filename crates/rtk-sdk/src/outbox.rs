@@ -372,6 +372,9 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
 pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    if let Some(id) = crate::delegate::before(ctx, &compose)? {
+        return Ok(id);
+    }
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
@@ -409,6 +412,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         }
     }
     let id = OutboxId(ctx.random());
+    let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
@@ -497,7 +501,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
             .burn
             .unwrap_or_else(|| record.policy.default_burn.clone()),
         effect_class,
-        capability_ref: capability,
+        capability_ref: delegated_capability.or(capability),
     };
     let entry = OutboxEntry {
         id,
@@ -595,6 +599,9 @@ fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
 
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
+    if crate::delegate::recheck_queued(ctx, &record, entry).is_err() {
+        return Ok(SendGate::Refused);
+    }
     if let Some(right) = space::post_right(&entry.meta.kind)
         && !record.policy.holds(ctx.principal()?, right)
     {

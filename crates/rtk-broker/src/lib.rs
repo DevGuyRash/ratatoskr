@@ -53,6 +53,8 @@ mod e1;
 mod error;
 pub mod federation;
 mod feed;
+#[cfg(feature = "gateway-links")]
+pub mod gateway;
 mod hub;
 mod journal;
 mod keys;

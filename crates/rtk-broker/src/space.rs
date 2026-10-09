@@ -459,7 +459,7 @@ struct ClaimRecord {
     closed_at: Option<Timestamp>,
 }
 
-fn roster_key() -> rtk_proto::DedupKey {
+pub(crate) fn roster_key() -> rtk_proto::DedupKey {
     state_key("roster", &[])
 }
 
@@ -1722,7 +1722,14 @@ where
         change: StateChange,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let request = header.request_id;
+        // SDK result messages have their own request/idempotency lineage and name the
+        // work they close through parent_request. Legacy progress transitions name it
+        // directly; both forms must fence the actual work's claim.
+        let request = if header.kind == Kind::Result {
+            header.parent_request.unwrap_or(header.request_id)
+        } else {
+            header.request_id
+        };
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
             .await?

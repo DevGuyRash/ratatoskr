@@ -1562,13 +1562,29 @@ fn earned_label(
             ),
         })
         .collect();
+    let inventories = crate::gateway_inventory::records(ctx, record.space)?;
+    let plaintext_services = inventories
+        .iter()
+        .flat_map(|i| {
+            i.statement
+                .declaration
+                .statement
+                .destinations
+                .iter()
+                .cloned()
+        })
+        .collect();
+    let host_parties = inventories
+        .iter()
+        .flat_map(|i| i.statement.host_parties.iter().cloned())
+        .collect();
     let inputs = rtk_labels::LabelInputs {
         broker_readable: record.policy.policy.confidentiality == Confidentiality::Transparent,
         admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,
         join_links: Vec::new(),
         roster,
-        plaintext_services: Vec::new(),
-        host_parties: BTreeSet::new(),
+        plaintext_services,
+        host_parties,
         standing_host_readable_paths: Vec::new(),
         host_readable_exports_enabled: record
             .policy

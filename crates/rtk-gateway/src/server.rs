@@ -1,0 +1,835 @@
+//! Bounded TLS REST, long-poll/SSE, MCP and A2A surfaces over the public SDK.
+use crate::{AuthStore, Authenticated, Declaration, Error, Result};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rtk_sdk::services::{
+    api::{self, OperationId, dto},
+    crypto::VerifyingKey,
+    env::Clock,
+    net,
+    proto::{Payload, Signed},
+    types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
+};
+use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
+const MAX_CONNECTIONS: usize = 128;
+const RESPONSE_WAIT: Duration = Duration::from_secs(30);
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
+pub struct Gateway {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) broker: Arc<BrokerClient>,
+    pub(crate) auth: AuthStore,
+    pub declaration: Declaration,
+    pub(crate) origin: String,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) custodian: crate::CustodianClient,
+    pub(crate) links: tokio::sync::RwLock<
+        std::collections::BTreeMap<rtk_sdk::services::types::LinkId, Arc<crate::l3::InstalledLink>>,
+    >,
+    pub(crate) pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+}
+impl Gateway {
+    #[allow(clippy::too_many_arguments)] // concrete runtime owners and verified deployment inputs
+    pub async fn new(
+        endpoint: Endpoint,
+        broker: Arc<BrokerClient>,
+        auth: AuthStore,
+        declaration: Option<Signed<Declaration>>,
+        operator_key: VerifyingKey,
+        origin: String,
+        clock: Arc<dyn Clock>,
+        custodian: crate::CustodianClient,
+        pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+    ) -> Result<Self> {
+        let identity = endpoint.identity().await?;
+        let declaration = Declaration::verify(
+            declaration.as_ref(),
+            &operator_key,
+            identity.certificate.statement.principal,
+            clock.now(),
+        )?;
+        if identity.certificate.statement.key_custody
+            != KeyCustody::OperatedBy(declaration.operator.clone())
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "gateway device must declare operated-by custody",
+            ));
+        }
+        let parsed: http::Uri = origin
+            .parse()
+            .map_err(|_| Error::from(Outcome::Malformed))?;
+        if parsed.scheme_str() != Some("https")
+            || parsed.authority().is_none()
+            || parsed.query().is_some()
+            || parsed.path() != "/"
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        broker.connected(RESPONSE_WAIT).await?;
+        custodian.conformance().await?;
+        let gateway = Self {
+            endpoint,
+            broker,
+            auth,
+            declaration,
+            origin: origin.trim_end_matches('/').to_owned(),
+            clock,
+            custodian,
+            pool,
+            links: Default::default(),
+        };
+        gateway.publish_inventory().await?;
+        Ok(gateway)
+    }
+    pub fn auth(&self) -> &AuthStore {
+        &self.auth
+    }
+    /// Accept loop owns every connection, including TLS handshakes, streams and long polls.
+    /// Canceling shutdown aborts and joins them before this method returns.
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        identity: net::tls::TlsIdentity,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        let config = net::tls::server_config(&identity, None, self.clock.clone())
+            .map_err(|e| Error::from(e.outcome()))?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let mut tasks = JoinSet::new();
+        let registrar = self.clone();
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            let mut changes = registrar.endpoint.changes();
+            loop {
+                tokio::select! {
+                    _=stop.cancelled()=>break,
+                    changed=changes.changed()=>{
+                        if changed.is_err(){break;}
+                        if registrar.endpoint.startup_state()==rtk_sdk::StartupState::Normal {
+                            let _=registrar.broker.register_gateway_state().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut failure = None;
+        loop {
+            tokio::select! {
+                _=shutdown.cancelled()=>break,
+                Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
+                accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
+                    let (socket,_)=match accepted {Ok(value)=>value,Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}};
+                    let acceptor=acceptor.clone();let gateway=self.clone();
+                    tasks.spawn(async move {
+                        let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(socket)).await else{return;};
+                        let service=hyper::service::service_fn(move|request|gateway.clone().respond(request));
+                        let mut builder=hyper::server::conn::http1::Builder::new();
+                        builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_headers(64);
+                        let _=builder.serve_connection(TokioIo::new(tls),service).await;
+                    });
+                }
+            }
+        }
+        tasks.shutdown().await;
+        failure.map_or(Ok(()), Err)
+    }
+    async fn respond(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+    ) -> std::result::Result<Response<Body>, Infallible> {
+        let response = self.handle(request).await.unwrap_or_else(|e| {
+            json_response(
+                if matches!(e.outcome, Outcome::PolicyDenied | Outcome::SignatureInvalid)
+                    && e.reason != "credential-in-url"
+                {
+                    401
+                } else {
+                    400
+                },
+                serde_json::json!({"outcome":e.outcome,"reason":e.reason}),
+            )
+        });
+        Ok(secure(response))
+    }
+    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Result<Response<Body>> {
+        let (parts, body) = request.into_parts();
+        if parts.uri.to_string().len() > 2048 {
+            return Err(Outcome::Malformed.into());
+        }
+        let expected = self
+            .origin
+            .strip_prefix("https://")
+            .ok_or(Outcome::Malformed)?;
+        if parts
+            .headers
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            != Some(expected)
+            || parts.headers.contains_key(http::header::ORIGIN)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if self.auth.reject_url_credentials(&parts.uri).await? || parts.uri.query().is_some() {
+            return Err(Error::new(Outcome::PolicyDenied, "credential-in-url"));
+        }
+        let path = parts.uri.path();
+        if parts.method == Method::GET && (path == "/" || path.starts_with("/l0/")) {
+            let page = rtk_sdk::services::links::pages::Instructions {
+                level: rtk_sdk::services::types::LinkLevel::L0,
+                verb: rtk_sdk::services::links::LinkVerb::View,
+                mode: rtk_sdk::services::links::RetrievalMode::Repeatable,
+                admission_key: None,
+            }
+            .render();
+            let mut text = String::from_utf8_lossy(page.body()).into_owned();
+            text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
+            text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
+            return Ok(response(
+                200,
+                "text/plain; charset=utf-8",
+                text.into_bytes(),
+            ));
+        }
+        if parts.method == Method::GET && path.starts_with("/classification/") {
+            let assistant = match path.trim_start_matches("/classification/") {
+                "grokbot" => crate::classification::Assistant::Grokbot,
+                "muse" => crate::classification::Assistant::Muse,
+                "dots" => crate::classification::Assistant::Dots,
+                _ => return Err(Outcome::NotFound.into()),
+            };
+            let record = self.auth.classification(assistant).await?;
+            return Ok(json_response(
+                200,
+                serde_json::json!({"classification":record,"display":{"wake":record.wake.display(),"enforcement":record.enforcement.display(),"reach":record.reach.display()},"construction_floor":record.floor()}),
+            ));
+        }
+        if parts.method == Method::GET && path == "/openapi.json" {
+            let mut api = api::openapi();
+            api["info"]["title"] = serde_json::json!("Ratatoskr gateway");
+            api["info"]["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+            api["info"]["description"] = serde_json::json!(
+                "HTTPS gateway. Encryption ends at its declared operator. Every operation requires a scoped delegate credential; unsupported reach operations return unsupported-for-reach-class."
+            );
+            api["servers"] = serde_json::json!([{"url":self.origin}]);
+            api["security"] = serde_json::json!([{"delegate":[]}]);
+            api["components"]["securitySchemes"] = serde_json::json!({"delegate":{"type":"http","scheme":"bearer","bearerFormat":"Biscuit"}});
+            if let Some(paths) = api["paths"].as_object_mut() {
+                for item in paths.values_mut() {
+                    if let Some(post) = item["post"].as_object_mut() {
+                        post.remove("x-rtk-peer-credentials-required");
+                    }
+                }
+            }
+            return Ok(json_response(200, api));
+        }
+        if parts.method == Method::GET && path == "/.well-known/agent-card.json" {
+            return Ok(json_response(
+                200,
+                serde_json::json!({"name":"Ratatoskr gateway","description":"Declared plaintext A2A recipient; delegated request/result operations, no authority from prose.","url":format!("{}/a2a",self.origin),"version":env!("CARGO_PKG_VERSION"),"protocolVersion":"0.3.0","capabilities":{"streaming":false},"securitySchemes":{"delegate":{"type":"http","scheme":"bearer"}},"security":[{"delegate":[]}],"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"request-result","name":"Delegated requests and results","description":"Explicit Ratatoskr operations under caller authority","tags":["communication"]}],"operator":self.declaration.operator,"infrastructure":self.declaration.infrastructure}),
+            ));
+        }
+        if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
+            return self.serve_l3(path, &parts.method, &parts.headers).await;
+        }
+        if parts.method != Method::POST {
+            return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(20),
+            Limited::new(body, MAX_BODY).collect(),
+        )
+        .await
+        .map_err(|_| Error::from(Outcome::TimedOut))?
+        .map_err(|_| Error::from(Outcome::Malformed))?
+        .to_bytes();
+        let authenticated = self
+            .auth
+            .authenticate(
+                parts.method.clone(),
+                format!(
+                    "{}{}",
+                    self.origin,
+                    parts.uri.path_and_query().map_or("/", |v| v.as_str())
+                )
+                .parse()
+                .map_err(|_| Error::from(Outcome::Malformed))?,
+                parts.headers.clone(),
+                Zeroizing::new(bytes.to_vec()),
+            )
+            .await?;
+        if path == "/mcp" {
+            return self.mcp(authenticated, &bytes).await;
+        }
+        if path == "/a2a" {
+            return self.a2a(authenticated, &bytes).await;
+        }
+        let name = path
+            .strip_prefix("/v1/operations/")
+            .ok_or(Outcome::NotFound)?;
+        let id: OperationId = name
+            .parse()
+            .map_err(|_| Error::from(Outcome::UnsupportedForReachClass))?;
+        let request = id
+            .spec()
+            .decode_request(&bytes)
+            .map_err(|e| Error::from(e.outcome()))?;
+        if let api::Request::InboxWatch(args) = request {
+            return self.stream(authenticated, args).await;
+        }
+        let value = self.execute(&authenticated, request).await;
+        Ok(json_response(200, operation_response(id, value)))
+    }
+    async fn execute(
+        &self,
+        auth: &Authenticated,
+        request: api::Request,
+    ) -> Result<serde_json::Value> {
+        self.custodian.conformance().await?;
+        let registration = &auth.registration;
+        if let Some(outcome) = request.operation().spec().build_refusal() {
+            return Err(Error::new(
+                outcome,
+                request
+                    .operation()
+                    .spec()
+                    .build_refusal_reason()
+                    .unwrap_or("capability unavailable in this build"),
+            ));
+        }
+        match request {
+            api::Request::MessageRead(args) => {
+                let context = auth.context(random_request())?;
+                let read = self
+                    .endpoint
+                    .delegate(context)
+                    .prepare_read(
+                        args.message,
+                        self.declaration.disclosure(registration.services.clone()),
+                    )
+                    .await
+                    .map_err(private_error)?;
+                if read.message.space != registration.space || read.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
+                value(message_view(read)?)
+            }
+            api::Request::MessageSend(args) => {
+                if args.space != registration.space
+                    || args.thread.is_some_and(|t| t != registration.thread)
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                if args.wake != WakeLevel::None
+                    || !args.wake_targets.is_empty()
+                    || args.quote.is_some()
+                    || !args.attachments.is_empty()
+                    || !args.refs.is_empty()
+                    || !args.mentions.is_empty()
+                    || args.burn.is_some()
+                    || args.retention.is_some()
+                    || args.derivative_policy.is_some()
+                {
+                    return Err(Outcome::UnsupportedForReachClass.into());
+                }
+                let endpoint = self.endpoint.delegate(auth.context(args.idempotency_key)?);
+                let id = match args.reply_to {
+                    Some(target) => {
+                        endpoint
+                            .reply(args.space, registration.thread, target, args.text)
+                            .await?
+                    }
+                    None => {
+                        endpoint
+                            .send_text(args.space, registration.thread, args.text)
+                            .await?
+                    }
+                };
+                self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
+                self.broker.register_gateway_state().await?;
+                value(dto::SendResult {
+                    message: self.endpoint.sent_ref(id).await?,
+                    requested: WakeLevel::None,
+                    granted: WakeLevel::None,
+                    wake_outcome: None,
+                })
+            }
+            api::Request::Inbox(args) | api::Request::InboxWatch(args) => {
+                let page = self.inbox(auth, args).await?;
+                value(page)
+            }
+            api::Request::SecretUse(_args) => {
+                let custody = self.custodian.conformance().await?.statement.earned;
+                let member = rtk_sdk::services::policy::MemberDeclaration {
+                    enforcement: rtk_sdk::services::types::EnforcementClass::X0,
+                    custodian: custody,
+                    ..Default::default()
+                };
+                match rtk_sdk::services::policy::permits_s2(&member) {
+                    Err(error) => Err(Error::new(
+                        error.outcome(),
+                        "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
+                    )),
+                    Ok(()) => Err(Error::new(
+                        Outcome::CapabilityAbsent,
+                        "no gateway use construction is registered",
+                    )),
+                }
+            }
+            api::Request::Claim(args) => {
+                if args.lease != rtk_sdk::CLAIM_LEASE {
+                    return Err(Error::new(
+                        Outcome::PolicyDenied,
+                        "requested lease differs from the configured lease",
+                    ));
+                }
+                if args.space != registration.space {
+                    return Err(Outcome::NotFound.into());
+                }
+                let generation = args
+                    .generation
+                    .unwrap_or(rtk_sdk::services::types::Generation(1));
+                let endpoint = self.endpoint.delegate(auth.context(args.request)?);
+                let id = endpoint
+                    .claim(args.space, registration.thread, args.request, generation)
+                    .await?;
+                self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
+                self.broker.register_gateway_state().await?;
+                value(dto::ClaimResult {
+                    request: args.request,
+                    executor: registration.principal,
+                    generation,
+                    expires: endpoint
+                        .request_info(args.space, args.request)
+                        .await?
+                        .claim
+                        .ok_or(Outcome::Fenced)?
+                        .1
+                        .saturating_add(rtk_sdk::CLAIM_LEASE),
+                })
+            }
+            api::Request::RequestSubmit(args) => {
+                if args.space != registration.space || args.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
+                if args.wake != WakeLevel::None
+                    || !args.targets.is_empty()
+                    || args.capability_ref.is_some()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let endpoint = self.endpoint.delegate(auth.context(args.idempotency_key)?);
+                let (id, request) = endpoint
+                    .request(
+                        args.request,
+                        rtk_sdk::RequestSpec {
+                            space: args.space,
+                            thread: args.thread,
+                            op: args.operation,
+                            args: rtk_sdk::services::codec::to_vec(&args.args)
+                                .map_err(|_| Error::from(Outcome::Malformed))?,
+                            capability: rtk_sdk::services::proto::CapabilityRef(Vec::new()),
+                            deadline: args.deadline,
+                            parent: args.parent_request,
+                            audience: rtk_sdk::services::proto::Audience::ThreadSubscribers,
+                            wake: WakeLevel::None,
+                            wake_targets: Default::default(),
+                        },
+                    )
+                    .await?;
+                self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
+                self.broker.register_gateway_state().await?;
+                value(dto::RequestView {
+                    space: args.space,
+                    request,
+                    state: dto::RequestStateView::Submitted,
+                    deadline: args.deadline,
+                    result: None,
+                    outcome: None,
+                    accepted: false,
+                })
+            }
+            api::Request::Result(args) => {
+                if args.space != registration.space {
+                    return Err(Outcome::NotFound.into());
+                }
+                let idempotency = RequestId::from_bytes(
+                    rtk_sdk::services::crypto::sha256(
+                        &rtk_sdk::services::codec::to_vec(&(args.result.request, args.generation))
+                            .map_err(|_| Error::from(Outcome::Malformed))?,
+                    )[..16]
+                        .try_into()
+                        .map_err(|_| Error::from(Outcome::Malformed))?,
+                );
+                let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
+                if endpoint
+                    .request_info(args.space, args.result.request)
+                    .await?
+                    .claim
+                    .is_none_or(|(generation, _)| generation != args.generation)
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                let output = serde_json::to_vec(&args.result.output)
+                    .map_err(|_| Error::from(Outcome::Malformed))?;
+                let id = endpoint
+                    .result(
+                        args.space,
+                        registration.thread,
+                        args.result.request,
+                        args.result.status,
+                        output,
+                    )
+                    .await?;
+                self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
+                self.broker.register_gateway_state().await?;
+                value(dto::RequestView {
+                    space: args.space,
+                    request: args.result.request,
+                    state: dto::RequestStateView::OperationallyClosed,
+                    deadline: endpoint
+                        .request_info(args.space, args.result.request)
+                        .await?
+                        .deadline,
+                    result: Some(self.endpoint.sent_ref(id).await?),
+                    outcome: None,
+                    accepted: false,
+                })
+            }
+            _ => Err(Outcome::UnsupportedForReachClass.into()),
+        }
+    }
+    async fn inbox(&self, auth: &Authenticated, args: dto::InboxRequest) -> Result<dto::InboxPage> {
+        self.custodian.conformance().await?;
+        if args.wait > DurationMs::from_secs(30) {
+            return Err(Outcome::Malformed.into());
+        }
+        let registration = &auth.registration;
+        if args.page.space.is_some_and(|s| s != registration.space) {
+            return Err(Outcome::NotFound.into());
+        }
+        let after = args
+            .page
+            .cursor
+            .as_deref()
+            .map(|c| c.parse::<u64>().map(Seq))
+            .transpose()
+            .map_err(|_| Error::from(Outcome::Malformed))?
+            .unwrap_or(Seq(0));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
+        let mut changes = self.endpoint.changes();
+        loop {
+            let endpoint = self.endpoint.delegate(auth.context(random_request())?);
+            let (references, mut next) = endpoint
+                .read_page_filtered(
+                    registration.space,
+                    registration.thread,
+                    after,
+                    args.page.limit.min(128) as usize,
+                    args.mentioned,
+                    args.replied_to,
+                )
+                .await?;
+            let mut messages = Vec::new();
+            let mut consumed = after;
+            // Leave room for the response envelope and cursor. A bounded reference page
+            // must also stay within the public API's byte bound after JSON expansion.
+            let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
+            for reference in references {
+                match endpoint
+                    .prepare_read(
+                        reference,
+                        self.declaration.disclosure(registration.services.clone()),
+                    )
+                    .await
+                {
+                    Ok(read) => {
+                        let view = message_view(read)?;
+                        let size = serde_json::to_vec(&view)
+                            .map_err(|_| Error::from(Outcome::Malformed))?
+                            .len()
+                            + 1;
+                        if size > bytes_left {
+                            if messages.is_empty() {
+                                return Err(Outcome::Overloaded.into());
+                            }
+                            next = consumed;
+                            break;
+                        }
+                        bytes_left -= size;
+                        messages.push(view);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.outcome(),
+                            Outcome::TargetBurned
+                                | Outcome::NotVisible
+                                | Outcome::DeclinedByRecipientPolicy
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                consumed = reference.seq;
+            }
+            if !messages.is_empty()
+                || next > after
+                || args.wait == DurationMs::ZERO
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(dto::InboxPage {
+                    messages,
+                    next_cursor: Some(next.0.to_string()),
+                });
+            }
+            let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
+        }
+    }
+    async fn stream(
+        self: Arc<Self>,
+        auth: Authenticated,
+        args: dto::InboxRequest,
+    ) -> Result<Response<Body>> {
+        if args.wait > DurationMs::from_secs(30) {
+            return Err(Outcome::Malformed.into());
+        }
+        struct State {
+            gateway: Arc<Gateway>,
+            auth: Authenticated,
+            args: dto::InboxRequest,
+            deadline: tokio::time::Instant,
+            end: bool,
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(args.wait.as_millis());
+        let state = State {
+            gateway: self,
+            auth,
+            args,
+            deadline,
+            end: false,
+        };
+        let stream = futures::stream::unfold(Some(state), |state| async move {
+            let mut state = state?;
+            if state.end {
+                return Some((
+                    Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(
+                        api::SSE_END.as_bytes(),
+                    ))),
+                    None,
+                ));
+            }
+            let mut args = state.args.clone();
+            args.wait = DurationMs::from_millis(
+                state
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis()
+                    .min(30_000) as u64,
+            );
+            let result = state.gateway.inbox(&state.auth, args).await;
+            if let Ok(page) = &result {
+                state.args.page.cursor = page.next_cursor.clone();
+            } else {
+                state.end = true;
+            }
+            state.end |= tokio::time::Instant::now() >= state.deadline;
+            let output = operation_response(OperationId::InboxWatch, result.and_then(value));
+            let frame = hyper::body::Frame::data(Bytes::from(format!(
+                "event: response\ndata: {output}\n\n"
+            )));
+            Some((Ok(frame), Some(state)))
+        });
+        let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        Ok(response)
+    }
+    async fn mcp(&self, auth: Authenticated, bytes: &[u8]) -> Result<Response<Body>> {
+        let message = parse_rpc(bytes)?;
+        let id = message
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let result = match message["method"].as_str() {
+            Some("initialize") => {
+                serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"rtk-gateway","version":env!("CARGO_PKG_VERSION")}})
+            }
+            Some("notifications/initialized") => {
+                return Ok(response(202, "application/json", Vec::new()));
+            }
+            Some("tools/list") => serde_json::json!({"tools":api::mcp_tools()}),
+            Some("tools/call") => {
+                let name = message["params"]["name"]
+                    .as_str()
+                    .ok_or(Outcome::Malformed)?;
+                let spec = api::operation_for_tool(name).map_err(|e| Error::from(e.outcome()))?;
+                let arguments = serde_json::to_vec(&message["params"]["arguments"])
+                    .map_err(|_| Error::from(Outcome::Malformed))?;
+                let request = spec
+                    .decode_request(&arguments)
+                    .map_err(|e| Error::from(e.outcome()))?;
+                let result =
+                    operation_response(request.operation(), self.execute(&auth, request).await);
+                serde_json::json!({"isError":result["reply"]["status"]=="reported","content":[{"type":"text","text":result.to_string()}],"structuredContent":result})
+            }
+            _ => {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+                ));
+            }
+        };
+        Ok(json_response(
+            200,
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
+        ))
+    }
+    async fn a2a(&self, auth: Authenticated, bytes: &[u8]) -> Result<Response<Body>> {
+        let message = parse_rpc(bytes)?;
+        let id = message
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if message["method"] != "message/send" {
+            return Ok(json_response(
+                200,
+                serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+            ));
+        }
+        let parts = message["params"]["message"]["parts"]
+            .as_array()
+            .ok_or(Outcome::Malformed)?;
+        if parts.len() != 1 || parts[0]["kind"] != "data" {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "A2A requires an explicit typed operation; prose grants no authority",
+            ));
+        }
+        let request = api::Request::from_json(
+            &serde_json::to_vec(&parts[0]["data"]).map_err(|_| Error::from(Outcome::Malformed))?,
+        )
+        .map_err(|e| Error::from(e.outcome()))?;
+        let result = operation_response(request.operation(), self.execute(&auth, request).await);
+        Ok(json_response(
+            200,
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"kind":"message","role":"agent","messageId":random_request(),"parts":[{"kind":"data","data":result}]}}),
+        ))
+    }
+}
+fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
+    serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
+}
+fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
+    let kind = read.payload.kind();
+    let text = match read.payload {
+        Payload::Text(text) => Some(text.text),
+        other => serde_json::to_string(&other).ok(),
+    };
+    Ok(dto::MessageView {
+        message: read.message,
+        author: read.author,
+        thread: read.thread,
+        kind,
+        text,
+        secret: None,
+        reply_to: read.reply_to,
+        refs: read
+            .refs
+            .iter()
+            .map(dto::Rce::new)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| Error::from(e.outcome()))?,
+        attachments: read.attachments,
+        at: read.at,
+    })
+}
+fn private_error(error: rtk_sdk::SdkError) -> Error {
+    match error.outcome() {
+        Outcome::NotVisible
+        | Outcome::TargetBurned
+        | Outcome::DeclinedByRecipientPolicy
+        | Outcome::PolicyDenied => Outcome::NotFound.into(),
+        _ => error.into(),
+    }
+}
+fn random_request() -> RequestId {
+    let mut bytes = [0; 16];
+    rtk_sdk::services::crypto::rand_core::RngCore::fill_bytes(
+        &mut rtk_sdk::services::crypto::OsRng,
+        &mut bytes,
+    );
+    RequestId::from_bytes(bytes)
+}
+fn operation_response(id: OperationId, result: Result<serde_json::Value>) -> serde_json::Value {
+    let reply = match result {
+        Ok(result) => serde_json::json!({"status":"completed","result":result}),
+        Err(error) => {
+            serde_json::json!({"status":"reported","outcome":error.outcome,"result":null,"proposal_id":error.proposal,"retry_after":if error.outcome==Outcome::Overloaded {Some(DurationMs::from_secs(1))}else{None},"reason":error.reason})
+        }
+    };
+    serde_json::json!({"operation":id,"schema":id.spec().schema_id(),"reply":reply})
+}
+pub(crate) fn response(status: u16, content_type: &'static str, body: Vec<u8>) -> Response<Body> {
+    let mut result = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
+    *result.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    result.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(content_type),
+    );
+    result
+}
+fn json_response(status: u16, value: serde_json::Value) -> Response<Body> {
+    response(status, "application/json", value.to_string().into_bytes())
+}
+fn secure(mut response: Response<Body>) -> Response<Body> {
+    net::tls::insert_hsts(response.headers_mut());
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-robots-tag", "noindex"),
+        ("x-content-type-options", "nosniff"),
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+    ] {
+        response.headers_mut().insert(
+            http::header::HeaderName::from_static(name),
+            http::HeaderValue::from_static(value),
+        );
+    }
+    response
+}
+
+/// Bounded JSON-RPC framing shared by the MCP and A2A bindings. Parameters remain untrusted
+/// intent and are separately decoded by the rtk-api operation registry.
+pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
+    if bytes.len() > MAX_BODY {
+        return Err(Outcome::Malformed.into());
+    }
+    let message: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::from(Outcome::Malformed))?;
+    if !message.is_object()
+        || message["jsonrpc"] != "2.0"
+        || message["method"]
+            .as_str()
+            .is_none_or(|s| s.is_empty() || s.len() > 128)
+        || message.get("id").is_some_and(|id| {
+            !id.is_null() && !id.is_i64() && id.as_str().is_none_or(|s| s.len() > 256)
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(message)
+}

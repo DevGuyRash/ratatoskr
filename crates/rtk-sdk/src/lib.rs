@@ -44,6 +44,33 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+/// Public service contracts for the separately built gateway (PRD B2). These are the
+/// same implementations the SDK builds on; no daemon implementation is linked.
+#[cfg(feature = "gateway")]
+pub mod services {
+    pub use rtk_api as api;
+    pub use rtk_broker::gateway as gateway_protocol;
+    pub use rtk_codec as codec;
+    pub use rtk_crypto as crypto;
+    pub use rtk_custodian as custodian;
+    pub use rtk_env as env;
+    pub use rtk_identity as identity;
+    pub use rtk_ipc as ipc;
+    pub use rtk_kt as kt;
+    pub use rtk_labels as labels;
+    pub use rtk_links as links;
+    pub use rtk_mls as mls;
+    pub use rtk_net as net;
+    pub use rtk_policy as policy;
+    pub use rtk_proto as proto;
+    pub use rtk_retention as retention;
+    pub use rtk_secrets::custody;
+    pub use rtk_store as store;
+    pub use rtk_types as types;
+    pub use rtk_webhooks::Ed25519VerifyingKey;
+    pub use rtk_webhooks::http_signatures;
+}
+
 mod admission_key;
 mod andon;
 mod approval;
@@ -59,6 +86,7 @@ mod chain;
 mod client;
 mod conformance;
 mod consent;
+mod delegate;
 mod derivation;
 mod dispatch;
 mod effect;
@@ -67,11 +95,16 @@ mod error;
 mod evidence;
 mod facts;
 mod governance;
+mod gateway_inventory;
+pub use gateway_inventory::GatewayInventory;
+#[cfg(feature = "gateway")]
+mod gateway_read;
 mod handoff;
 mod join;
 mod keys;
 pub mod local_broker;
 mod mention;
+mod native_broker;
 mod ops;
 mod outbox;
 mod posture;
@@ -111,13 +144,15 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
-    CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
-    EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+    CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
+    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
+    LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
@@ -127,6 +162,8 @@ pub use facts::{
     RecoveryBinding, RecoveryChange,
 };
 pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
+#[cfg(feature = "gateway")]
+pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
 pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
