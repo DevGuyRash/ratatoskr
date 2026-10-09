@@ -170,6 +170,7 @@ pub(crate) struct Journals<P, J> {
     compute: Arc<ComputePool>,
     registered: std::sync::Mutex<BTreeSet<(u8, Scope)>>,
     mode: RwLock<ServingMode>,
+    refusal: RwLock<Option<Outcome>>,
     /// Authority scopes whose primary view may be behind their journal (a commit failed after
     /// its append might have landed, and replay could not settle it): nothing reads their
     /// derived state until a replay succeeds.
@@ -207,6 +208,7 @@ where
             compute,
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
+            refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
             unrepaired: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
@@ -220,10 +222,18 @@ where
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    pub(crate) fn restore_refusal(&self) -> Outcome {
+        self.refusal
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or(Outcome::JournalUnavailable)
+    }
+
     /// Refuse when the broker is fail-closed: everything but cursor reads.
     pub(crate) fn require_not_fail_closed(&self) -> BrokerResult<()> {
         if self.mode() == ServingMode::FailClosed {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            return Err(BrokerError::refused(self.restore_refusal()));
         }
         Ok(())
     }
@@ -231,7 +241,7 @@ where
     /// Refuse an authority event unless both journals are complete.
     fn require_serving(&self) -> BrokerResult<()> {
         if self.mode() != ServingMode::Serving {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            return Err(BrokerError::refused(self.restore_refusal()));
         }
         Ok(())
     }
@@ -521,7 +531,7 @@ where
             }
             if self.mode() != ServingMode::Serving {
                 // An evidence journal that cannot be shown complete takes no new attempts.
-                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+                return Err(BrokerError::refused(self.restore_refusal()));
             }
         }
         self.ensure_registered(JournalKind::Evidence, Scope::Space(space))
@@ -707,24 +717,14 @@ where
                 ));
             }
         }
-        let mode = match &decision {
-            RestoreDecision::Serve => ServingMode::Serving,
-            RestoreDecision::FailClosed {
-                failures: decided, ..
-            } => {
-                // An unavailable, gapped or behind journal of either kind is fail-closed (§19
-                // step 3); a journal that is merely local-only after a restore keeps E2/E3 and
-                // authority changes closed (§5.1).
-                if decided
-                    .iter()
-                    .any(|(_, failure)| *failure != RestoreFailure::LocalOnly)
-                {
-                    ServingMode::FailClosed
-                } else {
-                    ServingMode::EvidenceGap
-                }
-            }
+        let mode = if decision.local_only() {
+            ServingMode::EvidenceGap
+        } else if matches!(decision, RestoreDecision::Serve) {
+            ServingMode::Serving
+        } else {
+            ServingMode::FailClosed
         };
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = decision.refusal();
         // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
         // complete (§19 step 4), not because the authority journal could not.
         let evidence_incomplete = match &decision {

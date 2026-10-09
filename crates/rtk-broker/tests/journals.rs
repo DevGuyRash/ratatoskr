@@ -157,7 +157,7 @@ async fn crash_after_append(env: Env) {
 
 /// An authority journal with an entry missing from its hash chain cannot be shown complete: the
 /// broker starts fail-closed (AT-RST-3, AT-RST-4). Sessions, cursor reads, resumes and
-/// attachment reads work; everything else is refused `journal-unavailable` and reaches nothing:
+/// attachment reads work; everything else is refused `outcome-unknown: evidence-gap` and reaches nothing:
 /// sends, space creation, authority events, receipts, denials, push registration, attachment
 /// writes, the frames of registered services, socketless members (no webhook, bridge post or
 /// notice), and the public surfaces derived from the authority journal (no link is served, and
@@ -268,7 +268,13 @@ async fn broken_authority_chain(env: Env) {
     assert_eq!(got.chunk, chunk, "attachment reads are served");
 
     let unavailable = |reply: &rtk_proto::Frame, what: &str| {
-        assert_eq!(refused(reply), Outcome::JournalUnavailable, "{what}");
+        assert_eq!(
+            refused(reply),
+            Outcome::OutcomeUnknown {
+                reason: Some(UnknownReason::EvidenceGap)
+            },
+            "{what}"
+        );
     };
     unavailable(
         &bob.call(&message(&bob_id, space, 1, &Spec::text(), b"no"))
@@ -352,7 +358,7 @@ async fn broken_authority_chain(env: Env) {
     ] {
         let reply = https.request("GET", path, Vec::new(), &[]).await;
         assert_eq!(reply.status, 503, "{path}");
-        assert_eq!(reply.body, b"journal-unavailable", "{path}");
+        assert_eq!(reply.body, b"outcome-unknown: evidence-gap", "{path}");
     }
     let sink = broker
         .running
@@ -365,7 +371,9 @@ async fn broken_authority_chain(env: Env) {
         .await;
     assert_eq!(
         sink.err(),
-        Some(Outcome::JournalUnavailable),
+        Some(Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }),
         "no member webhook"
     );
     assert_eq!(
@@ -449,13 +457,21 @@ async fn evidence_gap(env: Env) {
         .await;
     assert_eq!(
         refused(&reply),
-        Outcome::JournalUnavailable,
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
         "never re-executed"
     );
     let reply = alice
         .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
         .await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable, "no dispatch");
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "no dispatch"
+    );
     let read = bob
         .call(&CursorRead {
             space,
@@ -477,7 +493,7 @@ async fn evidence_gap(env: Env) {
 /// stay closed while messages flow: the restored broker serves in `evidence-gap` mode, every
 /// open E2/E3 request is marked `outcome-unknown: evidence-gap` (and its attempt gets that
 /// outcome, so nothing re-executes it), a new attempt and every authority event (a space
-/// creation, a revocation) are refused `journal-unavailable`, and members keep sending.
+/// creation, a revocation) are refused `outcome-unknown: evidence-gap`, and members keep sending.
 async fn local_restore(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
@@ -533,7 +549,13 @@ async fn local_restore(env: Env) {
             EffectClass::E3,
         ))
         .await;
-    assert_eq!(refused(&reply), Outcome::JournalUnavailable, "no new E2/E3");
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "no new E2/E3"
+    );
     let reply = alice
         .call(&SpaceCreate {
             space: rtk_types::SpaceId::from_bytes(random16()),
@@ -543,7 +565,9 @@ async fn local_restore(env: Env) {
         .await;
     assert_eq!(
         refused(&reply),
-        Outcome::JournalUnavailable,
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
         "no authority event"
     );
     let revoke = RevokeSubmit {
@@ -554,7 +578,9 @@ async fn local_restore(env: Env) {
     };
     assert_eq!(
         refused(&alice.call(&revoke).await),
-        Outcome::JournalUnavailable
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
     );
     resume(&mut bob, space, 0).await;
     let sent = send_text(&mut alice, space, 1, b"messages flow").await;
@@ -697,7 +723,9 @@ async fn behind_witness(env: Env) {
                 .call(&revoke)
                 .await
         ),
-        Outcome::JournalUnavailable
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
     );
     broker.stop().await;
 

@@ -460,7 +460,7 @@ where
         return closing(respond(
             StatusCode::SERVICE_UNAVAILABLE,
             "text/plain",
-            Bytes::from_static(b"journal-unavailable"),
+            Bytes::from(server.shared.journals.restore_refusal().to_string()),
         ));
     }
     if !session_path {
