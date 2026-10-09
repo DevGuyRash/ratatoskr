@@ -198,6 +198,10 @@ pub struct Origin {
 pub enum PeerMessage {
     /// Every revocation in the sender's startup snapshot has preceded this marker.
     AuthoritySynced,
+    /// Resume the sender journal after the last fully applied batch in each scope.
+    AuthorityResume { positions: BTreeMap<rtk_proto::Scope, u64> },
+    /// Everything through this source position precedes this checkpoint.
+    AuthorityPosition { scope: rtk_proto::Scope, position: u64 },
     /// The receiver durably applied that snapshot; ordinary traffic may follow.
     AuthorityReady,
     /// Adopted Raft RPC for an explicitly configured cluster member, over this mutual-TLS link.
@@ -427,6 +431,8 @@ pub(crate) struct Federation {
     /// The peers each homed device's session forwarded to, with that session.
     forwarded: Mutex<HashMap<DeviceId, BTreeMap<BrokerId, SessionId>>>,
     seen: Mutex<Seen>,
+    // Reconnect checkpoints only: a process restart replays from its durable journals.
+    replayed: Mutex<BTreeMap<BrokerId, BTreeMap<rtk_proto::Scope, u64>>>,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
@@ -546,6 +552,7 @@ impl Federation {
             creating: tokio::sync::Mutex::new(()),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
+            replayed: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1383,6 +1390,7 @@ where
 enum ForeignEvent {
     Change(Box<Signed<PrincipalCredential>>, Box<AuthorityEvent>, Route),
     Synced,
+    Position(rtk_proto::Scope, u64),
 }
 
 /// Serve an authenticated link until it ends: the priority lane always first, then ordinary
@@ -1415,8 +1423,12 @@ where
             },
         );
     tracing::info!(?peer, "peer link up");
-    // After a partition the peer gets every revocation this broker holds again, except those
-    // of the orgs the peer itself speaks for; it deduplicates by the event.
+    let positions = federation.replayed.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&peer).cloned().unwrap_or_default();
+    if priority.send(PeerMessage::AuthorityResume { positions }).await.is_err() { return; }
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let mut resume_tx = Some(resume_tx);
+    // Reconnect at the receiver's last applied batch, including filtered journal entries.
     let replay = shared.clone();
     let excluded = federation
         .peers
@@ -1426,8 +1438,12 @@ where
     let replay_reset = reset.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
+        let positions = tokio::select! {
+            result = resume_rx => match result { Ok(positions) => positions, Err(_) => return },
+            () = replay_reset.cancelled() => return,
+        };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, &excluded, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
         if replayed.is_err() || priority.send(PeerMessage::AuthoritySynced).await.is_err() {
@@ -1450,6 +1466,11 @@ where
             };
             let (credential, event, route) = match next {
                 Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
+                Some(ForeignEvent::Position(scope, position)) => {
+                    worker_federation.replayed.lock().unwrap_or_else(|e| e.into_inner())
+                        .entry(peer).or_default().insert(scope, position);
+                    continue;
+                }
                 Some(ForeignEvent::Synced) => {
                     worker_ready.incoming.store(true, Ordering::Release);
                     if worker_priority
@@ -1513,9 +1534,16 @@ where
                 let Some(message) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
-                if !handle(&shared, &federation, peer, message, &budget, &authority, &ready) {
-                    // The peer's revocations outran this broker: drop the link; the peer
-                    // sends every one again when it comes back.
+                if let PeerMessage::AuthorityResume { positions } = message {
+                    let Some(sender) = resume_tx.take() else { break; };
+                    if sender.send(positions).is_err() { break; }
+                    continue;
+                }
+                let handled = tokio::select! {
+                    result = handle(&shared, &federation, peer, message, &budget, &authority, &ready) => result,
+                    () = reset.cancelled() => break,
+                };
+                if !handled {
                     tracing::warn!(?peer, "peer authority events backed up; link reset");
                     break;
                 }
@@ -1597,7 +1625,7 @@ where
 
 /// Handle one incoming message; slow work runs in its own task, at most [`IN_FLIGHT`] at once.
 /// False when the link must be reset.
-fn handle<P, J>(
+async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     federation: &Arc<Federation>,
     peer: BrokerId,
@@ -1617,13 +1645,18 @@ where
                 | PeerMessage::Ping
                 | PeerMessage::Authority { .. }
                 | PeerMessage::AuthoritySynced
+                | PeerMessage::AuthorityPosition { .. }
                 | PeerMessage::AuthorityReady
         )
     {
         return false;
     }
     match message {
-        PeerMessage::AuthoritySynced => return authority.try_send(ForeignEvent::Synced).is_ok(),
+        PeerMessage::AuthorityResume { .. } => return false,
+        PeerMessage::AuthorityPosition { scope, position } => {
+            return authority.send(ForeignEvent::Position(scope, position)).await.is_ok();
+        }
+        PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
         PeerMessage::AuthorityReady => {
             ready.outgoing.store(true, Ordering::Release);
         }
@@ -1888,8 +1921,8 @@ where
                 return true;
             }
             return authority
-                .try_send(ForeignEvent::Change(credential, event, route))
-                .is_ok();
+                .send(ForeignEvent::Change(credential, event, route))
+                .await.is_ok();
         }
         PeerMessage::Lookup { id, identifier } => {
             if shared.journals.require_not_fail_closed().is_err() {

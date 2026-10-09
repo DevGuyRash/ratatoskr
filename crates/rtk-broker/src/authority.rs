@@ -370,6 +370,7 @@ where
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
+    positions: &std::collections::BTreeMap<Scope, u64>,
     lane: &tokio::sync::mpsc::Sender<crate::federation::PeerMessage>,
 ) -> BrokerResult<()>
 where
@@ -377,7 +378,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     for scope in shared.journals.authority.scopes().await? {
-        let mut position = 1;
+        let head = shared.journals.authority.head(scope).await?.position;
+        let applied = positions.get(&scope).copied().unwrap_or(0);
+        let mut position = if applied <= head { applied.saturating_add(1) } else { 1 };
         loop {
             let entries = shared
                 .journals
@@ -419,6 +422,8 @@ where
                     .await
                     .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             }
+            lane.send(crate::federation::PeerMessage::AuthorityPosition { scope, position: last })
+                .await.map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             position = last
                 .checked_add(1)
                 .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;

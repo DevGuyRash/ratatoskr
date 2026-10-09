@@ -43,6 +43,8 @@ on_both! {
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
+    a_large_snapshot_is_backpressured_and_resumed => large_snapshot;
+    real_brokers_replay_a_thousand_revocations => real_snapshot;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
     secret_revocations_require_explicit_entitlement => secret_entitlement;
     secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
@@ -2459,4 +2461,93 @@ proptest::proptest! {
         truncated.pop();
         proptest::prop_assert!(PeerMessage::decode(&truncated).is_err());
     }
+}
+
+/// A scripted mTLS peer sends four times the authority lane capacity before its barrier.
+/// Reconnection advertises the last applied batch instead of starting at journal position 1.
+async fn large_snapshot(env: Env) {
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let peer = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [foreign.id].into(),
+        kt: peer_kt([foreign.id]),
+        handle_domains: Default::default(),
+    };
+    let broker = site
+        .start(
+            &env,
+            vec![peer],
+            Start {
+                trust: Some(vec![env.org.anchor.clone(), foreign.anchor.clone()]),
+                ..Start::default()
+            },
+        )
+        .await;
+
+    let identity = foreign.identity();
+    let scope = Scope::Principal(identity.principal);
+    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key.clone()).await;
+    for index in 1..=1050u64 {
+        let event = AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device { principal: identity.principal,
+                device: rtk_types::DeviceId::from_bytes(random16()) },
+            compromised_since: None, at: now(),
+        };
+        fake.send(&PeerMessage::Authority { route: Route { message: event.dedup_key().unwrap().0,
+            path: vec![fake.id], hops_left: MAX_HOPS },
+            credential: Box::new(identity.credential.clone()), event: Box::new(event) }).await;
+        if index % 128 == 0 || index == 1050 {
+            fake.send(&PeerMessage::AuthorityPosition { scope, position: index }).await;
+        }
+    }
+    fake.send(&PeerMessage::AuthoritySynced).await;
+    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
+    wait_peered(&broker, fake.id).await;
+    assert_eq!(env.query_count(Db::Authority,
+        "SELECT count(*) FROM journal_entries WHERE scope = $1",
+        &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]).await, 1050);
+    drop(fake);
+    let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
+    assert!(fake.recv(Duration::from_millis(100)).await.is_none());
+    assert_eq!(fake.resumed.get(&scope), Some(&1050));
+    fake.send(&PeerMessage::AuthoritySynced).await;
+    wait_peered(&broker, fake.id).await;
+    drop(fake);
+    broker.stop().await;
+}
+
+async fn real_snapshot(env: Env) {
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let a_site = Site::main(&env, &ca, "snapshot-a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "snapshot-b.peers.test", foreign.id, "b.example").await;
+    let a = a_site.start(&env, vec![b_site.as_peer(&ca)], Pair::options(&env, &foreign)).await;
+    let identity = env.org.identity();
+    let mut client = Client::connect(a.addr, &env.ca, &identity).await;
+    for _ in 0..1050 {
+        open_or_refusal::<AuthorityAck>(&client.call(&RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device { principal: identity.principal,
+                device: rtk_types::DeviceId::from_bytes(random16()) },
+            compromised_since: None, requested_at: now(),
+        }).await).unwrap();
+    }
+    let b = b_site.start(&env, vec![a_site.as_peer(&ca)], Pair::options(&env, &foreign)).await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let scope = Scope::Principal(identity.principal);
+    assert_eq!(env.query_count_in(&b_site.stores, Db::Authority,
+        "SELECT count(*) FROM journal_entries WHERE scope = $1",
+        &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]).await, 1050);
+    client.close().await;
+    a.stop().await;
+    b.stop().await;
 }

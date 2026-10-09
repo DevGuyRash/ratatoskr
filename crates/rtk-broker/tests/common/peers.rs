@@ -294,6 +294,7 @@ pub async fn upgrades(site: &Site, tls: Tls) -> Option<WebSocketStream<Tls>> {
 /// A scripted peer: it completes the mutual TLS handshake and the signed hello like a broker,
 /// then sends and receives whatever the test says.
 pub struct FakePeer {
+    pub resumed: std::collections::BTreeMap<rtk_proto::Scope, u64>,
     pub id: BrokerId,
     key: SigningKey,
     ws: WebSocketStream<Tls>,
@@ -373,6 +374,7 @@ impl FakePeer {
             key,
             ws,
             pending: Default::default(),
+            resumed: Default::default(),
         };
         let hello = peer.hello(site.id(), exporter);
         peer.send(&hello).await;
@@ -384,6 +386,7 @@ impl FakePeer {
             }
             other => panic!("expected the broker's hello, got {other:?}"),
         }
+        peer.send(&PeerMessage::AuthorityResume { positions: Default::default() }).await;
         if !synced {
             return Some(peer);
         }
@@ -401,7 +404,8 @@ impl FakePeer {
                     peer.send(&PeerMessage::AuthorityReady).await;
                     break;
                 }
-                PeerMessage::AuthorityReady | PeerMessage::Ping => {}
+                PeerMessage::AuthorityReady | PeerMessage::Ping | PeerMessage::AuthorityPosition { .. } => {}
+                PeerMessage::AuthorityResume { positions } => { peer.resumed = positions; }
                 message => peer.pending.push_back(message),
             }
         }
@@ -450,7 +454,8 @@ impl FakePeer {
                     PeerMessage::AuthoritySynced => {
                         self.send(&PeerMessage::AuthorityReady).await;
                     }
-                    PeerMessage::AuthorityReady => {}
+                    PeerMessage::AuthorityReady | PeerMessage::AuthorityPosition { .. } => {}
+                    PeerMessage::AuthorityResume { positions } => { self.resumed = positions; }
                     message => return Some(message),
                 },
                 Message::Close(_) => return None,
