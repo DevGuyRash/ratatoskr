@@ -493,6 +493,11 @@ impl Custodian {
                 let mut text = text.clone();
                 let (path, body, content_type) = match plan.platform.as_str() {
                     "slack" => {
+                        // Platform control tokens must remain literal mirrored prose.
+                        text = text
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
                         for uploaded in &uploads {
                             if let Some(url) = uploaded.get("url").and_then(Value::as_str) {
                                 text.push_str(&format!("\n{url}"));
@@ -501,7 +506,7 @@ impl Custodian {
                         (
                             "/api/chat.postMessage".into(),
                             json_bytes(
-                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false}),
+                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false}),
                             )?,
                             "application/json",
                         )

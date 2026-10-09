@@ -192,7 +192,13 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                 match seen.path.as_str() {
                     "/api/files.getUploadURLExternal"=>Reply::Json(200,json!({"ok":true,"file_id":"F123","upload_url":format!("{}/upload",origin.lock().unwrap())})),
                     "/api/files.completeUploadExternal"=>Reply::Json(200,json!({"ok":true,"files":[{"id":"F123"}]})),
-                    "/api/chat.postMessage"=>Reply::Json(200,json!({"ok":true,"ts":"1.2"})),
+                    "/api/chat.postMessage"=>{
+                        let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                        assert_eq!(body["text"], "&lt;!channel&gt; &lt;!here&gt; &lt;@U123&gt; &amp; prose");
+                        assert_eq!(body["parse"], "none");
+                        assert_eq!(body["mrkdwn"], false);
+                        Reply::Json(200,json!({"ok":true,"ts":"1.2"}))
+                    },
                     "/api/chat.delete"=>{assert_eq!(serde_json::from_slice::<serde_json::Value>(&seen.body).unwrap(),json!({"channel":"channel","ts":"1.2"}));Reply::Json(200,json!({"ok":true}))},
                     "/v3/conversations/channel/attachments"=>Reply::Json(200,json!({"id":"attachment"})),
                     "/v3/conversations/channel/activities"=>Reply::Json(200,json!({"id":"post"})),
@@ -225,7 +231,12 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         };
         let request = Request::Post {
             target: "channel".into(),
-            text: "hello".into(),
+            text: if platform == "slack" {
+                "<!channel> <!here> <@U123> & prose"
+            } else {
+                "hello"
+            }
+            .into(),
             files: vec![File {
                 name: "note.txt".into(),
                 media_type: "text/plain".into(),
