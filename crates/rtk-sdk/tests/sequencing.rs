@@ -14,12 +14,16 @@ use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq, SpaceId, WakeL
 
 /// The broker log's item for `message`, with its annotation re-signed by the broker key at
 /// `generation` (as a successor sequencer would sign it).
-async fn at_generation(
+async fn at_generation<P, J>(
     pki: &Pki,
-    broker: &common::SqliteBroker,
+    broker: &common::TestBroker<P, J>,
     message: MessageRef,
     generation: Generation,
-) -> Deliver {
+) -> Deliver
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     let item = logged(broker, message).await;
     let mut annotation = item.annotation.statement.clone();
     annotation.generation = generation;
@@ -31,7 +35,11 @@ async fn at_generation(
 }
 
 /// The broker log's item for `message`.
-async fn logged(broker: &common::SqliteBroker, message: MessageRef) -> Deliver {
+async fn logged<P, J>(broker: &common::TestBroker<P, J>, message: MessageRef) -> Deliver
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     broker
         .log(message.space)
         .await
@@ -52,12 +60,16 @@ fn moved_to(pki: &Pki, item: &Deliver, seq: Seq) -> Deliver {
 }
 
 /// Alice and Bob in a direct space; Bob goes offline and Alice sends `count` texts.
-async fn offline_texts(
+async fn offline_texts<P, J>(
     pki: &Pki,
-    broker: &common::SqliteBroker,
+    broker: &common::TestBroker<P, J>,
     seeds: u64,
     count: usize,
-) -> (Member, Member, BrokerClient, SpaceId, Vec<MessageRef>) {
+) -> (Member, Member, BrokerClient, SpaceId, Vec<MessageRef>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     let alice = Member::enroll(pki, seeds, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, seeds + 1, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
@@ -92,19 +104,22 @@ async fn status(member: &Member, space: SpaceId, message: MessageRef) -> Option<
         .map(|entry| entry.status)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sequencer_generation_fences_only_its_own_space() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 501, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 502, PrincipalKind::Human).await;
+async fn a_sequencer_generation_fences_only_its_own_space_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 501, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 502, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let one = direct_space(&pki, &alice, &a, &bob).await;
-    let two = direct_space(&pki, &alice, &a, &bob).await;
+    let one = direct_space(pki, &alice, &a, &bob).await;
+    let two = direct_space(pki, &alice, &a, &bob).await;
     b.close().await;
     let mut sent = Vec::new();
     for space in [one, two, one] {
@@ -119,7 +134,7 @@ async fn a_sequencer_generation_fences_only_its_own_space() {
     }
     // Space one's sequencer moved on to generation 2.
     bob.endpoint
-        .process_delivery(at_generation(&pki, &broker, sent[0], Generation(2)).await)
+        .process_delivery(at_generation(pki, broker, sent[0], Generation(2)).await)
         .await
         .unwrap();
     assert_eq!(
@@ -128,7 +143,7 @@ async fn a_sequencer_generation_fences_only_its_own_space() {
     );
     // Space two's own sequencer is still at generation 1: nothing fences it.
     bob.endpoint
-        .process_delivery(at_generation(&pki, &broker, sent[1], Generation(1)).await)
+        .process_delivery(at_generation(pki, broker, sent[1], Generation(1)).await)
         .await
         .unwrap();
     assert_eq!(
@@ -137,7 +152,7 @@ async fn a_sequencer_generation_fences_only_its_own_space() {
     );
     // In space one an older generation is fenced.
     bob.endpoint
-        .process_delivery(at_generation(&pki, &broker, sent[2], Generation(1)).await)
+        .process_delivery(at_generation(pki, broker, sent[2], Generation(1)).await)
         .await
         .unwrap();
     assert_eq!(
@@ -147,12 +162,15 @@ async fn a_sequencer_generation_fences_only_its_own_space() {
     a.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 511, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 512, PrincipalKind::Human).await;
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 511, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 512, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -207,13 +225,16 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
     b.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, 521, 3).await;
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (_alice, bob, a, space, sent) = offline_texts(pki, broker, 521, 3).await;
     bob.endpoint
-        .process_delivery(logged(&broker, sent[0]).await)
+        .process_delivery(logged(broker, sent[0]).await)
         .await
         .unwrap();
     assert_eq!(
@@ -222,9 +243,9 @@ async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space
     );
     // The broker suppresses the second message and sequences the third in its place, with a
     // valid broker signature: only the sender's chain shows the gap.
-    let third = logged(&broker, sent[2]).await;
+    let third = logged(broker, sent[2]).await;
     bob.endpoint
-        .process_delivery(moved_to(&pki, &third, sent[1].seq))
+        .process_delivery(moved_to(pki, &third, sent[1].seq))
         .await
         .unwrap();
     assert_eq!(
@@ -234,20 +255,23 @@ async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space
     a.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, 531, 3).await;
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (_alice, bob, a, space, sent) = offline_texts(pki, broker, 531, 3).await;
     // The third arrives first and is held ahead of the cursor; then a different item, also
     // broker-signed, for the same position.
     bob.endpoint
-        .process_delivery(logged(&broker, sent[2]).await)
+        .process_delivery(logged(broker, sent[2]).await)
         .await
         .unwrap();
-    let second = logged(&broker, sent[1]).await;
+    let second = logged(broker, sent[1]).await;
     bob.endpoint
-        .process_delivery(moved_to(&pki, &second, sent[2].seq))
+        .process_delivery(moved_to(pki, &second, sent[2].seq))
         .await
         .unwrap();
     assert_eq!(
@@ -257,18 +281,21 @@ async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation() {
     a.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 541, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 542, PrincipalKind::Human).await;
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 541, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 542, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let space = direct_space(pki, &alice, &a, &bob).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let mut note = Compose::new(
         space,
@@ -306,13 +333,16 @@ async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the
     b.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 551, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 552, PrincipalKind::Agent).await;
-    let carol = Member::enroll(&pki, 553, PrincipalKind::Agent).await;
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 551, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 552, PrincipalKind::Agent).await;
+    let carol = Member::enroll(pki, 553, PrincipalKind::Agent).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
     // Carol knows Bob (she joins his group); Bob does not know Carol yet.
@@ -332,10 +362,10 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
     // Carol is added before Bob has her identity facts or the committer's authorization.
-    common::join(&pki, &alice, &a, &carol, space).await;
+    common::join(pki, &alice, &a, &carol, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
         .endpoint
@@ -372,11 +402,14 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_denial_survives_a_lost_connection_and_explain_names_its_step() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let (alice, bob, a, space, _) = offline_texts(&pki, &broker, 561, 0).await;
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (alice, bob, a, space, _) = offline_texts(pki, broker, 561, 0).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     // A token for one operation used for another: refused at step 4.
     let capability = alice
@@ -412,7 +445,7 @@ async fn a_denial_survives_a_lost_connection_and_explain_names_its_step() {
     let message = alice.endpoint.sent_ref(id).await.unwrap();
     // Bob processes it with no session: the denial is queued with the item, not lost.
     bob.endpoint
-        .process_delivery(logged(&broker, message).await)
+        .process_delivery(logged(broker, message).await)
         .await
         .unwrap();
     assert_eq!(
@@ -432,18 +465,21 @@ async fn a_denial_survives_a_lost_connection_and_explain_names_its_step() {
     b.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_send_leaves_no_gap_in_its_senders_chain() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 571, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 572, PrincipalKind::Human).await;
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 571, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 572, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let space = direct_space(pki, &alice, &a, &bob).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let capability = alice
         .endpoint
@@ -503,4 +539,133 @@ async fn a_refused_send_leaves_no_gap_in_its_senders_chain() {
     );
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequencer_generation_fences_only_its_own_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_sequencer_generation_fences_only_its_own_space_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequencer_generation_fences_only_its_own_space_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_sequencer_generation_fences_only_its_own_space_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case(&pki, &broker)
+        .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case(&pki, &broker)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    two_items_held_ahead_for_one_position_are_kept_as_equivocation_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    two_items_held_ahead_for_one_position_are_kept_as_equivocation_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case(
+        &pki, &broker,
+    )
+    .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_on_postgresql()
+ {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case(
+        &pki, &broker,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_denial_survives_a_lost_connection_and_explain_names_its_step_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_denial_survives_a_lost_connection_and_explain_names_its_step_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
 }

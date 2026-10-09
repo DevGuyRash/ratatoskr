@@ -69,14 +69,17 @@ fn forged_result(
     raw.seal(pki, space, header, &body)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
+async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<P, J>(
+    pki: &common::Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
     broker.stop_fencing_results();
-    let alice = Member::enroll(&pki, 401, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 402, PrincipalKind::Agent).await;
-    let mut raw = RawDevice::new(&pki, 43);
+    let alice = Member::enroll(pki, 401, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 402, PrincipalKind::Agent).await;
+    let mut raw = RawDevice::new(pki, 43);
     introduce(&alice, &bob).await;
     for member in [&alice, &bob] {
         member
@@ -98,7 +101,7 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
-    join(&pki, &alice, &a, &bob, one).await;
+    join(pki, &alice, &a, &bob, one).await;
     let admission = pki.committer_admission(one, raw.principal, &alice);
     for member in [&alice, &bob] {
         member
@@ -108,11 +111,11 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
             .unwrap();
     }
     let invitation = alice.endpoint.invite(one, raw.principal).await.unwrap();
-    let offer = raw.offer(&pki, invitation);
+    let offer = raw.offer(pki, invitation);
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
-    raw.join(&pki, &welcome);
+    raw.join(pki, &welcome);
     let info = alice.endpoint.space_info(one).await.unwrap();
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(one).await.unwrap().epoch == info.epoch
@@ -159,7 +162,7 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
         .unwrap();
 
     // The raw device does not hold the claim: its result is refused at step 4.
-    let forged = forged_result(&mut raw, &pki, one, info.main_thread, request, 61);
+    let forged = forged_result(&mut raw, pki, one, info.main_thread, request, 61);
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(raw.device, forged)
         .await
@@ -204,13 +207,13 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
         .await
         .unwrap();
     let invitation = alice.endpoint.invite(two, raw.principal).await.unwrap();
-    let offer = raw.offer(&pki, invitation);
+    let offer = raw.offer(pki, invitation);
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
-    raw.join(&pki, &welcome);
+    raw.join(pki, &welcome);
     let thread_two = alice.endpoint.space_info(two).await.unwrap().main_thread;
-    let forged = forged_result(&mut raw, &pki, two, thread_two, request, 62);
+    let forged = forged_result(&mut raw, pki, two, thread_two, request, 62);
     let accepted: rtk_proto::SendAccepted = broker
         .sequence_raw(raw.device, forged)
         .await
@@ -283,4 +286,19 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
     );
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case(&pki, &broker).await;
 }
