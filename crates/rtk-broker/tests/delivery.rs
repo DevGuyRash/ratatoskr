@@ -674,8 +674,8 @@ async fn backpressure(env: Env) {
 
 /// A recipient that stops reading falls behind a 300-message burst: the broker stops queueing
 /// pointers for it at its queue limit (its per-recipient state stops growing), and when it
-/// reads again it catches up from the space log by cursor, with a burn sequenced during the lag
-/// delivered before the messages after its position and the burned message never delivered
+/// reconnects it catches up from the space log by cursor, with a burn sequenced during the lag
+/// delivered before the pending messages and the burned message never delivered
 /// (§15.2, AT-SCL-3).
 async fn lagging_recipient(env: Env) {
     let limits = Limits {
@@ -723,6 +723,10 @@ async fn lagging_recipient(env: Env) {
         pointers, 8,
         "queueing stops at the recipient's queue limit; the rest is read by cursor"
     );
+    // End the old transport before deciding the burn. Its live/catch-up pass may already
+    // have selected frames before that burn exists; those are not a new cursor catch-up.
+    // A fresh session below gives the burns-first assertion a defined authorization boundary.
+    bob.close().await;
 
     // While Bob lags, Alice burns a late message.
     let burned_seq = added + COUNT - 10;
@@ -746,8 +750,10 @@ async fn lagging_recipient(env: Env) {
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
     let burn_notice_seq = added + COUNT + 1;
 
-    // Bob reads again and gets everything except the burned message (COUNT - 1 messages and
-    // the notice), the burn notice before any message he had not yet been sent.
+    // Bob resumes from the last cursor he actually consumed. This catch-up starts after
+    // the burn is durable and must deliver its notice before any pending content.
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, added).await;
     let got = items(&mut bob, COUNT as usize, WAIT).await;
     assert_eq!(got.len(), COUNT as usize, "everything arrives");
     let notice_at = got
@@ -755,22 +761,15 @@ async fn lagging_recipient(env: Env) {
         .position(|item| matches!(item, Item::Notice(_)))
         .expect("the burn notice is delivered");
     assert_eq!(got[notice_at].seq(), burn_notice_seq);
-    let before: Vec<u64> = got[..notice_at].iter().map(Item::seq).collect();
+    assert_eq!(notice_at, 0, "known burns precede the resumed content");
     let after: Vec<u64> = got[notice_at + 1..].iter().map(Item::seq).collect();
-    let live_prefix = before.last().copied().unwrap_or(added);
-    assert!(
-        live_prefix < burned_seq,
-        "the catch-up started before the burned message"
-    );
-    let expected_after: Vec<u64> = (live_prefix + 1..=added + COUNT)
+    let expected_after: Vec<u64> = (added + 1..=added + COUNT)
         .filter(|seq| *seq != burned_seq)
         .collect();
     assert_eq!(
         after, expected_after,
-        "catch-up resumes after the live prefix, without the burned message"
+        "catch-up resumes at the requested cursor, without the burned message"
     );
-    let expected_before: Vec<u64> = (added + 1..=live_prefix).collect();
-    assert_eq!(before, expected_before, "the live prefix is contiguous");
     for item in &got {
         item.annotation().verify(&broker.key).unwrap();
     }
