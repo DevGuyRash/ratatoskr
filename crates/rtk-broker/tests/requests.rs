@@ -596,7 +596,7 @@ async fn consent_filters(env: Env) {
                 ConsentDecision::Allow,
                 None,
                 ConsentScope::Global,
-                None,
+                Some(far()),
                 false,
                 None,
                 None,
