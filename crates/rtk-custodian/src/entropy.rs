@@ -76,8 +76,8 @@ pub(crate) fn estimate(value: &[u8]) -> u32 {
             || kinds.contains(&SecretKind::DecryptionKey)
             || kinds.contains(&SecretKind::SigningKey)
     }) {
-        // An encoded private key carries its key's entropy.
-        return 128;
+        // A key-shaped prefix does not rehabilitate an obvious repeated value.
+        return if patterned(value) { 0 } else { 128 };
     }
     let body = TOKEN_PREFIXES
         .iter()
@@ -216,6 +216,8 @@ mod tests {
                 .is_some_and(|k| k.contains(&SecretKind::DecryptionKey))
         );
         assert_eq!(recognize(b"plain value"), None);
+        let patterned_key = ["-----BEGIN ", "PRIVATE KEY-----\n", &"AB".repeat(64)].concat();
+        assert_eq!(estimate(patterned_key.as_bytes()), 0);
     }
 
     proptest! {
