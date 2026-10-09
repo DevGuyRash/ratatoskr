@@ -1169,7 +1169,8 @@ impl Outbox {
         }
         for (space, checks) in checks {
             if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
-                let burns = shared.journals.journaled_burns(space).await?;
+                let requested = checks.iter().map(|(_, seq)| *seq).collect();
+                let burns = shared.journals.journaled_burns(space, &requested).await?;
                 for (index, seq) in checks {
                     allowed[index] = !burns.contains(&seq);
                 }
@@ -2150,7 +2151,13 @@ where
             .journals
             .needs_repair(rtk_proto::Scope::Space(read.space))
     {
-        Some(shared.journals.journaled_burns(read.space).await?)
+        let requested = items.iter().map(|item| item.seq).collect();
+        Some(
+            shared
+                .journals
+                .journaled_burns(read.space, &requested)
+                .await?,
+        )
     } else {
         None
     };

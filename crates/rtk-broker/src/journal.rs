@@ -434,10 +434,12 @@ where
     pub(crate) async fn journaled_burns(
         &self,
         space: SpaceId,
+        requested: &BTreeSet<rtk_types::Seq>,
     ) -> BrokerResult<BTreeSet<rtk_types::Seq>> {
         let mut burns = BTreeSet::new();
         let mut from = 1;
-        loop {
+        // Keep only this bounded release page, regardless of the space's journal length.
+        while burns.len() < requested.len() {
             let entries = self
                 .authority
                 .read_from(Scope::Space(space), from, 128)
@@ -449,7 +451,9 @@ where
                 .checked_add(1)
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
             for entry in entries {
-                if let AuthorityEvent::Burn(notice) = authority_record(entry.body())?.0 {
+                if let AuthorityEvent::Burn(notice) = authority_record(entry.body())?.0
+                    && requested.contains(&notice.seq)
+                {
                     burns.insert(notice.seq);
                 }
             }
