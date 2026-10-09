@@ -902,6 +902,7 @@ async fn exchange_pair(
         None,
         now,
     );
+    twin.revocation_freshness = rtk_types::DurationMs::from_mins(1);
     twin.handle = rtk_types::SecretHandleId::from_bytes(random16());
     twin.expires = now.saturating_add(rtk_types::DurationMs::from_mins(10));
     let twin_version = rtk_custodian::ingest::version_id(twin.handle, Generation(1));
@@ -2209,4 +2210,94 @@ async fn a_postgres_child_crash_with_a_pending_twin_retains_charge_and_allows_a_
         connection,
     )))
     .await;
+}
+
+#[tokio::test]
+async fn twin_uses_the_actual_revocation_snapshot_and_recovers_for_a_fresh_call() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let snapshot = world.env.now();
+    world.env.clock.advance(rtk_types::DurationMs::from_mins(2));
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let make = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    let before = world.fake.seen().len();
+    let mut stale = make();
+    stale.facts.revocation_as_of = snapshot;
+    assert_eq!(
+        refusal(&world.custodian.use_secret(stale).await),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(world.fake.seen().len(), before);
+    done(&world.custodian.use_secret(make()).await);
+    assert_eq!(world.fake.seen().len(), before + 2);
+}
+
+#[tokio::test]
+async fn a_pre_send_twin_failure_resolves_the_reservation_in_process() {
+    const CHILD: &str = "RTK_FIX2_TWIN_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_pre_send_twin_failure_resolves_the_reservation_in_process",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let make = || {
+        cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            world.env.now(),
+        )
+    };
+    let before = world.fake.seen().len();
+    rtk_env::failpoints::set(
+        "custodian.twin.after_prepare",
+        rtk_env::failpoints::Action::Error,
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(make()).await),
+        Outcome::Failed
+    );
+    rtk_env::failpoints::remove("custodian.twin.after_prepare");
+    assert_eq!(world.fake.seen().len(), before);
+    done(&world.custodian.use_secret(make()).await);
+    assert_eq!(world.fake.seen().len(), before + 2);
+    assert_eq!(
+        world
+            .custodian
+            .explain(primary.handle)
+            .await
+            .unwrap()
+            .spent_bits,
+        0.0
+    );
 }

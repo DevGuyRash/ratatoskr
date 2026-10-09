@@ -64,6 +64,7 @@ pub(crate) struct Prepared {
     pub(crate) opened: Option<SecretValue>,
     pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) network_allowed: bool,
+    pub(crate) revocation_as_of: Timestamp,
 }
 
 /// What admission decided.
@@ -363,6 +364,7 @@ impl Custodian {
             opened: None,
             plaintext: None,
             network_allowed: true,
+            revocation_as_of: _facts.revocation_as_of,
             clause,
         };
         if matches!(prepared.clause.form, UseForm::Contained { .. }) {
