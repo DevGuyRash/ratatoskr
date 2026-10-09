@@ -2255,7 +2255,10 @@ where
             .primary
             .sequenced(self.space, lease)
             .await?;
-        self.sync(&mut txn).await?;
+        let state = self.sync(&mut txn).await?;
+        if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
         let mut delivered_through: Option<Seq> = None;
         for signed in &receipts {
             let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
