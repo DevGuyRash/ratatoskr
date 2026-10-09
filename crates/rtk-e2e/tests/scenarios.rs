@@ -5,6 +5,10 @@
 mod common;
 #[path = "support/daemon.rs"]
 mod daemon;
+#[path = "support/gateway.rs"]
+mod gateway;
 #[path = "support/journals.rs"]
 mod journals;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
 mod support;
