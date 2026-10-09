@@ -282,6 +282,22 @@ where
             .outcome(),
         Outcome::TargetBurned
     );
+    // The projector has erased its copy, but the retained destination reference lets the
+    // broker driver propagate a global source burn through the ordinary signed burn API.
+    let inventory = alice
+        .endpoint
+        .projection_inventory(source, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].message, copy);
+    let burn = alice
+        .endpoint
+        .request_burn(inventory[0].message)
+        .await
+        .unwrap();
+    burn.verify(&alice.endpoint.device_key()).unwrap();
+    assert_eq!(burn.statement.target, copy);
     a.close().await;
     b.close().await;
     c.close().await;

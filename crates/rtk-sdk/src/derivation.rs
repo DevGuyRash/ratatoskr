@@ -53,6 +53,15 @@ pub struct ProjectionManifest {
     /// A projector is a declassification authority; recipients cannot detect omitted leaks.
     pub limitation: String,
 }
+/// A retained destination reference plus its signed provenance. References survive burn so
+/// the service driver can propagate a source's global burn through `request_burn` even after
+/// the projector has erased its local copy. A recipient-local burn is never forwarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionCopy {
+    pub message: MessageRef,
+    pub manifest: Signed<ProjectionManifest>,
+}
+
 impl Statement for ProjectionManifest {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.projection-manifest", KeyClass::Device)
@@ -636,7 +645,7 @@ impl Endpoint {
         source: SpaceId,
         after: Option<MessageRef>,
         limit: usize,
-    ) -> Result<Vec<Signed<ProjectionManifest>>> {
+    ) -> Result<Vec<ProjectionCopy>> {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
@@ -645,7 +654,7 @@ impl Endpoint {
             let from =
                 after.map(|m| [source.as_bytes().to_vec(), seq_key(m.space, m.seq)].concat());
             let mut output = Vec::new();
-            for (_, manifest) in ctx.tx.scan_after::<Signed<ProjectionManifest>>(
+            for (key, manifest) in ctx.tx.scan_after::<Signed<ProjectionManifest>>(
                 "projection-inventory",
                 source.as_bytes(),
                 from.as_deref(),
@@ -658,7 +667,25 @@ impl Endpoint {
                     .iter()
                     .any(|s| s.space == source)
                 {
-                    output.push(manifest);
+                    if key.len() != 40 {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    let destination = SpaceId::from_bytes(
+                        key[16..32]
+                            .try_into()
+                            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                    );
+                    let seq = rtk_types::Seq(u64::from_be_bytes(
+                        key[32..40]
+                            .try_into()
+                            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                    ));
+                    let held = crate::receive::message(ctx.tx, destination, seq)?
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    output.push(ProjectionCopy {
+                        message: held.reference(),
+                        manifest,
+                    });
                 }
             }
             Ok(output)

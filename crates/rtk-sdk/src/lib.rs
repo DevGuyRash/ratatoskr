@@ -106,7 +106,9 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
-pub use derivation::{DerivedContent, ExportSelection, ExportSystem, ProjectionManifest};
+pub use derivation::{
+    DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
+};
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
