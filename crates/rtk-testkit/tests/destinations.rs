@@ -29,7 +29,7 @@ async fn generated_canaries_can_be_planted_in_http_headers() {
 }
 
 #[tokio::test]
-async fn echoing_destination_supports_every_pass_through_extraction_form() {
+async fn echoing_destination_supports_every_header_extraction_encoding() {
     let ca = TestCa::new();
     let fake = EchoingDestination::start(&ca, "x-secret".parse().unwrap()).await;
     let header = [("x-secret", "planted")];

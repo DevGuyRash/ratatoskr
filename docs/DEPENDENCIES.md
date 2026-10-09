@@ -769,10 +769,11 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Alternatives considered:** handwritten Unicode tables or omitting normalization would break real PostgreSQL credentials.
 - **Attack surface:** bounded in-custodian password text; no I/O, logging or serialization. The normalized result is immediately held in a zeroizing buffer. Maintained within the rust-postgres ecosystem, already transitive through postgres-protocol.
 - **Features:** `default-features = false`. Optional under `adapter-postgres`.
+
 ### `flate2`
 
 - **Version · license:** 1.1.10 · `MIT OR Apache-2.0`.
 - **Why:** The §21.2 echoing destination returns gzip-compressed planted values so the extraction suite can prove reveal-equivalent behavior. Reuses the version already present in Cargo.lock.
 - **Alternatives considered:** A handcrafted gzip encoder would duplicate a standard implementation; launching gzip for each response would add a process dependency to an HTTPS fixture.
 - **Attack surface:** Dev-only compression of bounded request-header bytes; no production decompressor or compression negotiation is added.
-- **Features:** No defaults; `rust_backend` uses flate2’s pure Rust miniz backend.
+- **Features:** No defaults; `rust_backend` uses flate2’s pure Rust miniz backend and adds `miniz_oxide`, `adler2` and `simd-adler32` to Cargo.lock.
