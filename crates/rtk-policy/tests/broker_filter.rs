@@ -428,7 +428,7 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
     use std::collections::HashMap;
     let private = biscuit_auth::PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
     let pair = biscuit_auth::KeyPair::from(&private);
-    let holder = [2; 32];
+    let holder: [u8; 32] = biscuit_auth::KeyPair::from(&biscuit_auth::PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap()).public().to_bytes().try_into().unwrap();
     let params = HashMap::from([
         ("issuer".into(), Term::Str(manifest.principal.to_string())),
         ("holder".into(), Term::Bytes(holder.to_vec())),
@@ -446,6 +446,10 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
 #[test]
 fn imported_bridge_and_derivative_rules_are_refused_like_issuance() {
     let base = issue(Vec::new(), BTreeSet::new(), None).unwrap().to_wire().manifest;
+    let supported = signed_projection(ConsentManifest { rules: vec![rule(ConsentSubject::Anyone,
+        ConsentDecision::Deny, ConsentAction::Dispatch, None)], ..base.clone() });
+    BrokerConsentFilter::from_wire(&supported, supported.manifest.principal,
+        "broker", supported.holder).expect("the signed fixture is otherwise valid");
     let bridge = ConsentRule::new(ConsentSubject::Anyone, ConsentAction::Dispatch, ConsentDecision::Deny,
         None, ConsentScope::Global, None, false,
         Some(rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([3;16]))), None).unwrap();
