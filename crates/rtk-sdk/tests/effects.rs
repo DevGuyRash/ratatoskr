@@ -1965,9 +1965,9 @@ async fn custodian_use_requests_carry_the_durable_attempt_and_external_key_for_e
     }
 }
 
-// A journal is still complete when current policy no longer accepts an old reconciler.
+// A retired reconciler's authentic records must not block replay, but forged ones must.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn evidence_replay_completes_after_reconciler_loses_authority() {
+async fn evidence_replay_authenticates_reconciliations_after_authority_loss() {
     use rtk_crypto::KeyStore;
     let _serial = FAILPOINTS.lock().await;
     for removed_device in [false, true] {
@@ -2035,6 +2035,66 @@ async fn evidence_replay_completes_after_reconciler_loses_authority() {
         }
         // Public replay verifies all pages and the authenticated head, rather than leaving
         // the space stuck forever at an otherwise valid historical resolution.
+        t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
+        // A hostile broker appends an altered resolution under a valid chain and broker
+        // signature. Even a removed device's signature must be checked before skipping
+        // the record for lack of current authority (§10.3–10.4).
+        let mut entries = t.broker.evidence_entries(t.space).await;
+        let mut forged = entries
+            .iter()
+            .find_map(
+                |entry| match rtk_proto::EvidenceEvent::from_body(entry.body()).unwrap() {
+                    rtk_proto::EvidenceEvent::Reconciliation(record) => Some(record),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        forged.statement.resolution = Resolution::ConfirmedDone;
+        forged.statement.next_attempt_epoch = None;
+        let event = rtk_proto::EvidenceEvent::Reconciliation(forged);
+        let previous = entries.last().unwrap().head();
+        entries.push(
+            rtk_proto::JournalEntry::after(
+                &previous,
+                previous.generation,
+                event.dedup_key().unwrap(),
+                rtk_codec::to_vec(&event).unwrap(),
+            )
+            .unwrap(),
+        );
+        let nonce = t
+            .carol
+            .endpoint
+            .begin_evidence_replay(t.space)
+            .await
+            .unwrap();
+        let head = t
+            .carol
+            .endpoint
+            .replay_evidence(t.space, entries)
+            .await
+            .unwrap();
+        let proof = rtk_proto::Signed::sign(
+            rtk_sdk::EvidenceHead {
+                space: t.space,
+                nonce,
+                head,
+                at: t.pki.now(),
+                claims: [(request, Generation(1))].into(),
+            },
+            &t.pki.broker,
+        )
+        .unwrap();
+        assert_eq!(
+            t.carol
+                .endpoint
+                .finish_evidence_replay(proof, None)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::SignatureInvalid
+        );
+        // Refusing the forgery neither marks it complete nor prevents a genuine replay.
         t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
         t.a.close().await;
         t.b.close().await;

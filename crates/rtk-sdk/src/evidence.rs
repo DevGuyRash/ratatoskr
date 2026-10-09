@@ -258,6 +258,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
             )?;
         }
         EvidenceEvent::Reconciliation(record) => {
+            record.verify(&historical_key(ctx, record.statement.reconciler)?)?;
             // Reconciliation authority is current policy, unlike the historical fact that an
             // attempt happened. A retired reconciler cannot resolve an effect, but must not
             // prevent the authenticated journal from completing (§10.3–10.4, §19).
@@ -265,7 +266,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
                 crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)
             {
                 match error.outcome() {
-                    Outcome::NotAdmitted | Outcome::PolicyDenied | Outcome::SignatureInvalid => {
+                    Outcome::NotAdmitted | Outcome::PolicyDenied => {
                         tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a historical reconciliation");
                     }
                     _ => return Err(error),
