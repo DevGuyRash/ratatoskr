@@ -97,7 +97,9 @@ async fn current_value(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "register"))?;
-    let mut values = state_values(endpoint, input).await?;
+    let mut lookup = input.clone();
+    lookup.after = None;
+    let mut values = state_values(endpoint, &lookup).await?;
     values
         .drain(..)
         .find(|value| value.seq == current.seq)
