@@ -245,6 +245,32 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
             join(&pki, &dave, &d, &bob, other).await;
             other
         };
+        if same_space {
+            let grant = alice
+                .endpoint
+                .publish_authority(
+                    space,
+                    dave.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some(
+                            ["send", "invite"]
+                                .into_iter()
+                                .map(|right| rtk_policy::Right::new(right).unwrap())
+                                .collect(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = a.wait_accepted(grant, WAIT).await.unwrap();
+            for member in [&bob, &dave] {
+                common::eventually(&member.endpoint, || async {
+                    member.endpoint.space_info(space).await.unwrap().cursor >= seq
+                })
+                .await;
+            }
+        }
         b.close().await;
         let before = bob.endpoint.space_info(space).await.unwrap();
         let attack_before = bob.endpoint.space_info(attack_space).await.unwrap().cursor;
@@ -285,7 +311,13 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                     committer: dave.device,
                     right: AdmissionRight::Invite,
                     key_package_ref: package,
-                    policy_generation: 1,
+                    policy_generation: dave
+                        .endpoint
+                        .space_info(attack_space)
+                        .await
+                        .unwrap()
+                        .policy_generation
+                        .0,
                 },
                 &key,
             )

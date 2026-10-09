@@ -601,3 +601,65 @@ async fn authority_waits_for_missing_posture_without_skipping_the_snapshot() {
     a.close().await;
     b.close().await;
 }
+
+// Tightening authority must apply even where the receiver holds no posture (§12.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowing_snapshot_applies_without_posture() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9511, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9512, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9513, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    carol
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
+    c.close().await;
+    let before = carol.endpoint.space_info(space).await.unwrap().cursor;
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some([Right::new("send").unwrap()].into_iter().collect()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    for delivery in broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|d| d.annotation.statement.seq > before && d.annotation.statement.seq <= seq)
+    {
+        carol.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    let info = carol.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.cursor, seq);
+    assert_eq!(info.policy_generation, Generation(2));
+    a.close().await;
+    b.close().await;
+}

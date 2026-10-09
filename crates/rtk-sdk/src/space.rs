@@ -2640,6 +2640,13 @@ pub(crate) fn check_admission_data(
         claim.committer_principal,
         sender,
     )?)?;
+    let held = load(ctx.tx, space)?;
+    if !["invite", "space:admin"]
+        .iter()
+        .any(|right| held.policy.holds(claim.committer_principal, right))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     data.consent.verify(&certificate.device_key)?;
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -2662,10 +2669,12 @@ pub(crate) fn record_admission_data(
 ) -> Result<()> {
     let data = check_admission_data(ctx, space, sender, body)?;
     let key = admission_data_key(space, data.consent.statement.key_package_ref, sender);
-    if let Some(existing) = ctx.tx.get::<AdmissionData>(kind::ADMISSION_DATA, &key)? {
-        if existing != data {
-            return Err(Outcome::PolicyDenied.into());
-        }
+    if ctx
+        .tx
+        .get::<AdmissionData>(kind::ADMISSION_DATA, &key)?
+        .as_ref()
+        == Some(&data)
+    {
         return Ok(());
     }
     facts::record_committer_admission(ctx, data.committer.clone())?;
