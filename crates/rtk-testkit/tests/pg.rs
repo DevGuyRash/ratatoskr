@@ -1,6 +1,6 @@
 //! Temporary PostgreSQL clusters: single server, synchronous standbys, failover, teardown.
 
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -147,6 +147,22 @@ async fn acknowledged_wal_survives_a_process_crash_without_fsync() {
         .unwrap()
         .get(0);
     assert_eq!(value, 7);
+}
+
+#[tokio::test]
+async fn stopped_cluster_keeps_its_port_reserved_until_restart() {
+    let mut pg = cluster!(PgCluster::start());
+    let port = pg.primary().port();
+
+    pg.stop("primary").await;
+    assert!(
+        TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the stopped cluster still owns its published port until restart"
+    );
+
+    pg.restart("primary").await;
+    assert_eq!(pg.primary().port(), port, "restart retained the port");
+    assert!(accepts_tcp(port), "the restarted server accepts its port");
 }
 
 #[tokio::test]

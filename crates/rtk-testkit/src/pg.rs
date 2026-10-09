@@ -242,6 +242,32 @@ impl PgCluster {
             "{name} was deposed by a promotion; restarting it would make a second primary"
         );
         self.nodes[i].start().await;
+        if i == self.primary {
+            // A restart may have moved the primary to a fresh port after a collision. Keep every
+            // standby's connection details in sync before asking it to reconnect.
+            let primary_port = self.nodes[i].port;
+            let followers: Vec<usize> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(j, node)| *j != i && node.standby)
+                .map(|(j, _)| j)
+                .collect();
+            for &j in &followers {
+                self.nodes[j].follow(primary_port);
+            }
+            for &j in &followers {
+                if self.nodes[j].running {
+                    self.nodes[j].pg_ctl(&["reload"]).await;
+                }
+            }
+            let running: Vec<&str> = followers
+                .iter()
+                .filter(|&&j| self.nodes[j].running)
+                .map(|&j| self.nodes[j].name)
+                .collect();
+            self.wait_streaming(&running).await;
+        }
     }
 
     /// Fails over to standby `name` as a fencing failover manager would, points the other
@@ -484,13 +510,10 @@ impl PgNode {
     }
 
     async fn start(&mut self) {
-        // Only initial startup may choose another port. After it is published, callers and
-        // replication configurations rely on the same port across stop/restart.
-        let mut port_retries = if self.port_reservation.is_some() {
-            5
-        } else {
-            0
-        };
+        // A reservation normally keeps this port stable across a stop/restart. If acquiring the
+        // reservation lost a race with an unrelated process, a bind failure gets a fresh port;
+        // the cluster updates dependent replication connection details after start.
+        let mut port_retries = 5;
         loop {
             let port = format!("-p {}", self.port);
             let log_offset = std::fs::metadata(&self.log).map_or(0, |m| m.len());
@@ -558,6 +581,9 @@ impl PgNode {
         if self.running {
             self.pg_ctl(&["stop", "-m", "immediate", "-w"]).await;
             self.running = false;
+            // Hold the published port from the moment PostgreSQL stops until the next start.
+            // This closes the stop/restart gap in which another parallel fixture could claim it.
+            self.port_reservation = TcpListener::bind(("127.0.0.1", self.port)).ok();
         }
     }
 
