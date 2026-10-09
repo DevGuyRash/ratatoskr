@@ -32,3 +32,10 @@ fn arbitrary_bundle_and_qr_inputs_remain_bounded_and_do_not_create_spaces() {
         })
         .unwrap();
 }
+
+proptest::proptest! {
+    #[test]
+    fn outbound_argument_envelopes_are_total(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
+        let _=rtk_sdk::OutboundEvent::decode_arguments(&bytes);
+    }
+}

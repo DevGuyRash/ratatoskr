@@ -20,6 +20,8 @@ pub mod http;
 pub mod llm;
 #[cfg(feature = "adapter-registry")]
 pub mod packages;
+#[cfg(feature = "adapter-platform")]
+pub mod platform;
 #[cfg(feature = "adapter-postgres")]
 pub mod postgres;
 pub(crate) mod registry;
@@ -89,6 +91,9 @@ pub struct HttpPlan {
 /// The custodian-side step an adapter asks for.
 #[derive(Clone)]
 pub enum Plan {
+    /// Platform session or native file transfer; authentication remains in custody.
+    #[cfg(feature = "adapter-platform")]
+    Platform(platform::PlatformPlan),
     #[cfg(feature = "adapter-cloud")]
     Assertion(Box<cloud::AssertionPlan>),
     /// A PostgreSQL connection authenticated by custodian-owned SCRAM.
@@ -122,6 +127,8 @@ impl Plan {
     pub(crate) fn uses_network(&self) -> bool {
         match self {
             Self::Http(_) => true,
+            #[cfg(feature = "adapter-platform")]
+            Self::Platform(plan) => plan.uses_network(),
             #[cfg(feature = "adapter-cloud")]
             Self::Assertion(_) => true,
             #[cfg(feature = "adapter-postgres")]

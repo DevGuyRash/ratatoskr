@@ -38,6 +38,7 @@ rtk-net.workspace = true
 rtk-store.workspace = true
 rtk-store-pg = { workspace = true, optional = true }
 rtk-kt.workspace = true
+rtk-webhooks.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 thiserror.workspace = true

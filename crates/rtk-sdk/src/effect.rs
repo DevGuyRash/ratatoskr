@@ -535,6 +535,30 @@ pub(crate) type EffectLocks =
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
 impl EffectRunner {
+    /// Recover the original immutable outbound plan after a worker/process restart. This
+    /// uses the request's sealed argument store, never a second plaintext bridge spool.
+    pub async fn outbound_arguments(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::recovery_evidence::require_ready(ctx)?;
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.history_only {
+                    return Err(Outcome::BundleStale.into());
+                }
+                crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+                let record = space::load(ctx.tx, space)?;
+                crate::dispatch::revalidate(ctx, &record, held.message())
+                    .map_err(SdkError::Outcome)?;
+                crate::request::args(ctx.tx, space, request)?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))
+            })
+            .await
+    }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
         EffectRunner { endpoint }
@@ -581,9 +605,9 @@ impl EffectRunner {
             .claim(space, thread, request, generation)
             .await?;
         client.wait_accepted(id, WAIT).await?;
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
         self.endpoint
             .run(move |ctx| {
+                let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                 let claim = crate::request::require(ctx.tx, space, request)?
                     .claim
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -1142,7 +1166,10 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
     ) -> Result<Vec<AttemptId>> {
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
+        let effect = self
+            .endpoint
+            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .await?;
         let mut known: Vec<AttemptId> = self
             .attempt_copies(effect, false)
             .await?
@@ -1192,7 +1219,10 @@ impl EffectRunner {
         if !allowed {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
+        let effect = self
+            .endpoint
+            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .await?;
         let local = self.log(space, request).await.ok();
         let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
         if let Some(record) = local.as_ref().and_then(|log| log.record.clone())
@@ -1339,7 +1369,7 @@ pub(crate) fn receive_attempt_copy(
 ) -> Result<()> {
     let record = &attempt.statement;
     if record.executor != sender
-        || record.effect_id != rtk_crypto::effect_id(&space, &record.request_id, b"")
+        || record.effect_id != crate::outbound::effect_id(ctx.tx, space, record.request_id)?
     {
         return Ok(());
     }

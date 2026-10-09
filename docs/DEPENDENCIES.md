@@ -38,6 +38,8 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ## Policy notes
 
+`rtk-bridges` reuses the workspace pins for the SDK, delivery and policy evaluators, endpoint SQLite store, webhook verification, network TLS, and custodian IPC. Its optional `openpgp` feature uses `pgp` for protected MIME encryption; `teams` enables `rsa`’s SHA-256 support for Bot Framework RS256 verification. These provider inputs are bounded before parsing and cryptographic verification uses the shared compute pool. No platform credential is accepted as a value. Test-only TLS/PKI fixtures use the existing testkit, broker, PostgreSQL and SDK dependencies.
+
 - **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
 - **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing-subscriber`, `biscuit-auth`, `mdns-sd`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `rustls`'s TLS 1.2 code compiled in through other dependents).
@@ -829,3 +831,27 @@ The workspace declaration of `rtk-broker` disables its default features so embed
 - **Alternatives considered:** `slice::windows` (correct, but a complete debug-build memory scan held the custodian upload for roughly 28 seconds); shell searches would copy secret bytes into additional processes.
 - **Attack surface:** test harness only; searches bounded read buffers without interpreting their contents. SIMD internals remain in the adopted crate; no first-party unsafe code is added. Publisher and maintainer: BurntSushi and contributors; actively maintained.
 - **Features:** `default-features = false`, `std` for runtime CPU dispatch.
+
+### `sha1`
+
+- **Version · license:** 0.11 · `MIT OR Apache-2.0`.
+- **Why:** Twilio's specified HMAC-SHA1 request-signature verifier inside the custodian; the existing workspace `hmac` supplies HMAC. SHA-1 is not used for signatures, object identities, password storage or any new protocol.
+- **Alternatives considered:** reimplementing the provider's MAC or substituting SHA-256 would violate the provider protocol. The selected RustCrypto version is already in Cargo.lock through adopted SSH dependencies.
+- **Attack surface:** bounded webhook URL/form bytes and a custodian-owned secret. Only the verification verdict leaves custody; no raw MAC oracle is exposed.
+- **Features:** `default-features = false`; optional under `rtk-custodian/adapter-platform-twilio`.
+
+### `mailparse`
+
+- **Version · license:** 0.16.1 · `0BSD`.
+- **Why:** adopted RFC 5322/MIME parsing and transfer decoding for mailbox ingress and attachments. Only `rtk-bridges/email` enables it.
+- **Alternatives considered:** a local MIME parser would duplicate folded-header, multipart and transfer-encoding rules; an SMTP delivery library does not supply the needed parser.
+- **Attack surface:** untrusted MIME, capped before parsing, with bounded recursion, part count and aggregate decoded bytes. Parser errors become `malformed`; header identities remain bridge-asserted unless a currently bound signature verifies.
+- **Features:** `default-features = false`.
+
+### `pulldown-cmark`
+
+- **Version · license:** 0.13 · `MIT`.
+- **Why:** parse GitHub's issue/comment Markdown attachment links and images so authenticated files can enter through the SDK's STREAM attachment path.
+- **Alternatives considered:** a hand-written Markdown recognizer would mishandle escaped and nested link syntax. The adopted parser is used without an HTML renderer.
+- **Attack surface:** at most 32 KiB of authenticated but untrusted comment text; only HTTPS URLs on GitHub's attachment paths become files, and transfers still pass the custodian/network policy. No HTML or script is executed.
+- **Features:** `default-features = false`; optional under `rtk-bridges/github`.

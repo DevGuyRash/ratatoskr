@@ -73,6 +73,7 @@ mod push;
 mod raft;
 #[cfg(feature = "raft")]
 mod raft_store;
+pub mod registration;
 mod router;
 mod server;
 mod session;

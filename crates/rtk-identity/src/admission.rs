@@ -31,6 +31,12 @@ pub enum MembershipLock {
     Solo(PrincipalId),
     /// A bridge pair's three locked parties (counterpart, represented principal and bridge).
     BridgedPair { parties: BTreeSet<PrincipalId> },
+    /// A platform-only user has no principal and no MLS leaf (§6.11). Only the bridge
+    /// and counterpart are admissible; linking a user requires a new authenticated lock.
+    UnlinkedBridgedPair {
+        bridge: PrincipalId,
+        counterpart: PrincipalId,
+    },
 }
 
 /// The admission path claimed by a commit. A broker signature grants none of these rights.
@@ -134,7 +140,9 @@ impl EndpointAdmissionPolicy {
 }
 
 impl MembershipLock {
-    fn permits(&self, principal: PrincipalId) -> bool {
+    /// Check principal membership in this lock. Full admission additionally checks
+    /// certificate custody, authority, KT and join consent through `validate_add_commit`.
+    pub fn permits(&self, principal: PrincipalId) -> bool {
         match self {
             MembershipLock::None => true,
             MembershipLock::Pair { first, second } => principal == *first || principal == *second,
@@ -142,6 +150,10 @@ impl MembershipLock {
             MembershipLock::BridgedPair { parties } => {
                 parties.len() == 3 && parties.contains(&principal)
             }
+            MembershipLock::UnlinkedBridgedPair {
+                bridge,
+                counterpart,
+            } => bridge != counterpart && (principal == *bridge || principal == *counterpart),
         }
     }
 

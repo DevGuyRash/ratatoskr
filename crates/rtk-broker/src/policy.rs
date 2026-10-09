@@ -155,16 +155,7 @@ impl SpacePolicy {
 
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
-        // `rtk_identity::MembershipLock::permits` is private to that crate; the lock's member
-        // set is plain data, read here the same way.
-        match &self.lock {
-            MembershipLock::None => true,
-            MembershipLock::Pair { first, second } => principal == *first || principal == *second,
-            MembershipLock::Solo(owner) => principal == *owner,
-            MembershipLock::BridgedPair { parties } => {
-                parties.len() == 3 && parties.contains(&principal)
-            }
-        }
+        self.lock.permits(principal)
     }
 
     /// Check the policy's own invariants against the space it governs.

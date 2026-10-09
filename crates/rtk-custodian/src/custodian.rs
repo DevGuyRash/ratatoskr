@@ -62,6 +62,8 @@ impl CustodianConfig {
 }
 
 pub(crate) struct Inner {
+    #[cfg(feature = "adapter-platform")]
+    pub platform_sessions: crate::adapter::platform::Sessions,
     pub verifier: Option<crate::verifier::VerifierConfig>,
     pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
@@ -149,6 +151,8 @@ impl Custodian {
                     .await?;
                 advance_counter(counter_store.as_ref(), counter)?;
                 let inner = Arc::new(Inner {
+                    #[cfg(feature = "adapter-platform")]
+                    platform_sessions: Default::default(),
                     verifier,
                     keys: Arc::new(keys),
                     key_store: counter_store,
@@ -195,6 +199,8 @@ impl Custodian {
         }
         let halted = durable.halted.is_some();
         let inner = Arc::new(Inner {
+            #[cfg(feature = "adapter-platform")]
+            platform_sessions: Default::default(),
             verifier,
             keys: Arc::new(keys),
             key_store: counter_store,

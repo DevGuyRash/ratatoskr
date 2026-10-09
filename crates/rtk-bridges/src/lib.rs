@@ -1,4 +1,26 @@
-//! Services: bridges and notify senders.
+//! Bridges and recipient-owned notify senders (§6.11, §17.6, decisions E3/E4).
 //!
-//! PRD: §17.6, E3.
+//! The endpoint constructs notices and filters mirror payloads before handing anything to
+//! a bridge process. Platform credentials are handles; the credential transport is supplied
+//! by the custodian assembler. External effects use the SDK's journal-first EffectRunner,
+//! with authorization from rtk-delivery and author consent from rtk-policy.
 #![forbid(unsafe_code)]
+
+pub mod digest;
+#[cfg(feature = "email")]
+pub mod email;
+mod error;
+pub mod identity;
+pub mod ingest;
+pub mod notice;
+pub mod outbound;
+pub mod platform;
+pub mod registration;
+pub mod store;
+#[cfg(all(unix, feature = "custodian-http"))]
+pub mod transport;
+#[cfg(feature = "voice")]
+pub mod voice;
+
+pub use error::{Error, Result};
+pub use platform::Platform;

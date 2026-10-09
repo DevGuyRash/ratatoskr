@@ -106,6 +106,7 @@ pub mod local_broker;
 mod mention;
 mod native_broker;
 mod ops;
+mod outbound;
 mod outbox;
 mod posture;
 mod qr;
@@ -164,14 +165,17 @@ pub use facts::{
 pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
 pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
+pub use handoff::{
+    IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
+};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
     ReminderId, ReplyMeta, ReplyState, RequestSpec, native_locator, parse_locator, web_locator,
 };
+pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;

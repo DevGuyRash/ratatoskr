@@ -126,6 +126,7 @@ pub(crate) fn record(
         result: None,
         history_only,
     };
+    crate::outbound::record(tx, statement.space, statement.request_id, &payload.args)?;
     tx.put_with_secret(
         kind::REQUEST,
         &key(statement.space, statement.request_id),

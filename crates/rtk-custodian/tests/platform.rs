@@ -1,0 +1,1284 @@
+#![cfg(all(
+    unix,
+    feature = "adapter-platform-email",
+    feature = "adapter-platform-slack",
+    feature = "adapter-platform-discord",
+    feature = "adapter-platform-sms",
+    feature = "adapter-platform-twilio",
+    feature = "adapter-platform-github",
+    feature = "adapter-platform-teams",
+    feature = "adapter-platform-matrix",
+    feature = "adapter-platform-telegram"
+))]
+mod common;
+use common::*;
+use rtk_custodian::{
+    Custodian,
+    adapter::platform::{File, Output, Profile, Request},
+    protocol::{UseAnswer, UseCall},
+};
+use rtk_proto::{ExtKey, ExternalClass, UseEffect, UseResult};
+use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UsePolicy};
+use rtk_types::{AttemptId, EffectClass, MraClass, SecretKind};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn fixed(s: &str) -> ParameterRule {
+    ParameterRule::Enumeration([s.to_owned()].into())
+}
+fn effect() -> UseEffect {
+    UseEffect::Journaled {
+        class: ExternalClass::E3,
+        attempt_id: AttemptId::from_bytes(random16()),
+        ext_key: ExtKey(random32()),
+    }
+}
+async fn install(
+    c: &Custodian,
+    env: &Env,
+    profile: &Profile,
+    destination: Destination,
+    request: &Request,
+    value: &[u8],
+) -> (Creator, Cell, UsePolicy) {
+    let creator = Creator::new(1);
+    let cell = Cell::register(c, env.now()).await;
+    let mut clause = bound(
+        "bridge-platform",
+        request.operation(),
+        "bridge-platform",
+        destination,
+        MraClass::Mra3,
+        if matches!(request.operation(), "send" | "upload") {
+            EffectClass::E3
+        } else {
+            EffectClass::E1
+        },
+    );
+    for (name, parameter) in profile.parameters(request).unwrap() {
+        let Parameter::Text(value) = parameter else {
+            panic!("text parameter");
+        };
+        clause.parameters.insert(
+            name.clone(),
+            if name == "content_sha256" {
+                ParameterRule::Text { max_bytes: 64 }
+            } else {
+                fixed(&value)
+            },
+        );
+    }
+    let p = policy(
+        &creator,
+        c.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause],
+        None,
+        env.now(),
+    );
+    import(c, &creator, &p, value, env.now()).await;
+    (creator, cell, p)
+}
+fn call(
+    creator: &Creator,
+    cell: &Cell,
+    p: &UsePolicy,
+    profile: &Profile,
+    request: &Request,
+    effect: UseEffect,
+    env: &Env,
+) -> UseCall {
+    cell.call(
+        creator,
+        p,
+        &format!("bound:bridge-platform:{}", request.operation()),
+        &profile.parameters(request).unwrap(),
+        effect,
+        Some(&request.encode().unwrap()),
+        env.now(),
+    )
+}
+fn output(answer: &UseAnswer, value: &[u8]) -> (u16, zeroize::Zeroizing<Vec<u8>>) {
+    let bytes = rtk_codec::to_vec(answer).unwrap();
+    assert!(!bytes.windows(value.len()).any(|p| p == value));
+    Output::decode(&done(answer)).unwrap()
+}
+
+struct Gate {
+    socket: std::path::PathBuf,
+    token: rtk_ipc::ClientToken,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Gate {
+    async fn start(env: &Env, c: Custodian) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let token = tokens.mint(&mut rtk_crypto::OsRng).unwrap();
+        let socket = env.dir.path().join("ipc/use.sock");
+        let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+        let config = rtk_custodian::serve::ServeConfig {
+            ingest_socket: env.dir.path().join("ipc/ingest.sock"),
+            use_socket: socket.clone(),
+            ingest_uid: uid,
+            ingest_tokens: rtk_ipc::TokenRegistry::new(),
+            gate_uid: uid,
+            gate_tokens: tokens,
+            creators: Default::default(),
+        };
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(rtk_custodian::serve::serve(c, config, async {
+            let _ = shutdown.await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if rtk_ipc::connect_unix(&socket, &token).await.is_ok() {
+                    break;
+                }
+                assert!(!task.is_finished());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        Self {
+            socket,
+            token,
+            stop: Some(stop),
+            task,
+        }
+    }
+    async fn call(&self, call: UseCall) -> UseAnswer {
+        use rtk_custodian::protocol::{GateAnswer, GateCall};
+        match rtk_custodian::serve::gate(&self.socket, &self.token, &GateCall::Use(Box::new(call)))
+            .await
+            .unwrap()
+        {
+            GateAnswer::Use(answer) => answer,
+            other => panic!("{other:?}"),
+        }
+    }
+    async fn close(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        (&mut self.task).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_files_use_provider_grammars_over_tls_and_never_return_credentials() {
+    for platform in [
+        "slack", "github", "discord", "teams", "sms", "matrix", "telegram",
+    ] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        let origin = Arc::new(Mutex::new(String::new()));
+        let fake=Fake::start(&ca,{
+            let value=value.clone(); let origin=origin.clone();
+            move |seen| {
+                if seen.path=="/upload" { assert!(seen.authorization.is_none()); assert_eq!(seen.body,b"file from a platform human"); return Reply::Raw(200,vec![],b"ok".to_vec()); }
+                if platform=="telegram" {
+                    assert!(seen.authorization.is_none());
+                    assert!(seen.path.starts_with(&format!("/bot{value}/")));
+                    return Reply::Json(200,json!({"ok":true,"result":{"message_id":1}}));
+                }
+                assert_eq!(seen.authorization.as_deref(),Some(format!("{} {value}",if platform=="discord" {"Bot"}else{"Bearer"}).as_str()));
+                match seen.path.as_str() {
+                    "/api/files.getUploadURLExternal"=>Reply::Json(200,json!({"ok":true,"file_id":"F123","upload_url":format!("{}/upload",origin.lock().unwrap())})),
+                    "/api/files.completeUploadExternal"=>Reply::Json(200,json!({"ok":true,"files":[{"id":"F123"}]})),
+                    "/api/chat.postMessage"=>{
+                        let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                        assert_eq!(body["text"], "&lt;!channel&gt; &lt;!here&gt; &lt;@U123&gt; &amp; prose");
+                        assert_eq!(body["parse"], "none");
+                        assert_eq!(body["mrkdwn"], false);
+                        Reply::Json(200,json!({"ok":true,"ts":"1.2"}))
+                    },
+                    "/api/chat.delete"=>{assert_eq!(serde_json::from_slice::<serde_json::Value>(&seen.body).unwrap(),json!({"channel":"channel","ts":"1.2"}));Reply::Json(200,json!({"ok":true}))},
+                    "/v3/conversations/channel/attachments"=>Reply::Json(200,json!({"id":"attachment"})),
+                    "/v3/conversations/channel/activities"=>Reply::Json(200,json!({"id":"post"})),
+                    "/api/v10/channels/channel/messages"=>{assert!(seen.body.windows(26).any(|w|w==b"file from a platform human"));Reply::Json(200,json!({"id":"post"}))},
+                    "/v2/media"=>Reply::Json(200,json!({"data":{"id":"media","url":"https://media.example/file"}})),
+                    "/v2/messages"=>Reply::Json(200,json!({"data":{"id":"post"}})),
+                    path if path.starts_with("/repos/owner/repo/contents/")=>Reply::Json(201,json!({"content":{"html_url":"https://github.example/owner/repo/blob/file","sha":"object"}})),
+                    "/repos/owner/repo/issues/channel/comments"=>Reply::Json(201,json!({"id":17})),
+                    path if path.starts_with("/_matrix/media/v3/upload?")=>Reply::Json(200,json!({"content_uri":"mxc://matrix.example/file"})),
+                    path if path.starts_with("/_matrix/client/v3/rooms/channel/send/")=>{assert_eq!(seen.method,"PUT");Reply::Json(200,json!({"event_id":"event"}))},
+                    other=>panic!("unexpected provider route {other}"),
+                }
+            }
+        }).await;
+        *origin.lock().unwrap() = fake.origin.clone();
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: if platform == "github" {
+                "owner/repo"
+            } else {
+                "sender"
+            }
+            .into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let request = Request::Post {
+            target: "channel".into(),
+            text: if platform == "slack" {
+                "<!channel> <!here> <@U123> & prose"
+            } else {
+                "hello"
+            }
+            .into(),
+            files: vec![File {
+                name: "note.txt".into(),
+                media_type: "text/plain".into(),
+                bytes: b"file from a platform human".to_vec(),
+            }],
+        };
+        let (creator, cell, policy) = install(
+            &c,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            value.as_bytes(),
+        )
+        .await;
+        let gate = Gate::start(&env, c).await;
+        let rejected = gate
+            .call(call(
+                &creator,
+                &cell,
+                &policy,
+                &profile,
+                &request,
+                UseEffect::Internal,
+                &env,
+            ))
+            .await;
+        assert!(matches!(rejected.result, UseResult::Refused(_)));
+        assert!(fake.seen().is_empty());
+        let answer = gate
+            .call(call(
+                &creator,
+                &cell,
+                &policy,
+                &profile,
+                &request,
+                effect(),
+                &env,
+            ))
+            .await;
+        let (status, _) = output(&answer, value.as_bytes());
+        assert!((200..300).contains(&status));
+        assert!(!fake.seen().is_empty());
+        if platform == "slack" {
+            let delete = Request::Delete {
+                target: "channel".into(),
+                post: "1.2".into(),
+            };
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &delete,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            assert_eq!(output(&answer, value.as_bytes()).0, 200);
+            assert_eq!(fake.seen().last().unwrap().path, "/api/chat.delete");
+        }
+        gate.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twilio_signature_verdict_binds_exact_callback_and_sorted_parameters() {
+    use hmac::{Hmac, KeyInit, Mac};
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let key = random32();
+    let profile = Profile {
+        platform: "twilio".into(),
+        account: "account".into(),
+        gateway: "https://example.test/callback?x=1".into(),
+        gateway_pin: [0; 32],
+    };
+    let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&key).unwrap();
+    mac.update(b"https://example.test/callback?x=1BodyhelloFrom+15551234567MessageSidmessage-17");
+    let signature = data_encoding::BASE64.encode(&mac.finalize().into_bytes());
+    let request = Request::VerifyTwilio {
+        url: profile.gateway.clone(),
+        form: "MessageSid=message-17&From=%2B15551234567&Body=hello".into(),
+        signature,
+    };
+    let (creator, cell, p) = install(&c, &env, &profile, executable(), &request, &key).await;
+    let answer = c
+        .use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output(&answer, &key).1).unwrap(),
+        json!({"valid":true})
+    );
+    let mut altered = request;
+    if let Request::VerifyTwilio { form, .. } = &mut altered {
+        form.push('x');
+    }
+    let answer = c
+        .use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &altered,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output(&answer, &key).1).unwrap(),
+        json!({"valid":false})
+    );
+}
+
+async fn line(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let b = s.read_u8().await.unwrap();
+        bytes.push(b);
+        if b == b'\n' {
+            return bytes;
+        }
+        assert!(bytes.len() < 8192);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
+    for smtp in [true, false] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let cert = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!(
+            "{}://127.0.0.1:{}",
+            if smtp { "smtp" } else { "imap" },
+            listener.local_addr().unwrap().port()
+        );
+        let password = data_encoding::HEXLOWER.encode(&random32());
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: origin.clone(),
+            gateway_pin: pin,
+        };
+        let request = if smtp {
+            Request::Mail {
+                from: "bridge@example.test".into(),
+                to: "human@example.test".into(),
+                mime: b"Subject: safe\r\n\r\nhello\r\n.leading dot".to_vec(),
+            }
+        } else {
+            Request::Mailbox {
+                mailbox: "INBOX".into(),
+                after_uid: 0,
+                uid_validity: None,
+                idle: false,
+            }
+        };
+        let (creator, cell, p) = install(
+            &c,
+            &env,
+            &profile,
+            Destination::Origin {
+                origin,
+                identity_pin: pin,
+            },
+            &request,
+            password.as_bytes(),
+        )
+        .await;
+        let gate = Gate::start(&env, c.clone()).await;
+        let server = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            if smtp {
+                tcp.write_all(b"220 fixture\r\n").await.unwrap();
+                assert!(line(&mut tcp).await.starts_with(b"EHLO "));
+                tcp.write_all(b"250-fixture\r\n250 STARTTLS\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tcp).await, b"STARTTLS\r\n");
+                tcp.write_all(b"220 upgrade\r\n").await.unwrap();
+            } else {
+                tcp.write_all(b"* OK fixture\r\n").await.unwrap();
+                assert_eq!(line(&mut tcp).await, b"rtk0 STARTTLS\r\n");
+                tcp.write_all(b"rtk0 OK upgraded\r\n").await.unwrap();
+            }
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()))
+                .accept(tcp)
+                .await
+                .unwrap();
+            assert_eq!(
+                tls.get_ref().1.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            let mut expected = vec![0];
+            expected.extend(profile.account.as_bytes());
+            expected.push(0);
+            expected.extend(password.as_bytes());
+            if smtp {
+                assert_eq!(line(&mut tls).await, b"EHLO localhost\r\n");
+                tls.write_all(b"250-fixture\r\n250 AUTH PLAIN\r\n")
+                    .await
+                    .unwrap();
+                let auth = line(&mut tls).await;
+                let auth = std::str::from_utf8(&auth)
+                    .unwrap()
+                    .trim()
+                    .strip_prefix("AUTH PLAIN ")
+                    .unwrap();
+                assert_eq!(
+                    data_encoding::BASE64.decode(auth.as_bytes()).unwrap(),
+                    expected
+                );
+                tls.write_all(b"235 authenticated\r\n").await.unwrap();
+                assert_eq!(line(&mut tls).await, b"MAIL FROM:<bridge@example.test>\r\n");
+                tls.write_all(b"250 ok\r\n").await.unwrap();
+                assert_eq!(line(&mut tls).await, b"RCPT TO:<human@example.test>\r\n");
+                tls.write_all(b"250 ok\r\n").await.unwrap();
+                assert_eq!(line(&mut tls).await, b"DATA\r\n");
+                tls.write_all(b"354 send\r\n").await.unwrap();
+                let mut bytes = vec![];
+                loop {
+                    let l = line(&mut tls).await;
+                    if l == b".\r\n" {
+                        break;
+                    }
+                    bytes.extend(l);
+                }
+                assert!(String::from_utf8_lossy(&bytes).contains("..leading dot"));
+                tls.write_all(b"250 queued\r\n").await.unwrap();
+            } else {
+                assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
+                tls.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE\r\ncap OK ready\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"auth AUTHENTICATE PLAIN\r\n");
+                tls.write_all(b"+\r\n").await.unwrap();
+                let auth = line(&mut tls).await;
+                assert_eq!(
+                    data_encoding::BASE64
+                        .decode(auth.strip_suffix(b"\r\n").unwrap())
+                        .unwrap(),
+                    expected
+                );
+                tls.write_all(b"auth OK authenticated\r\n").await.unwrap();
+                assert_eq!(line(&mut tls).await, b"select SELECT \"INBOX\"\r\n");
+                tls.write_all(b"* OK [UIDVALIDITY 123] stable\r\nselect OK selected\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(line(&mut tls).await, b"search UID SEARCH UID 1:*\r\n");
+                tls.write_all(b"* SEARCH 7\r\nsearch OK found\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    line(&mut tls).await,
+                    b"fetch UID FETCH 7 (UID BODY.PEEK[])\r\n"
+                );
+                tls.write_all(b"* 1 FETCH (UID 7 BODY[] {5}\r\nhello)\r\nfetch OK done\r\n")
+                    .await
+                    .unwrap();
+                let mut byte = [0];
+                assert!(
+                    matches!(tls.read(&mut byte).await, Ok(0) | Err(_)),
+                    "retiring the mailbox credential closes TLS"
+                );
+            }
+        };
+        let client = async {
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &request,
+                    if smtp { effect() } else { UseEffect::Internal },
+                    &env,
+                ))
+                .await;
+            let (status, body) = output(&answer, password.as_bytes());
+            assert_eq!(status, if smtp { 250 } else { 200 });
+            if !smtp {
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["uid"], 7);
+                assert_eq!(
+                    data_encoding::BASE64
+                        .decode(value["mail"].as_str().unwrap().as_bytes())
+                        .unwrap(),
+                    b"hello"
+                );
+                c.burn(p.handle).await.unwrap();
+                let answer = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &request,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                assert!(matches!(answer.result, UseResult::Refused(_)));
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
+        gate.close().await;
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn untrusted_platform_documents_are_bounded(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..4096)) {
+        let _=Request::decode(&bytes);
+        let _=Output::decode(&bytes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_custody() {
+    use futures::{SinkExt, StreamExt};
+    for platform in ["slack", "discord"] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let certificate = ca.issue_localhost();
+        let pin = rtk_net::tls::SpkiPin::from_certificate(&certificate.chain()[0])
+            .unwrap()
+            .0;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("wss://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let token = data_encoding::HEXLOWER.encode(&random32());
+        let fake = Fake::start(&ca, {
+            let gateway = gateway.clone();
+            let token = token.clone();
+            move |seen| {
+                assert_eq!(seen.path, "/api/apps.connections.open");
+                assert_eq!(
+                    seen.authorization.as_deref(),
+                    Some(format!("Bearer {token}").as_str())
+                );
+                Reply::Json(
+                    200,
+                    json!({"ok":true,"url":format!("{gateway}/socket?ticket=ephemeral")}),
+                )
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin, &gateway], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: "workspace".into(),
+            gateway,
+            gateway_pin: pin,
+        };
+        let request = Request::Socket {
+            acknowledge: None,
+            resume: None,
+        };
+        let (creator, cell, p) = install(
+            &c,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            token.as_bytes(),
+        )
+        .await;
+        let gate = Gate::start(&env, c.clone()).await;
+        let delivered = tokio::sync::Notify::new();
+        let heartbeat_observed = tokio::sync::Notify::new();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()))
+                .accept(tcp)
+                .await
+                .unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+            if platform == "slack" {
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"type":"hello"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"events_api","envelope_id":"env-1","payload":{"event_id":"event-1","team_id":"team","event":{"user":"human","channel":"channel","text":"hello","ts":"1.2"}}}).to_string().into())).await.unwrap();
+                let ack = ws.next().await.unwrap().unwrap();
+                let ack: serde_json::Value = serde_json::from_slice(&ack.into_data()).unwrap();
+                assert_eq!(ack, json!({"envelope_id":"env-1"}));
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"events_api","envelope_id":"env-2","payload":{"event_id":"event-2"}}).to_string().into())).await.unwrap();
+                assert!(
+                    matches!(
+                        ws.next().await,
+                        None | Some(Err(_))
+                            | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                    ),
+                    "revoking the socket credential closes it"
+                );
+            } else {
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":10,"d":{"heartbeat_interval":100}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let identify = ws.next().await.unwrap().unwrap();
+                let identify: serde_json::Value =
+                    serde_json::from_slice(&identify.into_data()).unwrap();
+                assert_eq!(identify["op"], 2);
+                assert_eq!(identify["d"]["token"], token);
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session-1"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let first = ws.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&first.into_data()).unwrap()["op"],
+                    1
+                );
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":11,"d":null}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"message-1","content":"hello"}}).to_string().into())).await.unwrap();
+                delivered.notified().await;
+                let next = ws.next().await.unwrap().unwrap();
+                let next: serde_json::Value = serde_json::from_slice(&next.into_data()).unwrap();
+                assert_eq!(next["op"], 1);
+                assert_eq!(next["d"], 2);
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"op":11,"d":null}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+                heartbeat_observed.notify_one();
+                // The original connection is still alive when the bridge asks to rewind.
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()))
+                    .accept(tcp)
+                    .await
+                    .unwrap();
+                let mut resumed = tokio_tungstenite::accept_async(tls).await.unwrap();
+                resumed
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        json!({"op":10,"d":{"heartbeat_interval":120000}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let resume: serde_json::Value =
+                    serde_json::from_slice(&resumed.next().await.unwrap().unwrap().into_data())
+                        .unwrap();
+                assert_eq!(resume["op"], 6);
+                assert_eq!(resume["d"]["session_id"], "session-1");
+                assert_eq!(resume["d"]["seq"], 1);
+                for sequence in [2, 3] {
+                    resumed.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE","d":{"id":format!("message-{sequence}"),"content":"replayed"}}).to_string().into())).await.unwrap();
+                }
+                loop {
+                    match resumed.next().await {
+                        None
+                        | Some(Err(_))
+                        | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => break,
+                        Some(Ok(message)) => {
+                            assert_eq!(
+                                serde_json::from_slice::<serde_json::Value>(&message.into_data())
+                                    .unwrap()["op"],
+                                1
+                            );
+                            let _ = resumed
+                                .send(tokio_tungstenite::tungstenite::Message::Text(
+                                    json!({"op":11,"d":null}).to_string().into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            }
+        };
+        let client = async {
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            let (status, body) = output(&answer, token.as_bytes());
+            assert_eq!(status, 200);
+            let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if platform == "slack" {
+                assert_eq!(event["acknowledge"], "env-1");
+                let replay = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &request,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                assert_eq!(
+                    *output(&replay, token.as_bytes()).1,
+                    *body,
+                    "unacknowledged event must not disappear"
+                );
+                let ack = Request::Socket {
+                    acknowledge: Some("env-1".into()),
+                    resume: None,
+                };
+                let next = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &ack,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                let next: serde_json::Value =
+                    serde_json::from_slice(&output(&next, token.as_bytes()).1).unwrap();
+                assert_eq!(next["acknowledge"], "env-2");
+            } else {
+                assert_eq!(event["cursor"]["session"], "session-1");
+                assert_eq!(event["cursor"]["sequence"], 2);
+                delivered.notify_one();
+                heartbeat_observed.notified().await;
+                for (committed, expected) in [(1, 2), (2, 3)] {
+                    let rewind = Request::Socket {
+                        acknowledge: None,
+                        resume: Some(rtk_custodian::adapter::platform::Cursor {
+                            session: "session-1".into(),
+                            sequence: committed,
+                        }),
+                    };
+                    let answer = gate
+                        .call(call(
+                            &creator,
+                            &cell,
+                            &p,
+                            &profile,
+                            &rewind,
+                            UseEffect::Internal,
+                            &env,
+                        ))
+                        .await;
+                    let replay: serde_json::Value =
+                        serde_json::from_slice(&output(&answer, token.as_bytes()).1).unwrap();
+                    assert_eq!(replay["cursor"]["sequence"], expected);
+                }
+            }
+            if platform == "slack" {
+                c.revoke(p.handle).await.unwrap();
+            } else {
+                c.burn(p.handle).await.unwrap();
+            }
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert!(matches!(answer.result, UseResult::Refused(_)));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
+        gate.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_new_journaled_duplicate_tolerant_attempt_can_repeat_an_ambiguous_post() {
+    for platform in ["slack", "sms"] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = Fake::start(&ca, {
+            let count = count.clone();
+            move |_| {
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Reply::Json(429, json!({"error":"ratelimited"}))
+                } else {
+                    Reply::Json(200, json!({"ok":true,"ts":"posted"}))
+                }
+            }
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: "sender".into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let request = Request::Post {
+            target: "recipient".into(),
+            text: "hello".into(),
+            files: vec![],
+        };
+        let value = random32();
+        // Header credentials must be printable; the value still originates only in custody.
+        let value = data_encoding::HEXLOWER.encode(&value);
+        let (creator, cell, p) = install(
+            &c,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            value.as_bytes(),
+        )
+        .await;
+        let mut use_call = call(&creator, &cell, &p, &profile, &request, effect(), &env);
+        let first = c.use_secret(use_call.clone()).await;
+        assert!(matches!(
+            first.result,
+            UseResult::Refused(rtk_types::Outcome::OutcomeUnknown { .. })
+        ));
+        use_call.passport.statement.nonce = random32();
+        use_call.passport =
+            rtk_proto::Signed::sign(use_call.passport.statement, &cell.key).unwrap();
+        let same = c.use_secret(use_call.clone()).await;
+        assert!(matches!(
+            same.result,
+            UseResult::Refused(rtk_types::Outcome::OutcomeUnknown { .. })
+        ));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        use_call.passport.statement.nonce = random32();
+        if let UseEffect::Journaled { attempt_id, .. } = &mut use_call.passport.statement.effect {
+            *attempt_id = AttemptId::from_bytes(random16());
+        }
+        use_call.passport =
+            rtk_proto::Signed::sign(use_call.passport.statement, &cell.key).unwrap();
+        let next = c.use_secret(use_call).await;
+        if platform == "slack" {
+            assert_eq!(output(&next, value.as_bytes()).0, 200);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        } else {
+            assert!(matches!(
+                next.result,
+                UseResult::Refused(rtk_types::Outcome::OutcomeUnknown { .. })
+            ));
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twilio_mms_sends_hosted_media_urls_with_custodian_basic_auth() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let secret = data_encoding::HEXLOWER.encode(&random32());
+    let fake = Fake::start(&ca, {
+        let secret = secret.clone();
+        move |seen| {
+            assert_eq!(seen.path, "/2010-04-01/Accounts/account/Messages.json");
+            assert_eq!(
+                seen.authorization.as_deref(),
+                Some(
+                    format!(
+                        "Basic {}",
+                        data_encoding::BASE64.encode(format!("account:{secret}").as_bytes())
+                    )
+                    .as_str()
+                )
+            );
+            let fields = url::form_urlencoded::parse(&seen.body)
+                .into_owned()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(fields["From"], "+15550000001");
+            assert_eq!(fields["To"], "+15550000002");
+            assert_eq!(fields["MediaUrl"], "https://media.example.test/attachment");
+            Reply::Json(201, json!({"sid":"message-1"}))
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "twilio".into(),
+        account: "account".into(),
+        gateway: "+15550000001".into(),
+        gateway_pin: fake.pin,
+    };
+    let request = Request::PostMedia {
+        target: "+15550000002".into(),
+        text: "a file".into(),
+        urls: vec!["https://media.example.test/attachment".into()],
+    };
+    let (creator, cell, p) = install(
+        &c,
+        &env,
+        &profile,
+        fake.destination(),
+        &request,
+        secret.as_bytes(),
+    )
+    .await;
+    let result = c
+        .use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            effect(),
+            &env,
+        ))
+        .await;
+    assert_eq!(output(&result, secret.as_bytes()).0, 201);
+    let raw = Request::Post {
+        target: "+15550000002".into(),
+        text: "a file".into(),
+        files: vec![File {
+            name: "file.txt".into(),
+            media_type: "text/plain".into(),
+            bytes: vec![1],
+        }],
+    };
+    let refused = c
+        .use_secret(call(&creator, &cell, &p, &profile, &raw, effect(), &env))
+        .await;
+    assert_eq!(refusal(&refused), rtk_types::Outcome::CapabilityAbsent);
+    assert_eq!(
+        fake.seen().len(),
+        1,
+        "an unavailable raw upload must not reach the provider"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_posts() {
+    for (platform, safe, forbidden) in [
+        (
+            "slack",
+            "/files-pri/team/file/note.txt",
+            "/api/chat.postMessage?channel=C&text=attack",
+        ),
+        (
+            "github",
+            "/repos/owner/repo/contents/note.txt",
+            "/repos/owner/other/contents/note.txt",
+        ),
+        (
+            "discord",
+            "/attachments/channel/file/note.txt",
+            "/api/v10/channels/channel/messages",
+        ),
+        (
+            "teams",
+            "/v3/attachments/file/views/original",
+            "/v3/conversations/channel/activities",
+        ),
+        (
+            "matrix",
+            "/_matrix/client/v1/media/download/server/file",
+            "/_matrix/client/v3/rooms/room/send/m.room.message/1",
+        ),
+        ("sms", "/v2/media/file", "/v2/messages"),
+        (
+            "twilio",
+            "/2010-04-01/Accounts/account/Messages/message/Media/file",
+            "/2010-04-01/Accounts/account/Messages.json",
+        ),
+        (
+            "telegram",
+            "/file/anything",
+            "/sendMessage?chat_id=1&text=attack",
+        ),
+    ] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |seen| {
+            assert_eq!(seen.method, "GET");
+            assert_eq!(seen.path, safe);
+            assert_eq!(seen.authorization.is_some(), platform != "discord");
+            Reply::Raw(200, vec![], b"downloaded file".to_vec())
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: if platform == "github" {
+                "owner/repo"
+            } else {
+                "account"
+            }
+            .into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let request = Request::Download {
+            url: format!("{}{forbidden}", fake.origin),
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            b"test-download-credential",
+        )
+        .await;
+        for path in [
+            forbidden,
+            "/api/chat.delete",
+            "/bot/sendMessage",
+            "/files/../api/chat.postMessage",
+            "/files/%252e%252e/api/chat.postMessage",
+        ] {
+            let request = Request::Download {
+                url: format!("{}{path}", fake.origin),
+            };
+            let answer = custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert!(
+                matches!(answer.result, UseResult::Refused(_)),
+                "{platform}: {path}"
+            );
+        }
+        let mutation = Request::Post {
+            target: "channel".into(),
+            text: "not authorized".into(),
+            files: vec![],
+        };
+        for effect in [UseEffect::Internal, effect()] {
+            let answer = custodian
+                .use_secret(call(
+                    &creator, &cell, &policy, &profile, &mutation, effect, &env,
+                ))
+                .await;
+            assert!(
+                matches!(answer.result, UseResult::Refused(_)),
+                "download grant must not authorize send"
+            );
+        }
+        assert!(fake.seen().is_empty());
+        if platform != "telegram" {
+            let request = Request::Download {
+                url: format!("{}{safe}", fake.origin),
+            };
+            let answer = custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert_eq!(
+                output(&answer, b"test-download-credential").1.as_slice(),
+                b"downloaded file"
+            );
+            assert_eq!(fake.seen().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_attachments_use_the_creator_pinned_file_origin() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let api = Fake::start(&ca, |_| {
+        panic!("file downloads do not go to the API origin")
+    })
+    .await;
+    let files = Fake::start(&ca, |seen| {
+        assert_eq!(seen.method, "GET");
+        assert!(seen.path.starts_with("/user-attachments/"));
+        Reply::Raw(200, vec![], b"github file".to_vec())
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&api.origin, &files.origin],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "github".into(),
+        account: "owner/repo".into(),
+        gateway: files.origin.clone(),
+        gateway_pin: files.pin,
+    };
+    let request = Request::Download {
+        url: format!("{}/user-attachments/assets/attachment", files.origin),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        api.destination(),
+        &request,
+        b"test-file-credential",
+    )
+    .await;
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(
+        output(&answer, b"test-file-credential").1.as_slice(),
+        b"github file"
+    );
+    let request = Request::Download {
+        url: format!("{}/repos/owner/repo/issues/1", files.origin),
+    };
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert!(matches!(answer.result, UseResult::Refused(_)));
+    assert_eq!(files.seen().len(), 1);
+    assert!(api.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twilio_message_lookup_uses_a_fixed_read_only_resource() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |seen| {
+        assert_eq!(seen.method, "GET");
+        assert_eq!(
+            seen.path,
+            "/2010-04-01/Accounts/account/Messages/message-17.json"
+        );
+        Reply::Json(200, json!({"sid":"message-17","direction":"inbound"}))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "twilio".into(),
+        account: "account".into(),
+        gateway: "https://callback.example.test/inbound".into(),
+        gateway_pin: [0; 32],
+    };
+    let request = Request::TwilioMessage {
+        sid: "message-17".into(),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &request,
+        b"test-read-credential",
+    )
+    .await;
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(output(&answer, b"test-read-credential").0, 200);
+    assert_eq!(fake.seen().len(), 1);
+}

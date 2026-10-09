@@ -1,0 +1,843 @@
+use super::*;
+use rtk_net::{HttpRequest, Limits, SendProgress};
+use serde_json::{Value, json};
+
+fn segment(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+fn repo(s: &str) -> Result<String> {
+    let fields: Vec<_> = s.split('/').collect();
+    if fields.len() != 2
+        || fields.iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return Err(outside());
+    }
+    Ok(format!("{}/{}", fields[0], fields[1]))
+}
+/// E1 permits only provider file reads. The caller cannot choose an API method by URL.
+fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
+    let path = url.path();
+    // Reject ambiguous routing/decoding and API query methods, including encoded separators.
+    if url.fragment().is_some()
+        || path.contains('%')
+        || path.contains('\\')
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+        || (url.query().is_some() && platform != "discord")
+    {
+        return Err(outside());
+    }
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|tail| !tail.is_empty())
+    };
+    let allowed = match platform {
+        "slack" => ["/files-pri/", "/files-tmb/", "/files/"]
+            .iter()
+            .any(|p| under(p)),
+        "github" => {
+            under(&format!("/repos/{}/contents/", repo(account)?))
+                || under("/user-attachments/assets/")
+                || under("/user-attachments/files/")
+                || under("/files/")
+                || (url.host_str() == Some("raw.githubusercontent.com")
+                    && under(&format!("/{}/", repo(account)?)))
+        }
+        "discord" => {
+            under("/attachments/")
+                && url
+                    .query_pairs()
+                    .all(|(k, _)| matches!(k.as_ref(), "ex" | "is" | "hm"))
+        }
+        "teams" => under("/v3/attachments/") && path.contains("/views/"),
+        "matrix" => [
+            "/_matrix/client/v1/media/download/",
+            "/_matrix/media/v3/download/",
+            "/_matrix/media/r0/download/",
+        ]
+        .iter()
+        .any(|p| under(p)),
+        "sms" => path
+            .strip_prefix("/v2/media/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+        "twilio" => {
+            let prefix = format!("/2010-04-01/Accounts/{}/Messages/", segment(account));
+            path.strip_prefix(&prefix).is_some_and(|tail| {
+                let fields: Vec<_> = tail.split('/').collect();
+                fields.len() == 3
+                    && !fields[0].is_empty()
+                    && fields[1] == "Media"
+                    && !fields[2].is_empty()
+            })
+        }
+        // Telegram uses the dedicated getFile + /file/bot… grammar only.
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(outside()) }
+}
+fn json_bytes(v: &Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|_| outside())
+}
+fn object(status: u16, body: &[u8]) -> Result<Value> {
+    if !(200..300).contains(&status) {
+        return Err(fixed_error());
+    }
+    serde_json::from_slice(body).map_err(|_| fixed_error())
+}
+fn field(v: &Value, name: &str) -> Result<String> {
+    v.pointer(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .map(str::to_owned)
+        .ok_or_else(fixed_error)
+}
+fn multipart(files: &[File], payload: Option<&Value>) -> Result<(String, Vec<u8>)> {
+    // Delimiter is selected from the file hashes and rejected if present in any part.
+    let mut seed = Vec::new();
+    for f in files {
+        seed.extend(rtk_crypto::sha256(&f.bytes));
+    }
+    let boundary = format!(
+        "rtk-{}",
+        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&seed))
+    );
+    let mut body = Vec::new();
+    if let Some(payload) = payload {
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n").as_bytes());
+        body.extend(json_bytes(payload)?);
+        body.extend(b"\r\n");
+    }
+    for (index, file) in files.iter().enumerate() {
+        if file
+            .bytes
+            .windows(boundary.len())
+            .any(|b| b == boundary.as_bytes())
+            || file.name.contains(['"', '\\'])
+            || file.media_type.contains(['"', '\\'])
+        {
+            return Err(outside());
+        }
+        let name = if payload.is_some() {
+            format!("files[{index}]")
+        } else {
+            "file".into()
+        };
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",file.name,file.media_type).as_bytes());
+        body.extend(&file.bytes);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{boundary}--\r\n").as_bytes());
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
+}
+impl Custodian {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn platform_http(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let Destination::Origin {
+            origin,
+            identity_pin,
+        } = dest
+        else {
+            return Err(outside());
+        };
+        let url = Zeroizing::new(if plan.platform == "telegram" {
+            let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+            if token
+                .bytes()
+                .any(|b| !b.is_ascii_alphanumeric() && !b"_:-".contains(&b))
+            {
+                return Err(outside());
+            }
+            if let Some(file) = path.strip_prefix("/file/") {
+                format!("{}/file/bot{token}/{file}", origin.trim_end_matches('/'))
+            } else {
+                format!("{}/bot{token}{path}", origin.trim_end_matches('/'))
+            }
+        } else {
+            format!("{}{path}", origin.trim_end_matches('/'))
+        });
+        let destination = rtk_net::Destination::parse(&url)?;
+        if destination.protocol() != rtk_net::Protocol::Https
+            || destination.origin() != rtk_net::Destination::parse(origin)?.origin()
+        {
+            return Err(outside());
+        }
+        let mut request = HttpRequest::new(
+            http::Method::from_bytes(method.as_bytes()).map_err(|_| outside())?,
+            destination,
+            Zeroizing::new(body),
+        );
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_str(content_type).map_err(|_| outside())?,
+        );
+        let auth = if plan.platform == "twilio" {
+            let mut login = Zeroizing::new(plan.account.as_bytes().to_vec());
+            login.push(b':');
+            login.extend(value.expose());
+            Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
+        } else {
+            let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
+            Zeroizing::new(format!(
+                "{} {token}",
+                if plan.platform == "discord" {
+                    "Bot"
+                } else {
+                    "Bearer"
+                }
+            ))
+        };
+        let mut header = http::HeaderValue::from_str(&auth).map_err(|_| outside())?;
+        header.set_sensitive(true);
+        if plan.platform != "telegram"
+            && !(plan.platform == "discord" && matches!(plan.request, Request::Download { .. }))
+        {
+            request.headers.insert(http::header::AUTHORIZATION, header);
+        }
+        if plan.platform == "github" && matches!(plan.request, Request::Download { .. }) {
+            request.headers.insert(
+                http::header::ACCEPT,
+                http::HeaderValue::from_static("application/vnd.github.raw+json"),
+            );
+        }
+        let network = self
+            .network(Some(*identity_pin))
+            .ok_or(Error::from(Outcome::CapabilityAbsent))?;
+        let limits = Limits {
+            request_bytes: MAX_DOCUMENT,
+            response_bytes: MAX_DOCUMENT,
+            ..Default::default()
+        };
+        let response = network
+            .send(request, limits, SendProgress::default())
+            .await
+            .map_err(|e| {
+                if matches!(
+                    plan.request,
+                    Request::Download { .. } | Request::TelegramFile { .. }
+                ) && e.kind == rtk_net::ErrorKind::ResponseTooLarge
+                {
+                    Error::from(Outcome::Overloaded)
+                } else if e.is_pre_send() {
+                    Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT)
+                } else {
+                    Error::unknown("platform request may have arrived")
+                }
+            })?;
+        Ok((response.status.as_u16(), response.body))
+    }
+    pub(super) async fn platform_transfer(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        match &plan.request {
+            Request::PostMedia { target, text, urls } => {
+                if plan.platform == "sms" {
+                    self.platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        "/v2/messages",
+                        "application/json",
+                        json_bytes(
+                            &json!({"from":plan.account,"to":target,"text":text,"media_urls":urls}),
+                        )?,
+                    )
+                    .await
+                } else {
+                    let body = {
+                        let mut form = url::form_urlencoded::Serializer::new(String::new());
+                        form.append_pair("To", target)
+                            .append_pair("From", &plan.gateway)
+                            .append_pair("Body", text);
+                        for url in urls {
+                            form.append_pair("MediaUrl", url);
+                        }
+                        form.finish().into_bytes()
+                    };
+                    self.platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        &format!(
+                            "/2010-04-01/Accounts/{}/Messages.json",
+                            segment(&plan.account)
+                        ),
+                        "application/x-www-form-urlencoded",
+                        body,
+                    )
+                    .await
+                }
+            }
+            Request::TelegramFile { file_id } => {
+                let (status, bytes) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "GET",
+                        &format!("/getFile?file_id={}", segment(file_id)),
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                let response = object(status, &bytes)?;
+                if response.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(fixed_error());
+                }
+                let path = field(&response, "/result/file_path")?;
+                if path
+                    .split('/')
+                    .any(|p| p.is_empty() || matches!(p, "." | ".."))
+                    || path.contains(['?', '#', '\\'])
+                {
+                    return Err(outside());
+                }
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    "GET",
+                    &format!("/file/{path}"),
+                    "application/octet-stream",
+                    vec![],
+                )
+                .await
+            }
+            Request::Poll { cursor } => {
+                let path = match plan.platform.as_str() {
+                    "matrix" => format!(
+                        "/_matrix/client/v3/sync?timeout=5000{}",
+                        cursor
+                            .as_ref()
+                            .map(|s| format!("&since={}", segment(s)))
+                            .unwrap_or_default()
+                    ),
+                    "telegram" => format!(
+                        "/getUpdates?timeout=5&limit=16{}",
+                        cursor
+                            .as_ref()
+                            .map(|s| format!("&offset={}", segment(s)))
+                            .unwrap_or_default()
+                    ),
+                    _ => return Err(outside()),
+                };
+                self.platform_http(plan, dest, value, "GET", &path, "application/json", vec![])
+                    .await
+            }
+            Request::Delete { target, post } => {
+                let (method, path, body) = match plan.platform.as_str() {
+                    "slack" => (
+                        "POST",
+                        "/api/chat.delete".into(),
+                        json_bytes(&json!({"channel":target,"ts":post}))?,
+                    ),
+                    "github" => (
+                        "DELETE",
+                        format!(
+                            "/repos/{}/issues/comments/{}",
+                            repo(&plan.account)?,
+                            segment(post)
+                        ),
+                        vec![],
+                    ),
+                    "discord" => (
+                        "DELETE",
+                        format!(
+                            "/api/v10/channels/{}/messages/{}",
+                            segment(target),
+                            segment(post)
+                        ),
+                        vec![],
+                    ),
+                    "teams" => (
+                        "DELETE",
+                        format!(
+                            "/v3/conversations/{}/activities/{}",
+                            segment(target),
+                            segment(post)
+                        ),
+                        vec![],
+                    ),
+                    "matrix" => (
+                        "PUT",
+                        format!(
+                            "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+                            segment(target),
+                            segment(post),
+                            effect_id(plan)?
+                        ),
+                        json_bytes(&json!({}))?,
+                    ),
+                    "telegram" => (
+                        "POST",
+                        "/deleteMessage".into(),
+                        json_bytes(
+                            &json!({"chat_id":target,"message_id":post.parse::<u64>().map_err(|_|outside())?}),
+                        )?,
+                    ),
+                    _ => return Err(Outcome::CapabilityAbsent.into()),
+                };
+                self.platform_http(plan, dest, value, method, &path, "application/json", body)
+                    .await
+            }
+            Request::TwilioMessage { sid } => {
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    "GET",
+                    &format!(
+                        "/2010-04-01/Accounts/{}/Messages/{}.json",
+                        segment(&plan.account),
+                        segment(sid)
+                    ),
+                    "application/json",
+                    vec![],
+                )
+                .await
+            }
+            Request::Download { url } => {
+                let Destination::Origin { origin, .. } = dest else {
+                    return Err(outside());
+                };
+                let destination = rtk_net::Destination::parse(url)?;
+                let parsed = url::Url::parse(url).map_err(|_| outside())?;
+                download_path(&plan.platform, &plan.account, &parsed)?;
+                let download_dest = if destination.origin()
+                    == rtk_net::Destination::parse(origin)?.origin()
+                {
+                    dest.clone()
+                } else if matches!(plan.platform.as_str(), "slack" | "github" | "discord")
+                    && destination.origin() == rtk_net::Destination::parse(&plan.gateway)?.origin()
+                    && rtk_net::Destination::parse(&plan.gateway)?.protocol()
+                        == rtk_net::Protocol::Https
+                {
+                    Destination::Origin {
+                        origin: destination.origin().as_str().into(),
+                        identity_pin: plan.gateway_pin,
+                    }
+                } else {
+                    return Err(outside());
+                };
+                let path = destination
+                    .url()
+                    .strip_prefix(destination.origin().as_str())
+                    .ok_or_else(outside)?;
+                self.platform_http(
+                    plan,
+                    &download_dest,
+                    value,
+                    "GET",
+                    path,
+                    "application/octet-stream",
+                    vec![],
+                )
+                .await
+            }
+            Request::Upload { target, file } => {
+                let uploaded = self.upload_file(plan, dest, value, target, file).await?;
+                Ok((200, Zeroizing::new(json_bytes(&uploaded)?)))
+            }
+            Request::Post {
+                target,
+                text,
+                files,
+            } => {
+                if plan.platform == "discord" && !files.is_empty() {
+                    let attachments: Vec<_> = files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| json!({"id":i,"filename":f.name}))
+                        .collect();
+                    let payload = json!({"content":text,"attachments":attachments,"allowed_mentions":{"parse":[]}});
+                    let (content_type, body) = multipart(files, Some(&payload))?;
+                    return self
+                        .platform_http(
+                            plan,
+                            dest,
+                            value,
+                            "POST",
+                            &format!("/api/v10/channels/{}/messages", segment(target)),
+                            &content_type,
+                            body,
+                        )
+                        .await;
+                }
+                let mut uploads = Vec::new();
+                for file in files {
+                    // Any failed later step follows a potentially visible upload. E3 owns the
+                    // ambiguity; this adapter never retries a partial multi-call publication.
+                    uploads.push(
+                        self.upload_file(plan, dest, value, target, file)
+                            .await
+                            .map_err(|_| Error::unknown("platform transfer incomplete"))?,
+                    );
+                }
+                let mut text = text.clone();
+                let (path, body, content_type) = match plan.platform.as_str() {
+                    "slack" => {
+                        // Platform control tokens must remain literal mirrored prose.
+                        text = text
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        for uploaded in &uploads {
+                            if let Some(url) = uploaded.get("url").and_then(Value::as_str) {
+                                text.push_str(&format!("\n{url}"));
+                            }
+                        }
+                        (
+                            "/api/chat.postMessage".into(),
+                            json_bytes(
+                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false}),
+                            )?,
+                            "application/json",
+                        )
+                    }
+                    "github" => {
+                        for uploaded in &uploads {
+                            text.push_str(&format!("\n{}", field(uploaded, "/url")?));
+                        }
+                        (
+                            format!(
+                                "/repos/{}/issues/{}/comments",
+                                repo(&plan.account)?,
+                                segment(target)
+                            ),
+                            json_bytes(&json!({"body":text}))?,
+                            "application/json",
+                        )
+                    }
+                    "discord" => (
+                        format!("/api/v10/channels/{}/messages", segment(target)),
+                        json_bytes(&json!({"content":text,"allowed_mentions":{"parse":[]}}))?,
+                        "application/json",
+                    ),
+                    "teams" => (
+                        format!("/v3/conversations/{}/activities", segment(target)),
+                        json_bytes(&json!({"type":"message","text":text,"attachments":uploads}))?,
+                        "application/json",
+                    ),
+                    "sms" => {
+                        let urls = uploads
+                            .iter()
+                            .map(|u| field(u, "/url"))
+                            .collect::<Result<Vec<_>>>()?;
+                        (
+                            "/v2/messages".into(),
+                            json_bytes(
+                                &json!({"from":plan.account,"to":target,"text":text,"media_urls":urls}),
+                            )?,
+                            "application/json",
+                        )
+                    }
+                    "twilio" => {
+                        let mut form = url::form_urlencoded::Serializer::new(String::new());
+                        form.append_pair("To", target).append_pair("Body", &text);
+                        // The creator-fixed gateway is the sending telephone number in this profile.
+                        form.append_pair("From", &plan.gateway);
+                        for u in &uploads {
+                            form.append_pair("MediaUrl", &field(u, "/url")?);
+                        }
+                        (
+                            format!(
+                                "/2010-04-01/Accounts/{}/Messages.json",
+                                segment(&plan.account)
+                            ),
+                            form.finish().into_bytes(),
+                            "application/x-www-form-urlencoded",
+                        )
+                    }
+                    "matrix" => {
+                        for (i, uploaded) in uploads.iter().enumerate() {
+                            let payload = json_bytes(
+                                &json!({"org.ratatoskr.bridge":true,"msgtype":"m.file","body":files[i].name,"url":field(uploaded,"/url")?,"info":{"mimetype":files[i].media_type,"size":files[i].bytes.len()}}),
+                            )?;
+                            self.platform_http(
+                                plan,
+                                dest,
+                                value,
+                                "PUT",
+                                &format!(
+                                    "/_matrix/client/v3/rooms/{}/send/m.room.message/{}-file-{i}",
+                                    segment(target),
+                                    effect_id(plan)?
+                                ),
+                                "application/json",
+                                payload,
+                            )
+                            .await
+                            .map_err(|_| Error::unknown("matrix file publication ambiguous"))?;
+                        }
+                        (
+                            format!(
+                                "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
+                                segment(target),
+                                effect_id(plan)?
+                            ),
+                            json_bytes(
+                                &json!({"org.ratatoskr.bridge":true,"msgtype":"m.text","body":text}),
+                            )?,
+                            "application/json",
+                        )
+                    }
+                    "telegram" => (
+                        "/sendMessage".into(),
+                        json_bytes(
+                            &json!({"chat_id":target,"text":text,"link_preview_options":{"is_disabled":true}}),
+                        )?,
+                        "application/json",
+                    ),
+                    _ => return Err(outside()),
+                };
+                let result = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        if plan.platform == "matrix" {
+                            "PUT"
+                        } else {
+                            "POST"
+                        },
+                        &path,
+                        content_type,
+                        body,
+                    )
+                    .await;
+                if uploads.is_empty() {
+                    result
+                } else {
+                    result.map_err(|_| Error::unknown("publication after upload ambiguous"))
+                }
+            }
+            _ => Err(outside()),
+        }
+    }
+    async fn upload_file(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        target: &str,
+        file: &File,
+    ) -> Result<Value> {
+        match plan.platform.as_str() {
+            "matrix" => {
+                let (status, bytes) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        &format!("/_matrix/media/v3/upload?filename={}", segment(&file.name)),
+                        &file.media_type,
+                        file.bytes.clone(),
+                    )
+                    .await?;
+                Ok(json!({"url":field(&object(status,&bytes)?,"/content_uri")?}))
+            }
+            "telegram" => {
+                let (content_type, body) = multipart(std::slice::from_ref(file), None)?;
+                let marker = b"name=\"file\"";
+                let at = body
+                    .windows(marker.len())
+                    .position(|b| b == marker)
+                    .ok_or_else(outside)?;
+                let mut renamed = body[..at].to_vec();
+                renamed.extend(b"name=\"document\"");
+                renamed.extend(&body[at + marker.len()..]);
+                let boundary = content_type.split("boundary=").nth(1).ok_or_else(outside)?;
+                if target.contains(['\r', '\n']) {
+                    return Err(outside());
+                }
+                let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{target}\r\n").into_bytes();
+                body.extend(renamed);
+                let (status, bytes) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        "/sendDocument",
+                        &content_type,
+                        body,
+                    )
+                    .await?;
+                let response = object(status, &bytes)?;
+                if response.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(fixed_error());
+                }
+                Ok(json!({"id":response.pointer("/result/message_id").ok_or_else(fixed_error)?}))
+            }
+            "slack" => {
+                let body = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("filename", &file.name)
+                    .append_pair("length", &file.bytes.len().to_string())
+                    .finish()
+                    .into_bytes();
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        "/api/files.getUploadURLExternal",
+                        "application/x-www-form-urlencoded",
+                        body,
+                    )
+                    .await?;
+                let metadata = object(status, &body)?;
+                if metadata.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(fixed_error());
+                }
+                let upload = rtk_net::Destination::parse(&field(&metadata, "/upload_url")?)?;
+                let gateway = rtk_net::Destination::parse(&plan.gateway)?;
+                if upload.protocol() != rtk_net::Protocol::Https
+                    || upload.origin() != gateway.origin()
+                {
+                    return Err(outside());
+                }
+                let network = self
+                    .network(Some(plan.gateway_pin))
+                    .ok_or(Error::from(Outcome::CapabilityAbsent))?;
+                let request = HttpRequest::new(
+                    http::Method::POST,
+                    upload,
+                    Zeroizing::new(file.bytes.clone()),
+                );
+                let response = network
+                    .send(
+                        request,
+                        Limits {
+                            request_bytes: MAX_DOCUMENT,
+                            response_bytes: MAX_DOCUMENT,
+                            ..Default::default()
+                        },
+                        SendProgress::default(),
+                    )
+                    .await?;
+                if !response.status.is_success() {
+                    return Err(Error::unknown("file upload ambiguous"));
+                }
+                let id = field(&metadata, "/file_id")?;
+                let payload = json_bytes(
+                    &json!({"files":[{"id":id,"title":file.name}],"channel_id":target}),
+                )?;
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        "/api/files.completeUploadExternal",
+                        "application/json",
+                        payload,
+                    )
+                    .await
+                    .map_err(|_| Error::unknown("file completion ambiguous"))?;
+                let done = object(status, &body)
+                    .map_err(|_| Error::unknown("file completion ambiguous"))?;
+                if done.get("ok") != Some(&Value::Bool(true)) {
+                    return Err(Error::unknown("file completion ambiguous"));
+                }
+                Ok(json!({"id":id}))
+            }
+            "github" => {
+                let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&file.bytes));
+                let path = format!(
+                    "/repos/{}/contents/.ratatoskr/attachments/{digest}-{}",
+                    repo(&plan.account)?,
+                    segment(&file.name)
+                );
+                let body = json_bytes(
+                    &json!({"message":"Add bridge attachment","content":data_encoding::BASE64.encode(&file.bytes)}),
+                )?;
+                let (status, bytes) = self
+                    .platform_http(plan, dest, value, "PUT", &path, "application/json", body)
+                    .await?;
+                let reply = object(status, &bytes)?;
+                Ok(
+                    json!({"url":field(&reply,"/content/html_url")?,"id":field(&reply,"/content/sha")?}),
+                )
+            }
+            "teams" => {
+                let body = json_bytes(
+                    &json!({"name":file.name,"type":file.media_type,"originalBase64":data_encoding::BASE64.encode(&file.bytes)}),
+                )?;
+                let (status, bytes) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        &format!("/v3/conversations/{}/attachments", segment(target)),
+                        "application/json",
+                        body,
+                    )
+                    .await?;
+                let id = field(&object(status, &bytes)?, "/id")?;
+                let Destination::Origin { origin, .. } = dest else {
+                    return Err(outside());
+                };
+                Ok(
+                    json!({"name":file.name,"contentType":file.media_type,"contentUrl":format!("{}/v3/attachments/{}/views/original",origin.trim_end_matches('/'),segment(&id))}),
+                )
+            }
+            "sms" => {
+                let (content_type, body) = multipart(std::slice::from_ref(file), None)?;
+                let (status, bytes) = self
+                    .platform_http(plan, dest, value, "POST", "/v2/media", &content_type, body)
+                    .await?;
+                let response = object(status, &bytes)?;
+                Ok(json!({"url":field(&response,"/data/url")?,"id":field(&response,"/data/id")?}))
+            }
+            "discord" => {
+                let payload = json!({"attachments":[{"id":0,"filename":file.name}],"allowed_mentions":{"parse":[]}});
+                let (content_type, body) = multipart(std::slice::from_ref(file), Some(&payload))?;
+                let (status, bytes) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        "POST",
+                        &format!("/api/v10/channels/{}/messages", segment(target)),
+                        &content_type,
+                        body,
+                    )
+                    .await?;
+                let response = object(status, &bytes)?;
+                Ok(
+                    json!({"url":field(&response,"/attachments/0/url")?,"id":field(&response,"/id")?}),
+                )
+            }
+            _ => Err(Outcome::CapabilityAbsent.into()),
+        }
+    }
+}
+
+fn effect_id(plan: &PlatformPlan) -> Result<String> {
+    Ok(data_encoding::HEXLOWER.encode(
+        &plan
+            .effect
+            .ok_or(Error::from(Outcome::JournalUnavailable))?
+            .0,
+    ))
+}

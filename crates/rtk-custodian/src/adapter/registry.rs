@@ -111,6 +111,8 @@ impl Registry {
     pub(crate) fn compiled() -> Self {
         #[allow(unused_mut)]
         let mut all: Vec<Arc<dyn BoundAdapter>> = generated_http_adapters();
+        #[cfg(feature = "adapter-platform")]
+        all.push(Arc::new(super::platform::Adapter));
         #[cfg(feature = "adapter-crypto")]
         all.extend(super::crypto::adapters());
         #[cfg(feature = "adapter-decrypt")]

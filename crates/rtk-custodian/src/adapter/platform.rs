@@ -1,0 +1,627 @@
+//! Credential-owned bridge sessions and native transfers (§17.6). Requests contain only
+//! public routing, data and credential handles. The existing use path owns policy checks,
+//! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
+//! heartbeat/event tasks; session retirement cancels them.
+mod mail;
+mod socket;
+mod transfer;
+
+use super::schema::{bridge_platform, fixed_error, outside};
+use super::{AdapterManifest, BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult};
+use crate::value::SecretValue;
+use crate::{Custodian, Error, Result};
+use rtk_secrets::policy::Destination;
+use rtk_types::{Outcome, SecretHandleId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+pub const MAX_FILE: usize = 512 * 1024;
+pub const MAX_DOCUMENT: usize = 768 * 1024;
+/// Non-secret, creator-fixed routing facts for a platform use. `gateway` is the exact
+/// allowed session/upload origin (or the exact callback URL for Twilio verification).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Profile {
+    pub platform: String,
+    pub account: String,
+    pub gateway: String,
+    pub gateway_pin: [u8; 32],
+}
+impl Profile {
+    pub fn enabled(&self) -> bool {
+        enabled(&self.platform)
+    }
+    pub fn parameters(&self, request: &Request) -> Result<super::ParamMap> {
+        use rtk_secrets::policy::Parameter;
+        let content = request.encode()?;
+        Ok([
+            ("platform".into(), Parameter::Text(self.platform.clone())),
+            ("account".into(), Parameter::Text(self.account.clone())),
+            ("gateway".into(), Parameter::Text(self.gateway.clone())),
+            (
+                "gateway_pin".into(),
+                Parameter::Text(data_encoding::HEXLOWER.encode(&self.gateway_pin)),
+            ),
+            (
+                "content_sha256".into(),
+                Parameter::Text(data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&content))),
+            ),
+        ]
+        .into())
+    }
+}
+// All-features folds these arms to true, but isolated builds must keep their distinct gates.
+#[allow(clippy::match_like_matches_macro)]
+fn enabled(platform: &str) -> bool {
+    match platform {
+        "email" => cfg!(feature = "adapter-platform-email"),
+        "slack" => cfg!(feature = "adapter-platform-slack"),
+        "github" => cfg!(feature = "adapter-platform-github"),
+        "discord" => cfg!(feature = "adapter-platform-discord"),
+        "sms" => cfg!(feature = "adapter-platform-sms"),
+        "teams" => cfg!(feature = "adapter-platform-teams"),
+        "matrix" => cfg!(feature = "adapter-platform-matrix"),
+        "telegram" => cfg!(feature = "adapter-platform-telegram"),
+        "twilio" => cfg!(feature = "adapter-platform-twilio"),
+        _ => false,
+    }
+}
+
+/// Plaintext file data, never credential material. Transfers have an aggregate quota.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    pub name: String,
+    pub media_type: String,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+impl File {
+    fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || self.name.len() > 255
+            || self.media_type.len() > 255
+            || self.name.chars().any(char::is_control)
+            || self.media_type.chars().any(char::is_control)
+            || self.bytes.len() > MAX_FILE
+        {
+            return Err(outside());
+        }
+        Ok(())
+    }
+}
+/// The closed grammar carried as the use's content, bound by `content_sha256`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Request {
+    /// The bridge owns the closed notice schema. Custody accepts only its bounded encoded
+    /// notice and supplies the transport wrapper; this is a separately granted use.
+    Notify {
+        target: String,
+        #[serde(with = "serde_bytes")]
+        notice: Vec<u8>,
+    },
+    Mail {
+        from: String,
+        to: String,
+        #[serde(with = "serde_bytes")]
+        mime: Vec<u8>,
+    },
+    Mailbox {
+        mailbox: String,
+        after_uid: u32,
+        uid_validity: Option<u32>,
+        idle: bool,
+    },
+    Socket {
+        acknowledge: Option<String>,
+        resume: Option<Cursor>,
+    },
+    Poll {
+        cursor: Option<String>,
+    },
+    Post {
+        target: String,
+        text: String,
+        files: Vec<File>,
+    },
+    /// MMS APIs also accept URLs from an operator-declared media host. Uploading that
+    /// plaintext is a separate journaled bound use; no token or file-serving key belongs here.
+    PostMedia {
+        target: String,
+        text: String,
+        urls: Vec<String>,
+    },
+    Upload {
+        target: String,
+        file: File,
+    },
+    Delete {
+        target: String,
+        post: String,
+    },
+    Download {
+        url: String,
+    },
+    TelegramFile {
+        file_id: String,
+    },
+    VerifyTwilio {
+        url: String,
+        form: String,
+        signature: String,
+    },
+    /// Read one Twilio message for authenticated inbound creation-time checks.
+    TwilioMessage {
+        sid: String,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub session: String,
+    pub sequence: u64,
+}
+impl Request {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = rtk_codec::to_vec(self)?;
+        if bytes.len() > MAX_DOCUMENT {
+            return Err(outside());
+        }
+        Ok(bytes)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_DOCUMENT {
+            return Err(outside());
+        }
+        let request: Self = rtk_codec::from_slice(bytes)?;
+        match &request {
+            Self::PostMedia { target, text, urls } => {
+                atom(target, 256)?;
+                if text.len() > 32768 || urls.is_empty() || urls.len() > 16 {
+                    return Err(outside());
+                }
+                for url in urls {
+                    if url.len() > 4096
+                        || rtk_net::Destination::parse(url)?.protocol() != rtk_net::Protocol::Https
+                    {
+                        return Err(outside());
+                    }
+                }
+            }
+            Self::Notify { target, notice } => {
+                atom(target, 256)?;
+                if notice.len() > 512 {
+                    return Err(outside());
+                }
+                std::str::from_utf8(notice).map_err(|_| outside())?;
+            }
+            Self::Post {
+                target,
+                text,
+                files,
+            } => {
+                atom(target, 256)?;
+                if text.len() > 32768
+                    || files.len() > 16
+                    || files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_FILE
+                {
+                    return Err(outside());
+                }
+                for file in files {
+                    file.validate()?;
+                }
+            }
+            Self::Upload { target, file } => {
+                atom(target, 256)?;
+                file.validate()?;
+            }
+            Self::Delete { target, post } => {
+                atom(target, 256)?;
+                atom(post, 256)?;
+            }
+            Self::Mail { from, to, mime } => {
+                mail::address(from)?;
+                mail::address(to)?;
+                if mime.len() > MAX_FILE || mime.contains(&0) {
+                    return Err(outside());
+                }
+            }
+            Self::Mailbox { mailbox, .. } => {
+                atom(mailbox, 256)?;
+            }
+            Self::Socket {
+                acknowledge,
+                resume,
+            } => {
+                if let Some(id) = acknowledge {
+                    atom(id, 256)?;
+                }
+                if let Some(cursor) = resume {
+                    atom(&cursor.session, 256)?;
+                }
+            }
+            Self::Poll { cursor } => {
+                if let Some(cursor) = cursor {
+                    atom(cursor, 1024)?;
+                }
+            }
+            Self::Download { url } => {
+                if url.len() > 4096
+                    || rtk_net::Destination::parse(url)?.protocol() != rtk_net::Protocol::Https
+                {
+                    return Err(outside());
+                }
+            }
+            Self::TwilioMessage { sid } => {
+                atom(sid, 128)?;
+            }
+            Self::TelegramFile { file_id } => {
+                atom(file_id, 256)?;
+            }
+            Self::VerifyTwilio {
+                url,
+                form,
+                signature,
+            } => {
+                if url.len() > 4096 || form.len() > 256 * 1024 || signature.len() > 64 {
+                    return Err(outside());
+                }
+            }
+        }
+        Ok(request)
+    }
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::Notify { .. } => "notify",
+            Self::Mail { .. }
+            | Self::Post { .. }
+            | Self::PostMedia { .. }
+            | Self::Delete { .. } => "send",
+            Self::Mailbox { .. } | Self::Socket { .. } | Self::Poll { .. } => "receive",
+            Self::Upload { .. } => "upload",
+            Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
+                "download"
+            }
+            Self::VerifyTwilio { .. } => "verify",
+        }
+    }
+}
+fn atom(value: &str, max: usize) -> Result<()> {
+    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+        return Err(outside());
+    }
+    Ok(())
+}
+#[derive(Clone)]
+pub struct PlatformPlan {
+    platform: String,
+    account: String,
+    gateway: String,
+    gateway_pin: [u8; 32],
+    request: Request,
+    effect: Option<rtk_proto::ExtKey>,
+}
+impl PlatformPlan {
+    pub(crate) fn duplicate_tolerant(&self) -> bool {
+        let kind = match &self.request {
+            Request::Notify { .. } => rtk_delivery::OutboundKind::NotifyNotice,
+            Request::Delete { .. } => rtk_delivery::OutboundKind::BurnDeletion,
+            Request::Post { .. } | Request::Upload { .. }
+                if !matches!(self.platform.as_str(), "sms" | "twilio" | "email") =>
+            {
+                rtk_delivery::OutboundKind::BridgeChat
+            }
+            _ => return false,
+        };
+        kind.default_stance() == rtk_types::E3Stance::AtLeastOnce
+    }
+    pub(crate) fn uses_network(&self) -> bool {
+        !matches!(self.request, Request::VerifyTwilio { .. })
+    }
+}
+pub(crate) struct Adapter;
+impl BoundAdapter for Adapter {
+    fn manifest(&self) -> &'static AdapterManifest {
+        &bridge_platform::MANIFEST
+    }
+    fn plan(&self, input: &PlanInput<'_>) -> Result<Plan> {
+        // Generated schema validation enforces the closed fields and creator-fixed routing.
+        bridge_platform::Operation::parse(input.operation.name, input.params)?;
+        let field = |name: &str| match input.params.get(name) {
+            Some(rtk_secrets::policy::Parameter::Text(value)) => Ok(value.clone()),
+            _ => Err(outside()),
+        };
+        let pin = data_encoding::HEXLOWER
+            .decode(field("gateway_pin")?.as_bytes())
+            .map_err(|_| outside())?;
+        let request = Request::decode(input.content.ok_or_else(outside)?)?;
+        if request.operation() != input.operation.name {
+            return Err(outside());
+        }
+        let platform = field("platform")?;
+        if !enabled(&platform) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        if platform == "twilio"
+            && (matches!(&request,Request::Post {files,..} if !files.is_empty())
+                || matches!(&request, Request::Upload { .. }))
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        let allowed = match request {
+            Request::PostMedia { .. } => matches!(platform.as_str(), "sms" | "twilio"),
+            Request::Notify { .. } => true,
+            Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
+            Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
+            Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
+            Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
+            Request::TelegramFile { .. } => platform == "telegram",
+            _ => platform != "email",
+        };
+        if !allowed {
+            return Err(outside());
+        }
+        Ok(Plan::Platform(PlatformPlan {
+            platform,
+            account: field("account")?,
+            gateway: field("gateway")?,
+            gateway_pin: pin.try_into().map_err(|_| outside())?,
+            request,
+            effect: input.ext_key,
+        }))
+    }
+    fn finish(&self, _: &PlanInput<'_>, _: StepResult<'_>) -> Result<Finish> {
+        Err(fixed_error())
+    }
+}
+
+/// Base64 is a binary transport encoding, not a confidentiality boundary.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    pub status: u16,
+    pub body: String,
+}
+impl Output {
+    pub fn decode(bytes: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        if bytes.len() > 1024 * 1024 {
+            return Err(fixed_error());
+        }
+        let output: Self = serde_json::from_slice(bytes).map_err(|_| fixed_error())?;
+        let body = data_encoding::BASE64
+            .decode(output.body.as_bytes())
+            .map_err(|_| fixed_error())?;
+        Ok((output.status, Zeroizing::new(body)))
+    }
+}
+
+enum Session {
+    Socket(socket::Session),
+    Mailbox(mail::Session),
+}
+type SharedSession = Arc<tokio::sync::Mutex<Option<Session>>>;
+struct Slot {
+    handle: SecretHandleId,
+    stop: tokio::sync::watch::Sender<bool>,
+    touched: Timestamp,
+    session: SharedSession,
+}
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<SessionRegistry>);
+#[derive(Default)]
+struct SessionRegistry {
+    slots: BTreeMap<[u8; 32], Slot>,
+    retired: std::collections::BTreeSet<SecretHandleId>,
+}
+impl Sessions {
+    fn slot(
+        &self,
+        key: [u8; 32],
+        handle: SecretHandleId,
+        now: Timestamp,
+    ) -> Result<(SharedSession, tokio::sync::watch::Receiver<bool>)> {
+        let mut registry = self
+            .0
+            .lock()
+            .map_err(|_| Error::failed("session registry"))?;
+        if registry.retired.contains(&handle) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let slots = &mut registry.slots;
+        slots.retain(|_, s| {
+            Arc::strong_count(&s.session) > 1
+                || now.saturating_since(s.touched) < rtk_types::DurationMs::from_mins(5)
+        });
+        if let Some(slot) = slots.get_mut(&key) {
+            slot.touched = now;
+            return Ok((slot.session.clone(), slot.stop.subscribe()));
+        }
+        if slots.len() >= 64 {
+            return Err(Outcome::Overloaded.into());
+        }
+        let session = Arc::new(tokio::sync::Mutex::new(None));
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        slots.insert(
+            key,
+            Slot {
+                handle,
+                stop,
+                touched: now,
+                session: session.clone(),
+            },
+        );
+        Ok((session, stopped))
+    }
+    pub(crate) async fn retire(&self, handle: SecretHandleId) -> Result<()> {
+        let sessions = {
+            let mut registry = self
+                .0
+                .lock()
+                .map_err(|_| Error::failed("session registry"))?;
+            registry.retired.insert(handle);
+            let keys: Vec<_> = registry
+                .slots
+                .iter()
+                .filter(|(_, s)| s.handle == handle)
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| registry.slots.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for slot in &sessions {
+            slot.stop.send_replace(true);
+        }
+        for slot in sessions {
+            if let Some(session) = slot.session.lock().await.take() {
+                match session {
+                    Session::Socket(mut socket) => socket.shutdown().await,
+                    Session::Mailbox(mailbox) => drop(mailbox),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Custodian {
+    pub(crate) async fn execute_platform(
+        &self,
+        plan: &PlatformPlan,
+        destination: &Destination,
+        value: &SecretValue,
+        handle: SecretHandleId,
+    ) -> Result<Projection> {
+        let (status, body) = match &plan.request {
+            Request::Notify { target, notice } if plan.platform == "email" => {
+                mail::address(&plan.account)?;
+                mail::address(target)?;
+                let mime = format!(
+                    "From: {}\r\nTo: {target}\r\nSubject: Ratatoskr activity\r\nMIME-Version: 1.0\r\nContent-Type: application/json\r\n\r\n{}\r\n",
+                    plan.account,
+                    std::str::from_utf8(notice).map_err(|_| outside())?
+                );
+                self.platform_mail(
+                    plan,
+                    destination,
+                    value,
+                    &plan.account,
+                    target,
+                    mime.as_bytes(),
+                )
+                .await?
+            }
+            Request::Notify { target, notice } => {
+                let mut post = plan.clone();
+                post.request = Request::Post {
+                    target: target.clone(),
+                    text: std::str::from_utf8(notice).map_err(|_| outside())?.into(),
+                    files: vec![],
+                };
+                self.platform_transfer(&post, destination, value).await?
+            }
+            Request::Mail { from, to, mime } => {
+                self.platform_mail(plan, destination, value, from, to, mime)
+                    .await?
+            }
+            Request::Mailbox { .. } | Request::Socket { .. } => {
+                let key = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+                    handle,
+                    destination,
+                    &plan.platform,
+                    &plan.account,
+                    &plan.gateway,
+                    plan.gateway_pin,
+                ))?);
+                let (slot, mut stopped) =
+                    self.inner.platform_sessions.slot(key, handle, self.now())?;
+                let mut held = slot
+                    .try_lock()
+                    .map_err(|_| Error::from(Outcome::Overloaded))?;
+                // On cancellation/error, the removed session drops, including its TLS socket.
+                let session = held.take();
+                let operation = async {
+                    Ok::<_, Error>(match &plan.request {
+                        Request::Mailbox { .. } => {
+                            self.platform_mailbox(plan, destination, value, session)
+                                .await?
+                        }
+                        _ => {
+                            self.platform_socket(plan, destination, value, session)
+                                .await?
+                        }
+                    })
+                };
+                let (session, body) = tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stop| *stop) => return Err(Outcome::PolicyDenied.into()),
+                    result = operation => result?,
+                };
+                *held = Some(session);
+                (200, Zeroizing::new(body))
+            }
+            #[cfg(feature = "adapter-platform-twilio")]
+            Request::VerifyTwilio {
+                url,
+                form,
+                signature,
+            } => {
+                use hmac::{Hmac, KeyInit, Mac};
+                if url != &plan.gateway {
+                    return Err(outside());
+                }
+                let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (key, value) in url::form_urlencoded::parse(form.as_bytes()) {
+                    fields.entry(key.into()).or_default().push(value.into());
+                }
+                if fields.len() > 128 {
+                    return Err(outside());
+                }
+                let mut data = url.as_bytes().to_vec();
+                for (key, mut values) in fields {
+                    values.sort();
+                    values.dedup();
+                    for value in values {
+                        data.extend(key.as_bytes());
+                        data.extend(value.as_bytes());
+                    }
+                }
+                let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(value.expose())
+                    .map_err(|_| outside())?;
+                mac.update(&data);
+                let tag = data_encoding::BASE64
+                    .decode(signature.as_bytes())
+                    .map_err(|_| outside())?;
+                let valid = mac.verify_slice(&tag).is_ok();
+                (
+                    200,
+                    Zeroizing::new(
+                        serde_json::to_vec(&serde_json::json!({"valid":valid}))
+                            .map_err(|_| fixed_error())?,
+                    ),
+                )
+            }
+            #[cfg(not(feature = "adapter-platform-twilio"))]
+            Request::VerifyTwilio { .. } => return Err(Outcome::CapabilityAbsent.into()),
+            _ => self.platform_transfer(plan, destination, value).await?,
+        };
+        // Match the SDK HTTP boundary's ambiguous statuses. Do not cache a transient
+        // refusal as a completed use: a later journaled chat/notify attempt must reach the
+        // provider again; an at-most-once mail/phone use remains unknown for reconciliation.
+        if matches!(plan.request.operation(), "send" | "notify" | "upload")
+            && (matches!(status, 408 | 425 | 429) || status >= 500)
+        {
+            return Err(Error::unknown("transient platform outcome"));
+        }
+        // Scrub the raw response BEFORE its binary transport encoding (and again in usepath).
+        let (body, _) =
+            crate::scrub::Scrubber::new(value.expose()).scrub(&body, handle.to_string().as_bytes());
+        bridge_platform::project(
+            plan.request.operation(),
+            &serde_json::json!({
+                "status": status, "body": data_encoding::BASE64.encode(&body)
+            }),
+        )
+    }
+}

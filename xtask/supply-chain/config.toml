@@ -380,6 +380,10 @@ criteria = "safe-to-deploy"
 version = "0.11.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.charset]]
+version = "0.1.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.chrono]]
 version = "0.4.45"
 criteria = "safe-to-deploy"
@@ -466,6 +470,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.core-models]]
 version = "0.0.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.core_detect]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.cpp_demangle]]
@@ -810,6 +818,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.embedded-io]]
 version = "0.6.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.encoding_rs]]
+version = "0.8.42"
 criteria = "safe-to-deploy"
 
 [[exemptions.enum_dispatch]]
@@ -1460,6 +1472,10 @@ criteria = "safe-to-deploy"
 version = "0.6.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.mailparse]]
+version = "0.16.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.maplit]]
 version = "1.0.2"
 criteria = "safe-to-deploy"
@@ -1538,6 +1554,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.moka]]
 version = "0.12.16"
+criteria = "safe-to-deploy"
+
+[[exemptions.multiversion_no_op]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.ndk-context]]
@@ -1932,6 +1952,10 @@ criteria = "safe-to-deploy"
 version = "0.10.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.pulldown-cmark]]
+version = "0.13.4"
+criteria = "safe-to-deploy"
+
 [[exemptions.pulley-interpreter]]
 version = "49.0.2"
 criteria = "safe-to-deploy"
@@ -1954,6 +1978,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.quote]]
 version = "1.0.47"
+criteria = "safe-to-deploy"
+
+[[exemptions.quoted_printable]]
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.r-efi]]
