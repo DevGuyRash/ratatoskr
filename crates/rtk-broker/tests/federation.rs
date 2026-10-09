@@ -1370,8 +1370,11 @@ async fn revocation_priority(env: Env) {
     let body = vec![0x5a; 64 * 1024];
     for _ in 0..FLOOD {
         send_text(&mut alice, space, 1, &body).await;
+        // Keep the deliberately non-reading peer's inbound side alive while the ordinary
+        // delivery lane fills. The broker's heartbeat timeout measures inbound activity, so a
+        // slow PostgreSQL flood must not turn into a link teardown before the priority assertion.
+        fake.send(&PeerMessage::Ping).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let ack: AuthorityAck =
         open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
     assert!(!ack.deduplicated);
