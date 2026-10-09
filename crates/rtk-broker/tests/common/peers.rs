@@ -386,7 +386,10 @@ impl FakePeer {
             }
             other => panic!("expected the broker's hello, got {other:?}"),
         }
-        peer.send(&PeerMessage::AuthorityResume { positions: Default::default() }).await;
+        peer.send(&PeerMessage::AuthorityResume {
+            positions: Default::default(),
+        })
+        .await;
         if !synced {
             return Some(peer);
         }
@@ -404,8 +407,12 @@ impl FakePeer {
                     peer.send(&PeerMessage::AuthorityReady).await;
                     break;
                 }
-                PeerMessage::AuthorityReady | PeerMessage::Ping | PeerMessage::AuthorityPosition { .. } => {}
-                PeerMessage::AuthorityResume { positions } => { peer.resumed = positions; }
+                PeerMessage::AuthorityReady
+                | PeerMessage::Ping
+                | PeerMessage::AuthorityPosition { .. } => {}
+                PeerMessage::AuthorityResume { positions } => {
+                    peer.resumed = positions;
+                }
                 message => peer.pending.push_back(message),
             }
         }
@@ -455,7 +462,9 @@ impl FakePeer {
                         self.send(&PeerMessage::AuthorityReady).await;
                     }
                     PeerMessage::AuthorityReady | PeerMessage::AuthorityPosition { .. } => {}
-                    PeerMessage::AuthorityResume { positions } => { self.resumed = positions; }
+                    PeerMessage::AuthorityResume { positions } => {
+                        self.resumed = positions;
+                    }
                     message => return Some(message),
                 },
                 Message::Close(_) => return None,

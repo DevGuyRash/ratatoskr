@@ -199,9 +199,14 @@ pub enum PeerMessage {
     /// Every revocation in the sender's startup snapshot has preceded this marker.
     AuthoritySynced,
     /// Resume the sender journal after the last fully applied batch in each scope.
-    AuthorityResume { positions: BTreeMap<rtk_proto::Scope, u64> },
+    AuthorityResume {
+        positions: BTreeMap<rtk_proto::Scope, u64>,
+    },
     /// Everything through this source position precedes this checkpoint.
-    AuthorityPosition { scope: rtk_proto::Scope, position: u64 },
+    AuthorityPosition {
+        scope: rtk_proto::Scope,
+        position: u64,
+    },
     /// The receiver durably applied that snapshot; ordinary traffic may follow.
     AuthorityReady,
     /// Adopted Raft RPC for an explicitly configured cluster member, over this mutual-TLS link.
@@ -1423,9 +1428,20 @@ where
             },
         );
     tracing::info!(?peer, "peer link up");
-    let positions = federation.replayed.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&peer).cloned().unwrap_or_default();
-    if priority.send(PeerMessage::AuthorityResume { positions }).await.is_err() { return; }
+    let positions = federation
+        .replayed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&peer)
+        .cloned()
+        .unwrap_or_default();
+    if priority
+        .send(PeerMessage::AuthorityResume { positions })
+        .await
+        .is_err()
+    {
+        return;
+    }
     let (resume_tx, resume_rx) = oneshot::channel();
     let mut resume_tx = Some(resume_tx);
     // Reconnect at the receiver's last applied batch, including filtered journal entries.
@@ -1467,8 +1483,13 @@ where
             let (credential, event, route) = match next {
                 Some(ForeignEvent::Change(credential, event, route)) => (credential, *event, route),
                 Some(ForeignEvent::Position(scope, position)) => {
-                    worker_federation.replayed.lock().unwrap_or_else(|e| e.into_inner())
-                        .entry(peer).or_default().insert(scope, position);
+                    worker_federation
+                        .replayed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(peer)
+                        .or_default()
+                        .insert(scope, position);
                     continue;
                 }
                 Some(ForeignEvent::Synced) => {
@@ -1654,7 +1675,10 @@ where
     match message {
         PeerMessage::AuthorityResume { .. } => return false,
         PeerMessage::AuthorityPosition { scope, position } => {
-            return authority.send(ForeignEvent::Position(scope, position)).await.is_ok();
+            return authority
+                .send(ForeignEvent::Position(scope, position))
+                .await
+                .is_ok();
         }
         PeerMessage::AuthoritySynced => return authority.send(ForeignEvent::Synced).await.is_ok(),
         PeerMessage::AuthorityReady => {
@@ -1922,7 +1946,8 @@ where
             }
             return authority
                 .send(ForeignEvent::Change(credential, event, route))
-                .await.is_ok();
+                .await
+                .is_ok();
         }
         PeerMessage::Lookup { id, identifier } => {
             if shared.journals.require_not_fail_closed().is_err() {
@@ -2179,7 +2204,9 @@ async fn pump<P, J>(
                 break 'serve false;
             }
         }
-        if !frames.is_empty() { continue; }
+        if !frames.is_empty() {
+            continue;
+        }
         let catching_up = session.catching_up().await;
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}

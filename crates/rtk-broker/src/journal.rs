@@ -354,7 +354,10 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
-        let body = encode(&AuthorityRecord { event: event.clone(), data })?;
+        let body = encode(&AuthorityRecord {
+            event: event.clone(),
+            data,
+        })?;
         self.commit_authority_body(lease, event.scope(), key, body, validate)
             .await
     }

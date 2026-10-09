@@ -164,7 +164,9 @@ impl BudgetLedger {
         if !self.reservations.is_empty() || self.compacted_settled != 0 {
             return Err(Outcome::PolicyDenied.into());
         }
-        if amount > self.ceiling { return Err(Outcome::BudgetDenied.into()); }
+        if amount > self.ceiling {
+            return Err(Outcome::BudgetDenied.into());
+        }
         self.compacted_settled = amount;
         Ok(self)
     }
@@ -178,13 +180,16 @@ impl BudgetLedger {
         self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
     pub fn totals(&self) -> (u128, u128, u128) {
-        self.reservations.values().fold((0, u128::from(self.compacted_settled), 0), |(r, s, d), v| {
-            if v.state == ReservationState::Reserved {
-                (r + u128::from(v.maximum.amount), s, d)
-            } else {
-                (r, s + u128::from(v.settled), d + u128::from(v.disputed))
-            }
-        })
+        self.reservations.values().fold(
+            (0, u128::from(self.compacted_settled), 0),
+            |(r, s, d), v| {
+                if v.state == ReservationState::Reserved {
+                    (r + u128::from(v.maximum.amount), s, d)
+                } else {
+                    (r, s + u128::from(v.settled), d + u128::from(v.disputed))
+                }
+            },
+        )
     }
     fn committed(&self) -> u128 {
         let (r, s, _) = self.totals();

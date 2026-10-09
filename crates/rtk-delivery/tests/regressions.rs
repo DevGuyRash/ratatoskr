@@ -115,17 +115,52 @@ fn stale_register_write_cannot_win_cas() {
 
 #[test]
 fn compacted_settlements_remain_charged_when_active_rows_are_restored() {
-    let new = || BudgetLedger::new(budget(1), BudgetMode::Strict, CredentialControl::Controlled, 10, 1);
-    let cost = defensible_maximum(CostInput { max_input: Some(0), max_output: Some(0),
-        provider_output_cap: true, tool_cost: Some(6) }, Some(PriceTable {
-        version: Generation(1), input_price: 0, output_price: 0,
-    }), BudgetMode::Strict).unwrap().unwrap();
+    let new = || {
+        BudgetLedger::new(
+            budget(1),
+            BudgetMode::Strict,
+            CredentialControl::Controlled,
+            10,
+            1,
+        )
+    };
+    let cost = defensible_maximum(
+        CostInput {
+            max_input: Some(0),
+            max_output: Some(0),
+            provider_output_cap: true,
+            tool_cost: Some(6),
+        },
+        Some(PriceTable {
+            version: Generation(1),
+            input_price: 0,
+            output_price: 0,
+        }),
+        BudgetMode::Strict,
+    )
+    .unwrap()
+    .unwrap();
     let mut active = new();
     active.reserve(a(1), effect(1), cost, Ok(()), t(0)).unwrap();
     let rows: Vec<_> = active.reservations().cloned().collect();
-    let restored = new().restore_compacted_settled(4).unwrap().restore_reservations(rows.clone()).unwrap();
+    let restored = new()
+        .restore_compacted_settled(4)
+        .unwrap()
+        .restore_reservations(rows.clone())
+        .unwrap();
     assert_eq!(restored.totals(), (6, 4, 0));
     assert_eq!(restored.headroom(), 0);
-    assert_eq!(new().restore_compacted_settled(5).unwrap().restore_reservations(rows).unwrap_err().outcome(), Outcome::BudgetDenied);
-    assert_eq!(new().restore_compacted_settled(11).unwrap_err().outcome(), Outcome::BudgetDenied);
+    assert_eq!(
+        new()
+            .restore_compacted_settled(5)
+            .unwrap()
+            .restore_reservations(rows)
+            .unwrap_err()
+            .outcome(),
+        Outcome::BudgetDenied
+    );
+    assert_eq!(
+        new().restore_compacted_settled(11).unwrap_err().outcome(),
+        Outcome::BudgetDenied
+    );
 }

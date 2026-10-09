@@ -305,24 +305,49 @@ where
         let Some(command) = command else { break };
         // Group concurrent handoffs under one fence and one durable primary commit.
         // A non-delivery command is an ordering barrier, especially a burn.
-        if let Command::Deliver { recipient, seq, reply } = command {
+        if let Command::Deliver {
+            recipient,
+            seq,
+            reply,
+        } = command
+        {
             let mut batch = vec![(recipient, seq, reply)];
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
             while batch.len() < shared.limits.space_mailbox {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(Command::Deliver { recipient, seq, reply })) => batch.push((recipient, seq, reply)),
-                    Ok(Some(command)) => { pending = Some(command); break; }
+                    Ok(Some(Command::Deliver {
+                        recipient,
+                        seq,
+                        reply,
+                    })) => batch.push((recipient, seq, reply)),
+                    Ok(Some(command)) => {
+                        pending = Some(command);
+                        break;
+                    }
                     _ => break,
                 }
             }
-            let requests: Vec<_> = batch.iter().map(|(recipient, seq, _)| (*recipient, *seq)).collect();
+            let requests: Vec<_> = batch
+                .iter()
+                .map(|(recipient, seq, _)| (*recipient, *seq))
+                .collect();
             let result = actor.deliver_batch(&requests).await;
             let result = actor.fenced(result).await;
             match result {
-                Ok(results) => for ((_, _, reply), result) in batch.into_iter().zip(results) { let _ = reply.send(Ok(result)); },
-                Err(error) => for (_, _, reply) in batch { let _ = reply.send(Err(error.clone())); },
+                Ok(results) => {
+                    for ((_, _, reply), result) in batch.into_iter().zip(results) {
+                        let _ = reply.send(Ok(result));
+                    }
+                }
+                Err(error) => {
+                    for (_, _, reply) in batch {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                }
             }
-            if actor.deposed { break; }
+            if actor.deposed {
+                break;
+            }
             continue;
         }
         let stop = matches!(command, Command::LeaseLost);
@@ -740,7 +765,10 @@ where
                 seq,
                 reply,
             } => {
-                let result = self.deliver_batch(&[(recipient, seq)]).await.map(|results| results.first().copied().unwrap_or(false));
+                let result = self
+                    .deliver_batch(&[(recipient, seq)])
+                    .await
+                    .map(|results| results.first().copied().unwrap_or(false));
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::DeliveryState {
@@ -1423,7 +1451,10 @@ where
             }
         }
         let settled_key = crate::budget::settled_key(&settle.ledger, settle.request);
-        let settled = tx.get(StateTable::LedgerSlices, settled_key).await?.map(|value| (settled_key, value));
+        let settled = tx
+            .get(StateTable::LedgerSlices, settled_key)
+            .await?
+            .map(|value| (settled_key, value));
         // Preparation is rolled back. Re-read its inputs under the journal apply fence before
         // appending; only that append commits the operation and its approval consumptions.
         drop(tx);
@@ -1905,7 +1936,12 @@ where
     ) -> BrokerResult<()> {
         if matches!(record, LogRecord::Message(_)) {
             let devices: Vec<_> = self.roster.members.keys().copied().collect();
-            txn.put(StateTable::Registers, crate::delivery_outcome::candidates_key(seq), encode(&devices)?).await?;
+            txn.put(
+                StateTable::Registers,
+                crate::delivery_outcome::candidates_key(seq),
+                encode(&devices)?,
+            )
+            .await?;
         }
         let limit = u32::try_from(self.shared.limits.recipient_queue_limit).unwrap_or(u32::MAX);
         let recipients: Vec<Recipient> = self
@@ -1933,7 +1969,13 @@ where
             if crate::wire::classify(record, seq, recipient) == crate::wire::ViewClass::Skip {
                 continue;
             }
-            if txn.get_cursor(recipient.device).await?.is_some_and(|cursor| cursor >= seq) { continue; }
+            if txn
+                .get_cursor(recipient.device)
+                .await?
+                .is_some_and(|cursor| cursor >= seq)
+            {
+                continue;
+            }
             let pending = self.pending.entry(recipient.device).or_insert(0);
             if *pending >= limit {
                 continue;
@@ -2388,20 +2430,37 @@ where
         let mut results = Vec::with_capacity(requests.len());
         let mut dirty = false;
         for &(recipient, seq) in requests {
-            let rows = shared.journals.primary.read_space_from(self.space, seq, 1).await?;
+            let rows = shared
+                .journals
+                .primary
+                .read_space_from(self.space, seq, 1)
+                .await?;
             let Some(item) = rows.into_iter().find(|item| item.seq == seq) else {
-                results.push(false); continue;
+                results.push(false);
+                continue;
             };
             let record = LogRecord::decode(&item.ciphertext)?;
             if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
-                results.push(false); continue;
+                results.push(false);
+                continue;
             }
-            if !matches!(record, LogRecord::Message(_)) { results.push(true); continue; }
-            let target = rtk_types::MessageRef { space: self.space, seq, header_digest: record.digest()? };
-            let history = tx.get(StateTable::Registers, crate::delivery_outcome::key(seq)).await?
-                .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes)).transpose()?;
+            if !matches!(record, LogRecord::Message(_)) {
+                results.push(true);
+                continue;
+            }
+            let target = rtk_types::MessageRef {
+                space: self.space,
+                seq,
+                header_digest: record.digest()?,
+            };
+            let history = tx
+                .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+                .await?
+                .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+                .transpose()?;
             if history.is_some_and(|h| h.target != target || h.burned) {
-                results.push(false); continue;
+                results.push(false);
+                continue;
             }
             let key = crate::delivery_outcome::recipient_key(seq, recipient.device);
             if tx.get(StateTable::Registers, key).await?.is_none() {
@@ -2410,7 +2469,9 @@ where
             }
             results.push(true);
         }
-        if dirty { tx.commit().await?; }
+        if dirty {
+            tx.commit().await?;
+        }
         Ok(results)
     }
 
@@ -2437,9 +2498,14 @@ where
         if let Some(history) = history.filter(|h| h.target == target) {
             return Ok(Some(history.state(device)));
         }
-        let decision = rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers,
-            crate::delivery_outcome::recipient_key(target.seq, device)).await?
-            .map(|bytes| decode::<rtk_types::MessageRef>(&bytes)).transpose()?;
+        let decision = rtk_store::ApplyTxn::get_sequenced(
+            &mut tx,
+            StateTable::Registers,
+            crate::delivery_outcome::recipient_key(target.seq, device),
+        )
+        .await?
+        .map(|bytes| decode::<rtk_types::MessageRef>(&bytes))
+        .transpose()?;
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
@@ -2514,14 +2580,27 @@ where
             .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(bytes))
             .transpose()?
             .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
-        let candidates: Vec<DeviceId> = tx.get(StateTable::Registers,
-            crate::delivery_outcome::candidates_key(seq)).await?
-            .map(|bytes| decode(&bytes)).transpose()?.unwrap_or_default();
+        let candidates: Vec<DeviceId> = tx
+            .get(
+                StateTable::Registers,
+                crate::delivery_outcome::candidates_key(seq),
+            )
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
         for device in candidates {
-            let decision = tx.get(StateTable::Registers,
-                crate::delivery_outcome::recipient_key(seq, device)).await?
-                .map(|bytes| decode::<rtk_types::MessageRef>(&bytes)).transpose()?;
-            if decision == Some(target) { history.delivered.insert(device); }
+            let decision = tx
+                .get(
+                    StateTable::Registers,
+                    crate::delivery_outcome::recipient_key(seq, device),
+                )
+                .await?
+                .map(|bytes| decode::<rtk_types::MessageRef>(&bytes))
+                .transpose()?;
+            if decision == Some(target) {
+                history.delivered.insert(device);
+            }
         }
         history.burned = true;
         drop(tx);

@@ -1151,10 +1151,20 @@ async fn acknowledged_queues(env: Env) {
             now(),
         )
         .unwrap();
-        let future = rtk_proto::Receipt::new(rtk_proto::ReceiptKind::DeliveredToEndpoint,
-            rtk_proto::ReceiptSubject::Message(MessageRef { space, seq: Seq(last.seq.0 + 10_000),
-                header_digest: last.header_digest }), rtk_proto::Issuer::Device(bob_id.device), now()).unwrap();
-        let invalid = rtk_proto::Receipts { receipts: vec![Signed::sign(future, &bob_id.key).unwrap()] };
+        let future = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(MessageRef {
+                space,
+                seq: Seq(last.seq.0 + 10_000),
+                header_digest: last.header_digest,
+            }),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        let invalid = rtk_proto::Receipts {
+            receipts: vec![Signed::sign(future, &bob_id.key).unwrap()],
+        };
         assert_eq!(refused(&bob.call(&invalid).await), Outcome::Malformed);
         let receipts = rtk_proto::Receipts {
             receipts: vec![Signed::sign(receipt, &bob_id.key).unwrap()],

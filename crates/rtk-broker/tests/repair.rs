@@ -638,11 +638,16 @@ async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_
 
 /// Closing the caller after commit cannot cancel live fan-out, offline wakes, or the actor.
 async fn cancelled_send(env: Env) {
-    use std::sync::Arc;
+    use rtk_broker::wire::{Accepted, PushPlatform, PushRegister};
     use rtk_proto::Frame;
-    use rtk_broker::wire::{Accepted, PushRegister, PushPlatform};
+    use std::sync::Arc;
     let push = Arc::new(rtk_broker::RecordingPush::new());
-    let broker = env.start(Start { push: Some(push.clone()), ..Start::default() }).await;
+    let broker = env
+        .start(Start {
+            push: Some(push.clone()),
+            ..Start::default()
+        })
+        .await;
     let owner_id = env.org.identity();
     let online_id = env.org.identity();
     let offline_id = env.org.identity();
@@ -650,9 +655,15 @@ async fn cancelled_send(env: Env) {
     let mut online = Client::connect(broker.addr, &env.ca, &online_id).await;
     let mut offline = Client::connect(broker.addr, &env.ca, &offline_id).await;
     let (space, _) = space_with(&mut owner, &mut [&mut online, &mut offline]).await;
-    open_or_refusal::<Accepted>(&offline.call(&PushRegister {
-        platform: PushPlatform::Apns, token: b"test-device".to_vec(),
-    }).await).unwrap();
+    open_or_refusal::<Accepted>(
+        &offline
+            .call(&PushRegister {
+                platform: PushPlatform::Apns,
+                token: b"test-device".to_vec(),
+            })
+            .await,
+    )
+    .unwrap();
     offline.close().await;
     let before = send_text(&mut owner, space, 1, b"before").await;
     items_through(&mut online, before.annotation.statement.seq.0, WAIT).await;
@@ -664,30 +675,51 @@ async fn cancelled_send(env: Env) {
     let request = message(&owner_id, space, 1, &spec, b"committed before close");
     failpoints::set("broker.after_send_commit", Action::Sleep(1000));
     let caller = https.clone();
-    let pending = tokio::spawn(async move { caller.frames(vec![Frame::wrap(1, &request).unwrap()]).await });
+    let pending =
+        tokio::spawn(async move { caller.frames(vec![Frame::wrap(1, &request).unwrap()]).await });
     let seq = before.annotation.statement.seq.0 + 1;
     let deadline = tokio::time::Instant::now() + WAIT;
-    while env.query_count(Db::Primary, "SELECT count(*) FROM space_log WHERE space_id = $1 AND seq = $2",
-        &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(seq as i64)]).await == 0 {
+    while env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id = $1 AND seq = $2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(seq as i64),
+            ],
+        )
+        .await
+        == 0
+    {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    https.frames(vec![Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap()]).await;
+    https
+        .frames(vec![
+            Frame::wrap(2, &rtk_proto::SessionClose { reason: None }).unwrap(),
+        ])
+        .await;
     pending.await.unwrap();
     failpoints::remove("broker.after_send_commit");
     let delivered = items_through(&mut online, seq, WAIT).await;
-    assert_eq!(delivered.last().and_then(Item::body), Some(b"committed before close".to_vec()));
+    assert_eq!(
+        delivered.last().and_then(Item::body),
+        Some(b"committed before close".to_vec())
+    );
     assert_eq!(push.pings().len(), 1);
     assert_eq!(push.pings()[0].device, offline_id.device);
     let next = send_text(&mut online, space, 1, b"actor remains").await;
-    assert_eq!(next.annotation.statement.generation, before.annotation.statement.generation);
+    assert_eq!(
+        next.annotation.statement.generation,
+        before.annotation.statement.generation
+    );
     assert_eq!(next.annotation.statement.seq.0, seq + 1);
     online.close().await;
     broker.stop().await;
 }
 
 async fn unavailable_poll(env: Env) {
-    use rtk_proto::{Frame, Cursor, SessionResume};
+    use rtk_proto::{Cursor, Frame, SessionResume};
     use std::time::Duration;
     let broker = env.start(Start::default()).await;
     let id = env.org.identity();
@@ -698,15 +730,40 @@ async fn unavailable_poll(env: Env) {
     client.close().await;
     let mut https = Https::new(broker.addr, &env.ca);
     https.establish(&id).await.unwrap();
-    https.frames(vec![Frame::wrap(1, &SessionResume { cursors: vec![Cursor { space, after: Seq(0) }] }).unwrap()]).await;
+    https
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![Cursor {
+                        space,
+                        after: Seq(0),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
     failpoints::set("broker.session_standing", Action::Error);
-    let page = tokio::time::timeout(Duration::from_secs(2), https.poll(100)).await.expect("an unavailable catch-up respects the long-poll deadline");
+    let page = tokio::time::timeout(Duration::from_secs(2), https.poll(100))
+        .await
+        .expect("an unavailable catch-up respects the long-poll deadline");
     assert!(page.is_empty());
     let mut events = https.events().await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
     failpoints::remove("broker.session_standing");
-    let frame = tokio::time::timeout(WAIT, events.recv()).await.unwrap().unwrap();
-    assert!(Item::from_frame(&frame).is_some(), "SSE retries after recovery");
+    let frame = tokio::time::timeout(WAIT, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        Item::from_frame(&frame).is_some(),
+        "SSE retries after recovery"
+    );
     drop(events);
     broker.stop().await;
 }

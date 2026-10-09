@@ -2497,23 +2497,43 @@ async fn large_snapshot(env: Env) {
     for index in 1..=1050u64 {
         let event = AuthorityEvent::Revocation {
             id: RevocationId::from_bytes(random16()),
-            target: RevocationTarget::Device { principal: identity.principal,
-                device: rtk_types::DeviceId::from_bytes(random16()) },
-            compromised_since: None, at: now(),
+            target: RevocationTarget::Device {
+                principal: identity.principal,
+                device: rtk_types::DeviceId::from_bytes(random16()),
+            },
+            compromised_since: None,
+            at: now(),
         };
-        fake.send(&PeerMessage::Authority { route: Route { message: event.dedup_key().unwrap().0,
-            path: vec![fake.id], hops_left: MAX_HOPS },
-            credential: Box::new(identity.credential.clone()), event: Box::new(event) }).await;
+        fake.send(&PeerMessage::Authority {
+            route: Route {
+                message: event.dedup_key().unwrap().0,
+                path: vec![fake.id],
+                hops_left: MAX_HOPS,
+            },
+            credential: Box::new(identity.credential.clone()),
+            event: Box::new(event),
+        })
+        .await;
         if index % 128 == 0 || index == 1050 {
-            fake.send(&PeerMessage::AuthorityPosition { scope, position: index }).await;
+            fake.send(&PeerMessage::AuthorityPosition {
+                scope,
+                position: index,
+            })
+            .await;
         }
     }
     fake.send(&PeerMessage::AuthoritySynced).await;
     assert!(fake.recv(Duration::from_millis(100)).await.is_none());
     wait_peered(&broker, fake.id).await;
-    assert_eq!(env.query_count(Db::Authority,
-        "SELECT count(*) FROM journal_entries WHERE scope = $1",
-        &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]).await, 1050);
+    assert_eq!(
+        env.query_count(
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]
+        )
+        .await,
+        1050
+    );
     drop(fake);
     let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
     assert!(fake.recv(Duration::from_millis(100)).await.is_none());
@@ -2529,24 +2549,51 @@ async fn real_snapshot(env: Env) {
     let foreign = Org::new(false);
     let a_site = Site::main(&env, &ca, "snapshot-a.peers.test", env.org.id, "a.example");
     let b_site = Site::other(&env, &ca, "snapshot-b.peers.test", foreign.id, "b.example").await;
-    let a = a_site.start(&env, vec![b_site.as_peer(&ca)], Pair::options(&env, &foreign)).await;
+    let a = a_site
+        .start(
+            &env,
+            vec![b_site.as_peer(&ca)],
+            Pair::options(&env, &foreign),
+        )
+        .await;
     let identity = env.org.identity();
     let mut client = Client::connect(a.addr, &env.ca, &identity).await;
     for _ in 0..1050 {
-        open_or_refusal::<AuthorityAck>(&client.call(&RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: RevocationTarget::Device { principal: identity.principal,
-                device: rtk_types::DeviceId::from_bytes(random16()) },
-            compromised_since: None, requested_at: now(),
-        }).await).unwrap();
+        open_or_refusal::<AuthorityAck>(
+            &client
+                .call(&RevokeSubmit {
+                    id: RevocationId::from_bytes(random16()),
+                    target: RevocationTarget::Device {
+                        principal: identity.principal,
+                        device: rtk_types::DeviceId::from_bytes(random16()),
+                    },
+                    compromised_since: None,
+                    requested_at: now(),
+                })
+                .await,
+        )
+        .unwrap();
     }
-    let b = b_site.start(&env, vec![a_site.as_peer(&ca)], Pair::options(&env, &foreign)).await;
+    let b = b_site
+        .start(
+            &env,
+            vec![a_site.as_peer(&ca)],
+            Pair::options(&env, &foreign),
+        )
+        .await;
     wait_peered(&a, b_site.id()).await;
     wait_peered(&b, a_site.id()).await;
     let scope = Scope::Principal(identity.principal);
-    assert_eq!(env.query_count_in(&b_site.stores, Db::Authority,
-        "SELECT count(*) FROM journal_entries WHERE scope = $1",
-        &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]).await, 1050);
+    assert_eq!(
+        env.query_count_in(
+            &b_site.stores,
+            Db::Authority,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            &[SqlParam::Bytes(rtk_codec::to_vec(&scope).unwrap())]
+        )
+        .await,
+        1050
+    );
     client.close().await;
     a.stop().await;
     b.stop().await;

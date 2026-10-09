@@ -82,7 +82,8 @@ fn maximum(amount: u64) -> BrokerResult<rtk_delivery::DefensibleCost> {
 }
 
 fn ledger(slice: &BudgetSlice, snapshot: &Snapshot) -> BrokerResult<BudgetLedger> {
-    let reservations = snapshot.rows
+    let reservations = snapshot
+        .rows
         .iter()
         .map(|row| {
             Ok(Reservation {
@@ -162,10 +163,19 @@ pub(crate) async fn reserve<T: SequencedTxn>(
         "ratatoskr.broker.budget-request",
         header,
     )?);
-    if let Some(bytes) = tx.get(StateTable::LedgerSlices, settled_key(&claim.ledger, header.request_id)).await? {
+    if let Some(bytes) = tx
+        .get(
+            StateTable::LedgerSlices,
+            settled_key(&claim.ledger, header.request_id),
+        )
+        .await?
+    {
         let old: Row = decode(&bytes)?;
-        return if old.operation == operation && old.maximum == claim.amount { Ok(()) }
-            else { Err(BrokerError::refused(Outcome::CasConflict)) };
+        return if old.operation == operation && old.maximum == claim.amount {
+            Ok(())
+        } else {
+            Err(BrokerError::refused(Outcome::CasConflict))
+        };
     }
     let mut ledger = ledger(slice, &rows)?;
     let reservation = ledger.reserve(id, operation, maximum(claim.amount)?, Ok(()), now)?;
@@ -197,11 +207,19 @@ pub(crate) async fn settle<T: SequencedTxn>(
 ) -> BrokerResult<(u64, u64, u64)> {
     let mut rows = rows(tx, name).await?;
     let id = AttemptId::from_bytes(*request.as_bytes());
-    if let Some(bytes) = tx.get(StateTable::LedgerSlices, settled_key(name, request)).await? {
+    if let Some(bytes) = tx
+        .get(StateTable::LedgerSlices, settled_key(name, request))
+        .await?
+    {
         let old: Row = decode(&bytes)?;
-        return Err(if old.owner == owner { BrokerError::refused(Outcome::CasConflict) } else { BrokerError::not_found() });
+        return Err(if old.owner == owner {
+            BrokerError::refused(Outcome::CasConflict)
+        } else {
+            BrokerError::not_found()
+        });
     }
-    let index = rows.rows
+    let index = rows
+        .rows
         .iter()
         .position(|row| row.id == id && row.owner == owner)
         .ok_or_else(BrokerError::not_found)?;
@@ -220,8 +238,15 @@ pub(crate) async fn settle<T: SequencedTxn>(
     row.settled = reservation.settled;
     row.disputed = reservation.disputed;
     if row.status == Status::Settled {
-        tx.put(StateTable::LedgerSlices, settled_key(name, request), encode(row)?).await?;
-        rows.settled = rows.settled.checked_add(row.settled)
+        tx.put(
+            StateTable::LedgerSlices,
+            settled_key(name, request),
+            encode(row)?,
+        )
+        .await?;
+        rows.settled = rows
+            .settled
+            .checked_add(row.settled)
             .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
         rows.rows.remove(index);
     }

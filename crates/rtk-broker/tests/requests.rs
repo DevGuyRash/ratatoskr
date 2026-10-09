@@ -1167,28 +1167,61 @@ async fn push_apns(env: Env) {
 /// Spec 10 invariant 92: the endpoint reapplies consent after the broker opt-in lapses.
 async fn expired_consent(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
-    let broker = env.start(Start { clock: Some(clock.clone()), ..Start::default() }).await;
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
     let owner_id = env.org.identity();
     let member_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
-    let manifest = ConsentManifest { principal: member_id.principal, version: 1,
-        base_version: None, issued_at: now(), rules: vec![ConsentRule::new(
-            ConsentSubject::Anyone, ConsentAction::Dispatch, ConsentDecision::Deny,
-            None, ConsentScope::Global, None, false, None, None).unwrap()] };
-    open_or_refusal::<AuthorityAck>(&member.call(&ConsentFilterSubmit {
-        version: 1, projection: consent_filter(&member_id, broker.id, manifest),
-    }).await).unwrap();
+    let manifest = ConsentManifest {
+        principal: member_id.principal,
+        version: 1,
+        base_version: None,
+        issued_at: now(),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Dispatch,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+    };
+    open_or_refusal::<AuthorityAck>(
+        &member
+            .call(&ConsentFilterSubmit {
+                version: 1,
+                projection: consent_filter(&member_id, broker.id, manifest),
+            })
+            .await,
+    )
+    .unwrap();
     let mut request = Spec::request(EffectClass::E1);
     request.audience = Audience::Principals([member_id.principal].into());
     clock.advance(DurationMs::from_secs(60));
-    assert_eq!(refused(&send(&mut owner, space, &request, b"filtered").await),
-        Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(
+        refused(&send(&mut owner, space, &request, b"filtered").await),
+        Outcome::DeclinedByRecipientPolicy
+    );
     clock.advance(DurationMs::from_hours(1));
-    let sent: SendAccepted = open_or_refusal(&send(&mut owner, space, &request, b"endpoint decides").await).unwrap();
+    let sent: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &request, b"endpoint decides").await).unwrap();
     let got = items_through(&mut member, sent.annotation.statement.seq.0, WAIT).await;
-    assert_eq!(got.last().and_then(Item::body), Some(b"endpoint decides".to_vec()));
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"endpoint decides".to_vec())
+    );
     owner.close().await;
     member.close().await;
     broker.stop().await;

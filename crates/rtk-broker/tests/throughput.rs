@@ -12,21 +12,36 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
     let broker = env.start(Start::default()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut recipients = Vec::new();
-    for _ in 0..5 { recipients.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await); }
+    for _ in 0..5 {
+        recipients.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await);
+    }
     let mut refs: Vec<_> = recipients.iter_mut().collect();
     let (space, added) = space_with(&mut owner, &mut refs).await;
     let commits = wal::Commits::new(&env);
     let before = commits.count();
-    for index in 0..20 { send_text(&mut owner, space, 1, &[index]).await; }
+    for index in 0..20 {
+        send_text(&mut owner, space, 1, &[index]).await;
+    }
     for client in recipients.iter_mut().chain(std::iter::once(&mut owner)) {
         let got = items_through(client, added + 20, WAIT).await;
-        assert_eq!(got.iter().filter_map(Item::body).collect::<Vec<_>>(), (0..20).map(|n| vec![n]).collect::<Vec<_>>());
+        assert_eq!(
+            got.iter().filter_map(Item::body).collect::<Vec<_>>(),
+            (0..20).map(|n| vec![n]).collect::<Vec<_>>()
+        );
     }
     let batches = commits.count() - before;
-    eprintln!("120 deliveries / {batches} primary commit batches ({:.2} batches/message)", batches as f64 / 20.0);
-    assert!(batches <= 20 * 3, "send plus grouped delivery decisions: {batches} batches");
+    eprintln!(
+        "120 deliveries / {batches} primary commit batches ({:.2} batches/message)",
+        batches as f64 / 20.0
+    );
+    assert!(
+        batches <= 20 * 3,
+        "send plus grouped delivery decisions: {batches} batches"
+    );
     drop(commits);
-    for client in recipients { client.close().await; }
+    for client in recipients {
+        client.close().await;
+    }
     owner.close().await;
     broker.stop().await;
 }

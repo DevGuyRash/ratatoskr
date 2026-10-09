@@ -197,19 +197,31 @@ struct BrokerProjection {
     wake_ceiling: Option<WakeLevel>,
 }
 fn broker_projection(manifest: &ConsentManifest) -> Result<BrokerProjection, PolicyError> {
-    if manifest.rules.iter().any(|rule| rule.bridge().is_some() || rule.derivative().is_some()) {
+    if manifest
+        .rules
+        .iter()
+        .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
+    {
         return Err(PolicyError::PolicyDenied);
     }
     Ok(BrokerProjection {
         actions: manifest.rules.iter().map(ConsentRule::action).collect(),
         closed_to_introductions: manifest.rules.iter().any(|rule| {
-            rule.action() == ConsentAction::Contact && *rule.subject() == ConsentSubject::Anyone
-                && rule.scope() == ConsentScope::Global && rule.decision() == ConsentDecision::Deny
-        }),
-        wake_ceiling: manifest.rules.iter().filter(|rule| {
-            rule.action() == ConsentAction::Wake && *rule.subject() == ConsentSubject::Anyone
+            rule.action() == ConsentAction::Contact
+                && *rule.subject() == ConsentSubject::Anyone
                 && rule.scope() == ConsentScope::Global
-        }).filter_map(ConsentRule::ceiling).min(),
+                && rule.decision() == ConsentDecision::Deny
+        }),
+        wake_ceiling: manifest
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.action() == ConsentAction::Wake
+                    && *rule.subject() == ConsentSubject::Anyone
+                    && rule.scope() == ConsentScope::Global
+            })
+            .filter_map(ConsentRule::ceiling)
+            .min(),
     })
 }
 
@@ -239,11 +251,14 @@ impl BrokerConsentFilter {
                 .rules
                 .iter()
                 .any(|rule| RuleRef::from_rule(rule) == *reference)
-        })
-        {
+        }) {
             return Err(PolicyError::PolicyDenied);
         }
-        let BrokerProjection { actions, closed_to_introductions, wake_ceiling } = broker_projection(&selected)?;
+        let BrokerProjection {
+            actions,
+            closed_to_introductions,
+            wake_ceiling,
+        } = broker_projection(&selected)?;
         let mut rights = actions
             .iter()
             .map(|action| action_right(*action))
@@ -332,9 +347,15 @@ impl BrokerConsentFilter {
             return Err(PolicyError::PolicyDenied);
         }
         let manifest = wire.manifest.clone();
-        let BrokerProjection { actions, closed_to_introductions, wake_ceiling } = broker_projection(&manifest)?;
+        let BrokerProjection {
+            actions,
+            closed_to_introductions,
+            wake_ceiling,
+        } = broker_projection(&manifest)?;
         for action in &actions {
-            if !claims.rights.contains(&action_right(*action)?) { return Err(PolicyError::PolicyDenied); }
+            if !claims.rights.contains(&action_right(*action)?) {
+                return Err(PolicyError::PolicyDenied);
+            }
         }
         let rate_limits: Vec<_> = claims
             .constraints

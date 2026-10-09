@@ -56,7 +56,8 @@ pub(crate) async fn apply<T: ApplyTxn>(tx: &mut T, record: Record) -> StoreResul
     )
     .await?;
     if let Some((key, value)) = record.settled {
-        tx.put_sequenced(StateTable::LedgerSlices, key, value).await?;
+        tx.put_sequenced(StateTable::LedgerSlices, key, value)
+            .await?;
     }
     let consumption = rtk_codec::to_vec(&(
         record.operation.request,

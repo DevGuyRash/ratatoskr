@@ -254,35 +254,73 @@ async fn compacted(env: Env) {
     let owner = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut client).await;
-    add_members(&mut client, space, 0, &[&env.org.device_of(owner.principal)]).await;
+    add_members(
+        &mut client,
+        space,
+        0,
+        &[&env.org.device_of(owner.principal)],
+    )
+    .await;
     let mut policy = SpacePolicy::new_private(owner.principal);
     policy.generation = Generation(2);
-    policy.budgets.insert("compute".into(), BudgetSlice { ceiling: 5000, concurrency: 1 });
+    policy.budgets.insert(
+        "compute".into(),
+        BudgetSlice {
+            ceiling: 5000,
+            concurrency: 1,
+        },
+    );
     open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
-    let spec = || Spec { policy_generation: Generation(2), ..Spec::text() };
+    let spec = || Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
     let mut first = None;
     for count in 1..=4100 {
         let request = priced(&owner, space, 1, &spec());
         open_or_refusal::<SendAccepted>(&client.call(&request).await).unwrap();
-        let settle = BudgetSettle { space, ledger: "compute".into(),
-            request: request.header.statement.request_id, settlement: Settlement::Usage { actual: 1 },
-            idempotency_key: IdempotencyKey(random16()) };
+        let settle = BudgetSettle {
+            space,
+            ledger: "compute".into(),
+            request: request.header.statement.request_id,
+            settlement: Settlement::Usage { actual: 1 },
+            idempotency_key: IdempotencyKey(random16()),
+        };
         let result: BudgetSettled = open_or_refusal(&client.call(&settle).await).unwrap();
-        assert_eq!((result.reserved, result.settled, result.disputed), (0, count, 0));
-        if first.is_none() { first = Some((request, settle)); }
+        assert_eq!(
+            (result.reserved, result.settled, result.disputed),
+            (0, count, 0)
+        );
+        if first.is_none() {
+            first = Some((request, settle));
+        }
     }
     client.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
     let (request, settle) = first.unwrap();
-    assert!(open_or_refusal::<SendAccepted>(&client.call(&request).await).unwrap().deduplicated);
-    assert!(open_or_refusal::<BudgetSettled>(&client.call(&settle).await).unwrap().deduplicated);
-    let changed = BudgetSettle { idempotency_key: IdempotencyKey(random16()), ..settle };
+    assert!(
+        open_or_refusal::<SendAccepted>(&client.call(&request).await)
+            .unwrap()
+            .deduplicated
+    );
+    assert!(
+        open_or_refusal::<BudgetSettled>(&client.call(&settle).await)
+            .unwrap()
+            .deduplicated
+    );
+    let changed = BudgetSettle {
+        idempotency_key: IdempotencyKey(random16()),
+        ..settle
+    };
     assert_eq!(refused(&client.call(&changed).await), Outcome::CasConflict);
     let last = priced(&owner, space, 900, &spec());
     open_or_refusal::<SendAccepted>(&client.call(&last).await).unwrap();
-    assert_eq!(refused(&client.call(&priced(&owner, space, 1, &spec())).await), Outcome::BudgetDenied);
+    assert_eq!(
+        refused(&client.call(&priced(&owner, space, 1, &spec())).await),
+        Outcome::BudgetDenied
+    );
     client.close().await;
     broker.stop().await;
 }

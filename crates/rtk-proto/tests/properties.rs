@@ -219,8 +219,13 @@ fn decoders() -> Vec<(&'static str, Vec<u8>, Decoder)> {
         ),
         (
             "broker-consent-filter",
-            enc(&BrokerConsentFilter { manifest: consent_manifest(), token: vec![1, 2, 3],
-                root: [4; 32], holder: [5; 32], audience: "broker".into() }),
+            enc(&BrokerConsentFilter {
+                manifest: consent_manifest(),
+                token: vec![1, 2, 3],
+                root: [4; 32],
+                holder: [5; 32],
+                audience: "broker".into(),
+            }),
             canonical::<BrokerConsentFilter>,
         ),
         (
