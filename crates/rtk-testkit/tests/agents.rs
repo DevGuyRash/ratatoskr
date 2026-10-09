@@ -8,6 +8,19 @@ use rtk_types::HasOutcome;
 use std::{ffi::OsStr, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+fn require_tool(name: &str) {
+    let output = std::process::Command::new(name)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("required test tool `{name}` is unavailable on PATH: {error}")
+        });
+    assert!(
+        output.status.success(),
+        "required test tool `{name}` cannot run from PATH"
+    );
+}
+
 // A real TLS peer sends a chosen response, independent of the client's implementation.
 async fn page(ca: &TestCa, body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26,7 +39,7 @@ async fn page(ca: &TestCa, body: Vec<u8>) -> (String, tokio::task::JoinHandle<()
         );
         socket.write_all(head.as_bytes()).await.unwrap();
         socket.write_all(&body).await.unwrap();
-        socket.shutdown().await.unwrap();
+        let _ = socket.shutdown().await;
     });
     (url, task)
 }
@@ -111,7 +124,7 @@ async fn r1_sends_header_credentials_posts_and_identical_retries_without_local_c
     assert_eq!(agent.fetch(&url).await.unwrap().body.len(), 1024 * 1024);
     server.await.unwrap();
     assert!(
-        matches!(agent.run_local(Path::new("/usr/bin/age"), &[], b"", Duration::from_secs(1)).await, Err(error) if error.outcome().to_string() == "unsupported-for-reach-class")
+        matches!(agent.run_local(Path::new("age"), &[], b"", Duration::from_secs(1)).await, Err(error) if error.outcome().to_string() == "unsupported-for-reach-class")
     );
 }
 
@@ -160,6 +173,9 @@ async fn r1_can_drive_real_e2_duplicates_without_reexecuting_the_effect() {
 #[tokio::test]
 async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_deadlines() {
     use std::process::Command;
+    for tool in ["age", "age-keygen", "sleep"] {
+        require_tool(tool);
+    }
     let ca = TestCa::new();
     let agent = NaiveAgent::new(Reach::R2, &ca);
     let temp = tempfile::tempdir().unwrap();
@@ -168,7 +184,7 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
         .arg("-o")
         .arg(&identity)
         .output()
-        .expect("installed standard age-keygen");
+        .expect("required test tool `age-keygen` on PATH");
     assert!(keygen.status.success());
     let recipient = Command::new("age-keygen")
         .arg("-y")
@@ -180,7 +196,7 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
     let plaintext = b"documented box payload";
     let encrypted = agent
         .run_local(
-            Path::new("/usr/bin/age"),
+            Path::new("age"),
             &[OsStr::new("-r"), OsStr::new(recipient)],
             plaintext,
             Duration::from_secs(5),
@@ -189,7 +205,7 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
         .unwrap();
     let decrypted = agent
         .run_local(
-            Path::new("/usr/bin/age"),
+            Path::new("age"),
             &[OsStr::new("-d"), OsStr::new("-i"), identity.as_os_str()],
             &encrypted,
             Duration::from_secs(5),
@@ -200,7 +216,7 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
     assert!(
         agent
             .run_local(
-                Path::new("/usr/bin/age"),
+                Path::new("age"),
                 &[OsStr::new("-d"), OsStr::new("-i"), identity.as_os_str()],
                 b"malformed age box",
                 Duration::from_secs(5)
@@ -211,7 +227,7 @@ async fn r2_runs_standard_age_on_local_keys_and_handles_malformed_boxes_and_dead
     assert!(
         agent
             .run_local(
-                Path::new("/usr/bin/sleep"),
+                Path::new("sleep"),
                 &[OsStr::new("60")],
                 b"",
                 Duration::from_millis(10)

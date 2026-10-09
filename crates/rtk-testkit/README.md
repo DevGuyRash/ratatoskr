@@ -2,6 +2,8 @@
 
 These fixtures implement the external behaviors named by PRD §21.2 and provide the scanner for CANON-21.3-NOLEAK. Tests use real loopback HTTPS with `TestCa`; configure production `rtk-net` callers with their ordinary operator internal-destination allowlist and this CA. No network-policy bypass is provided.
 
+Running the full test suite requires PostgreSQL 18 (the repository environment supplies its binaries in `/usr/bin`), plus the standard `age`, `age-keygen` and `sleep` executables on `PATH`. Agent tests fail with the missing tool's name instead of skipping their evidence. The transforming process is built by Cargo.
+
 | Public API | Behavior |
 |---|---|
 | `canary::{Canary, CanaryScanner}` | Generate a planted value from an injected RNG or register an existing value; scan bytes, readers or files for raw, standard/URL-safe base64 with or without padding, case-insensitive hex, and mixed percent/form URL encodings. Matches identify a canary index, representation and byte offset. Values and stored patterns are zeroizing and have no formatting or serialization implementation. |
