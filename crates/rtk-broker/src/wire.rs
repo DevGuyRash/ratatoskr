@@ -184,6 +184,8 @@ pub enum Notice {
     JoinRequest {
         /// Who asked.
         requester: PrincipalId,
+        /// Stable request identity used by the admission airlock.
+        request: rtk_types::RequestId,
         /// The request, sealed to the space's admission key.
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
@@ -244,6 +246,10 @@ pub struct BudgetSettled {
 }
 
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
+fn zero_request_id() -> rtk_types::RequestId {
+    rtk_types::RequestId::from_bytes([0; 16])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequestSubmit {
     /// The space.
@@ -251,6 +257,16 @@ pub struct JoinRequestSubmit {
     /// The sealed request.
     #[serde(with = "serde_bytes")]
     pub sealed: Vec<u8>,
+    /// Stable request identity.  A nonempty `response` is an approver-to-requester handoff;
+    /// an empty `sealed` body polls for a response.
+    #[serde(default = "zero_request_id")]
+    pub request: rtk_types::RequestId,
+    /// Optional response handoff, carried only over the authenticated broker session.
+    #[serde(default, with = "serde_bytes")]
+    pub response: Option<Vec<u8>>,
+    /// Recipient principal for an approver's response; absent for requester polls.
+    #[serde(default)]
+    pub recipient: Option<rtk_types::PrincipalId>,
 }
 
 /// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
@@ -301,10 +317,13 @@ pub struct PostDeliver {
 }
 
 /// A generic acknowledgment of a request with no other result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accepted {
     /// The position the request was sequenced at, when it was.
     pub seq: Option<Seq>,
+    /// Optional bounded join handoff returned by a poll.
+    #[serde(default, with = "serde_bytes")]
+    pub data: Option<Vec<u8>>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.

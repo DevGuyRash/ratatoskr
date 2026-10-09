@@ -20,9 +20,9 @@ use std::time::Duration;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
     AttemptAck, AttemptAppend, BrokerChallenge, CapabilityOffer, ClientHello, Cursor, CursorEnd,
-    Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts,
-    Refused, SendAccepted, SessionClose, SessionId, SessionProof, SessionProve, SessionReady,
-    SessionResume, Signed, caps,
+    CursorRead, Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded,
+    Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof, SessionProve,
+    SessionReady, SessionResume, Signed, caps,
 };
 use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -118,6 +118,10 @@ enum Command {
         event: Box<EvidenceEvent>,
         reply: oneshot::Sender<Result<AttemptAck>>,
     },
+    Control {
+        frame: Frame,
+        reply: oneshot::Sender<Result<Frame>>,
+    },
     Close,
 }
 
@@ -146,10 +150,30 @@ const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 impl BrokerClient {
     /// Start the driver for `endpoint` over connections from `connector`.
     pub fn start<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
+        Self::start_sending(endpoint, connector, true)
+    }
+
+    /// Establish the authenticated control channel before publishing initial space records.
+    /// The outbox and cursor resume are held until `flush`, including across reconnects.
+    pub fn start_bootstrap<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
+        Self::start_sending(endpoint, connector, false)
+    }
+
+    fn start_sending<C: Connector>(
+        endpoint: Endpoint,
+        connector: C,
+        sending: bool,
+    ) -> BrokerClient {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(endpoint.clone(), connector, receiver, status_tx));
+        tasks.spawn(drive(
+            endpoint.clone(),
+            connector,
+            receiver,
+            status_tx,
+            sending,
+        ));
         BrokerClient {
             commands,
             status,
@@ -228,6 +252,73 @@ impl BrokerClient {
             .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
     }
 
+    /// Send one domain request over the authenticated session and await its correlated reply.
+    /// The driver supplies the correlation ID and signs the batch. This is a single attempt:
+    /// losing a reply or connection yields uncertainty, never an automatic mutation retry.
+    /// Callers reconcile through the owning operation's deduplication/read contract.
+    pub async fn request<B: rtk_proto::FrameBody, R: rtk_proto::FrameBody>(
+        &self,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<R> {
+        let frame = Frame::wrap(0, body)?;
+        if timeout.is_zero() || frame.encode()?.len() > rtk_proto::MAX_FRAME_LEN {
+            return Err(Outcome::Malformed.into());
+        }
+        // Session lifecycle and durable sends belong to this driver, not a control caller.
+        if frame.op.starts_with("session.")
+            || matches!(
+                frame.op.as_str(),
+                "send" | "receipts" | "denial" | "attempt.append"
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !matches!(*self.status.borrow(), ClientStatus::Connected { .. }) {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .try_send(Command::Control { frame, reply })
+            .map_err(|error| {
+                SdkError::Outcome(match error {
+                    mpsc::error::TrySendError::Full(_) => Outcome::Overloaded,
+                    mpsc::error::TrySendError::Closed(_) => Outcome::TargetUnavailable,
+                })
+            })?;
+        let response = tokio::time::timeout(timeout, response)
+            .await
+            .map_err(|_| SdkError::Outcome(Outcome::TimedOut))?
+            .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+        Ok(response.open()?)
+    }
+
+    /// Submit or poll one authenticated admission handoff.  The broker keeps the response
+    /// opaque; only the requester that owns the session can retrieve it.
+    pub async fn join_request(
+        &self,
+        space: rtk_types::SpaceId,
+        request: rtk_types::RequestId,
+        sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<rtk_types::PrincipalId>,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        let accepted: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::wire::JoinRequestSubmit {
+                    space,
+                    sealed,
+                    request,
+                    response,
+                    recipient,
+                },
+                timeout,
+            )
+            .await?;
+        Ok(accepted.data)
+    }
+
     /// Whether the broker was found regressed.
     pub fn regressed(&self) -> bool {
         matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })
@@ -250,7 +341,9 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: mpsc::Receiver<Command>,
     status: watch::Sender<ClientStatus>,
+    mut sending: bool,
 ) {
+    let explicit_cursor_reads = !sending;
     let mut backoff = Duration::from_millis(25);
     loop {
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
@@ -258,7 +351,16 @@ async fn drive<C: Connector>(
         }
         let end = match connector.connect().await {
             Ok((transport, exporter)) => {
-                let end = run_session(&endpoint, transport, exporter, &mut commands, &status).await;
+                let end = run_session(
+                    &endpoint,
+                    transport,
+                    exporter,
+                    &mut commands,
+                    &status,
+                    &mut sending,
+                    explicit_cursor_reads,
+                )
+                .await;
                 match end {
                     Ok(end) => end,
                     Err(error) => SessionEnd::Lost(Some(error.outcome())),
@@ -291,7 +393,8 @@ async fn drive<C: Connector>(
                     Some(Command::Evidence { reply, .. }) => {
                         let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
                     }
-                    Some(Command::Flush) => {}
+                    Some(Command::Control { reply, .. }) => { let _ = reply.send(Err(Outcome::TargetUnavailable.into())); }
+                    Some(Command::Flush) => { sending = true; }
                 },
             }
         }
@@ -413,6 +516,7 @@ struct Inflight {
     sends: BTreeMap<u64, OutboxId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
+    control: BTreeMap<u64, oneshot::Sender<Result<Frame>>>,
     /// Entries to retry after a short delay (overloaded, epoch-stale).
     retry: BTreeSet<OutboxId>,
     /// Spaces whose catch-up has not ended yet.
@@ -421,6 +525,9 @@ struct Inflight {
     subscribed: BTreeSet<SpaceId>,
     /// Whether the session sent its first resume.
     resumed: bool,
+    explicit_cursor_reads: bool,
+    read_after: BTreeMap<SpaceId, Seq>,
+    read_next: BTreeMap<SpaceId, Seq>,
 }
 
 async fn run_session<T: FrameTransport>(
@@ -429,6 +536,8 @@ async fn run_session<T: FrameTransport>(
     exporter: Option<[u8; 32]>,
     commands: &mut mpsc::Receiver<Command>,
     status: &watch::Sender<ClientStatus>,
+    sending: &mut bool,
+    explicit_cursor_reads: bool,
 ) -> Result<SessionEnd> {
     let mut session = handshake(endpoint, transport, exporter).await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
@@ -437,14 +546,37 @@ async fn run_session<T: FrameTransport>(
             session: session.session,
         });
     }
-    let mut inflight = Inflight::default();
+    let mut inflight = Inflight {
+        explicit_cursor_reads,
+        ..Default::default()
+    };
     // Resume every space from its cursor.
-    resume(endpoint, &mut session, &mut inflight).await?;
+    if *sending {
+        resume(endpoint, &mut session, &mut inflight).await?;
+    }
     let mut changes = endpoint.changes();
     let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
     loop {
+        let mut reads = Vec::new();
+        for _ in 0..SEND_WINDOW {
+            let Some((space, after)) = inflight.read_next.pop_first() else {
+                break;
+            };
+            let corr = session.corr();
+            reads.push(Frame::wrap(
+                corr,
+                &CursorRead {
+                    space,
+                    after,
+                    max: 256,
+                },
+            )?);
+        }
+        if !reads.is_empty() {
+            session.send(reads).await?;
+        }
         let held = endpoint.broker_regressed();
-        if !held && inflight.catching_up.is_empty() {
+        if *sending && !held && inflight.catching_up.is_empty() {
             flush(endpoint, &mut session, &mut inflight).await?;
         }
         flush_receipts(endpoint, &mut session).await?;
@@ -468,7 +600,21 @@ async fn run_session<T: FrameTransport>(
                     fail_evidence(&mut inflight);
                     return Ok(SessionEnd::Closed);
                 }
-                Some(Command::Flush) => {}
+                Some(Command::Flush) => {
+                    *sending = true;
+                    resume(endpoint, &mut session, &mut inflight).await?;
+                }
+                Some(Command::Control { mut frame, reply }) => {
+                    inflight.control.retain(|_, waiting| !waiting.is_closed());
+                    if reply.is_closed() { continue; }
+                    if inflight.control.len() >= COMMAND_CAPACITY {
+                        let _ = reply.send(Err(Outcome::Overloaded.into()));
+                    } else {
+                        frame.corr = session.corr();
+                        inflight.control.insert(frame.corr, reply);
+                        session.send(vec![frame]).await?;
+                    }
+                }
                 Some(Command::Evidence { space, event, reply }) => {
                     // Withdrawn requests (their caller gave up) free their place first.
                     inflight.evidence.retain(|_, waiting| !waiting.is_closed());
@@ -490,11 +636,14 @@ async fn run_session<T: FrameTransport>(
             },
             _ = changes.changed() => {
                 // Spaces joined since the session started are resumed from their cursors.
-                resume(endpoint, &mut session, &mut inflight).await?;
+                if *sending {
+                    resume(endpoint, &mut session, &mut inflight).await?;
+                }
             }
             _ = &mut retry_timer => {
                 retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
+                inflight.control.retain(|_, waiting| !waiting.is_closed());
                 let retry = std::mem::take(&mut inflight.retry);
                 for id in retry {
                     inflight.ids.remove(&id);
@@ -531,6 +680,10 @@ async fn resume<T: FrameTransport>(
     for cursor in &cursors {
         inflight.catching_up.insert(cursor.space, cursor.after);
         inflight.subscribed.insert(cursor.space);
+        if inflight.explicit_cursor_reads {
+            inflight.read_after.insert(cursor.space, cursor.after);
+            inflight.read_next.insert(cursor.space, cursor.after);
+        }
     }
     let corr = session.corr();
     session
@@ -539,6 +692,9 @@ async fn resume<T: FrameTransport>(
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
+    for (_, reply) in std::mem::take(&mut inflight.control) {
+        let _ = reply.send(Err(Outcome::OutcomeUnknown { reason: None }.into()));
+    }
     for (_, reply) in std::mem::take(&mut inflight.evidence) {
         let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
     }
@@ -613,7 +769,20 @@ async fn handle_frame(
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
 ) -> Result<Option<SessionEnd>> {
-    if frame.is::<Deliver>() {
+    if let Some(reply) = inflight.control.remove(&frame.corr) {
+        let result = if frame.is::<Refused>() {
+            Err(SdkError::Outcome(frame.open::<Refused>()?.outcome))
+        } else if frame.is::<Overloaded>() {
+            Err(SdkError::Outcome(Outcome::Overloaded))
+        } else {
+            Ok(frame)
+        };
+        let _ = reply.send(result);
+        return Ok(None);
+    }
+    if frame.is::<rtk_broker::wire::NoticeDeliver>() {
+        endpoint.apply_initial_broker_notice(frame.open()?).await?;
+    } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {
@@ -665,6 +834,27 @@ async fn handle_frame(
         }
     } else if frame.is::<CursorEnd>() {
         let end: CursorEnd = frame.open()?;
+        if let Some(after) = inflight.read_after.get(&end.space).copied() {
+            if end.through < after {
+                endpoint.set_regressed(true);
+                status.send_replace(ClientStatus::BrokerRegressed {
+                    space: end.space,
+                    held: after,
+                    broker: end.through,
+                });
+                return Ok(None);
+            }
+            if end.through > after {
+                // A page boundary is not the stream's high-water mark. Read until the
+                // broker answers the same cursor before releasing the offline outbox.
+                inflight.read_after.insert(end.space, end.through);
+                inflight.read_next.insert(end.space, end.through);
+            } else {
+                inflight.read_after.remove(&end.space);
+                inflight.catching_up.remove(&end.space);
+            }
+            return Ok(None);
+        }
         let held = endpoint
             .run(move |ctx| Ok(space::find(ctx.tx, end.space)?.map(|r| r.cursor)))
             .await?;

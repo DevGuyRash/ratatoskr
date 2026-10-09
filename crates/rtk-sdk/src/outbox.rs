@@ -32,6 +32,41 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OutboxId(pub [u8; 16]);
 
+#[derive(Serialize, Deserialize)]
+struct Submission {
+    intent: [u8; 32],
+    outbox: OutboxId,
+}
+
+/// Atomically bind a surface retry key to the original outbox entry. The surface hashes its
+/// complete canonical intent, so a changed retry cannot silently reuse the first message.
+pub(crate) fn submit_idempotent(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    key: RequestId,
+    intent: [u8; 32],
+    submit: impl FnOnce(&mut Ctx<'_>) -> Result<OutboxId>,
+) -> Result<OutboxId> {
+    let mut at = ctx.inner.device.as_bytes().to_vec();
+    at.extend_from_slice(space.as_bytes());
+    at.extend_from_slice(key.as_bytes());
+    const SUBMISSIONS: &str = "surface-submission";
+    if let Some(previous) = ctx.tx.get::<Submission>(SUBMISSIONS, &at)? {
+        if previous.intent != intent {
+            return Err(Outcome::CasConflict.into());
+        }
+        let entry = load(ctx.tx, previous.outbox)?.ok_or(SdkError::Invalid("submission outbox"))?;
+        if let EntryState::Failed(outcome) = entry.state {
+            return Err(outcome.into());
+        }
+        return Ok(previous.outbox);
+    }
+    let outbox = submit(ctx)?;
+    ctx.tx
+        .put(SUBMISSIONS, &at, &Submission { intent, outbox })?;
+    Ok(outbox)
+}
+
 impl OutboxId {
     pub(crate) fn key(&self) -> IdempotencyKey {
         IdempotencyKey(self.0)
@@ -1033,6 +1068,22 @@ impl Endpoint {
     /// [`BrokerClient`](crate::BrokerClient) sends it.
     pub async fn send(&self, compose: Compose) -> Result<OutboxId> {
         self.run_changed(move |ctx| queue(ctx, compose)).await
+    }
+
+    /// Queue a caller-authored message once, including across daemon restarts. `intent` is the
+    /// digest of the complete canonical surface request, including all options and its operation
+    /// name. Reusing `key` in this device and space with another intent returns `cas-conflict`.
+    /// This maps caller retries onto the SDK outbox's immutable wire idempotency key.
+    pub async fn send_idempotent(
+        &self,
+        compose: Compose,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            submit_idempotent(ctx, compose.space, key, intent, |ctx| queue(ctx, compose))
+        })
+        .await
     }
 
     /// Where an outbox entry stands.

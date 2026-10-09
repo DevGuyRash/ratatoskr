@@ -593,8 +593,8 @@ impl IdentityAttestation {
     pub fn verify_external(
         &self,
         controller_key: &KeyMaterial,
-        controller_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
-        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        controller_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
     ) -> Result<(), IdentityError> {
         let controller = IdentityAttestationBody {
             principal: self.principal,
@@ -626,8 +626,10 @@ fn verify_attestation_signature(
     signature: &AttestationSignature,
     key: &KeyMaterial,
     body: &IdentityAttestationBody<'_>,
-    openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+    openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
 ) -> Result<(), IdentityError> {
+    #[cfg(not(feature = "openpgp"))]
+    let _ = openpgp;
     match (signature, key) {
         (
             AttestationSignature::Ed25519(signature),
@@ -648,6 +650,11 @@ fn verify_attestation_signature(
             )
             .map_err(|_| IdentityError::SignatureInvalid)
         }
+        #[cfg(not(feature = "openpgp"))]
+        (AttestationSignature::OpenPgp { .. }, KeyMaterial::OpenPgp { .. }) => {
+            Err(IdentityError::OpenPgpUnavailable)
+        }
+        #[cfg(feature = "openpgp")]
         (
             AttestationSignature::OpenPgp { signer, armored },
             KeyMaterial::OpenPgp {
@@ -682,7 +689,7 @@ fn verify_attestation_signature(
 
 pub(crate) fn verified_external_expiry(
     key: &KeyMaterial,
-    evidence: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+    evidence: Option<(&crate::OpenPgpCert, &[u8])>,
     declared: Option<Timestamp>,
 ) -> Result<Option<Timestamp>, IdentityError> {
     let KeyMaterial::OpenPgp {
@@ -692,27 +699,35 @@ pub(crate) fn verified_external_expiry(
     else {
         return Ok(declared);
     };
-    let Some((cert, signer)) = evidence else {
-        return Err(IdentityError::PolicyDenied);
-    };
-    if *primary != cert.fingerprint() || fingerprint.as_slice() != signer {
-        return Err(IdentityError::PolicyDenied);
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (fingerprint, primary, evidence);
+        Err(IdentityError::OpenPgpUnavailable)
     }
-    let actual = cert
-        .signing_key_expiry(signer)
-        .map_err(|_| IdentityError::SignatureInvalid)?
-        .map(|at| {
-            at.duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-                .map(Timestamp::from_millis)
-                .ok_or(IdentityError::Invalid("external key expiry"))
+    #[cfg(feature = "openpgp")]
+    {
+        let Some((cert, signer)) = evidence else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if *primary != cert.fingerprint() || fingerprint.as_slice() != signer {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let actual = cert
+            .signing_key_expiry(signer)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .map(|at| {
+                at.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+                    .map(Timestamp::from_millis)
+                    .ok_or(IdentityError::Invalid("external key expiry"))
+            })
+            .transpose()?;
+        Ok(match (actual, declared) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         })
-        .transpose()?;
-    Ok(match (actual, declared) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    })
+    }
 }
 
 fn validate_role_binding(
@@ -845,7 +860,7 @@ fn verify_binding_attestation(
     attestation: &IdentityAttestation,
     set: &rtk_proto::ControllerSet,
     bindings: &[ExternalRoleBinding],
-    external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+    external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
     now: Timestamp,
     head: Timestamp,
     max_staleness: DurationMs,
@@ -1179,7 +1194,7 @@ impl ExternalRoleBinding {
         controller_set: &rtk_proto::ControllerSet,
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
-        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1231,7 +1246,7 @@ impl ExternalRoleBinding {
         device_set: &crate::core::DeviceSet,
         device_signature: &Signature,
         recovery_signature: &Signature,
-        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
@@ -1389,7 +1404,7 @@ impl ExternalRoleBinding {
         controller_set: &rtk_proto::ControllerSet,
         controller_bindings: &[ExternalRoleBinding],
         authorization: &SignedControllerStatement,
-        external_openpgp: Option<(&rtk_crypto::OpenPgpCert, &[u8])>,
+        external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,

@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 #[cfg(target_os = "linux")]
+#[path = "support/installation.rs"]
+mod installation;
+#[cfg(target_os = "linux")]
 #[path = "support/service_identity.rs"]
 mod service_identity;
 
@@ -34,6 +37,10 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if service_identity::dispatch(&args) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if installation::dispatch(&args) {
         return;
     }
     #[cfg(target_os = "linux")]
@@ -98,6 +105,7 @@ fn main() {
     {
         kernel_confinement();
         service_identity::run();
+        installation::run();
         setup_failures_keep_their_outcomes();
         for layer in ["user", "landlock", "seccomp"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -604,6 +612,7 @@ fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
     let mut parent = Command::new(std::env::current_exe().unwrap())
         .arg("sandbox-parent")
         .arg(&path)
+        .env("TMPDIR", directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -628,6 +637,16 @@ fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
     nix::sys::wait::waitpid(keeper, None).unwrap();
     nix::sys::prctl::set_child_subreaper(false).unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{keeper}")).exists());
+    assert!(
+        std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rtkd-cell-")
+        }),
+        "supervisor death must remove the host cell mountpoint"
+    );
 }
 
 #[cfg(target_os = "linux")]

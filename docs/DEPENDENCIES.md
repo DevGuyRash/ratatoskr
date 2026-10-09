@@ -281,7 +281,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `pgp`
 
 - **Version · license:** 0.21.0 · `MIT OR Apache-2.0`
-- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification). `rtk-identity` uses `rtk-crypto`’s OpenPGP wrapper for bounded parsing, key/subkey revocation verification and monotone certificate metadata (§4.11); packet handling stays behind `rtk-crypto`’s `openpgp` feature. `rtk-authority` also enables it only through `openpgp` to verify self-authenticating primary/subkey revocation signatures and their compromise timestamps; the crypto wrapper's signing-key check deliberately does not distinguish revocation from other invalidity. This reuses the adopted packet verifier and adds no version or algorithm implementation. The `rtk-custodian` decryption adapter (`adapter-decrypt`) accepts integrity-protected messages only and never performs an RSA private-key operation.
+- **Why:** in-process OpenPGP (§22.6 A-13, LIC-4) for relay-sealed email, signed replies and role-binding verification (`rtk-bridges` feature `openpgp`, `rtk-crypto` verification). `rtk-identity` enables its default `openpgp` feature explicitly at the package boundary; workspace consumers disable defaults and opt in through `rtk-sdk/openpgp` or `rtk-authority/openpgp`. With the feature disabled, OpenPGP input returns `capability-absent` and native identity remains available. `rtk-identity` uses `rtk-crypto`’s OpenPGP wrapper for bounded parsing, key/subkey revocation verification and monotone certificate metadata (§4.11); packet handling stays behind `rtk-crypto`’s `openpgp` feature. `rtk-authority` also enables it only through `openpgp` to verify self-authenticating primary/subkey revocation signatures and their compromise timestamps; the crypto wrapper's signing-key check deliberately does not distinguish revocation from other invalidity. This reuses the adopted packet verifier and adds no version or algorithm implementation. The `rtk-custodian` decryption adapter (`adapter-decrypt`) accepts integrity-protected messages only and never performs an RSA private-key operation.
 - **Alternatives considered:** Sequoia (LGPL-2.0+, excluded by §22.1 for static linking); talking to GnuPG as a separate program (kept as the only way GnuPG is ever used).
 - **Attack surface:** privileged position — parses OpenPGP packets from email (fully untrusted) and holds signing keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — the packet parser and every supported algorithm; publishers — 150 crates beneath it; maintenance — active, with independent audits in its history; ownership — rPGP project (Delta Chat/chatmail maintainers).
 - **Features:** none: `default-features = false` drops `bzip2` (see the policy notes).
@@ -366,7 +366,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** HTTP routing for the local API (over a Unix socket), the broker's HTTPS bindings, SSE, WebSocket upgrade, the gateway, and the test fakes.
 - **Alternatives considered:** bare `hyper` services (fine for the fakes' two routes, verbose for the API surface); `actix-web` (its own runtime); `warp` (filter types that are hard to keep readable).
 - **Attack surface:** privileged position — routes and extracts untrusted requests; unsafe/native — no `unsafe` sites in its own source; reachable code — routing, extractors (JSON, form, query), WebSocket upgrade; body limits must be set per route; publishers — 82 crates beneath it; maintenance — very active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; none (`rtk-testkit` routes with it and serves through `hyper` directly). The default `form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tokio`, `tower-log` and `tracing` are unused; a member that needs one, or `ws`, adds it (`ws` brings `tokio-tungstenite` 0.29, a duplicate of the 0.30 entry that `deny.toml` refuses until they are aligned).
+- **Features:** `default-features = false`; none (`rtk-testkit` and `rtkd-core` route with it and serve through owned `hyper` connection tasks directly). The default `form`, `http1`, `json`, `matched-path`, `original-uri`, `query`, `tokio`, `tower-log` and `tracing` are unused; a member that needs one, or `ws`, adds it (`ws` brings `tokio-tungstenite` 0.29, a duplicate of the 0.30 entry that `deny.toml` refuses until they are aligned).
 
 ### `h2`
 
@@ -382,7 +382,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** HTTP/1.1 (and HTTP/2 where enabled) for servers and the pinned-address outbound client in `rtk-net` (§22.6 A-07): its connection API takes `rtk-net`'s tracked TLS stream and keeps the driver owned by the request future, so GETs and effect-bearing requests share one first-application-write boundary.
 - **Alternatives considered:** a first-party HTTP parser (rejected by P16); `reqwest` for outbound effects (guessing write progress from its errors would misclassify ambiguous effects).
 - **Attack surface:** privileged position — parses HTTP from the internet; unsafe/native — 63 `unsafe` sites; `httparse` beneath; reachable code — request/response parsing and body framing; publishers — 24 crates beneath it; maintenance — very active, with a security policy; ownership — hyperium (Sean McArthur).
-- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed (`rtk-net` takes `client` and `http1`: no HTTP/2 or HTTP/3; `rtk-ipc` takes `server` and `http1` in dev-dependencies).
+- **Features:** `default-features = false` (its defaults are empty); members add `server`, `client`, `http1` as needed (`rtk-net` takes `client` and `http1`: no HTTP/2 or HTTP/3; `rtk-ipc` takes `server` and `http1` in dev-dependencies; `rtkd-core` takes `server` and `http1` for its bounded Unix and opt-in loopback API listeners).
 
 ### `hyper-util`
 
@@ -390,7 +390,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the tokio I/O adapter (`TokioIo`) and tower glue (`TowerToHyperService`) to serve axum over a custom TLS accept loop (`rtk-testkit`, the broker), and the adapter `rtk-net` hands `hyper` its stream through, so no first-party unsafe buffer translation.
 - **Alternatives considered:** copying the small adapters (they track hyper's traits closely).
 - **Attack surface:** privileged position — sits on the same untrusted connections as hyper; unsafe/native — 17 `unsafe` sites; reachable code — adapters, and the legacy client when enabled; publishers — 41 crates beneath it; maintenance — active; ownership — hyperium.
-- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed (`rtk-net` takes `tokio`; `rtk-ipc` takes `tokio` in dev-dependencies).
+- **Features:** `default-features = false` (its defaults are empty); members add `tokio`, `service`, `server`, `client` as needed (`rtk-net` takes `tokio`; `rtk-ipc` takes `tokio` in dev-dependencies; `rtkd-core` takes `tokio` and `service` for custom peer-checked HTTP serving).
 
 ### `tower`
 
@@ -616,7 +616,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** argument parsing for `rtk`, `rtkd` and the other binaries, with derive and environment fallbacks.
 - **Alternatives considered:** `lexopt`/`pico-args` (smaller, but the CLI has many subcommands and needs generated help); `argh`.
 - **Attack surface:** privileged position — parses local command-line input (`rtk secret put` must refuse a value argument, PC-48); unsafe/native — none in its own source; `clap_derive` proc macro; reachable code — argument parsing; publishers — 16 crates beneath it; maintenance — very active; ownership — clap-rs organization.
-- **Features:** defaults (`std`, `color`, `help`, `usage`, `error-context`, `suggestions`) plus `derive`, `env`.
+- **Features:** `default-features = false`; `std`, `derive`, `env`, `help`, `usage` and `error-context`. The daemon uses generated plain-text help and validated arguments; color and spelling suggestions are not needed.
 
 ### `toml`
 
@@ -812,3 +812,13 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 - **Alternatives considered:** A handcrafted gzip encoder would duplicate a standard implementation; launching gzip for each response would add a process dependency to an HTTPS fixture.
 - **Attack surface:** Dev-only compression of bounded request-header bytes; no production decompressor or compression negotiation is added.
 - **Features:** No defaults; `rust_backend` uses flate2’s pure Rust miniz backend and adds `miniz_oxide`, `adler2` and `simd-adler32` to Cargo.lock.
+
+The workspace declaration of `rtk-broker` disables its default features so embedding surfaces choose PostgreSQL and Raft explicitly. The broker package itself keeps its own default features. `rtkd` enables its optional broker process by default and forwards PostgreSQL/Raft explicitly; its minimal build omits the broker and bound-adapter surfaces. Before the SDK is made an unconditional daemon dependency, `rtk-identity` must gate its currently unconditional OpenPGP verifier dependency to preserve the minimal-build contract.
+
+### `memchr`
+
+- **Version · license:** 2.8.3 · `MIT OR Unlicense`
+- **Why:** test-only bounded byte searches in the daemon's process-memory canary proof. Reuses the locked transitive version; no shipped daemon code or new parser is added.
+- **Alternatives considered:** `slice::windows` (correct, but a complete debug-build memory scan held the custodian upload for roughly 28 seconds); shell searches would copy secret bytes into additional processes.
+- **Attack surface:** test harness only; searches bounded read buffers without interpreting their contents. SIMD internals remain in the adopted crate; no first-party unsafe code is added. Publisher and maintainer: BurntSushi and contributors; actively maintained.
+- **Features:** `default-features = false`, `std` for runtime CPU dispatch.

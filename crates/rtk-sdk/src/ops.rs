@@ -894,6 +894,30 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, None).await
+    }
+
+    /// Supersede text with a stable surface retry key, using the same author and retention
+    /// checks as `edit`. `intent` hashes the full canonical surface request.
+    pub async fn edit_idempotent(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, Some((key, intent)))
+            .await
+    }
+
+    async fn edit_submission(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        submission: Option<(RequestId, [u8; 32])>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, target.space, target.seq)?
                 .filter(|held| held.reference() == target)
@@ -904,17 +928,22 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    target.space,
-                    thread,
-                    Payload::Text(TextPayload {
-                        text,
-                        supersedes: Some(target),
-                    }),
-                ),
-            )
+            let compose = Compose::new(
+                target.space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: Some(target),
+                }),
+            );
+            match submission {
+                Some((key, intent)) => {
+                    outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
+                        outbox::queue(ctx, compose)
+                    })
+                }
+                None => outbox::queue(ctx, compose),
+            }
             .map(Ok)
         })
         .await?
@@ -1596,6 +1625,69 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// Create the canonical locator artifact for a visible object (§6.12).
+    ///
+    /// The daemon/API surface carries this artifact as an RCE value. Keeping the construction
+    /// here means callers cannot reimplement the locator key lookup, retention gate, or AEAD
+    /// envelope when translating the text-oriented helper above.
+    pub async fn create_locator_artifact(&self, target: LocatorTarget) -> Result<Locator> {
+        self.run_changed(move |ctx| {
+            match target.kind {
+                LocatorKind::Message | LocatorKind::Request => {
+                    let held = receive::message(ctx.tx, target.space, target.seq)?
+                        .filter(|held| held.reference().header_digest == target.header_digest)
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    if held.has_content()
+                        && let Err(outcome) =
+                            crate::dispatch::retention_gate(ctx, held.reference())?
+                    {
+                        return Err(SdkError::Outcome(outcome));
+                    }
+                    if (target.kind == LocatorKind::Request)
+                        != (held.header.statement.kind == Kind::Request)
+                    {
+                        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                    }
+                }
+                LocatorKind::Thread => {
+                    space::load(ctx.tx, target.space)?;
+                    let zero = HeaderDigest::from_bytes([0; 32]);
+                    if target.seq == Seq(0) && target.header_digest == zero {
+                        // The zero target names the space's main thread.
+                    } else {
+                        let held = receive::message(ctx.tx, target.space, target.seq)?
+                            .filter(|held| held.reference().header_digest == target.header_digest)
+                            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                        if let Err(outcome) =
+                            crate::dispatch::retention_gate(ctx, held.reference())?
+                        {
+                            return Err(SdkError::Outcome(outcome));
+                        }
+                        let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
+                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                        let body = SealedBody::from_plaintext(&plaintext)?;
+                        if !matches!(
+                            body.payload,
+                            Payload::Control(ControlPayload::Domain { ref name, .. })
+                                if name == space::THREAD_CONTROL
+                        ) {
+                            return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                        }
+                    }
+                }
+                LocatorKind::Space => {
+                    space::load(ctx.tx, target.space)?;
+                    let zero = HeaderDigest::from_bytes([0; 32]);
+                    if target.seq != Seq(0) || target.header_digest != zero {
+                        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                    }
+                }
+            }
+            seal_locator_artifact(ctx, target)
+        })
+        .await
+    }
+
     /// A locator to a thread (§6.12): its announcement message, or the space's main thread.
     pub async fn create_thread_locator(&self, space: SpaceId, thread: ThreadId) -> Result<String> {
         self.run_changed(move |ctx| {
@@ -1640,6 +1732,12 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// Resolve a canonical locator artifact without making callers reconstruct the native text
+    /// encoding. Resolution remains local and read-only; it never fetches or authorizes content.
+    pub async fn resolve_locator_artifact(&self, locator: Locator) -> Result<LocatorResolution> {
+        self.resolve_locator(native_locator(&locator)).await
     }
 
     /// Rotate a space's locator key (§6.12): requires `space:admin`. New locators use the new
@@ -1992,14 +2090,23 @@ fn seal_locator(
     seq: Seq,
     header_digest: HeaderDigest,
 ) -> Result<String> {
-    let (id, key) =
-        current_locator_key(ctx.tx, space)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let target = LocatorTarget {
-        space,
-        kind,
-        seq,
-        header_digest,
-    };
+    Ok(format!(
+        "{LOCATOR_NATIVE}{}",
+        encode_locator(&seal_locator_artifact(
+            ctx,
+            LocatorTarget {
+                space,
+                kind,
+                seq,
+                header_digest,
+            },
+        )?)
+    ))
+}
+
+fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
+    let (id, key) = current_locator_key(ctx.tx, target.space)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let key: [u8; 32] = key
         .as_slice()
         .try_into()
@@ -2012,13 +2119,10 @@ fn seal_locator(
     )?;
     let mut bytes = nonce.0.to_vec();
     bytes.extend_from_slice(&sealed);
-    Ok(format!(
-        "{LOCATOR_NATIVE}{}",
-        encode_locator(&Locator {
-            key_id: id,
-            sealed: bytes,
-        })
-    ))
+    Ok(Locator {
+        key_id: id,
+        sealed: bytes,
+    })
 }
 
 /// The native form's prefix (§6.12).
@@ -2067,6 +2171,16 @@ fn decode_locator(text: &str) -> Option<Locator> {
         key_id: LocatorKeyId(id),
         sealed,
     })
+}
+
+/// Encode a canonical locator in its native, fragment-safe form.
+pub fn native_locator(locator: &Locator) -> String {
+    format!("{LOCATOR_NATIVE}{}", encode_locator(locator))
+}
+
+/// Parse a native or web locator using the SDK's bounded locator grammar.
+pub fn parse_locator(text: &str) -> Result<Locator> {
+    decode_locator(text).ok_or(SdkError::Outcome(Outcome::Malformed))
 }
 
 /// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole

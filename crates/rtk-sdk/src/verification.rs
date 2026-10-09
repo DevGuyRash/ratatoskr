@@ -70,7 +70,7 @@ pub(crate) fn note(tx: &Tx<'_>) -> Result<rtk_kt::CheckpointNote> {
     tx.get(kind::SINGLETON, KT_NOTE)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
 }
-fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
+fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
     let record = crate::space::load(ctx.tx, space)?;
     let head = crate::chain::load(ctx.tx, space, ctx.inner.device)?;
     let checkpoint = crate::chain::checkpoint(
@@ -88,8 +88,11 @@ fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
         &crate::store::seq_key(space, record.cursor),
         &checkpoint,
     )?;
+    Ok(checkpoint)
+}
+fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
     Ok(ComparisonArtifacts {
-        checkpoint,
+        checkpoint: own_checkpoint(ctx, space)?,
         kt_checkpoint: note(ctx.tx)?,
     })
 }
@@ -153,6 +156,12 @@ impl Endpoint {
     pub async fn checkpoint(&self, space: SpaceId) -> Result<Signed<Checkpoint>> {
         self.run(move |ctx| Ok(own(ctx, space)?.checkpoint)).await
     }
+    /// Sign the local sender-chain checkpoint (§9.1). This artifact does not claim a
+    /// witnessed KT view; callers needing peer-comparison evidence use `comparison`.
+    pub async fn chain_checkpoint(&self, space: SpaceId) -> Result<Signed<Checkpoint>> {
+        self.run(move |ctx| own_checkpoint(ctx, space)).await
+    }
+
     /// The peer-comparison artifacts a different member can verify through `rtk-kt`.
     pub async fn comparison(&self, space: SpaceId) -> Result<ComparisonArtifacts> {
         self.run(move |ctx| own(ctx, space)).await

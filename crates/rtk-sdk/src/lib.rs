@@ -66,8 +66,11 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+mod governance;
 mod handoff;
+mod join;
 mod keys;
+pub mod local_broker;
 mod mention;
 mod ops;
 mod outbox;
@@ -76,6 +79,7 @@ mod qr;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
+mod recovery_handoff;
 mod reinitialize;
 mod rejoin;
 mod reporting;
@@ -95,7 +99,7 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, ExportGrant};
+pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
@@ -122,18 +126,20 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryBinding, RecoveryChange,
 };
+pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
 pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
+pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
+    ReminderId, ReplyMeta, ReplyState, RequestSpec, native_locator, parse_locator, web_locator,
 };
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
-pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };

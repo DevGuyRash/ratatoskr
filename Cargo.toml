@@ -19,13 +19,14 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+memchr = { version = "2.8.3", default-features = false, features = ["std"] }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }
 rtk-env = { path = "crates/rtk-env" }
 rtk-crypto = { path = "crates/rtk-crypto" }
 rtk-proto = { path = "crates/rtk-proto" }
-rtk-identity = { path = "crates/rtk-identity" }
+rtk-identity = { path = "crates/rtk-identity", default-features = false }
 rtk-policy = { path = "crates/rtk-policy" }
 rtk-secrets = { path = "crates/rtk-secrets" }
 rtk-retention = { path = "crates/rtk-retention" }
@@ -42,10 +43,10 @@ rtk-store-pg = { path = "crates/rtk-store-pg" }
 rtk-kt = { path = "crates/rtk-kt" }
 rtk-webhooks = { path = "crates/rtk-webhooks" }
 rtk-links = { path = "crates/rtk-links" }
-rtk-broker = { path = "crates/rtk-broker" }
+rtk-broker = { path = "crates/rtk-broker", default-features = false }
 rtk-authority = { path = "crates/rtk-authority" }
 rtk-custodian = { path = "crates/rtk-custodian" }
-rtk-sdk = { path = "crates/rtk-sdk" }
+rtk-sdk = { path = "crates/rtk-sdk", default-features = false }
 rtk-wasm = { path = "crates/rtk-wasm" }
 rtk-bridges = { path = "crates/rtk-bridges" }
 rtk-adapters = { path = "crates/rtk-adapters" }
@@ -144,7 +145,7 @@ syn = { version = "2.0.119", default-features = false, features = ["full", "pars
 landlock = { version = "0.4", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }

@@ -669,6 +669,9 @@ async fn join_requests(env: Env) {
     let submit = |space: SpaceId, n: u8| JoinRequestSubmit {
         space,
         sealed: vec![n; 48],
+        request: rtk_types::RequestId::from_bytes([n; 16]),
+        response: None,
+        recipient: None,
     };
     let reply = requester.call(&submit(closed, 0)).await;
     assert_eq!(refused(&reply), Outcome::NotAdmitted, "invite-only");
@@ -705,7 +708,9 @@ async fn join_requests(env: Env) {
     while requesters.len() < 6 {
         let frame = owner.next(WAIT).await.expect("join-request notices");
         if let Ok(NoticeDeliver {
-            notice: Notice::JoinRequest { requester, sealed },
+            notice: Notice::JoinRequest {
+                requester, sealed, ..
+            },
             annotation,
         }) = frame.open::<NoticeDeliver>()
         {
@@ -816,6 +821,9 @@ async fn non_discoverability(env: Env) {
                     &JoinRequestSubmit {
                         space,
                         sealed: vec![1; 8],
+                        request: rtk_types::RequestId::from_bytes([1; 16]),
+                        response: None,
+                        recipient: None,
                     },
                 )
                 .unwrap(),

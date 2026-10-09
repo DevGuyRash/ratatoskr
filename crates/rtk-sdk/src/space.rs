@@ -601,6 +601,8 @@ pub struct SpaceInfo {
     pub devices: BTreeSet<DeviceId>,
     /// The policy generation.
     pub policy_generation: Generation,
+    /// Authenticated capability requirements from the MLS group policy.
+    pub required_capabilities: Vec<rtk_types::CapabilityId>,
     /// The main thread.
     pub main_thread: ThreadId,
     /// The highest sequence processed.
@@ -623,7 +625,7 @@ pub(crate) struct ThreadAnnouncement {
 
 pub(crate) const THREAD_CONTROL: &str = "rtk-sdk.thread";
 pub(crate) const ADMISSION_CONTROL: &str = "rtk-sdk.admission";
-const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
+pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 
 /// What a committer sends the members before an Add so each can run checks (a)–(f).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -863,6 +865,38 @@ impl Endpoint {
                 .tx
                 .get::<ThreadAnnouncement>(kind::THREAD, &key)?
                 .map(|a| a.title))
+        })
+        .await
+    }
+
+    /// List locally held thread announcements after the same retention gate as `thread_title`.
+    /// The main thread has no announcement; its display title is `main`.
+    pub async fn threads(&self, space: SpaceId) -> Result<Vec<(ThreadId, String)>> {
+        self.run_changed(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::NotVisible.into());
+            }
+            let mut threads = vec![(record.main_thread, String::from("main"))];
+            for (_, announcement) in ctx
+                .tx
+                .scan::<ThreadAnnouncement>(kind::THREAD, space.as_bytes())?
+            {
+                let key = thread_key(space, announcement.thread);
+                let source = ctx
+                    .tx
+                    .get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)?
+                    .or(ctx.tx.get(kind::THREAD_ORIGIN, &key)?);
+                if let Some(source) = source
+                    && crate::dispatch::retention_gate(ctx, source)?.is_err()
+                {
+                    continue;
+                }
+                threads.push((announcement.thread, announcement.title));
+            }
+            threads.sort_by_key(|(thread, _)| *thread);
+            threads.dedup_by_key(|(thread, _)| *thread);
+            Ok(threads)
         })
         .await
     }
@@ -1454,7 +1488,7 @@ fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     }
 }
 
-fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
+pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     let snapshot = if record.state == SpaceState::Rejoining {
         None
@@ -1492,6 +1526,7 @@ fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
         members: roster.iter().map(|m| m.principal).collect(),
         devices: roster.iter().map(|m| m.device).collect(),
         policy_generation: record.policy.generation,
+        required_capabilities: record.group.required.iter().cloned().collect(),
         main_thread: record.main_thread,
         cursor: record.cursor,
         capability_root: record.policy.capability_root,
@@ -1554,7 +1589,11 @@ fn earned_label(
     Ok(rtk_labels::labels::evaluate(&inputs, ctx.now))
 }
 
-fn invite(ctx: &mut Ctx<'_>, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
+pub(crate) fn invite(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    invitee: PrincipalId,
+) -> Result<Signed<Invitation>> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     let record = load(ctx.tx, space)?;

@@ -1006,7 +1006,7 @@ fn own_delivery(
 /// A sequenced item from an older generation of its space's sequencer than this endpoint has
 /// seen is fenced; a newer one raises that space's high-water mark (§18.2, §5.1). Generations
 /// are per space: each space has its own sequencer.
-fn observe_generation(
+pub(crate) fn observe_generation(
     tx: &Tx<'_>,
     space: SpaceId,
     generation: rtk_types::Generation,
@@ -1455,8 +1455,51 @@ pub struct HistoryEntry {
     pub sender: PrincipalId,
     /// Its kind.
     pub kind: rtk_types::Kind,
+    /// The sequencer timestamp carried by the authenticated annotation.
+    pub at: Timestamp,
+    /// The thread named by the authenticated header.
+    pub thread: rtk_types::ThreadId,
     /// Where it stands.
     pub status: HistoryStatus,
+}
+
+impl HistoryEntry {
+    fn of(record: MessageRecord) -> Self {
+        HistoryEntry {
+            message: record.reference(),
+            sender: record.sender,
+            kind: record.header.statement.kind.clone(),
+            at: record.annotation.statement.delivered_at,
+            thread: record.header.statement.thread,
+            status: match record.status {
+                MessageStatus::Validated => HistoryStatus::Validated,
+                MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
+                MessageStatus::Own => HistoryStatus::Own,
+                MessageStatus::Commit => HistoryStatus::Commit,
+                MessageStatus::Burned => HistoryStatus::Burned,
+                MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
+                MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
+                MessageStatus::Withheld => HistoryStatus::Withheld,
+            },
+        }
+    }
+}
+
+/// A caller-visible message projection used by local API surfaces. The endpoint applies the
+/// retention and visibility gates before returning it; secret payloads are already reduced to
+/// their non-secret handle by the sealed-body projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleMessage {
+    pub message: MessageRef,
+    pub author: PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub payload: Payload,
+    /// Attachment metadata with its stable zero-based body index.
+    pub attachments: Vec<(u32, crate::AttachmentInfo)>,
+    pub reply_to: Option<MessageRef>,
+    pub refs: Vec<rtk_proto::Locator>,
+    pub at: Timestamp,
 }
 
 /// Why this endpoint refused a message before injection: the pipeline step and the typed
@@ -1471,6 +1514,48 @@ pub struct Refusal {
 }
 
 impl Endpoint {
+    /// Read one visible message after the same burn and local-content gates used by the inbox.
+    pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                return Err(SdkError::Outcome(outcome));
+            }
+            let held = self::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let plaintext = self::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = SealedBody::from_plaintext(&plaintext)?;
+            let payload = match &body.payload {
+                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
+                    handle: secret.handle.clone(),
+                    envelopes: Vec::new(),
+                    policy: Vec::new(),
+                }),
+                other => other.clone(),
+            };
+            Ok(VisibleMessage {
+                message,
+                author: held.sender,
+                thread: held.header.statement.thread,
+                kind: held.header.statement.kind.clone(),
+                payload,
+                attachments: body
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| {
+                        (index as u32, crate::AttachmentInfo::of(attachment))
+                    })
+                    .collect(),
+                reply_to: body.reply_to,
+                refs: body.refs,
+                at: held.received_at,
+            })
+        })
+        .await
+    }
+
     /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).
     pub async fn refusal(&self, message: MessageRef) -> Result<Option<Refusal>> {
         self.run(move |ctx| {
@@ -1492,22 +1577,19 @@ impl Endpoint {
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
             Ok(rows
                 .into_iter()
-                .map(|(_, record)| HistoryEntry {
-                    message: record.reference(),
-                    sender: record.sender,
-                    kind: record.header.statement.kind.clone(),
-                    status: match record.status {
-                        MessageStatus::Validated => HistoryStatus::Validated,
-                        MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
-                        MessageStatus::Own => HistoryStatus::Own,
-                        MessageStatus::Commit => HistoryStatus::Commit,
-                        MessageStatus::Burned => HistoryStatus::Burned,
-                        MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
-                        MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
-                        MessageStatus::Withheld => HistoryStatus::Withheld,
-                    },
-                })
+                .map(|(_, record)| HistoryEntry::of(record))
                 .collect())
+        })
+        .await
+    }
+
+    /// One history row selected by its full authenticated reference. This reads metadata only;
+    /// content still requires `body` or the dispatch gates.
+    pub async fn history_entry(&self, reference: MessageRef) -> Result<Option<HistoryEntry>> {
+        self.run(move |ctx| {
+            Ok(self::message(ctx.tx, reference.space, reference.seq)?
+                .filter(|record| record.reference() == reference)
+                .map(HistoryEntry::of))
         })
         .await
     }

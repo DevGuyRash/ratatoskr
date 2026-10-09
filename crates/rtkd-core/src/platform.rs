@@ -53,6 +53,7 @@ pub struct ClassReport<T> {
     pub class: T,
     pub basis: Basis,
     pub label: &'static str,
+    pub construction_id: &'static str,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unavailable {
@@ -399,6 +400,8 @@ pub struct PlatformReport {
     pub platform: Platform,
     pub install: InstallType,
     pub tier_one: bool,
+    /// The live custody or confinement construction, or `none` when neither exists.
+    pub construction_id: &'static str,
     pub sc: ClassReport<CustodianClass>,
     pub x: ClassReport<EnforcementClass>,
     /// Explicit outside-the-gate paths for unconfined declarations (§12.6).
@@ -430,11 +433,12 @@ impl PlatformReport {
         }
     }
 }
-fn reported<T>(class: T, label: &'static str) -> ClassReport<T> {
+fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
     ClassReport {
         class,
         basis: Basis::Declared,
         label,
+        construction_id,
     }
 }
 pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
@@ -456,45 +460,71 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         _ => false,
     };
     let sc = if matches!(context.custody, Custody::RemoteUseApi) {
-        reported(CustodianClass::Sc1, "remote custodian; use API only")
+        reported(
+            CustodianClass::Sc1,
+            "remote custodian; use API only",
+            "remote-use-api",
+        )
     } else if isolated {
         reported(
             CustodianClass::Sc2,
             "same-host custody; conditional on isolation",
+            if install == InstallType::System {
+                "linux-system-service-identity"
+            } else {
+                "linux-userns-landlock-seccomp"
+            },
         )
     } else {
-        reported(CustodianClass::Sc3, "secret custody: none")
+        reported(CustodianClass::Sc3, "secret custody: none", "none")
     };
     let x = if confined {
-        reported(EnforcementClass::X2, "enforced-conditional on confinement")
+        reported(
+            EnforcementClass::X2,
+            "enforced-conditional on confinement",
+            "linux-userns-landlock-seccomp",
+        )
     } else if matches!(context.agent, AgentPlacement::Unmediated) {
-        reported(EnforcementClass::X0, "advisory, no bound")
+        reported(EnforcementClass::X0, "advisory, no bound", "none")
     } else {
         reported(
             EnforcementClass::X1,
             "mediated paths only; other paths are unmediated",
+            "local-api-gate",
         )
     };
     let cc = match context.controller {
         ControllerLocation::SeparateDeviceOrService => reported(
             ControllerSeparation::Cc1,
             "separate device or service; declared",
+            "separate-controller-device-or-service",
         ),
-        _ => reported(ControllerSeparation::Cc3, "controller separation: none"),
+        _ => reported(
+            ControllerSeparation::Cc3,
+            "controller separation: none",
+            "none",
+        ),
     };
     let delegate = match context.delegate {
-        DelegatePlacement::Member => reported(DelegateClass::D3, "own device and MLS leaf"),
+        DelegatePlacement::Member => reported(
+            DelegateClass::D3,
+            "own device and MLS leaf",
+            "member-endpoint",
+        ),
         DelegatePlacement::RemoteGateway => reported(
             DelegateClass::Gd,
             "remote scoped gateway delegate; gateway compromise exposes all delegate content",
+            "remote-scoped-gateway",
         ),
         DelegatePlacement::Local if confined => reported(
             DelegateClass::D1,
             "scoped-plaintext delegate; parent compromise exposes parent and delegate content",
+            "linux-userns-landlock-seccomp",
         ),
         _ => reported(
             DelegateClass::D2,
             "parent-state delegate; attribution only, no confidentiality separation",
+            "none",
         ),
     };
     let x2_reason = if row.is_some_and(|row| row.sandbox_built) {
@@ -532,6 +562,11 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         platform: host.platform,
         install,
         tier_one: row.is_some_and(|r| r.tier_one),
+        construction_id: if confined {
+            x.construction_id
+        } else {
+            sc.construction_id
+        },
         sc,
         unmediated_paths: if x.class == EnforcementClass::X2 {
             &[]

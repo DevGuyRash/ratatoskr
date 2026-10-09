@@ -7486,7 +7486,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/2"
+    "schema": "cli.json.message.edit/3"
   },
   "message.read": {
     "operation": "message.read",
@@ -7580,7 +7580,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/4"
+    "schema": "cli.json.message.send/5"
   },
   "notice.list": {
     "operation": "notice.list",
@@ -8830,5 +8830,27 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/2"
+  },
+  "config.get": {
+    "operation": "config.get",
+    "schema": "cli.json.config.get/1",
+    "reply": {
+      "status": "completed",
+      "result": {
+        "toml": "[loopback]\nenabled = false\n",
+        "restart_required": false
+      }
+    }
+  },
+  "config.set": {
+    "operation": "config.set",
+    "schema": "cli.json.config.set/1",
+    "reply": {
+      "status": "completed",
+      "result": {
+        "toml": "[loopback]\nenabled = false\n",
+        "restart_required": false
+      }
+    }
   }
 }

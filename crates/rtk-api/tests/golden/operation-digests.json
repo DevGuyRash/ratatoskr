@@ -167,6 +167,18 @@
     "response": "d36cec791c459cfe38b721c3740889d72b420bc537be2371af5d7c847834edf8",
     "schema": "cli.json.claim.renew/2"
   },
+  "config.get": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "62675352078983d16993191c5340f0176c4aa252534cf95fbce1371a231ed80f",
+    "response": "55cdd35785c27e803734d3e2b1dd7cf5e4aae6e942145c6d439d8e014014473c",
+    "schema": "cli.json.config.get/1"
+  },
+  "config.set": {
+    "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
+    "request": "83e25779c679d5580cf0624c10a13eb275c12c3777e7697bbd78adf0fd1898ff",
+    "response": "bd16f12e4d0dcd3a542524528cc5eb1c5d6739ad85b92ba9ca5474cae7d2ac4d",
+    "schema": "cli.json.config.set/1"
+  },
   "confirm": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "3b4b1ef497300199f662ce9f3fb77df5a243c3da048321ad2b7014f83cc7a23f",
@@ -248,19 +260,19 @@
   "daemon.start": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "42c7ebfd09acc4cdad69a0623b302227dcfa0cd81e363f1800c013e77b20c0f7",
-    "response": "01304ea342c5c306400ad201d6ed7902ffdca7adb2b777b39766c1505e0e1e25",
+    "response": "a4a65f17b7ac067ad17114f8c404dc0b0dd5f2e1a36bfa34f9c7c98baac1ff7e",
     "schema": "cli.json.daemon.start/2"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "bc086ca7d5befa14e2521900144fd56d0693808e02658878e7f96c4187baf7ca",
-    "response": "2fa859127c6548f6711c2f6f52583ab2abefb793e2fa85db3fb6d6d090a2527b",
+    "response": "15744d6ecace0e05bf9bb58d7b7793376e308568abc5122c94feeb4eec820566",
     "schema": "cli.json.daemon.status/2"
   },
   "daemon.stop": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
     "request": "a98077e758f9a6eef468d063cfad7d734d48f11cb42944bd8eaa5e6c1dee837e",
-    "response": "d302025824498af80684aff4583fca016570a15cbe228b4be6e14ef7b4caf3f1",
+    "response": "7b4eecb722999cc81cc1f91af0dbc44cc889813569b81ef4f01c72535e8d7c97",
     "schema": "cli.json.daemon.stop/2"
   },
   "delegate.create": {
@@ -504,10 +516,10 @@
     "schema": "cli.json.message.cross-post/2"
   },
   "message.edit": {
-    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
-    "request": "777d8eb3ea1e484f05f6a9d7e97c00eed19ae8b987186e73435a4e4b109c7c4d",
-    "response": "c2e6acebd8172e3b74813888f08712b9e1a54db0f816d1ea3cfcb7b56404359f",
-    "schema": "cli.json.message.edit/2"
+    "outcomes": "891b3106c388c30a8292b289e16cbbc267bf2c3f9acc28a6437a441b319b526b",
+    "request": "bf8e66061f8804aa6e8f9810df918aef396f519ea18923ef967b49971ae5caad",
+    "response": "ce40e3e3b32814993c00f14715ba01e08a2755ff9549ab0817b2fc82b0c0554c",
+    "schema": "cli.json.message.edit/3"
   },
   "message.read": {
     "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
@@ -522,10 +534,10 @@
     "schema": "cli.json.message.search/2"
   },
   "message.send": {
-    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
-    "request": "4b62fa53eef0f064ab6a264391b191be8f558b1f41da76a4cb4f602db6864b6f",
-    "response": "f240b8677b840499c699125474bb08264e8f865070cd43ed224969606a91b9cf",
-    "schema": "cli.json.message.send/4"
+    "outcomes": "6b2d707c4c16159d66766f8f257445ec293742b3ae7d8d8d687ec2ef64ce742f",
+    "request": "f8e010302720de9bea3940ad5991a65800fdde4c2a754b75a870970aea57402a",
+    "response": "f65f7b008a82938ae99ac5e47cc15a793f7f81e7723d7f141d9eca37fb0be5d6",
+    "schema": "cli.json.message.send/5"
   },
   "notice.list": {
     "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
@@ -896,7 +908,7 @@
   "up": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "787c8effff41a37542bd3a6a3287394e8849a1ed75981c7b1c21893a6117770e",
-    "response": "89d7f9921482524d9553efbf20483d6d053655604d0ad40478d5a7c8be0902d0",
+    "response": "0ed478557d15b6d520eaa5f4d7da5e4d052bb1d39c930fb8fd1cc26365aa323e",
     "schema": "cli.json.up/2"
   },
   "webhook.get": {

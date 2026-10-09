@@ -70,6 +70,8 @@ pub enum RoleState {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::token_from_entropy;
+#[cfg(unix)]
 pub use unix::{
     ChildBootstrap, RoleContext, RoleHandle, Supervisor, read_child_bootstrap, run_child,
 };
@@ -105,6 +107,8 @@ mod unix {
         role: ProcessRole,
         supervisor_uid: u32,
         supervisor_pid: u32,
+        #[serde(default)]
+        state_directory: Option<PathBuf>,
     }
     pub struct ChildBootstrap {
         metadata: BootstrapMetadata,
@@ -165,7 +169,9 @@ mod unix {
         }
     }
     impl CryptoRng for TokenEntropy {}
-    fn token_from_entropy(bytes: Zeroizing<[u8; 32]>) -> Result<(TokenRegistry, ClientToken)> {
+    pub(crate) fn token_from_entropy(
+        bytes: Zeroizing<[u8; 32]>,
+    ) -> Result<(TokenRegistry, ClientToken)> {
         let registry = TokenRegistry::new();
         let token = registry.mint(&mut TokenEntropy { bytes, consumed: 0 })?;
         Ok((registry, token))
@@ -212,6 +218,11 @@ mod unix {
         /// This incarnation's private supervisor registry, usable by rtk-wasm's host loop. Never
         /// replace it with an agent-facing registry or expose it to guest code.
         pub tokens: TokenRegistry,
+        /// Credential for this incarnation's gate, never an agent-facing credential.
+        pub token: ClientToken,
+        pub state_directory: Option<PathBuf>,
+        pub runtime_directory: PathBuf,
+        pub supervisor_uid: u32,
         pub cancellation: CancellationToken,
         ready: Option<oneshot::Sender<()>>,
     }
@@ -261,6 +272,15 @@ mod unix {
             role: bootstrap.metadata.role,
             channel,
             tokens: tokens.clone(),
+            token: token.clone(),
+            state_directory: bootstrap.metadata.state_directory,
+            runtime_directory: bootstrap
+                .metadata
+                .socket
+                .parent()
+                .ok_or_else(|| Error::malformed("role runtime directory"))?
+                .to_path_buf(),
+            supervisor_uid: bootstrap.metadata.supervisor_uid,
             cancellation: cancellation.clone(),
             ready: Some(ready),
         });
@@ -276,7 +296,7 @@ mod unix {
     }
 
     struct Call {
-        payload: Vec<u8>,
+        payload: Zeroizing<Vec<u8>>,
         reply: oneshot::Sender<Result<Vec<u8>>>,
     }
     #[derive(Clone)]
@@ -329,7 +349,10 @@ mod unix {
             }
             let (reply, received) = oneshot::channel();
             self.calls
-                .try_send(Call { payload, reply })
+                .try_send(Call {
+                    payload: Zeroizing::new(payload),
+                    reply,
+                })
                 .map_err(|_| Error::refused(Outcome::Overloaded, "role request queue"))?;
             received
                 .await
@@ -346,6 +369,27 @@ mod unix {
             plan: SupervisorPlan,
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
+        ) -> Result<Self> {
+            Self::start_configured(plan, restart, clock, None)
+        }
+        /// Configure a state directory before readiness. Each role appends its closed role
+        /// name and opens only its own state; no secret value or key crosses this boundary.
+        pub fn start_in(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: PathBuf,
+        ) -> Result<Self> {
+            if !state_directory.is_absolute() {
+                return Err(Error::malformed("role state directory must be absolute"));
+            }
+            Self::start_configured(plan, restart, clock, Some(state_directory))
+        }
+        fn start_configured(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: Option<PathBuf>,
         ) -> Result<Self> {
             if !cfg!(any(target_os = "linux", target_os = "macos")) {
                 return Err(Error::absent("authenticated role IPC construction"));
@@ -400,6 +444,7 @@ mod unix {
                     publish,
                     guard,
                     receiver,
+                    state_directory.clone(),
                 ));
             }
             Ok(Self {
@@ -496,6 +541,7 @@ mod unix {
         guard: &PeerRequired,
         deadline: Duration,
         cancel: &CancellationToken,
+        state_directory: Option<&std::path::Path>,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         let socket = directory.path().join("peer.sock");
@@ -529,6 +575,7 @@ mod unix {
             role,
             supervisor_uid: nix::unistd::geteuid().as_raw(),
             supervisor_pid: std::process::id(),
+            state_directory: state_directory.map(std::path::Path::to_path_buf),
         };
         let bytes =
             serde_json::to_vec(&metadata).map_err(|_| Error::malformed("role bootstrap"))?;
@@ -603,6 +650,7 @@ mod unix {
         publish: watch::Sender<RoleState>,
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
+        state_directory: Option<PathBuf>,
     ) -> Result<()> {
         let mut attempt = 0;
         let mut generation: u32 = 0;
@@ -619,6 +667,7 @@ mod unix {
                 &guard,
                 restart.start_timeout,
                 &cancel,
+                state_directory.as_deref(),
             )
             .await
             {

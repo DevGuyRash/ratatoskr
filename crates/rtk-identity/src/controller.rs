@@ -295,6 +295,11 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             )
             .is_ok())
         }
+        #[cfg(not(feature = "openpgp"))]
+        (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_)) => {
+            Err(IdentityError::OpenPgpUnavailable)
+        }
+        #[cfg(feature = "openpgp")]
         (
             KeyMaterial::OpenPgp {
                 fingerprint,
@@ -306,7 +311,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             else {
                 return Err(IdentityError::PolicyInputStale);
             };
-            let cert = rtk_crypto::OpenPgpCert::from_armored(armored)
+            let cert = crate::OpenPgpCert::from_armored(armored)
                 .map_err(|_| IdentityError::SignatureInvalid)?;
             if cert.fingerprint() != *primary {
                 return Ok(false);

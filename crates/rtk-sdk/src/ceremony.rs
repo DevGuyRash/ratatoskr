@@ -53,11 +53,16 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
+    /// Local enrollment recovery handoff. Only the public recovery verifier is rendered.
+    RecoverySetup {
+        key: rtk_crypto::VerifyingKey,
+    },
 }
 
 impl TypedDecision {
     fn class(&self) -> CeremonyClass {
         match self {
+            TypedDecision::RecoverySetup { .. } => CeremonyClass::FirstDeviceEnrollment,
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
@@ -189,6 +194,9 @@ fn hex(bytes: &[u8]) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        TypedDecision::RecoverySetup { key } => {
+            text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity. The code is a bearer secret; anyone holding it can recover the identity. It is never returned through the agent API.\n", proposal.principal, hex(&key.to_bytes())));
+        }
         TypedDecision::MentionPull {
             space,
             sender,

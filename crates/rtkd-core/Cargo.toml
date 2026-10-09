@@ -11,8 +11,37 @@ publish.workspace = true
 [features]
 default = []
 lan = ["dep:mdns-sd"]
+postgres = ["rtk-custodian/postgres"]
+egress-proxy = ["rtk-custodian/egress-proxy"]
+adapter-aws = ["rtk-custodian/adapter-aws"]
+adapter-cloud = ["rtk-custodian/adapter-cloud"]
+adapter-crypto = ["rtk-custodian/adapter-crypto"]
+adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
+adapter-git = ["rtk-custodian/adapter-git"]
+adapter-registry = ["rtk-custodian/adapter-registry"]
+adapter-ssh = ["rtk-custodian/adapter-ssh"]
+adapter-postgres = ["rtk-custodian/adapter-postgres"]
+adapter-llm = ["rtk-custodian/adapter-llm"]
 
 [dependencies]
+rtk-api.workspace = true
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-secrets.workspace = true
+rtk-net.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-mls.workspace = true
+rtk-store.workspace = true
+rtk-sdk.workspace = true
+rtk-kt.workspace = true
+axum.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+http.workspace = true
+bytes.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true
 rtk-labels.workspace = true
@@ -30,6 +59,7 @@ url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+rtk-custodian.workspace = true
 nix = { workspace = true, features = ["fs", "process", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
