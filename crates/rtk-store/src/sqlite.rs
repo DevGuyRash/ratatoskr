@@ -14,7 +14,24 @@ const CAPACITY: usize = 128;
 const BATCH: usize = 64;
 const READERS: usize = 4;
 
-type Finish = Box<dyn FnOnce(bool) + Send>;
+#[derive(Clone, Copy)]
+enum CommitStatus {
+    Committed,
+    RolledBack,
+    Unknown,
+}
+impl CommitStatus {
+    fn result(self) -> StoreResult<()> {
+        match self {
+            Self::Committed => Ok(()),
+            Self::RolledBack => Err(StoreError::Backend(
+                "SQLite transaction rolled back before commit".into(),
+            )),
+            Self::Unknown => Err(StoreError::CommitUnknown),
+        }
+    }
+}
+type Finish = Box<dyn FnOnce(CommitStatus) + Send>;
 struct Completed {
     success: bool,
     finish: Finish,
@@ -22,7 +39,9 @@ struct Completed {
 struct Work {
     scope: Scope,
     weight: u16,
+    isolated: bool,
     run: Box<dyn FnOnce(&Connection) -> Completed + Send>,
+    abort: Box<dyn FnOnce() + Send>,
 }
 struct Owner {
     sender: Option<mpsc::Sender<Work>>,
@@ -40,6 +59,7 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub(crate) struct Database {
     owner: Arc<Owner>,
+    path: Option<std::path::PathBuf>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_slots: Arc<Semaphore>,
 }
@@ -54,8 +74,25 @@ impl Database {
             None => Connection::open_in_memory(),
         }
         .map_err(error)?;
+        Self::from_connection(path, connection, migrate)
+    }
+    pub fn open_existing(
+        path: &Path,
+        migrate: fn(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<Self> {
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
+        Self::from_connection(Some(path), connection, migrate)
+    }
+    fn from_connection(
+        path: Option<&Path>,
+        connection: Connection,
+        migrate: fn(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<Self> {
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
+            )
             .map_err(error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -76,6 +113,7 @@ impl Database {
             .spawn(move || writer(connection, receiver))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
+            path: path.map(Path::to_owned),
             owner: Arc::new(Owner {
                 sender: Some(sender),
                 thread: Some(thread),
@@ -85,14 +123,39 @@ impl Database {
         })
     }
 
+    pub async fn checkpoint(&self) -> StoreResult<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(error)?;
+            connection
+                .busy_timeout(Duration::from_secs(5))
+                .map_err(error)?;
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(error)?;
+            if busy != 0 {
+                return Err(StoreError::Backend(
+                    "SQLite WAL checkpoint is busy; retry cleanup".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))??;
+        Ok(())
+    }
+
     async fn submit(&self, work: Work) -> StoreResult<()> {
         self.owner
             .sender
             .as_ref()
-            .ok_or(StoreError::Unavailable)?
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
             .send(work)
             .await
-            .map_err(|_| StoreError::Unavailable)
+            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))
     }
 
     pub async fn write<T: Send + 'static>(
@@ -100,26 +163,45 @@ impl Database {
         scope: Scope,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        let (reply, response) = oneshot::channel();
+        self.write_inner(scope, false, operation).await
+    }
+    pub async fn write_isolated<T: Send + 'static>(
+        &self,
+        scope: Scope,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        self.write_inner(scope, true, operation).await
+    }
+    async fn write_inner<T: Send + 'static>(
+        &self,
+        scope: Scope,
+        isolated: bool,
+        operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        let (reply, mut response) = mpsc::channel(1);
+        let abort_reply = reply.clone();
         self.submit(Work {
             scope,
             weight: 1,
+            isolated,
             run: Box::new(move |db| {
                 let result = operation(db);
                 Completed {
                     success: result.is_ok(),
                     finish: Box::new(move |committed| {
-                        let _ = reply.send(if committed {
-                            result
-                        } else {
-                            result.and(Err(StoreError::Unavailable))
-                        });
+                        let _ = reply
+                            .try_send(result.and_then(|value| committed.result().map(|()| value)));
                     }),
                 }
             }),
+            abort: Box::new(move || {
+                let _ = abort_reply.try_send(Err(StoreError::Backend(
+                    "SQLite transaction rolled back before commit".into(),
+                )));
+            }),
         })
         .await?;
-        response.await.map_err(|_| StoreError::Unavailable)?
+        response.recv().await.ok_or(StoreError::CommitUnknown)?
     }
 
     pub async fn read<T: Send + 'static>(
@@ -134,7 +216,7 @@ impl Database {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| StoreError::Unavailable)?;
+            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
         let readers = self.readers.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -155,15 +237,33 @@ impl Database {
         weight: u16,
         check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
     ) -> StoreResult<Session> {
+        self.session_inner(scope, weight, false, check).await
+    }
+    pub async fn isolated_session(
+        &self,
+        scope: Scope,
+        check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
+    ) -> StoreResult<Session> {
+        self.session_inner(scope, 1, true, check).await
+    }
+    async fn session_inner(
+        &self,
+        scope: Scope,
+        weight: u16,
+        isolated: bool,
+        check: impl FnOnce(&Connection) -> StoreResult<()> + Send + 'static,
+    ) -> StoreResult<Session> {
         let (sender, mut receiver) = mpsc::channel(1);
-        let (ready, waiting) = oneshot::channel();
+        let (ready, mut waiting) = mpsc::channel(1);
+        let abort_ready = ready.clone();
         self.submit(Work {
             scope,
             weight: weight.max(1),
+            isolated,
             run: Box::new(move |db| {
                 let checked = check(db);
                 let valid = checked.is_ok();
-                if ready.send(checked).is_err() || !valid {
+                if ready.blocking_send(checked).is_err() || !valid {
                     return Completed {
                         success: false,
                         finish: Box::new(|_| {}),
@@ -180,11 +280,7 @@ impl Database {
                             return Completed {
                                 success: true,
                                 finish: Box::new(move |committed| {
-                                    let _ = reply.send(if committed {
-                                        Ok(())
-                                    } else {
-                                        Err(StoreError::Unavailable)
-                                    });
+                                    let _ = reply.send(committed.result());
                                 }),
                             };
                         }
@@ -195,9 +291,17 @@ impl Database {
                     finish: Box::new(|_| {}),
                 }
             }),
+            abort: Box::new(move || {
+                let _ = abort_ready.blocking_send(Err(StoreError::Backend(
+                    "SQLite transaction rolled back before commit".into(),
+                )));
+            }),
         })
         .await?;
-        waiting.await.map_err(|_| StoreError::Unavailable)??;
+        waiting
+            .recv()
+            .await
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))??;
         Ok(Session {
             sender: Some(sender),
             _database: self.clone(),
@@ -222,7 +326,10 @@ impl Session {
     ) -> StoreResult<T> {
         // Move the channel into this future. Cancellation closes it and rolls the
         // session back even if the caller retains the transaction object.
-        let sender = self.sender.take().ok_or(StoreError::Unavailable)?;
+        let sender = self
+            .sender
+            .take()
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
         let (reply, response) = oneshot::channel();
         sender
             .send(Command::Call(Box::new(move |db| {
@@ -231,8 +338,10 @@ impl Session {
                 reply.send(result).is_ok() && valid
             })))
             .await
-            .map_err(|_| StoreError::Unavailable)?;
-        let result = response.await.map_err(|_| StoreError::Unavailable)??;
+            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+        let result = response.await.map_err(|_| {
+            StoreError::Backend("SQLite transaction response lost before commit".into())
+        })??;
         self.sender = Some(sender);
         Ok(result)
     }
@@ -240,11 +349,11 @@ impl Session {
         let (reply, response) = oneshot::channel();
         self.sender
             .take()
-            .ok_or(StoreError::Unavailable)?
+            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
             .send(Command::Commit(reply))
             .await
-            .map_err(|_| StoreError::Unavailable)?;
-        response.await.map_err(|_| StoreError::Unavailable)?
+            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+        response.await.map_err(|_| StoreError::CommitUnknown)?
     }
 }
 
@@ -261,6 +370,11 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
         }
         while !rotation.is_empty() {
             let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else {
+                for queue in queues.values_mut() {
+                    for work in queue.drain(..) {
+                        (work.abort)();
+                    }
+                }
                 queues.clear();
                 rotation.clear();
                 break;
@@ -268,17 +382,23 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
             let mut finished = Vec::new();
             let mut count = 0;
             let mut healthy = true;
-            while count < BATCH {
+            'batch: while count < BATCH {
                 let Some(scope) = rotation.pop_front() else {
                     break;
                 };
+                let mut isolated_done = false;
                 if let Some(queue) = queues.get_mut(&scope) {
                     let weight = queue.front().map_or(1, |w| w.weight) as usize;
                     for _ in 0..weight.min(BATCH - count) {
+                        if count > 0 && queue.front().is_some_and(|w| w.isolated) {
+                            rotation.push_front(scope);
+                            break 'batch;
+                        }
                         let Some(work) = queue.pop_front() else {
                             break;
                         };
                         count += 1;
+                        isolated_done = work.isolated;
                         if tx.execute_batch("SAVEPOINT rtk_work").is_err() {
                             healthy = false;
                             break;
@@ -290,11 +410,14 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                             "ROLLBACK TO rtk_work; RELEASE rtk_work"
                         };
                         if tx.execute_batch(sql).is_err() {
-                            (completed.finish)(false);
+                            (completed.finish)(CommitStatus::RolledBack);
                             healthy = false;
                             break;
                         }
                         finished.push(completed.finish);
+                        if isolated_done {
+                            break;
+                        }
                     }
                     if !queue.is_empty() {
                         rotation.push_back(scope);
@@ -302,13 +425,21 @@ fn writer(mut db: Connection, mut receiver: mpsc::Receiver<Work>) {
                         queues.remove(&scope);
                     }
                 }
-                if !healthy {
+                if !healthy || isolated_done {
                     break;
                 }
             }
-            let committed = healthy
-                && rtk_env::failpoint!("sqlite.before_group_commit").is_ok()
-                && tx.commit().is_ok();
+            let committed =
+                if !healthy || rtk_env::failpoint!("sqlite.before_group_commit").is_err() {
+                    drop(tx); // No COMMIT was sent.
+                    CommitStatus::RolledBack
+                } else if tx.commit().is_err()
+                    || rtk_env::failpoint!("sqlite.after_group_commit").is_err()
+                {
+                    CommitStatus::Unknown
+                } else {
+                    CommitStatus::Committed
+                };
             for finish in finished {
                 finish(committed);
             }

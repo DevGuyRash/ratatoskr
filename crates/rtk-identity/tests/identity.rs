@@ -194,8 +194,10 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             committer_principal: principal,
             committer: first_id,
             right: AdmissionRight::Invite,
+            key_package_ref,
+            policy_generation: 1,
         },
-        &broker,
+        &first_key,
     )
     .unwrap();
     let request = AdmissionRequest {
@@ -208,11 +210,12 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             head_at: Timestamp::from_millis(9),
             witness_operators: vec!["Acme".into(), "Other".into()],
             host_operator: None,
+            identity_authority_operator: None,
         },
         kt_max_staleness: DurationMs::from_hours(1),
         witness_k: 2,
         committer: authorization,
-        committer_signer: broker.verifying_key(),
+        policy_generation: 1,
         committer_device_set: set.clone(),
         committer_certificate: signed_first,
         committer_device_key: first_key.verifying_key(),
@@ -226,9 +229,73 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         inviter_principal: inviter,
         join_consent: Some(verified),
     };
-    let accepted = validate_add_commit(&request, Timestamp::from_millis(11)).unwrap();
+    let policy = EndpointAdmissionPolicy {
+        space,
+        generation: 1,
+        members: [(first_id, principal)].into_iter().collect(),
+        invite_holders: [principal].into_iter().collect(),
+        admit_holders: Default::default(),
+        approved_joins: Default::default(),
+        auto_admit: Default::default(),
+    };
+    let accepted = validate_add_commit(&request, &policy, Timestamp::from_millis(11)).unwrap();
     assert_eq!(accepted.device(), candidate_id);
+    // A broker can sign any right; an approved join request is endpoint policy, not
+    // something that a broker signature can create.
+    let mut broker_minted = request.clone();
+    broker_minted.committer.statement.right = AdmissionRight::Admit;
+    broker_minted.committer.signature = broker
+        .sign(
+            StatementClass::new(
+                "ratatoskr.identity.admission-authorization",
+                KeyClass::Broker,
+            ),
+            &broker_minted.committer.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
+    // Even naming a real invite holder cannot make a broker signature that device's proof.
+    broker_minted.committer.statement.right = AdmissionRight::Invite;
+    broker_minted.committer.signature = broker
+        .sign(
+            StatementClass::new(
+                "ratatoskr.identity.admission-authorization",
+                KeyClass::Broker,
+            ),
+            &broker_minted.committer.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
+    // A genuine device signature still cannot mint an absent local role or approved request.
+    broker_minted.committer.statement.right = AdmissionRight::Admit;
+    broker_minted.committer = Signed::sign(broker_minted.committer.statement, &first_key).unwrap();
+    assert_eq!(
+        validate_add_commit(&broker_minted, &policy, Timestamp::from_millis(11)),
+        Err(IdentityError::AdmissionRejected {
+            check: AdmissionCheck::CommitterRight
+        })
+    );
     for (bad, check, now) in [
+        {
+            let mut bad = request.clone();
+            bad.policy_generation = 0;
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.key_package_ref = KeyPackageRef([99; 32]);
+            (bad, AdmissionCheck::CommitterRight, 11)
+        },
         {
             let mut bad = request.clone();
             bad.certificate.signature = Signature::from_bytes(&[0; 64]);
@@ -242,7 +309,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         {
             let mut bad = request.clone();
             bad.committer.statement.space = SpaceId::from_bytes([99; 16]);
-            bad.committer = Signed::sign(bad.committer.statement, &broker).unwrap();
+            bad.committer = Signed::sign(bad.committer.statement, &first_key).unwrap();
             (bad, AdmissionCheck::CommitterRight, 11)
         },
         {
@@ -256,6 +323,24 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
             let mut bad = request.clone();
             bad.lock = MembershipLock::Solo(inviter);
             (bad, AdmissionCheck::MembershipCriteria, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.certificate.statement.key_custody =
+                KeyCustody::OperatedBy("Gateway".parse().unwrap());
+            bad.certificate = Signed::sign(bad.certificate.statement, &first_key).unwrap();
+            bad.device_set = set.clone();
+            (bad, AdmissionCheck::MembershipCriteria, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.kt.host_operator = Some(" acME ".into());
+            (bad, AdmissionCheck::KeyTransparency, 11)
+        },
+        {
+            let mut bad = request.clone();
+            bad.kt.identity_authority_operator = Some("OTHER".into());
+            (bad, AdmissionCheck::KeyTransparency, 11)
         },
         {
             let mut bad = request.clone();
@@ -278,7 +363,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         },
     ] {
         assert_eq!(
-            validate_add_commit(&bad, Timestamp::from_millis(now)).unwrap_err(),
+            validate_add_commit(&bad, &policy, Timestamp::from_millis(now)).unwrap_err(),
             IdentityError::AdmissionRejected { check }
         );
     }
@@ -302,6 +387,17 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .unwrap()
         .accept_commit(accepted)
         .unwrap();
+    assert_eq!(
+        pending_welcome.clone().reject_commit(),
+        JoinState::Contradicted
+    );
+    assert_eq!(
+        pending_welcome
+            .clone()
+            .process_welcome(rtk_proto::ConsentDecision::Deny)
+            .unwrap(),
+        JoinState::Ended
+    );
     assert_eq!(
         pending_welcome
             .process_welcome(rtk_proto::ConsentDecision::Allow)
@@ -350,7 +446,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     );
     rotated.kt.device_key = new_key.verifying_key();
     assert_eq!(
-        validate_add_commit(&rotated, Timestamp::from_millis(13)).unwrap_err(),
+        validate_add_commit(&rotated, &policy, Timestamp::from_millis(13)).unwrap_err(),
         IdentityError::AdmissionRejected {
             check: AdmissionCheck::JoinConsent
         }
@@ -368,7 +464,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         .unwrap(),
     );
     assert_eq!(
-        validate_add_commit(&rotated, Timestamp::from_millis(13))
+        validate_add_commit(&rotated, &policy, Timestamp::from_millis(13))
             .unwrap()
             .device(),
         candidate_id
@@ -377,7 +473,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut forged = request.clone();
     forged.join_consent = None;
     assert!(matches!(
-        validate_add_commit(&forged, Timestamp::from_millis(11)),
+        validate_add_commit(&forged, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::JoinConsent
         })
@@ -385,7 +481,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut future_head = request.clone();
     future_head.kt.head_at = Timestamp::from_millis(12);
     assert!(matches!(
-        validate_add_commit(&future_head, Timestamp::from_millis(11)),
+        validate_add_commit(&future_head, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency
         })
@@ -393,7 +489,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
     let mut mismatched_kt = request;
     mismatched_kt.kt.device = first_id;
     assert!(matches!(
-        validate_add_commit(&mismatched_kt, Timestamp::from_millis(11)),
+        validate_add_commit(&mismatched_kt, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::KeyTransparency
         })
@@ -650,6 +746,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(pending, ControllerEvaluation::Pending(_)));
@@ -678,6 +775,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(still_pending, ControllerEvaluation::Pending(_)));
@@ -700,6 +798,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert!(matches!(applied, ControllerEvaluation::Applied(_)));
@@ -723,7 +822,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
 }
 
 #[test]
-fn unsupported_external_controller_material_is_refused_until_its_verifier_exists() {
+fn allowed_external_controller_material_can_join_a_controller_set() {
     let mut rng = SeededRng::from_u64(56);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let set = ControllerSet::new(
@@ -744,10 +843,9 @@ fn unsupported_external_controller_material_is_refused_until_its_verifier_exists
             primary: vec![3; 20],
         },
     ] {
-        let error =
-            apply_controller_change(&set, &ControllerSetChange::AddKey(key), &[]).unwrap_err();
-        assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
-        assert_eq!(error.to_string(), "capability-absent");
+        let changed =
+            apply_controller_change(&set, &ControllerSetChange::AddKey(key.clone()), &[]).unwrap();
+        assert!(changed.keys().contains(&key));
     }
 }
 
@@ -815,6 +913,7 @@ fn pending_controller_keys_cannot_sign_high_risk_statements() {
             &[],
             Timestamp::from_millis(2),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap_err(),
         IdentityError::PolicyDenied
@@ -935,6 +1034,7 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
         &[],
         Timestamp::from_millis(1),
         DurationMs::from_hours(1),
+        None,
     )
     .unwrap();
     assert_eq!(result, ControllerEvaluation::Vetoed);
@@ -976,6 +1076,7 @@ fn mutual_controller_vetoes_deadlock_but_unsigned_vetoes_do_not() {
             &[],
             Timestamp::from_millis(2),
             DurationMs::from_hours(1),
+            None,
         )
         .unwrap();
         assert_eq!(result, ControllerEvaluation::Deadlocked);
@@ -1305,7 +1406,17 @@ fn handles_are_bounded_org_pinned_and_never_reused() {
     let mut rng = SeededRng::from_u64(6);
     let org = rtk_types::OrgId::from_bytes([80; 16]);
     let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
-    let root = OrgRoot::new(org, root.verifying_key());
+    let namespace_binding = Signed::sign(
+        OrgNamespace {
+            org,
+            domain: "org.example".into(),
+            root_generation: 0,
+        },
+        &root,
+    )
+    .unwrap();
+    let mut root = OrgRoot::new(org, root.verifying_key());
+    root.pin_namespace(&namespace_binding).unwrap();
     let mut namespace = HandleNamespace::new("org.example", &root).unwrap();
     let principal = PrincipalId::from_bytes([40; 16]);
     namespace.issue("ALICE@org.example", principal).unwrap();
@@ -1785,7 +1896,7 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
     let principal = PrincipalId::from_bytes([130; 16]);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let external = SigningKey::generate(&mut rng, KeyClass::Controller);
-    let key = KeyMaterial::Ed25519(external.verifying_key());
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
     let attestation = IdentityAttestation::sign_ed25519(
         principal,
         key.clone(),
@@ -1823,19 +1934,39 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         BindingRole::Controller,
         attestation,
         &controller_set,
+        &[],
         &authorization,
         &external.verifying_key(),
         Timestamp::from_millis(2),
         Timestamp::from_millis(2),
-        Timestamp::from_millis(2),
         DurationMs::from_hours(1),
+        None,
         None,
     )
     .unwrap();
-    binding.revoke(
-        Timestamp::from_millis(500),
-        Some(Timestamp::from_millis(200)),
-    );
+    let revocation = binding
+        .revocation_statement(Some(Timestamp::from_millis(200)))
+        .unwrap();
+    binding
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                ),
+            )],
+            &controller_set,
+            &[],
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            DurationMs::from_hours(1),
+            None,
+        )
+        .unwrap();
     assert_eq!(
         binding.state(
             Timestamp::from_millis(300),
@@ -1846,7 +1977,27 @@ fn attestation_requires_real_signatures_and_role_binding_state_is_monotone() {
         ),
         Ok(BindingState::Suspect)
     );
-    binding.revoke(Timestamp::from_millis(200), None);
+    let revocation = binding.revocation_statement(None).unwrap();
+    binding
+        .revoke_by_controllers(
+            &revocation,
+            &[(
+                KeyMaterial::Ed25519(controller.verifying_key())
+                    .id()
+                    .unwrap(),
+                ControllerSignature::Ed25519(
+                    controller.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                ),
+            )],
+            &controller_set,
+            &[],
+            Timestamp::from_millis(200),
+            Timestamp::from_millis(500),
+            Timestamp::from_millis(500),
+            DurationMs::from_hours(1),
+            None,
+        )
+        .unwrap();
     assert_eq!(
         binding.state(
             Timestamp::from_millis(300),

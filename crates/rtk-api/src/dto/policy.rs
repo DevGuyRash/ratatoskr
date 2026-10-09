@@ -1,0 +1,165 @@
+//! Space, retention and discovery operations required by specs 04, 05, 08, 11 and 17.
+use super::intent::hex32;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CryptoProfile {
+    #[default]
+    Standard,
+    LongTermConfidential,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HistoryPolicy {
+    #[default]
+    None,
+    Archive,
+    ReShare,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceWitnessPolicy {
+    /// Witness public-key identifiers from the configured, authenticated registry.
+    pub witnesses: Vec<WitnessKeyId>,
+    /// Independent co-signatures required; evaluated against the §3.9 bound by the daemon.
+    pub threshold: u32,
+}
+
+/// A witness signing-key reference in the authenticated witness registry (§7.6).
+/// This is not a controller-key digest and is resolved only against that registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct WitnessKeyId(
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub [u8; 32],
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BurnTriggerKind {
+    ViewOnce,
+    AfterNReads,
+    AtTime,
+    AfterDuration,
+    AfterAck,
+    OnOperationalClose,
+    OnDisputeClose,
+    OnSpaceClose,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    #[schemars(with = "Via<RetentionClass>")]
+    pub retention: RetentionClass,
+    pub allowed_triggers: Vec<BurnTriggerKind>,
+    #[schemars(with = "Option<Via<BurnTrigger>>")]
+    pub default_burn: Option<BurnTrigger>,
+    pub compact_tombstones: bool,
+    pub force_mls_update: bool,
+    pub reporting: bool,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub auditor: Option<PrincipalId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegalHoldRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    #[schemars(with = "Via<DurationMs>")]
+    pub floor: DurationMs,
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub ceiling: Option<DurationMs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpeakingModeRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    pub hidden_speaking: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalRevocationResult {
+    /// False means the commit point already passed and revocation cannot stop the operation.
+    pub stopped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReputationInput {
+    #[schemars(with = "Via<MessageRef>")]
+    pub evidence: MessageRef,
+    pub observation: String,
+    pub evidence_available: bool,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub response: Option<MessageRef>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReputationResponseRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub evidence: MessageRef,
+    pub response: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandleIssueRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub handle: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandleRenameRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub from: String,
+    pub to: String,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub forward_until: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShortenerInput {
+    pub origin: String,
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub credential: SecretHandleId,
+    pub max_visits: u64,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EvidenceResult {
+    /// Native evidence owner model, including exact build/configuration and uncovered cases.
+    #[schemars(with = "Via<rtk_labels::EvidenceManifest>")]
+    pub manifest: rtk_labels::EvidenceManifest,
+}

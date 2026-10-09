@@ -51,6 +51,8 @@ wildcards = "deny"
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
 skip = [
+    { crate = "rustc-hash@1.1.0", reason = "age 0.11.5 requires i18n-embed and fluent-bundle 0.15 with rustc-hash 1 beside the workspace's rustc-hash 2" },
+    { crate = "toml@0.5.11", reason = "build-time only: age 0.11.5 requires i18n-embed's find-crate 0.6 with toml 0.5 beside the workspace's toml 0.9" },
     # str0m 0.24's dimpl 0.7 and sctp-proto 0.10 fix rand 0.9; the MLS provider
     # and the workspace's newer RustCrypto crates fix rand 0.10. Record only these
     # exact intermediate versions; the existing rand 0.8 exceptions stay separate.
@@ -59,9 +61,8 @@ skip = [
     { crate = "rand_chacha@0.9.0", reason = "rand 0.9 under str0m's dimpl and sctp-proto uses rand_chacha 0.9; hpke-rs-rust-crypto uses rand_chacha 0.10" },
     { crate = "getrandom@0.3.4", reason = "rand_core 0.9 under str0m's dimpl and sctp-proto uses getrandom 0.3; rand 0.10 uses getrandom 0.4" },
     { crate = "base64@0.21.7", reason = "signed_note 0.2.0 is frozen on base64 0.21; the workspace uses 0.23/0.22 elsewhere" },
-    { crate = "thiserror@1.0.69", reason = "signed_note 0.2.0 is frozen on thiserror 1 while the workspace is on thiserror 2" },
-    { crate = "itertools@0.10.5", reason = "build-time only: prost-derive 0.10 (biscuit-auth 6.0.0's protobuf codec) uses itertools 0.10; bindgen 0.72 (a build dependency under libcrux-secrets) uses 0.13" },
-    { crate = "thiserror-impl@1.0.69", reason = "proc-macro companion of signed_note's frozen thiserror 1 dependency" },
+    { crate = "thiserror@1.0.69", reason = "signed_note 0.2.0, portable-pty 0.9's filedescriptor dependency and biscuit-auth 6.0.0's parser fix thiserror 1; Ratatoskr's workspace error contract uses thiserror 2" },
+    { crate = "thiserror-impl@1.0.69", reason = "proc-macro companion of thiserror 1 fixed by signed_note 0.2.0, portable-pty 0.9's filedescriptor dependency and biscuit-auth 6.0.0's parser; the workspace uses thiserror 2" },
     { crate = "base64@0.22.1", reason = "tokio-postgres's postgres-protocol 0.6 uses base64 0.22; rcgen's PEM output (pem 4) uses 0.23" },
     { crate = "winnow@0.7.15", reason = "toml 0.9 parses with winnow 0.7 and its own toml_parser 1.1 uses winnow 1.0; toml 1.1 uses only winnow 1.0" },
     # rtk-crypto joins two RustCrypto generations that the adopted crates fix. The older one: opaque-ke 3,
@@ -137,8 +138,13 @@ skip = [
     # Skip only the older version of each pair, so a third version still fails.
     { crate = "hashbrown@0.16.1", reason = "gimli 0.33 (under Wasmtime 49 and Cranelift 0.136) requires hashbrown 0.16; Cranelift 0.136 and Wasmtime 49's other dependencies require 0.17" },
     { crate = "wasmparser@0.228.0", reason = "wasmi 2 and rtk-wasm's matching admission validator require wasmparser 0.228; Wasmtime 49 requires 0.258" },
-    # rtk-policy's biscuit-auth 6.0.0 pins an older RustCrypto and parser generation (sha2 0.9, pkcs8 0.9,
-    # syn 1, thiserror 1). The older version of each pair is skipped, so a third version still fails.
+    # rtk-adapters' optional `pty` feature: portable-pty 0.9 and its WezTerm dependencies pin
+    # these older majors. Only the older version of each pair is skipped.
+    { crate = "nix@0.28.0", reason = "portable-pty 0.9's cross-platform PTY implementation fixes nix 0.28, while Ratatoskr's local IPC and sandbox crates use nix 0.30" },
+    { crate = "bitflags@1.3.2", reason = "portable-pty 0.9 fixes bitflags 1, while the workspace's nix and storage graph uses bitflags 2" },
+    { crate = "cfg_aliases@0.1.1", reason = "portable-pty 0.9's nix 0.28 build script fixes cfg_aliases 0.1, while Ratatoskr's nix 0.30 uses cfg_aliases 0.2" },
+    # Biscuit 6 fixes these older parser, crypto and proc-macro dependencies.
+    { crate = "itertools@0.10.5", reason = "build-time only: prost-derive 0.10 (biscuit-auth 6.0.0's protobuf codec) uses itertools 0.10; bindgen 0.72 (a build dependency under libcrux-secrets) uses 0.13" },
     { crate = "base64@0.13.1", reason = "biscuit-auth 6.0.0's URL-safe token codec; the workspace's HTTP/PEM surfaces use newer base64 versions" },
     { crate = "block-buffer@0.9.0", reason = "biscuit-auth 6.0.0's sha2 0.9 dependency; the workspace crypto stack uses block-buffer 0.10/0.12" },
     { crate = "der@0.6.1", reason = "biscuit-auth 6.0.0's pkcs8 0.9/P-256 compatibility tree; the workspace's current RustCrypto tree uses der 0.7" },
@@ -147,8 +153,6 @@ skip = [
     { crate = "sha2@0.9.9", reason = "biscuit-auth 6.0.0's token parser/signature compatibility tree; Ratatoskr's crypto wrappers use sha2 0.11" },
     { crate = "spki@0.6.0", reason = "biscuit-auth 6.0.0's pkcs8 0.9 compatibility tree; current RustCrypto dependencies use spki 0.7" },
     { crate = "syn@1.0.109", reason = "biscuit-auth 6.0.0's compile-time biscuit-quote/prost macro tree; workspace derives use syn 2/3" },
-    { crate = "thiserror@1.0.69", reason = "biscuit-auth 6.0.0's parser errors; Ratatoskr's workspace error contract uses thiserror 2" },
-    { crate = "thiserror-impl@1.0.69", reason = "biscuit-auth 6.0.0's parser errors; Ratatoskr's workspace error contract uses thiserror 2" },
 ]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).
@@ -156,8 +160,8 @@ skip = [
 [advisories]
 yanked = "deny"
 ignore = [
+    { id = "RUSTSEC-2026-0173", reason = "Unmaintained proc-macro-error2 2.0.1 is a build-time dependency of age 0.11.5 through mandatory i18n-embed-fl 0.9.4 (even with age defaults disabled), and biscuit-auth 6.0.0 through its required datalog-macro/biscuit-quote path. No patched release exists and it is not linked into the shipped runtime. Remove this exception when both adopted dependencies drop or update these paths; see docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2023-0071", reason = "Marvin timing leak in rsa 0.9's private-key operations, with no patched release. rsa comes in through pgp (OpenPGP controller keys, §4.11) and rtk-crypto names it to read a key's modulus size; Ratatoskr only verifies signatures with public keys and never decrypts or signs with an RSA key. Recorded in the rsa entry of docs/DEPENDENCIES.md." },
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is an unmaintained compile-time dependency pulled by biscuit-quote, which biscuit-auth 6.0.0 requires for its mandatory datalog-macro feature. No newer biscuit-auth release removes it; it is not linked into the shipped runtime. The capability wrapper bounds token parsing and authorizer execution." },
 ]
 
 [sources]

@@ -46,10 +46,9 @@ pub async fn conformance<P: PrimaryStore>(primary: &P) {
             }
         }
     }
-    assert!(
-        cancelled,
-        "the fixture must reach an asynchronous operation"
-    );
+    if !cancelled {
+        cancel_at_admission(txn.put(StateTable::Registers, DedupKey([120; 32]), vec![120])).await;
+    }
     assert!(
         txn.commit().await.is_err(),
         "a cancelled operation must poison the transaction"
@@ -87,7 +86,9 @@ pub async fn apply_conformance<P: JournalApplier>(primary: &P) {
             }
         }
     }
-    assert!(cancelled);
+    if !cancelled {
+        cancel_at_admission(txn.put(DedupKey([120; 32]), vec![120])).await;
+    }
     assert!(txn.commit().await.is_err());
     assert!(
         primary
@@ -96,4 +97,24 @@ pub async fn apply_conformance<P: JournalApplier>(primary: &P) {
             .unwrap()
             .is_none()
     );
+}
+
+// A fast SQLite writer can complete every operation in its first poll. In that case force
+// cooperative suspension at channel admission, after the transaction transfers ownership
+// into its operation future. The earlier staged writes must still roll back on cancellation.
+async fn cancel_at_admission(operation: impl Future<Output = StoreResult<()>>) {
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let waker = Waker::from(Arc::new(Ready(ready)));
+    let mut context = Context::from_waker(&waker);
+    for _ in 0..256 {
+        if !tokio::task::coop::has_budget_remaining() {
+            break;
+        }
+        let mut budget = Box::pin(tokio::task::coop::consume_budget());
+        let _ = budget.as_mut().poll(&mut context);
+    }
+    assert!(!tokio::task::coop::has_budget_remaining());
+    let mut operation = Box::pin(operation);
+    assert!(operation.as_mut().poll(&mut context).is_pending());
+    drop(operation);
 }

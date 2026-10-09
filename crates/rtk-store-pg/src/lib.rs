@@ -39,7 +39,20 @@ impl TransactionClient {
 
     async fn commit(mut self) -> StoreResult<()> {
         self.simple_query("SELECT 1").await.map_err(pg_error)?;
-        self.batch_execute("COMMIT").await.map_err(pg_error)?;
+        self.batch_execute("COMMIT").await.map_err(|error| {
+            // Constraint/serialization failures explicitly abort. A lost connection,
+            // server shutdown or canceled synchronous-commit wait cannot prove rollback.
+            if error.code().is_some_and(|code| {
+                code.code().starts_with("23")
+                    || (code.code().starts_with("40")
+                        && code
+                            != &tokio_postgres::error::SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN)
+            }) {
+                pg_error(error)
+            } else {
+                StoreError::CommitUnknown
+            }
+        })?;
         self.0.take(); // Only a successfully committed session returns to the pool.
         Ok(())
     }
@@ -237,6 +250,10 @@ impl PostgresPrimaryStore {
             .await
             .map_err(pg_error)?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
+            CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+            ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;
+            UPDATE restore_gate SET refusal='outcome-unknown: evidence-gap' WHERE local_only AND refusal='journal-unavailable';
+            INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
             CREATE TABLE IF NOT EXISTS sequencer(space_id BYTEA PRIMARY KEY, generation BIGINT NOT NULL, holder_id BYTEA NOT NULL, next_seq BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS space_log(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, generation BIGINT NOT NULL, dedup_key BYTEA NOT NULL, ciphertext BYTEA NOT NULL, burned BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY(space_id,seq), UNIQUE(space_id,dedup_key));
             CREATE TABLE IF NOT EXISTS queue_pointers(space_id BYTEA NOT NULL, recipient BYTEA NOT NULL, seq BIGINT NOT NULL, PRIMARY KEY(space_id,recipient,seq));
@@ -251,6 +268,14 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
 ").await.map_err(pg_error)?;
+        client.batch_execute("CREATE OR REPLACE FUNCTION reject_label_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'append-only label record'; END $$").await.map_err(pg_error)?;
+        for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
+            let name = table.name();
+            client.batch_execute(&format!("
+                CREATE TABLE IF NOT EXISTS {name}(space_id BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,position BIGINT NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
+                CREATE OR REPLACE TRIGGER {name}_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON {name} FOR EACH STATEMENT EXECUTE FUNCTION reject_label_mutation();
+            ")).await.map_err(pg_error)?;
+        }
         client.commit().await
     }
 
@@ -326,6 +351,7 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
+        check_restore(&client, false).await?;
         Ok(PgSequencedTxn {
             client: Some(client),
             space,
@@ -348,7 +374,9 @@ impl SequencedTxn for PgSequencedTxn {
         key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> StoreResult<SequencedItem> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
 
             if let Some(row)=client.query_opt("SELECT seq,generation,dedup_key,ciphertext,burned FROM space_log WHERE space_id=$1 AND dedup_key=$2", &[&space_bytes(self.space), &key.0.as_slice()]).await.map_err(pg_error)? { if row.get::<_,bool>(4) {return Err(StoreError::Burned);} return row_to_item(self.space,row); }
@@ -364,7 +392,9 @@ impl SequencedTxn for PgSequencedTxn {
         Ok(item)
     }
     async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let exists: bool = client
                 .query_one(
@@ -399,12 +429,16 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result=async { client.execute("INSERT INTO cursors VALUES ($1,$2,$3) ON CONFLICT(space_id,recipient) DO UPDATE SET cursor=GREATEST(cursors.cursor,excluded.cursor)", &[&space_bytes(self.space),&recipient.as_bytes().as_slice(),&u64_i64(cursor.0,"cursor")?]).await.map_err(pg_error)?; Ok(()) }.await;
         client.finish(&mut self.client, result)
     }
     async fn get_cursor(&mut self, recipient: DeviceId) -> StoreResult<Option<Seq>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let row = client
                 .query_opt(
@@ -420,12 +454,16 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result=async { client.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
         client.finish(&mut self.client, result)
     }
     async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             client
                 .query_opt(
@@ -447,12 +485,22 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        let result = write_claim(&client, self.space, &claim).await;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            if claim.effect_class != rtk_types::EffectClass::E1 {
+                check_restore(&client, true).await?;
+            }
+            write_claim(&client, self.space, &claim).await
+        }
+        .await;
         client.finish(&mut self.client, result)
     }
     async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             Ok(client
                 .query_opt(
@@ -470,12 +518,16 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        let result=async { client.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()), &[&space_bytes(self.space),&key.0.as_slice(),&value]).await.map_err(pg_error)?; Ok(()) }.await;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = write_state(&client, self.space, table, key, &value).await;
         client.finish(&mut self.client, result)
     }
     async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             Ok(client
                 .query_opt(
@@ -490,7 +542,9 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn put_dedup(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<Vec<u8>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             client
                 .execute(
@@ -519,7 +573,9 @@ impl SequencedTxn for PgSequencedTxn {
         now: rtk_types::Timestamp,
         retention: rtk_store::DedupRetention,
     ) -> StoreResult<Vec<u8>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result=async {
             let expiry=retention.expiry(created,now)?;
             client.execute("DELETE FROM sequenced_dedup WHERE space_id=$1 AND dedup_key=$2 AND expires_at<=$3", &[&space_bytes(self.space),&key.0.as_slice(),&u64_i64(now.as_millis(),"dedup time")?]).await.map_err(pg_error)?;
@@ -529,7 +585,9 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn expire_dedup(&mut self, now: rtk_types::Timestamp) -> StoreResult<u64> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             client
                 .execute(
@@ -546,8 +604,11 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn commit(mut self) -> StoreResult<Vec<SequencedItem>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        rtk_env::failpoint!("sequenced.before_commit").map_err(|_| StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        rtk_env::failpoint!("sequenced.before_commit")
+            .map_err(|_| StoreError::Backend("primary commit refused".into()))?;
         let row = client
             .query_one(
                 "SELECT generation,holder_id,next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE",
@@ -560,7 +621,7 @@ impl SequencedTxn for PgSequencedTxn {
             return Err(StoreError::Fenced);
         }
         client.commit().await?;
-        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::Unavailable)?;
+        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         Ok(self.items)
     }
 }
@@ -654,6 +715,35 @@ impl PostgresJournalStore {
 }
 
 impl JournalStore for PostgresJournalStore {
+    async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT e.position, e.generation, e.prev_hash, e.dedup_key, e.body, e.hash,
+                        h.position, h.hash
+                 FROM journal_entries e JOIN journal_heads h ON e.scope = h.scope
+                 WHERE e.scope = $1 AND e.dedup_key = $2",
+                &[&scope_bytes(scope)?, &key.0.as_slice()],
+            )
+            .await
+            .map_err(journal_error)?
+            .map(|row| {
+                let position: i64 = row.get(0);
+                let head_position: i64 = row.get(6);
+                let head_hash: Vec<u8> = row.get(7);
+                let entry = row_to_entry(scope, row)?;
+                if position > head_position
+                    || (position == head_position && entry.hash().0.as_slice() != head_hash)
+                {
+                    return Err(StoreError::Invalid(
+                        "dedup entry is outside the committed head".into(),
+                    ));
+                }
+                Ok(entry)
+            })
+            .transpose()
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         self.client()
             .await?
@@ -834,6 +924,9 @@ impl JournalApplier for PostgresPrimaryStore {
             .map_err(pg_error)?;
         let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
         let head = progress_head(scope, row)?;
+        if lease.is_some() {
+            check_restore(&client, true).await?;
+        }
         Ok(PgApplyTxn {
             client: Some(client),
             kind,
@@ -874,7 +967,9 @@ impl ApplyTxn for PgApplyTxn {
         self.head
     }
     async fn claims(&mut self) -> StoreResult<Vec<SeqClaim>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let Scope::Space(space) = self.head.scope else {
                 return Ok(Vec::new());
@@ -905,7 +1000,9 @@ impl ApplyTxn for PgApplyTxn {
         client.finish(&mut self.client, result)
     }
     async fn claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let Scope::Space(space) = self.head.scope else {
                 return Ok(None);
@@ -930,7 +1027,9 @@ impl ApplyTxn for PgApplyTxn {
         client.finish(&mut self.client, result)
     }
     async fn get(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             Ok(client
                 .query_opt(
@@ -949,12 +1048,16 @@ impl ApplyTxn for PgApplyTxn {
         client.finish(&mut self.client, result)
     }
     async fn put(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result=async {client.execute("INSERT INTO journal_state VALUES ($1,$2,$3,$4) ON CONFLICT(kind,scope,key) DO UPDATE SET value=excluded.value", &[&self.kind.name(),&scope_bytes(self.head.scope)?,&key.0.as_slice(),&value]).await.map_err(pg_error)?;Ok(())}.await;
         client.finish(&mut self.client, result)
     }
     async fn delete(&mut self, key: DedupKey) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             client
                 .execute(
@@ -977,7 +1080,9 @@ impl ApplyTxn for PgApplyTxn {
         table: StateTable,
         key: DedupKey,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let space = space_scope(self.head.scope)?;
             Ok(client
@@ -1001,18 +1106,26 @@ impl ApplyTxn for PgApplyTxn {
         key: DedupKey,
         value: Vec<u8>,
     ) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
-        let result=async {let space=space_scope(self.head.scope)?;client.execute(&format!("INSERT INTO {} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;Ok(())}.await;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result =
+            async { write_state(&client, space_scope(self.head.scope)?, table, key, &value).await }
+                .await;
         client.finish(&mut self.client, result)
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result =
             async { write_claim(&client, space_scope(self.head.scope)?, &claim).await }.await;
         client.finish(&mut self.client, result)
     }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result = async {
             let space = space_scope(self.head.scope)?;
             let seq = u64_i64(seq.0, "burn sequence")?;
@@ -1046,7 +1159,9 @@ impl ApplyTxn for PgApplyTxn {
         client.finish(&mut self.client, result)
     }
     async fn record_applied(&mut self, entry: &JournalEntry) -> StoreResult<()> {
-        let client = self.client.take().ok_or(StoreError::Unavailable)?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
         let result=async {
             rtk_proto::verify_chain(&self.head,std::slice::from_ref(entry)).map_err(|e|StoreError::Invalid(e.to_string()))?;
             client.execute("UPDATE journal_progress SET position=$3,generation=$4,hash=$5 WHERE kind=$1 AND scope=$2", &[&self.kind.name(),&scope_bytes(self.head.scope)?,&u64_i64(entry.position(),"position")?,&u64_i64(entry.generation().0,"generation")?,&entry.hash().0.as_slice()]).await.map_err(pg_error)?;Ok(())
@@ -1058,7 +1173,9 @@ impl ApplyTxn for PgApplyTxn {
     async fn commit(mut self) -> StoreResult<()> {
         self.client
             .take()
-            .ok_or(StoreError::Unavailable)?
+            .ok_or(StoreError::Backend(
+                "primary transaction unavailable".into(),
+            ))?
             .commit()
             .await
     }
@@ -1241,5 +1358,105 @@ fn journal_failure(error: StoreError) -> StoreError {
     match error {
         StoreError::Backend(_) => StoreError::Unavailable,
         other => other,
+    }
+}
+
+impl rtk_store::LabelRecordStore for PostgresPrimaryStore {
+    async fn label_records(
+        &self,
+        space: SpaceId,
+        kind: rtk_store::LabelRecordKind,
+        from: u64,
+        max: usize,
+    ) -> StoreResult<Vec<rtk_store::LabelRecord>> {
+        let client = self.client().await?;
+        let table = StateTable::from(kind).name();
+        client.query(&format!("SELECT position,key,value FROM {table} WHERE space_id=$1 AND position>=$2 ORDER BY position LIMIT $3"), &[&space_bytes(space),&u64_i64(from,"label position")?,&i64::try_from(max).unwrap_or(i64::MAX)]).await.map_err(pg_error)?.into_iter().map(|row| {
+            let key:Vec<u8>=row.get(1);
+            Ok(rtk_store::LabelRecord { position:i64_u64(row.get(0),"label position")?, key:DedupKey(key.try_into().map_err(|_|StoreError::Invalid("label key length".into()))?), value:row.get(2) })
+        }).collect()
+    }
+}
+async fn write_state(
+    client: &TransactionClient,
+    space: SpaceId,
+    table: StateTable,
+    key: DedupKey,
+    value: &[u8],
+) -> StoreResult<()> {
+    let name = table.name();
+    if table.append_only() {
+        if let Some(row) = client
+            .query_opt(
+                &format!("SELECT value FROM {name} WHERE space_id=$1 AND key=$2"),
+                &[&space_bytes(space), &key.0.as_slice()],
+            )
+            .await
+            .map_err(pg_error)?
+        {
+            let prior: Vec<u8> = row.get(0);
+            return if prior == value {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid(
+                    "append-only label record differs".into(),
+                ))
+            };
+        }
+        client.execute(&format!("INSERT INTO {name}(space_id,key,value,position) SELECT $1,$2,$3,COALESCE(MAX(position),0)+1 FROM {name} WHERE space_id=$1"), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;
+    } else {
+        client.execute(&format!("INSERT INTO {name} VALUES ($1,$2,$3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"), &[&space_bytes(space),&key.0.as_slice(),&value]).await.map_err(pg_error)?;
+    }
+    Ok(())
+}
+
+// Transaction-scoped restore barrier shared by live writers; no tuple locks or MultiXacts.
+const RESTORE_LOCK: i64 = 0x72746b5f72657374;
+async fn check_restore(client: &TransactionClient, effect_or_authority: bool) -> StoreResult<()> {
+    client
+        .query_one("SELECT pg_advisory_xact_lock_shared($1)", &[&RESTORE_LOCK])
+        .await
+        .map_err(pg_error)?;
+    let row = client
+        .query_one(
+            "SELECT refusal,local_only FROM restore_gate WHERE id=1",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let value: Option<String> = row.get(0);
+    let local_only: bool = row.get(1);
+    match rtk_store::restore_refusal_from_record(value.as_deref())? {
+        Some(outcome) if effect_or_authority => Err(StoreError::Refused(outcome)),
+        Some(_) if !local_only => Err(StoreError::Unavailable),
+        _ => Ok(()),
+    }
+}
+impl rtk_store::RestoreStore for PostgresPrimaryStore {
+    async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
+        let value = decision.refusal().map(|o| o.to_string());
+        let local_only = decision.local_only();
+        let client = TransactionClient::begin(self.client().await?).await?;
+        client
+            .query_one("SELECT pg_advisory_xact_lock($1)", &[&RESTORE_LOCK])
+            .await
+            .map_err(pg_error)?;
+        client
+            .execute(
+                "UPDATE restore_gate SET refusal=$1,local_only=$2 WHERE id=1",
+                &[&value, &local_only],
+            )
+            .await
+            .map_err(pg_error)?;
+        client.commit().await
+    }
+    async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
+        let client = self.client().await?;
+        let value: Option<String> = client
+            .query_one("SELECT refusal FROM restore_gate WHERE id=1", &[])
+            .await
+            .map_err(pg_error)?
+            .get(0);
+        rtk_store::restore_refusal_from_record(value.as_deref())
     }
 }

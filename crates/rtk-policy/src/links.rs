@@ -346,10 +346,43 @@ pub fn evaluate_link(
             LinkForbiddenReason::ConsumingGet,
         ));
     }
+    if matches!(request.level, LinkLevel::L1 | LinkLevel::L2)
+        && matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+    {
+        if request.target_locked {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinLockedSpace,
+            ));
+        }
+        if request.target_host_confidential && !request.approve_on_redeem {
+            return Err(PolicyError::LinkForbidden(
+                LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
+            ));
+        }
+    }
+
+    // §13.5: R2 can decrypt object boxes; membership and enrollment require the native R3 path.
+    if matches!(request.level, LinkLevel::L1 | LinkLevel::L2)
+        && matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+        && request.reader < ReachClass::R3
+    {
+        return Err(PolicyError::UnsupportedForReachClass);
+    }
     if request.level == LinkLevel::L2 && request.passphrase_checked_by_server {
         return Ok(LinkDecision {
             verdict: LinkVerdict::LabeledDowngrade("access control only".to_owned()),
             label: Some("open-sealed".to_owned()),
+        });
+    }
+    let verb_allowed = match request.level {
+        LinkLevel::L0 => matches!(request.verb, LinkVerb::View),
+        LinkLevel::L1 | LinkLevel::L2 => true,
+        LinkLevel::L3 => matches!(request.verb, LinkVerb::View | LinkVerb::Post),
+    };
+    if !verb_allowed {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
         });
     }
     if request.level == LinkLevel::L3 && request.plaintext_by_broker {
@@ -369,31 +402,6 @@ pub fn evaluate_link(
             verdict: LinkVerdict::NotAvailable,
             label: None,
         });
-    }
-
-    let verb_allowed = match request.level {
-        LinkLevel::L0 => matches!(request.verb, LinkVerb::View),
-        LinkLevel::L1 | LinkLevel::L2 => true,
-        LinkLevel::L3 => matches!(request.verb, LinkVerb::View | LinkVerb::Post),
-    };
-    if !verb_allowed {
-        return Ok(LinkDecision {
-            verdict: LinkVerdict::NotAvailable,
-            label: None,
-        });
-    }
-
-    if matches!(request.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
-        if request.target_locked {
-            return Err(PolicyError::LinkForbidden(
-                LinkForbiddenReason::JoinLockedSpace,
-            ));
-        }
-        if request.target_host_confidential && !request.approve_on_redeem {
-            return Err(PolicyError::LinkForbidden(
-                LinkForbiddenReason::JoinHostConfidentialWithoutApproval,
-            ));
-        }
     }
 
     match request.level {

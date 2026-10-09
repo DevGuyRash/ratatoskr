@@ -1,4 +1,34 @@
-//! Infrastructure: surface operation registry, DTOs, exit codes, OpenAPI/MCP schemas.
+//! Shared surface contracts for PRD §6.5, §17.2–17.5, §21.1, §21.5 and §23.4.
 //!
-//! PRD: §17.2, §17.5.
+//! [`operations`] is the sole catalogue for CLI, local HTTP, MCP and gateway adapters.
+//! Each [`OperationSpec`] binds a stable ID, typed arguments/results, outcome families
+//! and a capability-identified JSON schema. [`ops`] supplies the compile-time operation
+//! markers for compile-time request/result pairing. [`Request`] is the corresponding
+//! dispatch enum. Schemas are generated from those same DTOs.
+//!
+//! This crate executes no product operations. The daemon supplies authentication,
+//! authorization, ceremony verification and domain execution. A JSON request is never
+//! evidence of authorization. Secret values, recovery codes and private keys do not
+//! enter these DTOs: privileged ingestion/reveal happens on the custodian/ceremony path.
+//! Execution, including authorization and all domain decisions, belongs to the daemon.
 #![forbid(unsafe_code)]
+
+#[cfg(unix)]
+mod client;
+mod sse;
+#[cfg(unix)]
+pub use client::{LocalClient, LocalStream};
+pub use sse::{SSE_END, SseDecoder, SseEvent, encode_sse_response};
+
+mod documents;
+pub mod dto;
+mod error;
+pub mod outcomes;
+mod registry;
+mod schema;
+pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi};
+pub use error::{ApiError, ErrorKind};
+pub use registry::{
+    Operation, OperationId, OperationSpec, Request, StreamOperation, operation, operation_for_tool,
+    operations, ops,
+};

@@ -60,6 +60,69 @@ pub enum RestoreDecision {
     },
 }
 
+impl RestoreDecision {
+    /// Embedded restore only gates authority and E2/E3 work (§5.1). Other failures use §19.
+    pub fn local_only(&self) -> bool {
+        matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|(_, f)| *f == RestoreFailure::LocalOnly))
+    }
+
+    /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available under a
+    /// LocalOnly gate. Unprovable history, including embedded restore without an independent
+    /// store, is `outcome-unknown: evidence-gap` (spec 03 §8). Only an actual journal outage is
+    /// `journal-unavailable`.
+    pub fn refusal(&self) -> Option<rtk_types::Outcome> {
+        match self {
+            Self::Serve => None,
+            Self::FailClosed { failures, .. } => Some(
+                if failures
+                    .iter()
+                    .any(|(_, f)| *f == RestoreFailure::Unavailable)
+                {
+                    rtk_types::Outcome::JournalUnavailable
+                } else {
+                    rtk_types::Outcome::OutcomeUnknown {
+                        reason: Some(UnknownReason::EvidenceGap),
+                    }
+                },
+            ),
+        }
+    }
+}
+
+/// Durable primary-store restore gate. The driver records its decision on every primary
+/// shard before serving; service-level gates use the same decision.
+/// Changing it serializes with live transactions; clones and reopened stores see the same gate.
+/// Only the operator's restore/reconciliation driver may record `Serve`, after inspecting and
+/// replaying both journals. Per-request evidence-gap marks still require reconciliation.
+pub trait RestoreStore: crate::PrimaryStore {
+    fn set_restore_decision(
+        &self,
+        decision: &RestoreDecision,
+    ) -> impl std::future::Future<Output = crate::StoreResult<()>> + Send;
+    /// Gates authority and E2/E3 work. This outcome alone does not identify the gate level:
+    /// LocalOnly restore still permits ordinary sends and E1. On every startup, the restore
+    /// driver must inspect/replay the journals and record the resulting `RestoreDecision`
+    /// before serving. Service dispatch/admission/link/webhook/bridge/notice gates use that
+    /// decision's `local_only()` distinction, not the refusal alone (§5.1 versus §19).
+    fn restore_refusal(
+        &self,
+    ) -> impl std::future::Future<Output = crate::StoreResult<Option<rtk_types::Outcome>>> + Send;
+}
+
+/// Decode the closed database representation, never treating corrupt state as permission.
+pub fn restore_refusal_from_record(
+    value: Option<&str>,
+) -> crate::StoreResult<Option<rtk_types::Outcome>> {
+    match value {
+        None => Ok(None),
+        Some("journal-unavailable") => Ok(Some(rtk_types::Outcome::JournalUnavailable)),
+        Some("outcome-unknown: evidence-gap") => Ok(Some(rtk_types::Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        })),
+        Some(_) => Err(crate::StoreError::Invalid("invalid restore gate".into())),
+    }
+}
+
 /// Verify from genesis in bounded pages, including the exact witnessed hash even when the
 /// current head is later. An empty or shortened suffix cannot prove a nonempty head complete.
 pub async fn inspect_journal<J: JournalStore>(

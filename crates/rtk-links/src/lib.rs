@@ -1,4 +1,28 @@
-//! Services: links, link boxes, pastes, locators, shorteners.
+//! Shareable links and sealed references (PRD §6.12, §13.4–13.10, §17.4, C1, E5).
 //!
-//! PRD: §6.12, §13.
+//! Decision inputs are authenticated snapshots supplied by the broker or endpoint, never
+//! assertions accepted from an HTTP caller. Crypto belongs on [`rtk_crypto::ComputePool`].
+//! All network operations use [`rtk_net::Network`]. The Ratatoskr compositions remain
+//! [`rtk_types::EvidenceStatus::Unreviewed`].
 #![forbid(unsafe_code)]
+
+pub mod admission;
+pub mod client;
+pub mod discovery;
+pub mod dropbox;
+mod error;
+pub mod gateway;
+pub mod linkbox;
+pub mod locator;
+pub mod machine;
+pub mod pages;
+pub mod paste;
+pub mod serving;
+pub mod shortener;
+pub mod ticket;
+pub mod urls;
+pub mod wire;
+
+pub use error::{Error, Result};
+pub use rtk_policy::{GatewayDeclaration, LinkVerb, RetrievalMode};
+pub use rtk_types::{LinkId, LinkLevel};

@@ -161,7 +161,7 @@ pub struct Member {
 /// The cryptographic membership inventory is deliberately a different value from the
 /// plaintext exposure inventory. It is derived from the MLS leaf set and never inferred from
 /// declarations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CryptographicMembershipInventory {
     pub epoch: Epoch,
     pub members: Vec<Member>,
@@ -542,8 +542,13 @@ impl PlaintextInventory {
                 DeclarationFreshness::Missing => "missing",
             };
             let age = m.age.map_or_else(|| "unknown age".into(), age_text);
+            let assurance = match m.assurance {
+                Some(EgressAssurance::Declared) => "declared",
+                Some(EgressAssurance::LocallyEnforced) => "locally-enforced",
+                None => "no assurance",
+            };
             text.push_str(&format!(
-                " Member {}/{}: {state} ({age}).",
+                " Member {}/{}: {state} ({age}); {assurance}.",
                 m.member, m.device
             ));
             if !m.unknown_paths.is_empty() {

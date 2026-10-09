@@ -11,6 +11,7 @@ Ratatoskr is an end-to-end-encrypted, agent-first communication platform written
 - **Tests prove behavior** through public interfaces: integration tests in `tests/`, end-to-end tests in `rtk-e2e`, property tests for parsers of untrusted input, unit tests only for edge-heavy pure functions. No brittle tests of internals.
 - Commit small and often with conventional commits scoped to the crate (`feat(rtk-kt): …`, `fix(rtk-net): …`, `test(rtk-wake): …`). Commits are SSH-signed automatically (this repository's local git config uses a dedicated build signing key); never disable or bypass signing, and if a signature fails, retry with a short backoff. Leave no uncommitted work.
 - Never commit a secret-shaped literal, even a fake one or a published test vector: hosted secret scanners flag token formats (`ghp_…`, `AKIA…`, `whsec_…`, PEM private keys and others). Assemble such test values at run time (for example `["gh", "p_", body].concat()`); `cargo xtask secrets` enforces this in CI.
+- **Do not push, open pull requests, or merge.** Implementers and fixers commit on their own branch only; the orchestrator integrates each branch into `main` after its opposite-family review passes (see Review policy). This repository's convention overrides any general instruction to push, open a pull request, or merge when checks pass.
 - Before finishing: `cargo fmt`, then `cargo build`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` for your crates must pass.
 - PostgreSQL 18 binaries are in `/usr/bin`; `rtk-testkit` starts temporary clusters for tests.
 

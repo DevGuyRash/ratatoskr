@@ -1,7 +1,11 @@
 //! Security UX answers are typed decisions, not presentation-only strings (§20).
+use crate::inventory::CryptographicMembershipInventory;
 use crate::labels::{LabelDecision, LabelHistory};
-use crate::ledger::ExportedObjects;
-use rtk_types::{ConfidentialityLabel, EvidenceStatus, Outcome, Timestamp};
+use crate::ledger::{BrokerObservationView, DisclosureEntryView, ExportedObjects};
+use rtk_types::{
+    AttemptId, ConfidentialityLabel, EnforcementClass, EvidenceStatus, Outcome, PrincipalId,
+    Timestamp, UseClass,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -72,7 +76,9 @@ pub struct PreSendAnswer {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidentialityAnswer {
-    pub label: ConfidentialityLabel,
+    pub roster: CryptographicMembershipInventory,
+    /// No assurance label is emitted when a required security bound is unavailable.
+    pub label: Option<ConfidentialityLabel>,
     pub label_text: String,
     pub open_paths: Vec<String>,
     pub history: String,
@@ -146,6 +152,41 @@ pub struct SecretAnswer {
     pub lifetime_cap: u32,
     pub wording: String,
     pub destination_holds_value: bool,
+    pub use_ledger: Vec<SecretUseEntry>,
+    pub recorded_echoes: Vec<SecretEcho>,
+}
+
+/// Content-free use-ledger facts from rtk-secrets/rtk-custodian; never the value or an echo's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretUseEntry {
+    pub attempt: Option<AttemptId>,
+    pub at: Timestamp,
+    pub use_name: String,
+    pub destination: String,
+    pub use_class: UseClass,
+    pub enforcement: EnforcementClass,
+    pub outcome: Outcome,
+    pub reveal_equivalent: bool,
+    pub wording: SecretUseWording,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EchoDetection {
+    Raw,
+    Base64,
+    Hex,
+    UrlEncoded,
+    ReflectedFunction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEcho {
+    pub attempt: Option<AttemptId>,
+    pub at: Timestamp,
+    pub adapter: String,
+    pub destination: String,
+    pub detection: EchoDetection,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAnswerInput {
@@ -158,6 +199,8 @@ pub struct SecretAnswerInput {
     pub bits_remaining: Option<u32>,
     pub lifetime_cap: u32,
     pub wording: SecretUseWording,
+    pub use_ledger: Vec<SecretUseEntry>,
+    pub recorded_echoes: Vec<SecretEcho>,
 }
 impl SecretAnswer {
     pub fn from_input(input: SecretAnswerInput) -> Self {
@@ -180,6 +223,8 @@ impl SecretAnswer {
             lifetime_cap: input.lifetime_cap,
             wording,
             destination_holds_value,
+            use_ledger: input.use_ledger,
+            recorded_echoes: input.recorded_echoes,
         }
     }
 }
@@ -254,7 +299,112 @@ pub struct ControllerAnswer {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyAnswer {
-    pub keys: Vec<String>,
+    pub keys: Vec<KeyMaterialView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyRole {
+    Device,
+    Controller,
+    RecoverySigner,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRoleView {
+    pub role: KeyRole,
+    /// Native roles without an external binding have no binding expiry.
+    pub binding_expiry: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalKeyStatus {
+    NotApplicable,
+    Missing,
+    Fresh {
+        checked_at: Timestamp,
+        fresh_until: Timestamp,
+    },
+    Stale {
+        last_checked_at: Timestamp,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyRevocation {
+    Active,
+    Revoked {
+        at: Timestamp,
+        compromised_since: Option<Timestamp>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationDirection {
+    pub statement_digest: [u8; 32],
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityAttestationView {
+    pub principal: PrincipalId,
+    pub principal_to_key: Option<AttestationDirection>,
+    pub key_to_principal: Option<AttestationDirection>,
+}
+impl IdentityAttestationView {
+    pub fn two_way_verified(&self) -> bool {
+        self.principal_to_key.as_ref().is_some_and(|d| d.verified)
+            && self.key_to_principal.as_ref().is_some_and(|d| d.verified)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyMaterialView {
+    pub material: rtk_proto::KeyMaterial,
+    pub roles: Vec<KeyRoleView>,
+    pub external_status: ExternalKeyStatus,
+    pub revocation: KeyRevocation,
+    pub identity_attestations: Vec<IdentityAttestationView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisclosureAnswer {
+    pub endpoint_declarations: Vec<DisclosureEntryView>,
+    pub broker_observations: Vec<BrokerObservationView>,
+    pub metadata_notice: String,
+    pub limits: String,
+}
+impl DisclosureAnswer {
+    /// Supply only entries authorized by the per-object visibility gate. Observations are
+    /// filtered to those entries, so a message-scoped answer cannot reveal unrelated receipts.
+    pub fn new(
+        entries: Vec<DisclosureEntryView>,
+        observations: Vec<BrokerObservationView>,
+    ) -> Self {
+        let observations = observations
+            .into_iter()
+            .filter(|observation| {
+                entries
+                    .iter()
+                    .any(|entry| match observation.receipt.statement.subject() {
+                        rtk_proto::ReceiptSubject::Effect { attempt_id, .. } => {
+                            *attempt_id == entry.intent.attempt_id
+                        }
+                        rtk_proto::ReceiptSubject::Link { link, .. } => {
+                            entry.exported_object
+                                == Some(crate::ledger::ExportedObjectId::Link(*link))
+                        }
+                        _ => false,
+                    })
+            })
+            .collect();
+        Self {
+            endpoint_declarations: entries,
+            broker_observations: observations,
+            metadata_notice: crate::ledger::LEDGER_METADATA_NOTICE.into(),
+            limits: crate::ledger::LEDGER_LIMITS.into(),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationAnswer {
@@ -304,7 +454,7 @@ pub enum TypedAnswer {
     Confidentiality(ConfidentialityAnswer),
     Conversation(ConversationAnswer),
     Visibility(Visibility),
-    Disclosure(Vec<String>),
+    Disclosure(DisclosureAnswer),
     Link(LinkAnswer),
     Secret(SecretAnswer),
     Consent(ConsentAnswer),
@@ -358,11 +508,13 @@ impl SecurityAnswer {
         history: &LabelHistory,
         declared: String,
         objects: &ExportedObjects,
+        roster: &CryptographicMembershipInventory,
     ) -> Self {
         Self {
             question: QuestionId::Ux3,
             answer: TypedAnswer::Confidentiality(ConfidentialityAnswer {
-                label: label.label,
+                roster: roster.clone(),
+                label: label.presentable_label(),
                 label_text: label.render(),
                 open_paths: label
                     .open_paths
@@ -482,10 +634,10 @@ pub fn visibility(v: Visibility) -> SecurityAnswer {
         answer: TypedAnswer::Visibility(v),
     }
 }
-pub fn disclosure(entries: Vec<String>) -> SecurityAnswer {
+pub fn disclosure(answer: DisclosureAnswer) -> SecurityAnswer {
     SecurityAnswer {
         question: QuestionId::Ux6,
-        answer: TypedAnswer::Disclosure(entries),
+        answer: TypedAnswer::Disclosure(answer),
     }
 }
 pub fn verification(v: VerificationAnswer) -> SecurityAnswer {

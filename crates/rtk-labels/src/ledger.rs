@@ -11,7 +11,8 @@ use rtk_proto::{
     Resolution, Signed,
 };
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, OperatingParty, Outcome, Seq, SpaceId, Timestamp,
+    DurationMs, Generation, HasOutcome, LinkId, OperatingParty, Outcome, RegistrationId, Seq,
+    SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +53,63 @@ pub struct LedgerEntry {
     /// Retained only while authorized, to fence the start under the same policy.
     policy_generation: Option<Generation>,
     resolution: Option<Resolution>,
+    exported_object: Option<ExportedObjectId>,
 }
+
+/// The object made reachable by an intent, distinct from the source message/thread/space.
+/// Integration seam: this must become `rtk_proto::DisclosureIntent.exported_object` and be
+/// authenticated and journaled with the intent. A destination ID is not a registration ID:
+/// two registrations delivering to the same sink remain separate objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ExportedObjectId {
+    Link(LinkId),
+    Registration(RegistrationId),
+}
+impl ExportedObjectId {
+    fn check(self, path: &DisclosurePath) -> Result<(), Error> {
+        if matches!(
+            (self, path),
+            (Self::Link(_), DisclosurePath::Link(_))
+                | (
+                    Self::Registration(_),
+                    DisclosurePath::Webhook | DisclosurePath::Bridge(_) | DisclosurePath::Notify(_)
+                )
+        ) {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "exported object kind does not match disclosure path",
+            ))
+        }
+    }
+}
+
+/// Verified read authority supplied by the policy driver for this particular source object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisclosureAccess {
+    pub member: bool,
+    pub object_visible: bool,
+    pub inspect_disclosure: bool,
+}
+
+/// A content-free endpoint declaration for UX-6. Broker observations remain separate receipts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisclosureEntryView {
+    pub intent: DisclosureIntent,
+    pub exported_object: Option<ExportedObjectId>,
+    pub state: DisclosureState,
+    pub revoked_at: Option<Timestamp>,
+    pub resolution: Option<Resolution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerObservationView {
+    pub receipt: Signed<Receipt>,
+    pub statement: String,
+}
+
+pub const LEDGER_METADATA_NOTICE: &str = "The retained relationships between objects, recipients, and times are information even without content.";
+pub const LEDGER_LIMITS: &str = "The ledger does not record copy-paste, screenshots, or re-shared links. An empty ledger does not mean nothing was disclosed.";
 
 /// Sink identity and URL are sealed under a per-entry data key by the storage driver. The
 /// decision core only decides when their reduced representation is allowed to be shown.
@@ -207,6 +264,9 @@ impl LedgerEntry {
     pub fn intent(&self) -> &DisclosureIntent {
         &self.intent
     }
+    pub fn exported_object(&self) -> Option<ExportedObjectId> {
+        self.exported_object
+    }
     pub fn attempt(&self) -> &AttemptRecord {
         &self.attempt
     }
@@ -259,6 +319,7 @@ impl LedgerEntry {
 pub struct DisclosureLedger {
     space: SpaceId,
     entries: BTreeMap<LedgerId, LedgerEntry>,
+    revoked_objects: BTreeMap<ExportedObjectId, Timestamp>,
     observations: Vec<Signed<Receipt>>,
     last_position: Option<Seq>,
 }
@@ -272,6 +333,19 @@ pub struct AuthorizedIntent {
     intent: DisclosureIntent,
     policy_generation: Generation,
     authorized_at: Timestamp,
+    exported_object: Option<ExportedObjectId>,
+}
+
+impl AuthorizedIntent {
+    /// Bind verified object identity before the atomic journal append. The driver must include
+    /// this binding in that same authenticated journal entry, and supply it again on replay.
+    /// Until the core wire carries it, unbound entries are rendered as individual disclosures,
+    /// never as counts of distinct links or registrations.
+    pub fn for_exported_object(mut self, object: ExportedObjectId) -> Result<Self, Error> {
+        object.check(&self.intent.path)?;
+        self.exported_object = Some(object);
+        Ok(self)
+    }
 }
 
 impl DisclosureLedger {
@@ -279,6 +353,7 @@ impl DisclosureLedger {
         Self {
             space,
             entries: BTreeMap::new(),
+            revoked_objects: BTreeMap::new(),
             observations: Vec::new(),
             last_position: None,
         }
@@ -289,8 +364,44 @@ impl DisclosureLedger {
     pub fn entry(&self, id: LedgerId) -> Option<&LedgerEntry> {
         self.entries.get(&id)
     }
+    /// Presentation boundary: a hidden object and an unknown ID have the same refusal.
+    /// Broker surfaces use `broker_observations` only, never the endpoint view.
+    pub fn visible_entry(
+        &self,
+        id: LedgerId,
+        access: DisclosureAccess,
+    ) -> Result<DisclosureEntryView, Error> {
+        if !access.inspect_disclosure && !(access.member && access.object_visible) {
+            return Err(Error::new(Outcome::NotFound, "disclosure entry"));
+        }
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or_else(|| Error::new(Outcome::NotFound, "disclosure entry"))?;
+        Ok(DisclosureEntryView {
+            intent: entry.intent.clone(),
+            exported_object: entry.exported_object,
+            state: entry.state,
+            revoked_at: entry.revoked_at,
+            resolution: entry.resolution,
+        })
+    }
     pub fn broker_observations(&self) -> impl Iterator<Item = &Signed<Receipt>> {
         self.observations.iter()
+    }
+    pub fn broker_observation_views(&self) -> Vec<BrokerObservationView> {
+        self.observations
+            .iter()
+            .map(|receipt| BrokerObservationView {
+                statement: match receipt.statement.kind() {
+                    rtk_proto::ReceiptKind::WebhookDelivered => "the broker saw a response",
+                    rtk_proto::ReceiptKind::LinkRedeemed => "the broker saw a redemption request",
+                    _ => "broker-observed",
+                }
+                .into(),
+                receipt: receipt.clone(),
+            })
+            .collect()
     }
     fn position(&self, position: Seq) -> Result<(), Error> {
         if self.last_position.is_some_and(|last| position <= last) {
@@ -371,6 +482,7 @@ impl DisclosureLedger {
             intent,
             policy_generation,
             authorized_at: now,
+            exported_object: None,
         })
     }
 
@@ -380,6 +492,15 @@ impl DisclosureLedger {
         authorized: AuthorizedIntent,
         ack: JournalAppend,
     ) -> Result<LedgerId, Error> {
+        if authorized
+            .exported_object
+            .is_some_and(|object| self.revoked_objects.contains_key(&object))
+        {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "exported object has been revoked",
+            ));
+        }
         let position = ack.check()?;
         self.position(position)?;
         let id = authorized.intent.ledger_id;
@@ -400,6 +521,7 @@ impl DisclosureLedger {
                 last_at: authorized.authorized_at,
                 policy_generation: Some(authorized.policy_generation),
                 resolution: None,
+                exported_object: authorized.exported_object,
             },
         );
         self.last_position = Some(position);
@@ -411,6 +533,9 @@ impl DisclosureLedger {
     /// state transitions are still checked. An attempt with no outcome is conservatively possible.
     /// Rebuild exposure history alongside the ledger, using the journaled attempt time for
     /// possible exposures whose actual start time is unknown after a crash.
+    /// An authorized attempt rejected before `start` made no live exposure mark. Replay cannot
+    /// distinguish that case from a started attempt and conservatively retains a possible mark
+    /// even after `Rejected`; only a reconciler can record that the exposure did not occur.
     pub fn replay(
         &mut self,
         event: EvidenceEvent,
@@ -457,6 +582,7 @@ impl DisclosureLedger {
                         last_at: attempt.time,
                         policy_generation: None,
                         resolution: None,
+                        exported_object: None,
                     },
                 );
             }
@@ -484,6 +610,26 @@ impl DisclosureLedger {
         Ok(())
     }
 
+    /// Restore an attempt with its authenticated, atomically journaled object binding.
+    pub fn replay_for_exported_object(
+        &mut self,
+        event: AttemptEvent,
+        object: ExportedObjectId,
+        position: Seq,
+        history: &mut LabelHistory,
+    ) -> Result<(), Error> {
+        let intent = event
+            .disclosure()
+            .ok_or_else(|| Error::invalid("missing disclosure intent"))?;
+        object.check(&intent.statement.path)?;
+        let id = intent.statement.ledger_id;
+        self.replay(EvidenceEvent::Attempt(Box::new(event)), position, history)?;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.exported_object = Some(object);
+        }
+        Ok(())
+    }
+
     /// Start an authorized attempt before the external effect. On restart, replay restores a
     /// journaled attempt as possible, since it may already have performed the effect (§7.10).
     pub fn start(
@@ -493,6 +639,16 @@ impl DisclosureLedger {
         generation: Generation,
         now: Timestamp,
     ) -> Result<(), Error> {
+        let exported_object = self
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.exported_object);
+        if exported_object.is_some_and(|object| self.revoked_objects.contains_key(&object)) {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "exported object has been revoked",
+            ));
+        }
         let entry = self
             .entries
             .get_mut(&id)
@@ -626,18 +782,30 @@ impl DisclosureLedger {
         let receipt = observation
             .verify(key)
             .map_err(|e| Error::new(e.outcome(), "broker receipt"))?;
+        if !matches!(receipt.issuer(), rtk_proto::Issuer::Broker(_)) {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "broker observation requires a broker issuer",
+            ));
+        }
         let exists = match receipt.subject() {
             ReceiptSubject::Effect {
                 effect_id,
                 attempt_id,
-            } => self.entries.values().any(|entry| {
-                entry.attempt.effect_id == *effect_id && entry.attempt.attempt_id == *attempt_id
-            }),
-            ReceiptSubject::Link { .. } => {
-                return Err(Error::new(
-                    Outcome::PolicyDenied,
-                    "link receipt correlation is unavailable until ledger intents carry link IDs",
-                ));
+            } => {
+                receipt.kind() == rtk_proto::ReceiptKind::WebhookDelivered
+                    && self.entries.values().any(|entry| {
+                        entry.attempt.effect_id == *effect_id
+                            && entry.attempt.attempt_id == *attempt_id
+                            && entry.intent.path == DisclosurePath::Webhook
+                    })
+            }
+            ReceiptSubject::Link { link, .. } => {
+                receipt.kind() == rtk_proto::ReceiptKind::LinkRedeemed
+                    && self
+                        .entries
+                        .values()
+                        .any(|entry| entry.exported_object == Some(ExportedObjectId::Link(*link)))
             }
             _ => false,
         };
@@ -660,45 +828,111 @@ impl DisclosureLedger {
         self.observations.push(observation);
         Ok(())
     }
+    /// Revoke the shared object, retaining every delivery and its exposure mark.
+    pub fn revoke_exported_object(
+        &mut self,
+        object: ExportedObjectId,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        let entries: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.exported_object == Some(object))
+            .collect();
+        if entries.is_empty() {
+            return Err(Error::new(Outcome::NotFound, "exported object"));
+        }
+        if entries.iter().any(|e| now < e.last_at) {
+            return Err(Error::new(Outcome::Fenced, "revocation time regressed"));
+        }
+        if self
+            .revoked_objects
+            .get(&object)
+            .is_some_and(|at| now < *at)
+        {
+            return Err(Error::new(Outcome::Fenced, "revocation time regressed"));
+        }
+        self.revoked_objects.entry(object).or_insert(now);
+        for entry in self
+            .entries
+            .values_mut()
+            .filter(|e| e.exported_object == Some(object))
+        {
+            if entry.revoked_at.is_none() {
+                entry.revoked_at = Some(now);
+                entry.last_at = now;
+            }
+        }
+        Ok(())
+    }
+
     pub fn exported_objects(&self, now: Timestamp) -> ExportedObjects {
         let mut live = BTreeMap::new();
         let mut historical = BTreeMap::new();
+        let mut revoked = BTreeMap::new();
         let mut host_readable = 0;
-        for e in self.entries.values() {
-            let name = match &e.intent.path {
-                DisclosurePath::Link(rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2) => {
+        let mut objects = BTreeMap::<_, (&str, bool, bool)>::new();
+        for e in self.entries.values().filter(|e| e.counts_as_exposure()) {
+            let name = match (&e.intent.path, e.exported_object) {
+                (DisclosurePath::Link(_), None) => "link disclosure",
+                (DisclosurePath::Webhook, None) => "webhook delivery",
+                (DisclosurePath::Notify(_), None) => "notify notice",
+                (DisclosurePath::Bridge(_), None) => "bridge delivery",
+                (DisclosurePath::Link(rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2), _) => {
                     "sealed link"
                 }
-                DisclosurePath::Link(_) => "link",
-                DisclosurePath::Webhook => "egress webhook",
-                DisclosurePath::Notify(_) => "notify registration",
-                DisclosurePath::Bridge(_) => "bridge delivery",
-                DisclosurePath::Projection => "projection",
-                DisclosurePath::Snapshot => "snapshot",
-                DisclosurePath::Report => "report",
-                DisclosurePath::Archive => "archive",
-                DisclosurePath::GatewayRead => "gateway read",
-                DisclosurePath::CallRecording => "call recording",
-                DisclosurePath::Backup => "backup",
+                (DisclosurePath::Link(_), _) => "link",
+                (DisclosurePath::Webhook, _) => "egress webhook",
+                (DisclosurePath::Notify(_), _) => "notify registration",
+                (DisclosurePath::Bridge(_), _) => "bridge registration",
+                (DisclosurePath::Projection, _) => "projection",
+                (DisclosurePath::Snapshot, _) => "snapshot",
+                (DisclosurePath::Report, _) => "report",
+                (DisclosurePath::Archive, _) => "archive",
+                (DisclosurePath::GatewayRead, _) => "gateway read",
+                (DisclosurePath::CallRecording, _) => "call recording",
+                (DisclosurePath::Backup, _) => "backup",
             };
-            // One registration/link may produce many notices or deliveries. Until the wire
-            // intent carries a registration ID, each ledger entry is the countable object.
-            let key = name.to_owned();
-            if e.counts_as_exposure() || e.state == DisclosureState::Authorized {
-                let map = if e.live(now) {
-                    &mut live
-                } else {
-                    &mut historical
+            // Object IDs aggregate repeated deliveries; absent IDs honestly count disclosures.
+            let key = (
+                e.exported_object,
+                e.exported_object.is_none().then_some(e.intent.ledger_id),
+            );
+            let state = objects.entry(key).or_insert((name, false, false));
+            if state.0 != name {
+                // A change in the recorded route must not create a second object.
+                state.0 = match e.exported_object {
+                    Some(ExportedObjectId::Link(_)) => "link",
+                    Some(ExportedObjectId::Registration(_)) => "registration",
+                    None => name,
                 };
-                *map.entry(key).or_insert(0) += 1;
             }
-            if e.intent.host_operated && e.counts_as_exposure() {
+            let object_revoked = e
+                .exported_object
+                .and_then(|object| self.revoked_objects.get(&object))
+                .copied();
+            state.1 |= !object_revoked.is_some_and(|at| at <= now) && e.live(now);
+            state.2 |= object_revoked
+                .or(e.revoked_at)
+                .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
+            if e.intent.host_operated {
                 host_readable += 1;
+            }
+        }
+        for (name, is_live, is_revoked) in objects.into_values() {
+            if is_live {
+                *live.entry(name.to_owned()).or_insert(0) += 1;
+            } else {
+                *historical.entry(name.to_owned()).or_insert(0) += 1;
+                if is_revoked {
+                    *revoked.entry(name.to_owned()).or_insert(0) += 1;
+                }
             }
         }
         ExportedObjects {
             live,
             historical,
+            revoked,
             host_readable_disclosures: host_readable,
         }
     }
@@ -707,36 +941,80 @@ impl DisclosureLedger {
 pub struct ExportedObjects {
     pub live: BTreeMap<String, usize>,
     pub historical: BTreeMap<String, usize>,
+    /// The revoked subset of historical objects; the remainder expired.
+    pub revoked: BTreeMap<String, usize>,
     pub host_readable_disclosures: usize,
 }
 impl ExportedObjects {
     pub fn render(&self) -> String {
-        let counts = |m: &BTreeMap<String, usize>, prefix: &str| {
-            m.iter()
-                .map(|(key, n)| {
-                    let plural = if *n == 1 { "" } else { "s" };
-                    format!("{n} {prefix}{key}{plural}")
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        fn noun(name: &str, n: usize) -> String {
+            if n == 1 {
+                name.into()
+            } else if let Some(stem) = name.strip_suffix('y') {
+                format!("{stem}ies")
+            } else {
+                format!("{name}s")
+            }
+        }
+        let mut live: Vec<_> = self.live.iter().filter(|(_, n)| **n > 0).collect();
+        live.sort_by_key(|(name, _)| match name.as_str() {
+            "sealed link" => 0,
+            "link" => 1,
+            "egress webhook" => 2,
+            "notify registration" => 3,
+            _ => 4,
+        });
+        let live = live
+            .into_iter()
+            .map(|(name, n)| {
+                let qualifier =
+                    if matches!(name.as_str(), "sealed link" | "link" | "egress webhook") {
+                        "live "
+                    } else {
+                        ""
+                    };
+                format!("{n} {qualifier}{}", noun(name, *n))
+            })
+            .collect::<Vec<_>>();
+        let mut counts = BTreeMap::<(bool, String), usize>::new();
+        for (name, n) in &self.historical {
+            let revoked = self.revoked.get(name).copied().unwrap_or(0).min(*n);
+            let name = if name == "sealed link" { "link" } else { name };
+            if *n > revoked {
+                *counts.entry((false, name.into())).or_default() += n - revoked;
+            }
+            if revoked > 0 {
+                *counts.entry((true, name.into())).or_default() += revoked;
+            }
+        }
+        let mut past = counts
+            .into_iter()
+            .map(|((revoked, name), n)| {
+                format!(
+                    "{n} {} {}",
+                    if revoked { "revoked" } else { "expired" },
+                    noun(&name, n)
+                )
+            })
+            .collect::<Vec<_>>();
+        if self.host_readable_disclosures > 0 {
+            past.push(format!(
+                "{} {}",
+                self.host_readable_disclosures,
+                noun("host-readable disclosure", self.host_readable_disclosures)
+            ));
+        }
         format!(
-            "Objects shared outside this space: {}. Historical: {}, {} host-readable disclosure{}.",
-            if self.live.is_empty() {
+            "Objects shared outside this space: {}. Historical: {}.",
+            if live.is_empty() {
                 "none".into()
             } else {
-                counts(&self.live, "live ")
+                live.join(", ")
             },
-            if self.historical.is_empty() {
+            if past.is_empty() {
                 "none".into()
             } else {
-                counts(&self.historical, "expired ")
-            },
-            self.host_readable_disclosures,
-            if self.host_readable_disclosures == 1 {
-                ""
-            } else {
-                "s"
+                past.join(", ")
             }
         )
     }

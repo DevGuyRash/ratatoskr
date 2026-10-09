@@ -5,6 +5,9 @@ use rtk_proto::{
 };
 use rtk_types::{PrincipalId, SpaceId, Timestamp, WakeLevel};
 
+#[path = "consent_properties/liveness.rs"]
+mod liveness;
+
 fn manifest(version: u64, rules: Vec<ConsentRule>) -> ConsentManifest {
     ConsentManifest {
         principal: PrincipalId::from_bytes([9; 16]),
@@ -245,31 +248,49 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
             .enumerate()
             .map(|(i, r)| {
                 let c = choices.get(i).copied().unwrap_or(0);
+                let mut next_subject = r.subject().clone();
+                let mut decision = r.decision();
+                let mut cap = r.ceiling();
+                let mut next_scope = r.scope();
+                let mut expiry = r.expiry();
+                // Construct the closed monotone kinds from §12.9 without asking the validator
+                // which changes to generate. Capped rules and restrictions keep their domain.
+                let can_restrict_domain = decision == ConsentDecision::Allow && cap.is_none();
+                match c % 7 {
+                    1 if decision == ConsentDecision::Allow => decision = ConsentDecision::Ask,
+                    2 => decision = ConsentDecision::Deny,
+                    3 => {
+                        cap = match (cap, ceiling(c / 7)) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
+                    4 if can_restrict_domain && next_subject == ConsentSubject::Anyone => {
+                        next_subject = subject(c / 7);
+                    }
+                    5 if can_restrict_domain => {
+                        next_scope = match (next_scope, scope(c / 7)) {
+                            (ConsentScope::Global, new) => new,
+                            (ConsentScope::Space(old), ConsentScope::Thread(new, thread))
+                                if old == new =>
+                            {
+                                ConsentScope::Thread(new, thread)
+                            }
+                            (old, _) => old,
+                        };
+                    }
+                    6 if decision == ConsentDecision::Allow => {
+                        expiry = Some(Timestamp::from_millis(50));
+                    }
+                    _ => {}
+                }
                 ConsentRule::new(
-                    if c % 7 == 4 {
-                        subject(c / 7)
-                    } else {
-                        r.subject().clone()
-                    },
+                    next_subject,
                     r.action(),
-                    if c % 7 == 1 {
-                        ConsentDecision::Ask
-                    } else if c % 7 == 2 {
-                        ConsentDecision::Deny
-                    } else {
-                        r.decision()
-                    },
-                    if c % 7 == 3 {
-                        ceiling(c / 7)
-                    } else {
-                        r.ceiling()
-                    },
-                    if c % 7 == 5 { scope(c / 7) } else { r.scope() },
-                    if c % 7 == 6 {
-                        Some(Timestamp::from_millis(50))
-                    } else {
-                        r.expiry()
-                    },
+                    decision,
+                    cap,
+                    next_scope,
+                    expiry,
                     r.reveal(),
                     None,
                     None,
@@ -298,6 +319,10 @@ fn mutation(base: &ConsentManifest, choices: &[u8]) -> ConsentManifest {
             )
             .unwrap(),
         );
+    }
+    for index in (1..narrowed.rules.len()).rev() {
+        let choice = usize::from(choices.get(index).copied().unwrap_or(0));
+        narrowed.rules.swap(index, choice % (index + 1));
     }
     narrowed
 }
@@ -356,9 +381,8 @@ proptest! {
     fn generated_narrowings_never_expand_authority(rules in prop::collection::vec(generated_rule(), 1..6), choices in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);
         let narrowed = mutation(&base, &choices);
-        if validate_narrowing(&base, &narrowed).is_ok() {
-            prop_assert!(subset(&evaluations(&narrowed), &evaluations(&base)), "base={:?} narrowed={:?}", base, narrowed);
-        }
+        prop_assert!(validate_narrowing(&base, &narrowed).is_ok(), "valid narrowing rejected: base={:?} narrowed={:?}", base, narrowed);
+        prop_assert!(subset(&evaluations(&narrowed), &evaluations(&base)), "base={:?} narrowed={:?}", base, narrowed);
     }
     #[test]
     fn generated_evaluation_order_is_irrelevant(rules in prop::collection::vec(generated_rule(), 1..8), rotation in any::<usize>()) {
@@ -371,21 +395,26 @@ proptest! {
     #[test]
     fn generated_merges_are_subsets_and_form_a_semilattice(rules in prop::collection::vec(generated_rule(), 1..6), a in prop::collection::vec(any::<u8>(), 6), b in prop::collection::vec(any::<u8>(), 6), c in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);
-        let unchanged = manifest(2, base.rules.clone());
-        let valid = |choices: &[u8]| { let candidate = mutation(&base, choices); if validate_narrowing(&base, &candidate).is_ok() { candidate } else { unchanged.clone() } };
-        let (left, right, third) = (valid(&a), valid(&b), valid(&c));
+        let (left, right, third) = (mutation(&base, &a), mutation(&base, &b), mutation(&base, &c));
+        // Each side is valid by construction. A refusal is a defect, never a discarded case.
+        for side in [&left, &right, &third] {
+            prop_assert!(validate_narrowing(&base, side).is_ok(), "valid narrowing rejected: base={:?} side={:?}", base, side);
+        }
         // Identity-less manifests make merging partial: ambiguous matches must return CAS,
         // not an allowance or a fabricated bottom manifest. Check every successful merge's
         // subset contract; algebraic equality applies whenever both expressions are defined.
         let checked_merge = |left: &ConsentManifest, right: &ConsentManifest| {
             match merge_narrowings(&base, left, right) {
                 Ok(merged) => {
+                    prop_assert!(validate_narrowing(&base, &merged).is_ok(), "merged narrowing is invalid: base={:?} merged={:?}", base, merged);
                     let results = evaluations(&merged);
                     prop_assert!(subset(&results, &evaluations(left)) && subset(&results, &evaluations(right)), "base={:?} left={:?} right={:?} merged={:?}", base, left, right, merged);
                     Ok(Some(merged))
                 }
                 Err(error) => {
                     prop_assert_eq!(error, PolicyError::CasConflict);
+                    prop_assert!(liveness::forced_elementwise_merge(&base, left, right).is_none(),
+                        "forced, combinable narrowings must merge: base={:?} left={:?} right={:?}", base, left, right);
                     Ok(None)
                 }
             }
@@ -397,10 +426,9 @@ proptest! {
             prop_assert_eq!(evaluations(merged), evaluations(&reverse));
         }
         for side in [&left, &right, &third] {
-            if let Some(idem) = checked_merge(side, side)? {
-                let results = evaluations(&idem);
-                prop_assert!(subset(&evaluations(side), &results), "idempotence: {:?}", side);
-            }
+            let idem = checked_merge(side, side)?;
+            prop_assert!(idem.is_some(), "accepted narrowing must merge with itself: {:?}", side);
+            prop_assert_eq!(evaluations(side), evaluations(&idem.unwrap()));
         }
         let assoc_left = match merged {
             Some(merged) => checked_merge(&merged, &third)?,
@@ -413,23 +441,50 @@ proptest! {
         if let (Some(assoc_left), Some(assoc_right)) = (assoc_left, assoc_right) {
             let assoc_left = evaluations(&assoc_left);
             let assoc_right = evaluations(&assoc_right);
-            prop_assert!(subset(&assoc_left, &assoc_right) && subset(&assoc_right, &assoc_left), "associativity: {:?}, {:?}, {:?}", left, right, third);
+            prop_assert_eq!(assoc_left, assoc_right, "associativity: {:?}, {:?}, {:?}", left, right, third);
         }
     }
 
     #[test]
-    fn unambiguous_rule_merges_always_form_a_semilattice(changes in prop::collection::vec((0u8..5, 1u64..301, 0u8..5, 1u64..301, 0u8..5, 1u64..301), 1..4)) {
-        let build = |column| manifest(if column == 0 { 1 } else { 2 }, changes.iter().enumerate().map(|(i, &(a, ae, b, be, c, ce))| {
-            let (cap, expiry) = match column {
-                1 => (ceiling(a), ae),
-                2 => (ceiling(b), be),
-                3 => (ceiling(c), ce),
-                _ => (None, 300),
-            };
-            rule(ConsentSubject::Principal(PrincipalId::from_bytes([i as u8 + 1; 16])), ConsentDecision::Allow, cap, expiry)
-        }).collect());
+    fn unambiguous_rule_merges_always_form_a_semilattice(changes in prop::collection::vec((0u8..5, 1u64..301, 0u8..5, 1u64..301, 0u8..5, 1u64..301), 1..4), temporary_denies in any::<bool>(), reverse in any::<bool>()) {
+        // Forced pairings must succeed, including acceptance 46 beside temporary same-key
+        // denies. This checks over-refusal as well as the partial merge's safety properties.
+        let build = |column| {
+            let mut rules = Vec::new();
+            for (i, &(a, ae, b, be, c, ce)) in changes.iter().enumerate() {
+                let (cap, expiry) = match column {
+                    1 => (ceiling(a), ae),
+                    2 => (ceiling(b), be),
+                    3 => (ceiling(c), ce),
+                    _ => (None, 300),
+                };
+                let subject = ConsentSubject::Principal(PrincipalId::from_bytes([i as u8 + 1; 16]));
+                let cap = if temporary_denies { Some(cap.unwrap_or(WakeLevel::Interrupt)) } else { cap };
+                rules.push(rule(subject.clone(), ConsentDecision::Allow, cap, expiry));
+                if temporary_denies {
+                    rules.push(rule(subject, ConsentDecision::Deny, None, 150));
+                }
+            }
+            if column != 0 {
+                rules.push(rule(ConsentSubject::Principal(PrincipalId::from_bytes([column + 10; 16])), ConsentDecision::Deny, None, 200));
+            }
+            if reverse { rules.reverse(); }
+            manifest(if column == 0 { 1 } else { 2 }, rules)
+        };
         let (base, left, right, third) = (build(0), build(1), build(2), build(3));
         let merged = merge_narrowings(&base, &left, &right).unwrap();
+        for deny in left.rules.iter().chain(&right.rules).filter(|rule| rule.decision() == ConsentDecision::Deny) {
+            prop_assert!(merged.rules.contains(deny), "merged manifest lost an input deny");
+        }
+        for (i, &(a, ae, b, be, _, _)) in changes.iter().enumerate() {
+            let cap = match (ceiling(a), ceiling(b)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let cap = if temporary_denies { Some(cap.unwrap_or(WakeLevel::Interrupt)) } else { cap };
+            let expected = rule(ConsentSubject::Principal(PrincipalId::from_bytes([i as u8 + 1; 16])), ConsentDecision::Allow, cap, ae.min(be));
+            prop_assert!(merged.rules.contains(&expected), "merge must take the minimum ceiling and expiry");
+        }
         let results = evaluations(&merged);
         prop_assert!(subset(&results, &evaluations(&left)) && subset(&results, &evaluations(&right)));
         prop_assert_eq!(&results, &evaluations(&merge_narrowings(&base, &right, &left).unwrap()));

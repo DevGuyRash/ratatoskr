@@ -16,6 +16,7 @@ rtk-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

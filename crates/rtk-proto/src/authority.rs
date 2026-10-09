@@ -87,6 +87,8 @@ pub enum LinkEnd {
     Revoked,
     /// Expired.
     Expired,
+    /// Serving stopped after a source burn, author restriction or creator authority loss.
+    ServingRevoked,
 }
 
 /// Which registration was removed (§17.3, §17.6).

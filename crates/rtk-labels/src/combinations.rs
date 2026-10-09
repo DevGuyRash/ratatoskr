@@ -455,6 +455,129 @@ pub const LABEL_REDUCING: &[Rule] = &[
 /// violation by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigFacts {
+    pub retention_floor: Option<DurationMs>,
+    pub trigger_may_fire_before_floor: bool,
+    pub hide_until_floor: bool,
+    pub ack_or_request_trigger: bool,
+    pub infinite_retention_ceiling: bool,
+    pub acceptance_requires_reproducible_evidence: bool,
+    pub evidence_burns_before_dispute_close: bool,
+    pub e3_duplicate_tolerant: bool,
+    pub journal_bare_argument_digest: bool,
+    pub journal_argument_value: bool,
+    pub sequenced_write: bool,
+    pub sequencer_row_locked: bool,
+    pub decision_from_cached_state: bool,
+    pub e1_claim: bool,
+    pub replicated_store: bool,
+    pub synchronous_durability: bool,
+    pub strict_budget: bool,
+    pub operation_cost_unboundable: bool,
+    pub broker_extension_reads_sealed: bool,
+    pub quote_header_weaker_than_target: bool,
+    pub rendering_quoted_excerpt: bool,
+    pub burn_feed_fresh: bool,
+    pub adds_leaf: bool,
+    pub invitee_join_consent: bool,
+    pub direct_space_gateway: bool,
+    pub direct_space_unlocked: bool,
+    pub bridged_pair_second_bridge: bool,
+    pub bridged_pair_other_principal: bool,
+    pub mirror_or_relay_on_solo_space: bool,
+    pub controller_set_change: bool,
+    pub controller_change_threshold_met: bool,
+    pub unvetoed_objection_window: bool,
+    pub one_key_takeover_label_shown: bool,
+    pub external_controller_or_recovery_statement: bool,
+    pub external_role_binding_live: bool,
+    pub external_role_kt_fresh: bool,
+    pub external_statement_uses_signer_time: bool,
+    pub declassification_overrides_author_policy: bool,
+    pub notify_notice: bool,
+    pub notify_extra_fields: bool,
+    pub notify_foreign_string: bool,
+    pub notify_ledger_intent: bool,
+    pub notify_for_other_principal: bool,
+    pub relay_sealed_email: bool,
+    pub relay_header_protection: bool,
+    pub relay_e2e_claim_without_bridge: bool,
+    /// Driver observations only: values and secret metadata must never enter this snapshot.
+    pub secret_value_in_output: bool,
+    pub secret_metadata_in_bridge_or_notify: bool,
+    pub managed_secret_derivative: bool,
+    pub secret_use: bool,
+    pub use_destination_and_form_named: bool,
+    pub relay_widens_policy: bool,
+    pub relay_adds_contained_use: bool,
+    pub raw_crypto_on_agent_bytes: bool,
+    pub key_adapter_domains: u64,
+    pub decryption_adapter: bool,
+    pub decryption_cca_secure: bool,
+    pub decryption_errors_indistinguishable: bool,
+    pub opaque_bound_use_claim: bool,
+    pub adapter_reviewed: bool,
+    pub reflection_declaration_reviewed: bool,
+    pub counted_secret: bool,
+    pub secret_custodian_count: u64,
+    pub explicit_budget_slices: bool,
+    pub sequenced_secret_budget: bool,
+    pub partitioned_allowance_copied: bool,
+    pub partitioned_slice_in_backup: bool,
+    pub secret_value_cli_argument: bool,
+    pub secret_creation_via_endpoint: bool,
+    pub locator_content_or_excerpt: bool,
+    pub locator_authority: bool,
+    pub locator_resolution_operation: bool,
+    pub listing: bool,
+    pub listing_is_side_effect: bool,
+    pub list_right: bool,
+    pub private_unknown_responses_differ: bool,
+    pub approving_join_request: bool,
+    pub short_code_compared: bool,
+    pub paste: bool,
+    pub paste_creator_present: bool,
+    pub secret_in_url_query: bool,
+    pub credential_in_url_path: bool,
+    pub passphrase_only_host_stored_key: bool,
+    pub passphrase_outside_identity_layer: bool,
+    pub broker_passphrase_authentication: bool,
+    pub non_opaque_passphrase_verifier: bool,
+    pub external_key_as_device_or_leaf: bool,
+    pub identity_attestation_claim: bool,
+    pub attestation_both_directions: bool,
+    pub snapshot_link: bool,
+    pub snapshot_of_secret: bool,
+    pub broker_plaintext_link: bool,
+    pub shortener_holds_secret: bool,
+    pub shortened_ticket: bool,
+    pub get_consumes_link: bool,
+    pub link_fetch_operation: bool,
+    pub bridge_identity_ceiling_right: bool,
+    pub bridge_identity_approval_vote: bool,
+    pub bridge_identity_controller: bool,
+    pub bridge_typed_operation: bool,
+    pub bridge_operation_confirmed: bool,
+    pub ceremony_completed: bool,
+    pub conforming_ceremony_client: bool,
+    pub ceremony_claimed_without_completion: bool,
+    pub elevated_platform_class_claim: bool,
+    pub platform_construction_listed: bool,
+    pub forwarder_holds_media_keys: bool,
+    pub sealed_space_feed: bool,
+    pub host_origin_presented_native: bool,
+    pub broker_webhook_sealed_content: bool,
+    pub inbound_webhook_typed_operation: bool,
+    pub destination_restricted_address: bool,
+    pub operator_authorized_internal_destination: bool,
+    pub retry_changes_payload_same_event: bool,
+    pub bundle_exceeds_parser_limits: bool,
+    pub bundle_rolls_back_high_water: bool,
+    pub e2_e3_or_secret_use: bool,
+    pub authority_stale: bool,
+    /// The remaining fields describe the fully expanded template, not the template source.
+    pub template_present: bool,
+    pub consent_grants_right: bool,
+    pub user_password_server_checked_link: bool,
     pub capability_token_lifetime: Option<DurationMs>,
     pub token_sensitive_rights: bool,
     pub attempt_acknowledged: bool,
@@ -524,44 +647,14 @@ pub struct ConfigFacts {
     pub bound_parameter: Option<Param>,
     pub unsupported_requirement: Option<CapabilityId>,
 }
-/// Rules whose inputs belong to a later owner. They remain visible in the registry but cannot be
-/// asserted through this crate's validator until that owner supplies a typed snapshot.
-pub const DELEGATED_PROHIBITED: &[&str] = &[
-    // Producer ownership follows ARCHITECTURE §2; citations name the governing spec rule.
-    // rtk-retention: spec 08 §8.3/8.4/8.5 and §6.7/6.10 (retention and derivatives).
-    "PC-10", "PC-11", "PC-12", "PC-24", "PC-25", "PC-40",
-    // rtk-delivery / rtk-store: spec 09 §10.3 and spec 15 §19 (effect and store evidence).
-    "PC-15", "PC-18", "PC-19", "PC-20", "PC-77",
-    // rtk-wasm: spec 12 §16.3 (broker extension capabilities).
-    "PC-23", // rtk-identity / rtk-mls: spec 02 §4.3/4.11 and spec 10 §12.9.
-    "PC-26", "PC-31", "PC-32", "PC-57", "PC-58",
-    // rtk-policy: spec 10 §12.9 and spec 04 §6.15 (consent and templates).
-    "PC-35", "PC-81", "PC-82",
-    // rtk-bridges / rtk-delivery: spec 14 §17.6 (platform payloads and identity).
-    "PC-36", "PC-37", "PC-39", "PC-66", "PC-67",
-    // rtk-custodian / rtk-sdk: spec 07 §7.11 (value-bearing runtime boundaries).
-    "PC-38", "PC-44", "PC-48",
-    // rtk-secrets: spec 06/07 §7.11 (policies, adapter review, and budgets).
-    "PC-42", "PC-46", "PC-47",
-    // rtk-links / rtk-broker: spec 11 §6.12, §13.1/13.4/13.7/13.9/13.10.
-    "PC-49", "PC-50", "PC-51", "PC-52", "PC-53", "PC-54", "PC-55", "PC-60", "PC-62", "PC-63",
-    "PC-64", "PC-83",
-    // rtk-identity / rtk-proto: spec 02 §4.8/4.11 (authentication).
-    "PC-56",
-    // rtk-sdk / rtkd-core: spec 15 §20.1 and spec 14 §17.5 (ceremonies/platform classes).
-    "PC-68", "PC-69", "PC-72", // rtk-calls: spec 04 §6.14 (media key custody).
-    "PC-70", // rtk-broker: spec 14 §17.2 (transparent-only feeds).
-    "PC-71", // rtk-webhooks: spec 13 §17.3 (outbound and inbound payloads).
-    "PC-73", "PC-74",
-    // rtk-net: spec 13 §17.3 (resolved destination network policy).
-    "PC-76", // rtk-proto / rtk-sdk: spec 03 §5.1 (bundle parsing and freshness).
-    "PC-79",
-];
+/// Kept for source compatibility. All 83 predicates now run in this crate; drivers still
+/// supply the concrete facts and enforce the returned refusal before changing configuration.
+pub const DELEGATED_PROHIBITED: &[&str] = &[];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombinationReport {
     pub prohibited: Vec<RuleViolation>,
     pub reductions: Vec<LabelReduction>,
-    /// Rules whose inputs are owned by a later crate and were not evaluated here.
+    /// Always empty: every registered prohibited combination is evaluated.
     pub not_evaluated: Vec<String>,
 }
 fn rid(id: &str) -> RuleId {
@@ -575,7 +668,7 @@ fn triggered(id: &str, f: &ConfigFacts) -> bool {
         }
         "PC-02" => f.host_confidential && f.host_trusting_device,
         "PC-03" => f.host_confidential && f.host_operated_plaintext,
-        "PC-04" => f.host_confidential && !f.witnesses_independent,
+        "PC-04" => f.host_confidential && (!f.witnesses_independent || f.bound_violated),
         "PC-05" => f.host_confidential && f.host_readable_disclosure,
         "PC-06" => f.clears_history_or_mark,
         "PC-07" => f.operator_raises_label,
@@ -589,14 +682,23 @@ fn triggered(id: &str, f: &ConfigFacts) -> bool {
             parameter.check(Value::Duration(lifetime)).is_err()
         }),
         "PC-13" => f.long_term_without_hybrid,
-        "PC-14" => f.e3_ambiguous_retry,
+        "PC-14" => f.e3_ambiguous_retry && !f.e3_duplicate_tolerant,
         "PC-16" => f.attempt_acknowledged && !f.evidence_journal_independent_durable,
         "PC-17" => f.authority_acknowledged_or_applied && !f.authority_journal_independent_durable,
         "PC-21" => f.tier_c_interrupt,
         "PC-22" => f.sender_privacy_requested,
-        "PC-27" => f.direct_space_third_principal || f.direct_space_bridge,
-        "PC-28" => f.bridge_pair_described_direct,
-        "PC-29" => f.mirror_on_direct_space,
+        "PC-27" => {
+            f.direct_space_third_principal
+                || f.direct_space_bridge
+                || f.direct_space_gateway
+                || f.direct_space_unlocked
+        }
+        "PC-28" => {
+            f.bridge_pair_described_direct
+                || f.bridged_pair_second_bridge
+                || f.bridged_pair_other_principal
+        }
+        "PC-29" => f.mirror_on_direct_space || f.mirror_or_relay_on_solo_space,
         "PC-30" => f.consent_loosened_by_agent,
         "PC-33" => f.stale_projection_export,
         "PC-34" => f.unopted_bridge_message,
@@ -614,9 +716,116 @@ fn triggered(id: &str, f: &ConfigFacts) -> bool {
                     || (f.host_confidential && !f.join_approve_on_redeem))
         }
         "PC-65" => f.egress_webhook_or_bridge_export && f.view_once_or_after_n_reads,
-        "PC-75" => f.host_confidential_ingest,
+        "PC-75" => f.host_confidential_ingest || (f.host_confidential && f.host_terminated_ingest),
         "PC-78" => f.mutable_reference_approved,
-        "PC-80" => f.no_journal_reachability,
+        "PC-80" => f.no_journal_reachability || (f.e2_e3_or_secret_use && f.authority_stale),
+        "PC-10" => {
+            f.retention_floor.is_some_and(|floor| floor.as_millis() > 0)
+                && f.trigger_may_fire_before_floor
+                && !f.hide_until_floor
+        }
+        "PC-11" => f.ack_or_request_trigger && f.infinite_retention_ceiling,
+        "PC-12" => {
+            f.acceptance_requires_reproducible_evidence && f.evidence_burns_before_dispute_close
+        }
+        "PC-15" => f.journal_bare_argument_digest || f.journal_argument_value,
+        "PC-18" => f.sequenced_write && (!f.sequencer_row_locked || f.decision_from_cached_state),
+        "PC-19" => f.e1_claim && f.replicated_store && !f.synchronous_durability,
+        "PC-20" => f.strict_budget && f.operation_cost_unboundable,
+        "PC-23" => f.broker_extension_reads_sealed,
+        "PC-24" => f.quote_header_weaker_than_target,
+        "PC-25" => f.rendering_quoted_excerpt && !f.burn_feed_fresh,
+        "PC-26" => f.adds_leaf && !f.invitee_join_consent,
+        "PC-31" => {
+            (f.controller_set_change
+                && !f.controller_change_threshold_met
+                && !f.unvetoed_objection_window)
+                || (f.one_key_controller && !f.one_key_takeover_label_shown)
+        }
+        "PC-32" => {
+            f.external_controller_or_recovery_statement
+                && (!f.external_role_binding_live
+                    || !f.external_role_kt_fresh
+                    || f.external_statement_uses_signer_time)
+        }
+        "PC-35" => f.declassification_overrides_author_policy,
+        "PC-36" => {
+            (f.notify_notice
+                && (f.notify_extra_fields || f.notify_foreign_string || !f.notify_ledger_intent))
+                || f.notify_for_other_principal
+        }
+        "PC-37" => {
+            (f.relay_sealed_email && !f.relay_header_protection) || f.relay_e2e_claim_without_bridge
+        }
+        "PC-38" => f.secret_value_in_output,
+        "PC-39" => f.secret_metadata_in_bridge_or_notify,
+        "PC-40" => f.managed_secret_derivative,
+        "PC-42" => {
+            (f.secret_use && !f.use_destination_and_form_named)
+                || f.relay_widens_policy
+                || f.relay_adds_contained_use
+        }
+        "PC-44" => {
+            f.raw_crypto_on_agent_bytes
+                || f.key_adapter_domains > 1
+                || (f.decryption_adapter
+                    && (!f.decryption_cca_secure || !f.decryption_errors_indistinguishable))
+        }
+        "PC-46" => {
+            f.opaque_bound_use_claim && (!f.adapter_reviewed || !f.reflection_declaration_reviewed)
+        }
+        "PC-47" => {
+            (f.counted_secret
+                && f.secret_custodian_count > 1
+                && !f.explicit_budget_slices
+                && !f.sequenced_secret_budget)
+                || f.partitioned_allowance_copied
+                || f.partitioned_slice_in_backup
+        }
+        "PC-48" => f.secret_value_cli_argument || f.secret_creation_via_endpoint,
+        "PC-49" => {
+            f.locator_content_or_excerpt || f.locator_authority || f.locator_resolution_operation
+        }
+        "PC-50" => f.listing && (f.listing_is_side_effect || !f.list_right),
+        "PC-51" => f.private_unknown_responses_differ,
+        "PC-52" => f.host_confidential && f.approving_join_request && !f.short_code_compared,
+        "PC-53" => f.paste && !f.paste_creator_present,
+        "PC-54" => f.secret_in_url_query || f.credential_in_url_path,
+        "PC-55" => f.passphrase_only_host_stored_key || f.passphrase_outside_identity_layer,
+        "PC-56" => f.broker_passphrase_authentication || f.non_opaque_passphrase_verifier,
+        "PC-57" => f.external_key_as_device_or_leaf,
+        "PC-58" => f.identity_attestation_claim && !f.attestation_both_directions,
+        "PC-60" => f.snapshot_link && (f.view_once_or_after_n_reads || f.snapshot_of_secret),
+        "PC-62" => f.broker_plaintext_link,
+        "PC-63" => f.shortener_holds_secret || f.shortened_ticket,
+        "PC-64" => f.get_consumes_link || f.link_fetch_operation,
+        "PC-66" => {
+            f.bridge_identity_ceiling_right
+                || f.bridge_identity_approval_vote
+                || f.bridge_identity_controller
+        }
+        "PC-67" => f.bridge_typed_operation && !f.bridge_operation_confirmed,
+        "PC-68" => {
+            (f.ceremony_completed && !f.conforming_ceremony_client)
+                || f.ceremony_claimed_without_completion
+        }
+        "PC-69" => f.elevated_platform_class_claim && !f.platform_construction_listed,
+        "PC-70" => f.forwarder_holds_media_keys,
+        "PC-71" => f.sealed_space_feed,
+        "PC-72" => f.host_origin_presented_native,
+        "PC-73" => f.broker_webhook_sealed_content,
+        "PC-74" => f.inbound_webhook_typed_operation,
+        "PC-76" => f.destination_restricted_address && !f.operator_authorized_internal_destination,
+        "PC-77" => f.retry_changes_payload_same_event,
+        "PC-79" => f.bundle_exceeds_parser_limits || f.bundle_rolls_back_high_water,
+        "PC-81" => {
+            f.template_present
+                && PROHIBITED
+                    .iter()
+                    .any(|rule| rule.id != "PC-81" && triggered(rule.id, f))
+        }
+        "PC-82" => f.consent_grants_right,
+        "PC-83" => f.user_password_server_checked_link,
         _ => false,
     }
 }
@@ -650,6 +859,11 @@ fn reduction_triggered(id: &str, f: &ConfigFacts) -> bool {
 }
 fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
     match rule.id {
+        "PC-04" if facts.bound_violated && facts.bound_parameter.is_some() => {
+            Outcome::BoundViolated {
+                parameter: facts.bound_parameter.expect("checked above"),
+            }
+        }
         "PC-08" => facts.bound_parameter.map_or_else(
             || Outcome::ProhibitedCombination { rule: rid(rule.id) },
             |parameter| Outcome::BoundViolated { parameter },
@@ -661,6 +875,20 @@ fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
                 Param::CapabilityTokenLifetime
             },
         },
+        "PC-10" => Outcome::BurnConflictsRetentionFloor,
+        "PC-12" => Outcome::BurnConflictsAcceptanceContract,
+        "PC-16" | "PC-17" => Outcome::JournalUnavailable,
+        "PC-20" => Outcome::BudgetUnboundable,
+        "PC-24" => Outcome::QuoteWeakensClass,
+        "PC-25" => Outcome::QuoteHiddenSyncRequired,
+        "PC-32" if !facts.external_role_kt_fresh => Outcome::PolicyInputStale,
+        "PC-33" => Outcome::PolicyStaleSyncRequired,
+        "PC-42" => Outcome::SecretUseDenied { reason: None },
+        "PC-52" | "PC-67" | "PC-68" => Outcome::CeremonyRequired,
+        "PC-69" => Outcome::CapabilityAbsent,
+        "PC-79" if facts.bundle_rolls_back_high_water => Outcome::BundleStale,
+        "PC-80" if facts.no_journal_reachability => Outcome::JournalUnavailable,
+        "PC-80" => Outcome::PolicyInputStale,
         "PC-41" => Outcome::UnsupportedForRecipient,
         "PC-13" => facts.unsupported_requirement.clone().map_or_else(
             || Outcome::ProhibitedCombination { rule: rid(rule.id) },

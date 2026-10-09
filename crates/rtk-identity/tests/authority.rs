@@ -61,6 +61,31 @@ fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
         .is_ok()
     );
     let foreign_org = OrgId::from_bytes([33; 16]);
+    let reissued = Principal::from_reissued(
+        PrincipalId::from_bytes([99; 16]),
+        &Signed::sign(credential.clone(), &authority_key).unwrap(),
+        &authority,
+        &root,
+        Timestamp::from_millis(2),
+        devices.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        reissued.marking().unwrap().text(),
+        "reissued — no continuity"
+    );
+    assert_eq!(
+        Principal::from_reissued(
+            principal,
+            &Signed::sign(credential.clone(), &authority_key).unwrap(),
+            &authority,
+            &root,
+            Timestamp::from_millis(2),
+            devices.clone()
+        )
+        .unwrap_err(),
+        IdentityError::PolicyDenied
+    );
     let foreign_root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
     let foreign_authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
     let foreign_root = OrgRoot::new(foreign_org, foreign_root_key.verifying_key());

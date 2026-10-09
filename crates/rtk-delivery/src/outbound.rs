@@ -12,9 +12,9 @@ use rtk_types::{
     E3Stance, EffectId, Generation, MessageRef, Outcome, RegistrationId, RequestId, Seq, Timestamp,
     defaults,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundKind {
     EgressWebhook,
     Ping,
@@ -159,7 +159,7 @@ pub fn authorize_notify(a: &NotifyAuthorization) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboundState {
     Queued,
     Deferred,
@@ -170,6 +170,7 @@ pub enum OutboundState {
     Acknowledged,
     Rejected,
     OutcomeUnknown,
+    Quarantined,
     DeadLettered,
     Abandoned,
 }
@@ -178,7 +179,13 @@ pub enum RedriveMode {
     Automatic,
     Manual,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundQuarantineEntry {
+    pub event_id: EffectId,
+    pub failed_attempts: u32,
+    pub quarantined_at: Timestamp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboundMachine {
     kind: OutboundKind,
     event_id: EffectId,
@@ -191,6 +198,7 @@ pub struct OutboundMachine {
     next_at: Option<Timestamp>,
     payload_commitment: Option<ArgsCommitment>,
     unknown_before_dlq: bool,
+    quarantine: Option<OutboundQuarantineEntry>,
 }
 impl OutboundMachine {
     pub fn new(
@@ -200,7 +208,11 @@ impl OutboundMachine {
         contract: EffectClassification,
         now: Timestamp,
     ) -> Result<Self> {
-        if contract.stance() != kind.default_stance() {
+        // Egress registrations and chat attachments declare their stance. Classification
+        // already requires an explicit duplicate-tolerant opt-in for at-least-once.
+        if contract.stance() != kind.default_stance()
+            && !matches!(kind, OutboundKind::EgressWebhook | OutboundKind::BridgeChat)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(Self {
@@ -215,7 +227,40 @@ impl OutboundMachine {
             next_at: None,
             payload_commitment: None,
             unknown_before_dlq: false,
+            quarantine: None,
         })
+    }
+    /// Persist in the authenticated local outbox transaction, along with the immutable payload.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        rtk_codec::to_vec(self).map_err(|_| Outcome::Malformed.into())
+    }
+    /// Restore an epoch-zero trusted checkpoint. Nonzero epochs require `restore_with_epochs`.
+    /// Replay any newer independent evidence before acting, using `recover` and, for newer
+    /// reconciliations, `reconcile` followed by their durable `journal_result`.
+    pub fn restore(bytes: &[u8]) -> Result<Self> {
+        Self::restore_with_epochs(bytes, &[])
+    }
+    /// Restore trusted local state and clocks, validating the complete committed
+    /// confirmed-not-done chain through the checkpoint's epoch. Bindings and authorization
+    /// decisions must come from the authority projection, never from checkpoint bytes.
+    pub fn restore_with_epochs(bytes: &[u8], epochs: &[crate::EpochResolution]) -> Result<Self> {
+        let machine: Self = rtk_codec::from_slice_with_limits(
+            bytes,
+            rtk_codec::Limits {
+                max_size: 4 * 1024 * 1024,
+                max_depth: 64,
+                max_seq_len: 100_000,
+            },
+        )
+        .map_err(|_| Outcome::Malformed)?;
+        machine.effect.validate_checkpoint_epoch(epochs)?;
+        Ok(machine)
+    }
+    pub const fn dead_lettered_at(&self) -> Option<Timestamp> {
+        self.dead_lettered_at
+    }
+    pub const fn quarantine(&self) -> Option<&OutboundQuarantineEntry> {
+        self.quarantine.as_ref()
     }
     pub const fn state(&self) -> OutboundState {
         self.state
@@ -244,6 +289,7 @@ impl OutboundMachine {
             | OutboundState::OutcomePending
             | OutboundState::Acknowledged
             | OutboundState::OutcomeUnknown
+            | OutboundState::Quarantined
             | OutboundState::DeadLettered
             | OutboundState::Abandoned => self.effect.disclosure_state(),
             OutboundState::Queued => self.effect.disclosure_state(),
@@ -262,6 +308,9 @@ impl OutboundMachine {
             return Err(Outcome::PolicyDenied.into());
         }
         self.check_horizon(now)?;
+        if self.next_at.is_some_and(|at| now < at) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         self.state = match decision {
             AuthorizationDecision::Authorized => OutboundState::Authorized,
             AuthorizationDecision::Deferred(_) => OutboundState::Deferred,
@@ -309,13 +358,14 @@ impl OutboundMachine {
         result: JournalResult,
     ) -> Result<OutboundState> {
         let phase = self.effect.journal_result(key, result)?;
-        if self.state == OutboundState::DeadLettered
-            && !matches!(
-                phase,
-                AttemptState::Done | AttemptState::Abandoned | AttemptState::FailedDefinite
-            )
-        {
-            return Ok(OutboundState::DeadLettered);
+        if matches!(
+            self.state,
+            OutboundState::Quarantined | OutboundState::DeadLettered
+        ) && !matches!(
+            phase,
+            AttemptState::Done | AttemptState::Abandoned | AttemptState::FailedDefinite
+        ) {
+            return Ok(self.state);
         }
         self.state = match phase {
             AttemptState::Journaled => {
@@ -357,13 +407,45 @@ impl OutboundMachine {
             RetryDecision::RetryAt(at) => {
                 self.next_at = Some(at);
             }
-            RetryDecision::Quarantine | RetryDecision::DeadLetter => {
+            RetryDecision::Quarantine => {
+                self.quarantine = Some(OutboundQuarantineEntry {
+                    event_id: self.event_id,
+                    failed_attempts: self.failures,
+                    quarantined_at: now,
+                });
+                self.state = OutboundState::Quarantined;
+                self.next_at = None;
+            }
+            RetryDecision::DeadLetter => {
                 self.unknown_before_dlq = false;
                 self.state = OutboundState::DeadLettered;
                 self.dead_lettered_at.get_or_insert(now);
+                self.next_at = None;
             }
         }
         Ok(decision)
+    }
+    /// Quarantine is a separate holding entity, not an implicit DLQ entry. An operator may
+    /// move it to the DLQ, where manual redrive still repeats all current checks.
+    pub fn dead_letter_quarantine(&mut self, now: Timestamp) -> Result<()> {
+        if self.state != OutboundState::Quarantined {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let quarantined_at = self
+            .quarantine
+            .as_ref()
+            .ok_or(Outcome::Malformed)?
+            .quarantined_at;
+        if now < quarantined_at {
+            return Err(Outcome::Malformed.into());
+        }
+        self.unknown_before_dlq = !matches!(
+            self.effect.state(),
+            AttemptState::NoAttempt | AttemptState::RetryReady
+        );
+        self.state = OutboundState::DeadLettered;
+        self.dead_lettered_at.get_or_insert(quarantined_at);
+        Ok(())
     }
     /// G6: called immediately before connecting/writing. The driver re-checks consent, authority,
     /// burn and budget; an attempt deadline is absolute from here.
@@ -423,28 +505,31 @@ impl OutboundMachine {
         } else {
             match status {
                 Some(200..=299) => ExternalResult::Done,
-                Some(code) if (400..500).contains(&code) && !matches!(code, 408 | 425 | 429) => {
+                Some(code)
+                    if self.kind != OutboundKind::Ping
+                        && (400..500).contains(&code)
+                        && !matches!(code, 408 | 425 | 429) =>
+                {
                     ExternalResult::FailedDefinite
                 }
                 _ => ExternalResult::Ambiguous,
             }
         };
-        let record = self.effect.observe(
-            result,
-            (result != ExternalResult::PreCallFailure)
-                .then_some(details)
-                .flatten(),
-            now,
-        )?;
+        let record = self.effect.observe(result, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
 
-    pub fn withhold(&mut self, reason: Outcome, now: Timestamp) -> Result<OutcomeRecord> {
+    pub fn withhold(
+        &mut self,
+        reason: Outcome,
+        details: Seq,
+        now: Timestamp,
+    ) -> Result<OutcomeRecord> {
         if self.state != OutboundState::Journaled {
             return Err(Outcome::PolicyDenied.into());
         }
-        let record = self.effect.withhold(reason, now)?;
+        let record = self.effect.withhold(reason, details, now)?;
         self.state = OutboundState::OutcomePending;
         Ok(record)
     }
@@ -469,9 +554,47 @@ impl OutboundMachine {
         complete: bool,
         effect_key: &EffectKey,
     ) -> Result<crate::RecoveryAction> {
-        let action = self.effect.recover(
-            record, outcome, binding, op, args, target, complete, effect_key,
+        self.recover_with_pre_call_failure(
+            record, outcome, binding, op, args, target, complete, effect_key, false,
+        )
+    }
+    /// As `EffectMachine::recover_with_pre_call_failure`, using authenticated sealed details.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_with_pre_call_failure<
+        A: serde::Serialize + ?Sized,
+        T: serde::Serialize + ?Sized,
+    >(
+        &mut self,
+        record: Signed<rtk_proto::AttemptRecord>,
+        outcome: Option<crate::RecoveredOutcome>,
+        binding: &SignerBinding,
+        op: &str,
+        args: &A,
+        target: &T,
+        complete: bool,
+        effect_key: &EffectKey,
+        pre_call_failure: bool,
+    ) -> Result<crate::RecoveryAction> {
+        let action = self.effect.recover_with_pre_call_failure(
+            record,
+            outcome,
+            binding,
+            op,
+            args,
+            target,
+            complete,
+            effect_key,
+            pre_call_failure,
         )?;
+        if matches!(
+            self.state,
+            OutboundState::Quarantined | OutboundState::DeadLettered
+        ) && !matches!(
+            self.effect.state(),
+            AttemptState::Done | AttemptState::FailedDefinite | AttemptState::Abandoned
+        ) {
+            return Ok(action);
+        }
         self.state = match self.effect.state() {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::FailedDefinite => OutboundState::Rejected,
@@ -501,7 +624,12 @@ impl OutboundMachine {
         now: Timestamp,
     ) -> Result<OutcomeRecord> {
         let record = self.effect.record_lookup(result, details, checks, now)?;
-        self.state = OutboundState::OutcomePending;
+        if !matches!(
+            self.state,
+            OutboundState::Quarantined | OutboundState::DeadLettered
+        ) {
+            self.state = OutboundState::OutcomePending;
+        }
         Ok(record)
     }
     pub fn lookup_result(
@@ -511,6 +639,13 @@ impl OutboundMachine {
         now: Timestamp,
     ) -> Result<OutboundState> {
         let s = self.effect.lookup_result(result, complete, now)?;
+        if matches!(
+            self.state,
+            OutboundState::Quarantined | OutboundState::DeadLettered
+        ) && s != AttemptState::Done
+        {
+            return Ok(self.state);
+        }
         self.state = match s {
             AttemptState::Done => OutboundState::Acknowledged,
             AttemptState::RetryReady => {
@@ -523,13 +658,15 @@ impl OutboundMachine {
         Ok(self.state)
     }
     fn check_horizon(&self, now: Timestamp) -> Result<()> {
-        if now < self.queued_at
-            || now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON
+        if now < self.queued_at {
+            return Err(Outcome::Malformed.into());
+        }
+        if now.saturating_since(self.queued_at) >= defaults::RETRY_HORIZON
             || self
                 .dead_lettered_at
                 .is_some_and(|at| now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
         {
-            return Err(Outcome::ExpiredUndelivered.into());
+            return Err(Outcome::TimedOut.into());
         }
         Ok(())
     }
@@ -542,7 +679,12 @@ impl OutboundMachine {
                 self.effect.state(),
                 AttemptState::NoAttempt | AttemptState::RetryReady
             ));
-        if idle && self.check_horizon(now).is_err() {
+        if idle
+            && matches!(
+                self.check_horizon(now),
+                Err(crate::DeliveryError::Outcome(Outcome::TimedOut))
+            )
+        {
             self.unknown_before_dlq = !matches!(
                 self.effect.state(),
                 AttemptState::NoAttempt | AttemptState::RetryReady
@@ -566,11 +708,12 @@ impl OutboundMachine {
         if self.state != OutboundState::DeadLettered || mode != RedriveMode::Manual {
             return Err(Outcome::PolicyDenied.into());
         }
-        if self
-            .dead_lettered_at
-            .is_none_or(|at| now < at || now.saturating_since(at) >= defaults::REDRIVE_WINDOW)
-        {
-            return Err(Outcome::ExpiredUndelivered.into());
+        let at = self.dead_lettered_at.ok_or(Outcome::Malformed)?;
+        if now < at {
+            return Err(Outcome::Malformed.into());
+        }
+        if now.saturating_since(at) >= defaults::REDRIVE_WINDOW {
+            return Err(Outcome::TimedOut.into());
         }
         match decision {
             AuthorizationDecision::Authorized => {}
@@ -585,6 +728,7 @@ impl OutboundMachine {
             return Err(Outcome::OutcomeUnknown { reason: None }.into());
         }
         self.queued_at = now;
+        self.next_at = None;
         self.state = OutboundState::Queued;
         Ok(())
     }

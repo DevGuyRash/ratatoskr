@@ -22,6 +22,8 @@ deadpool-postgres = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+rtk-store = { workspace = true, features = ["object-journal"] }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 rtk-testkit = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -30,3 +32,4 @@ rtk-crypto = { workspace = true }
 rand_chacha = { workspace = true }
 rand_core = { workspace = true }
 zeroize = { workspace = true }
+time = { workspace = true }

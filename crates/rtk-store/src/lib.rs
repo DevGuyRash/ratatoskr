@@ -18,20 +18,27 @@ use thiserror::Error;
 
 mod endpoint;
 mod journal_sqlite;
+mod label_records;
 #[cfg(feature = "object-journal")]
 mod object_journal;
+#[cfg(feature = "object-journal")]
+mod object_qualification;
 mod primary_sqlite;
 mod restore;
 mod sqlite;
 
 pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
+pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
 pub use object_journal::ObjectJournalStore;
-pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn};
+#[cfg(feature = "object-journal")]
+pub use object_qualification::{ObjectJournalDeployment, StoreResources};
+pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter};
 pub use restore::{
-    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, decide_restore, evidence_gap_id,
-    evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
+    evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,
+    restore_refusal_from_record,
 };
 
 /// A holder of a sequencer lease. `BrokerId` is the protocol's stable broker identity and is
@@ -86,9 +93,19 @@ pub enum StoreError {
     /// The lease generation or holder is no longer current.
     #[error("fenced")]
     Fenced,
-    /// The independent journal or primary could not be reached.
+    /// The independent journal could not be reached before its commit point.
     #[error("journal-unavailable")]
     Unavailable,
+    /// A commit may have become durable, but its result was not received. Reconcile or
+    /// retry with the same deduplication key; never treat this as a definite failure.
+    #[error("outcome-unknown")]
+    CommitUnknown,
+    /// The endpoint transaction committed; only WAL cleanup failed or was busy. Do not
+    /// retry the mutation. A subsequent transaction (including a read) retries the cleanup.
+    /// `HasOutcome` reports `outcome-unknown` for the incomplete operation, never `failed`;
+    /// matching this variant additionally establishes that the transaction committed.
+    #[error("committed; endpoint WAL checkpoint pending")]
+    CommittedCheckpointPending,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
     #[error("E1 unavailable: acknowledged writes may be lost on failover")]
     E1Unavailable,
@@ -128,6 +145,9 @@ impl HasOutcome for StoreError {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
             },
             Self::Unavailable => Outcome::JournalUnavailable,
+            Self::CommitUnknown | Self::CommittedCheckpointPending => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
@@ -155,6 +175,41 @@ pub trait JournalStore: Send + Sync {
         position: u64,
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send;
+    /// Finds a committed entry by its deduplication key before validating a retry.
+    /// Persistent backends use their dedup index so a fresh key costs O(1) storage reads.
+    /// The paged, O(journal length) fallback is for in-memory models only.
+    fn find_dedup(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        async move {
+            let mut position = 1;
+            loop {
+                let entries = self.read_from(scope, position, 128).await?;
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                for entry in &entries {
+                    if entry.dedup_key() == key {
+                        return Ok(Some(entry.clone()));
+                    }
+                }
+                let Some(last) = entries.last() else {
+                    return Ok(None);
+                };
+                let next = last
+                    .position()
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("journal position overflow".into()))?;
+                if next <= position || entries.len() < 128 {
+                    return Ok(None);
+                }
+                position = next;
+            }
+        }
+    }
+
     /// Advances the generation and holder before a new sequencer appends anything.
     fn advance_generation(
         &self,
@@ -403,12 +458,16 @@ impl Default for DedupRetention {
     }
 }
 
-/// The three opaque domain tables sequenced with claims, cursors and ciphertexts.
+/// Opaque domain tables sequenced with claims, cursors and ciphertexts.
 #[derive(Clone, Copy, Debug)]
 pub enum StateTable {
     Receipts,
     LedgerSlices,
     Registers,
+    /// Append-only RCE label history events. A repeated key must carry identical bytes.
+    LabelHistory,
+    /// Append-only exposure events, including later reconciliation; never replace a mark.
+    ExposureMarks,
 }
 impl StateTable {
     /// Fixed SQL identifier; callers cannot supply arbitrary SQL identifiers.
@@ -417,7 +476,12 @@ impl StateTable {
             Self::Receipts => "receipts",
             Self::LedgerSlices => "ledger_slices",
             Self::Registers => "registers",
+            Self::LabelHistory => "label_history",
+            Self::ExposureMarks => "exposure_marks",
         }
+    }
+    pub const fn append_only(self) -> bool {
+        matches!(self, Self::LabelHistory | Self::ExposureMarks)
     }
 }
 

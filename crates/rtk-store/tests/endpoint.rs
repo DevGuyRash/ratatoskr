@@ -137,3 +137,51 @@ fn reopening_an_existing_endpoint_tightens_legacy_wal_and_shm_permissions() {
     drop(endpoint);
     drop(legacy);
 }
+
+#[test]
+fn checkpoint_failure_after_commit_is_outcome_unknown_and_preserves_the_write() {
+    use rtk_types::{HasOutcome, Outcome};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    let store = EndpointStore::open(&path).unwrap();
+    store
+        .with_txn(|tx| {
+            tx.execute(
+                "INSERT INTO endpoint_kv VALUES (?1,?2)",
+                params![b"seed", b"value"],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+        .unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT value FROM endpoint_kv WHERE key=X'73656564';")
+        .unwrap();
+    let result = store.with_txn(|tx| {
+        tx.execute(
+            "UPDATE endpoint_kv SET value=?1 WHERE key=?2",
+            params![b"next", b"seed"],
+        )
+        .map_err(sql)?;
+        Ok(())
+    });
+    let error = result.unwrap_err();
+    assert!(matches!(error, StoreError::CommittedCheckpointPending));
+    assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+    assert_eq!(error.outcome().to_string(), "outcome-unknown");
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        store
+            .with_txn(|tx| {
+                tx.query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [b"seed"],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .map_err(sql)
+            })
+            .unwrap(),
+        b"next"
+    );
+}

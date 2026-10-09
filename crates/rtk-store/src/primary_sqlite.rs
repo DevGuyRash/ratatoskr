@@ -10,13 +10,16 @@ use rtk_proto::{BrokerId, DedupKey, JournalEntry, Scope};
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+mod shards;
+pub use shards::SqliteShardRouter;
 use std::sync::{Arc, Mutex};
 
 /// One shard. Clone shares its bounded writer and WAL reader pool.
 #[derive(Clone)]
 pub struct SqlitePrimaryStore {
     database: Database,
+    path: Option<PathBuf>,
     weights: Arc<Mutex<BTreeMap<SpaceId, u16>>>,
 }
 impl SqlitePrimaryStore {
@@ -27,14 +30,23 @@ impl SqlitePrimaryStore {
         Self::new(None)
     }
     fn new(path: Option<&Path>) -> StoreResult<Self> {
+        let database = Database::open(path, migrate)?;
+        let path = path
+            .map(std::fs::canonicalize)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
-            database: Database::open(path, migrate)?,
+            database,
+            path,
             weights: Arc::default(),
         })
     }
     /// Sets a space's relative service weight. Idle queues are removed after draining.
     pub fn set_weight(&self, space: SpaceId, weight: std::num::NonZeroU16) -> StoreResult<()> {
-        let mut weights = self.weights.lock().map_err(|_| StoreError::Unavailable)?;
+        let mut weights = self
+            .weights
+            .lock()
+            .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?;
         if weight.get() == 1 {
             weights.remove(&space);
         } else {
@@ -52,7 +64,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         self.database
             .read(move |db| {
                 let mut q = db
-                    .prepare("SELECT space_id,key,generation,value FROM claims")
+                    .prepare("SELECT space_id,key,generation,value FROM claims WHERE NOT EXISTS(SELECT 1 FROM space_moves WHERE space_moves.space_id=claims.space_id AND phase='retired')")
                     .map_err(sqlite_error)?;
                 let rows = q
                     .query_map([], |r| {
@@ -93,6 +105,7 @@ impl PrimaryStore for SqlitePrimaryStore {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         self.database
             .write(Scope::Space(space), move |db| {
+                check_active_space(db, space)?;
                 db.execute(
                     "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
                     params![space.as_bytes(), [0u8; 32]],
@@ -109,6 +122,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         holder: BrokerId,
     ) -> StoreResult<()> {
         self.database.write(Scope::Space(space), move |db| {
+            check_active_space(db,space)?;
             let current: Option<(i64, Vec<u8>)> = db.query_row("SELECT generation,holder_id FROM sequencer WHERE space_id=?1", [space.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_error)?;
             if let Some((old, owner)) = current {
                 let old = Generation(i64_u64(old, "generation")?);
@@ -125,6 +139,7 @@ impl PrimaryStore for SqlitePrimaryStore {
         max: usize,
     ) -> StoreResult<Vec<SequencedItem>> {
         self.database.read(move |db| {
+            check_active_space(db,space)?;
             let mut query = db.prepare("SELECT seq,generation,dedup_key,ciphertext FROM space_log WHERE space_id=?1 AND seq>=?2 AND burned=0 ORDER BY seq LIMIT ?3").map_err(sqlite_error)?;
             let rows = query.query_map(params![space.as_bytes(), u64_i64(from.0,"sequence")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Vec<u8>>(3)?))).map_err(sqlite_error)?;
             rows.map(|r| { let (seq,generation,key,ciphertext)=r.map_err(sqlite_error)?; Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:DedupKey(key.try_into().map_err(|_| StoreError::Invalid("dedup key length".into()))?),ciphertext }) }).collect()
@@ -134,13 +149,14 @@ impl PrimaryStore for SqlitePrimaryStore {
         let weight = *self
             .weights
             .lock()
-            .map_err(|_| StoreError::Unavailable)?
+            .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?
             .get(&space)
             .unwrap_or(&1);
         let session = self
             .database
             .session(Scope::Space(space), weight, move |db| {
-                check_fence(db, space, lease)
+                check_fence(db, space, lease)?;
+                check_restore(db, false)
             })
             .await?;
         Ok(SqliteSequencedTxn {
@@ -258,7 +274,12 @@ impl SequencedTxn for SqliteSequencedTxn {
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let space = self.space;
         self.session
-            .call(move |db| write_claim(db, space, &claim))
+            .call(move |db| {
+                if claim.effect_class != rtk_types::EffectClass::E1 {
+                    check_restore(db, true)?;
+                }
+                write_claim(db, space, &claim)
+            })
             .await
     }
     async fn get(&mut self, table: StateTable, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
@@ -280,7 +301,9 @@ impl SequencedTxn for SqliteSequencedTxn {
     }
     async fn put(&mut self, table: StateTable, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
         let s = self.space;
-        self.session.call(move |db| { db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![s.as_bytes(),key.0,value]).map_err(sqlite_error)?; Ok(()) }).await
+        self.session
+            .call(move |db| write_state(db, s, table, key, &value))
+            .await
     }
     async fn get_dedup(&mut self, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
         let s = self.space;
@@ -350,16 +373,20 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.session
             .call(move |db| {
                 rtk_env::failpoint!("sequenced.before_commit")
-                    .map_err(|_| StoreError::Unavailable)?;
+                    .map_err(|_| StoreError::Backend("SQLite primary unavailable".into()))?;
                 check_fence(db, s, lease)
             })
             .await?;
         self.session.commit().await?;
-        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::Unavailable)?;
+        rtk_env::failpoint!("sequenced.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         Ok(self.items)
     }
 }
 fn check_fence(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreResult<()> {
+    check_active_space(db, space)?;
+    check_lease(db, space, lease)
+}
+fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreResult<()> {
     let row: Option<(i64, Vec<u8>)> = db
         .query_row(
             "SELECT generation,holder_id FROM sequencer WHERE space_id=?1",
@@ -396,6 +423,11 @@ impl JournalApplier for SqlitePrimaryStore {
             .database
             .session(scope, 1, move |db| {
                 if let Scope::Space(space) = scope {
+                    if lease.is_some() { check_active_space(db, space)?; }
+                    else {
+                        let retired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase='retired')", [space.as_bytes()], |r|r.get(0)).map_err(sqlite_error)?;
+                        if retired { return Err(StoreError::Fenced); }
+                    }
                     db.execute(
                         "INSERT INTO sequencer VALUES (?1,0,?2,1) ON CONFLICT DO NOTHING",
                         params![space.as_bytes(), [0u8; 32]],
@@ -404,6 +436,9 @@ impl JournalApplier for SqlitePrimaryStore {
                 }
                 if let (Scope::Space(space), Some(lease)) = (scope, lease) {
                     check_fence(db, space, lease)?;
+                }
+                if lease.is_some() {
+                    check_restore(db, true)?;
                 }
                 Ok(())
             })
@@ -416,7 +451,14 @@ impl JournalApplier for SqlitePrimaryStore {
         })
     }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
-        self.database.read(move |db| applied(db, kind, scope)).await
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                applied(db, kind, scope)
+            })
+            .await
     }
     async fn state(
         &self,
@@ -426,6 +468,9 @@ impl JournalApplier for SqlitePrimaryStore {
     ) -> StoreResult<Option<Vec<u8>>> {
         self.database
             .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
                 db.query_row(
                     "SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3",
                     params![kind.name(), encode_scope(scope)?, key.0],
@@ -502,7 +547,9 @@ impl ApplyTxn for SqliteApplyTxn {
         value: Vec<u8>,
     ) -> StoreResult<()> {
         let scope = self.head.scope;
-        self.session.call(move |db| {let space=space_scope(scope)?;db.execute(&format!("INSERT INTO {} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value",table.name()),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;Ok(())}).await
+        self.session
+            .call(move |db| write_state(db, space_scope(scope)?, table, key, &value))
+            .await
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let scope = self.head.scope;
@@ -639,7 +686,11 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .map_err(sqlite_error)?;
     let connection = &transaction;
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
+        "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
+         CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
+         CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
+         INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
+         CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
          CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq));
          CREATE TABLE IF NOT EXISTS cursors(space_id BLOB NOT NULL, recipient BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(space_id, recipient));
@@ -651,6 +702,11 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BLOB NOT NULL,position INTEGER NOT NULL,generation INTEGER NOT NULL,hash BLOB NOT NULL,PRIMARY KEY(kind,scope));
          CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(kind,scope,key));",
     ).map_err(sqlite_error)?;
+    let has_local_only: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('restore_gate') WHERE name='local_only')", [], |r| r.get(0)).map_err(sqlite_error)?;
+    if !has_local_only {
+        connection.execute_batch("ALTER TABLE restore_gate ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1))").map_err(sqlite_error)?;
+    }
+    connection.execute("UPDATE restore_gate SET refusal='outcome-unknown: evidence-gap' WHERE local_only=1 AND refusal='journal-unavailable'", []).map_err(sqlite_error)?;
     let has_expiry:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sequenced_dedup') WHERE name='expires_at')",[],|row|row.get(0)).map_err(sqlite_error)?;
     if !has_expiry {
         connection
@@ -668,6 +724,15 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
         connection
             .execute_batch("ALTER TABLE space_log ADD COLUMN burned INTEGER NOT NULL DEFAULT 0")
             .map_err(sqlite_error)?;
+    }
+    for table in [StateTable::LabelHistory, StateTable::ExposureMarks] {
+        let name = table.name();
+        connection.execute_batch(&format!("
+            CREATE TABLE IF NOT EXISTS {name}(space_id BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,position INTEGER NOT NULL CHECK(position>0),PRIMARY KEY(space_id,key),UNIQUE(space_id,position));
+            CREATE TRIGGER IF NOT EXISTS {name}_no_update BEFORE UPDATE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_delete BEFORE DELETE ON {name} BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+            CREATE TRIGGER IF NOT EXISTS {name}_no_replace BEFORE INSERT ON {name} WHEN EXISTS(SELECT 1 FROM {name} WHERE space_id=NEW.space_id AND (key=NEW.key OR position=NEW.position)) BEGIN SELECT RAISE(ABORT,'append-only label record'); END;
+        ")).map_err(sqlite_error)?;
     }
     transaction.commit().map_err(sqlite_error)
 }
@@ -701,6 +766,115 @@ fn write_claim(db: &Connection, space: SpaceId, claim: &SeqClaim) -> StoreResult
     }
     let n=db.execute("INSERT INTO claims VALUES (?1,?2,?3,?4) ON CONFLICT(space_id,key) DO UPDATE SET generation=excluded.generation,value=excluded.value WHERE claims.generation<=excluded.generation",params![space.as_bytes(),claim.request.as_bytes(),u64_i64(claim.generation.0,"generation")?,claim.to_record()?]).map_err(sqlite_error)?;
     if n == 0 {
+        Err(StoreError::Fenced)
+    } else {
+        Ok(())
+    }
+}
+
+impl crate::LabelRecordStore for SqlitePrimaryStore {
+    async fn label_records(
+        &self,
+        space: SpaceId,
+        kind: crate::LabelRecordKind,
+        from: u64,
+        max: usize,
+    ) -> StoreResult<Vec<crate::LabelRecord>> {
+        self.database.read(move |db| {
+            check_active_space(db, space)?;
+            let table = StateTable::from(kind).name();
+            let mut query = db.prepare(&format!("SELECT position,key,value FROM {table} WHERE space_id=?1 AND position>=?2 ORDER BY position LIMIT ?3")).map_err(sqlite_error)?;
+            let rows = query.query_map(params![space.as_bytes(), u64_i64(from,"label position")?, i64::try_from(max).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(sqlite_error)?;
+            rows.map(|row| { let (position,key,value)=row.map_err(sqlite_error)?; Ok(crate::LabelRecord { position:i64_u64(position,"label position")?, key:DedupKey(key.try_into().map_err(|_|StoreError::Invalid("label key length".into()))?), value }) }).collect()
+        }).await
+    }
+}
+
+fn write_state(
+    db: &Connection,
+    space: SpaceId,
+    table: StateTable,
+    key: DedupKey,
+    value: &[u8],
+) -> StoreResult<()> {
+    let name = table.name();
+    if table.append_only() {
+        let prior: Option<Vec<u8>> = db
+            .query_row(
+                &format!("SELECT value FROM {name} WHERE space_id=?1 AND key=?2"),
+                params![space.as_bytes(), key.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        if let Some(prior) = prior {
+            return if prior == value {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid(
+                    "append-only label record differs".into(),
+                ))
+            };
+        }
+        db.execute(&format!("INSERT INTO {name}(space_id,key,value,position) SELECT ?1,?2,?3,COALESCE(MAX(position),0)+1 FROM {name} WHERE space_id=?1"),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;
+    } else {
+        db.execute(&format!("INSERT INTO {name} VALUES (?1,?2,?3) ON CONFLICT(space_id,key) DO UPDATE SET value=excluded.value"),params![space.as_bytes(),key.0,value]).map_err(sqlite_error)?;
+    }
+    Ok(())
+}
+
+fn check_restore(db: &Connection, effect_or_authority: bool) -> StoreResult<()> {
+    let (value, local_only): (Option<String>, bool) = db
+        .query_row(
+            "SELECT refusal,local_only FROM restore_gate WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(sqlite_error)?;
+    match crate::restore_refusal_from_record(value.as_deref())? {
+        Some(outcome) if effect_or_authority => Err(StoreError::Refused(outcome)),
+        Some(_) if !local_only => Err(StoreError::Unavailable),
+        _ => Ok(()),
+    }
+}
+impl crate::RestoreStore for SqlitePrimaryStore {
+    async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
+        let value = decision.refusal().map(|o| o.to_string());
+        let local_only = decision.local_only();
+        self.database
+            .write(Scope::Deployment, move |db| {
+                db.execute(
+                    "UPDATE restore_gate SET refusal=?1,local_only=?2 WHERE id=1",
+                    params![value, local_only],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
+    async fn restore_refusal(&self) -> StoreResult<Option<rtk_types::Outcome>> {
+        self.database
+            .read(|db| {
+                let value: Option<String> = db
+                    .query_row("SELECT refusal FROM restore_gate WHERE id=1", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(sqlite_error)?;
+                crate::restore_refusal_from_record(value.as_deref())
+            })
+            .await
+    }
+}
+
+fn check_active_space(db: &Connection, space: SpaceId) -> StoreResult<()> {
+    let inactive: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM space_moves WHERE space_id=?1 AND phase!='active')",
+            [space.as_bytes()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if inactive {
         Err(StoreError::Fenced)
     } else {
         Ok(())

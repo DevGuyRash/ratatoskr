@@ -1,0 +1,517 @@
+//! Caller-authored intent. The daemon resolves keys, computes digests, canonicalizes and signs.
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteInput {
+    #[schemars(with = "Via<rtk_proto::Excerpt>")]
+    pub excerpt: rtk_proto::Excerpt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultInput {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Via<rtk_proto::ResultStatus>")]
+    pub status: rtk_proto::ResultStatus,
+    /// Validated against the submitted operation's result schema before canonical encoding.
+    pub output: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterInput {
+    pub register: String,
+    pub value: serde_json::Value,
+    #[schemars(with = "Option<Via<Seq>>")]
+    pub if_seq: Option<Seq>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "kebab-case",
+    deny_unknown_fields
+)]
+pub enum EvidenceRef {
+    Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
+    ArtifactHash(
+        #[serde(with = "hex32")]
+        #[schemars(schema_with = "hex32::schema")]
+        [u8; 32],
+    ),
+    #[schemars(
+        description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
+    )]
+    Locator(Rce<rtk_proto::Locator>),
+    TestOutput(#[schemars(with = "Via<MessageRef>")] MessageRef),
+}
+
+/// Metadata only; recipient custodian devices and keys are resolved and checked by the daemon.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMetadataInput {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub display_name: String,
+    #[schemars(with = "Via<SecretKind>")]
+    pub kind: SecretKind,
+    #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
+    pub origin: rtk_proto::IngestOrigin,
+    pub declared_entropy_bits: Option<u32>,
+    /// Creator tag used with org policy to determine the F2 custody floor.
+    #[serde(default)]
+    pub production: bool,
+    /// Creator declaration that the issuer permits minting authority (F2 hard floor).
+    #[serde(default)]
+    pub creator_declares_minting: bool,
+    /// Creator intent; the creator's endpoint signs after the custodian validates the clauses,
+    /// with a ceremony where §20.1 requires one.
+    pub policy: SecretPolicyInput,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub recipients: Vec<PrincipalId>,
+    pub value_len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelayInput {
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    #[schemars(with = "Via<rtk_proto::RelayTarget>")]
+    pub to: rtk_proto::RelayTarget,
+    pub uses: Option<u32>,
+    /// Optional policy ceiling, intersected with the original by the relaying custodian.
+    pub narrowing: Option<SecretPolicyInput>,
+    #[schemars(with = "Via<RequestId>")]
+    pub request_id: RequestId,
+}
+
+/// The use-policy clause set (§7.11). No signing key, Biscuit bytes or secret value
+/// is supplied by a surface. Custodians validate destinations, rates, recipient classes,
+/// budgets and acknowledgments before the creator's endpoint signs the initial policy
+/// (ceremony where §20.1 requires one). Relaying custodians enforce attenuation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPolicyInput {
+    #[serde(default)]
+    pub bound_uses: Vec<BoundUseInput>,
+    #[serde(default)]
+    pub contained_uses: Vec<ContainedUseInput>,
+    #[serde(default)]
+    pub veiled_uses: Vec<VeiledUseInput>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<rtk_proto::RelayTarget>>")]
+    pub relay_to: Vec<rtk_proto::RelayTarget>,
+    /// Creator-stated maximum relay depth, checked by the relaying custodian (§7.11).
+    #[serde(default)]
+    pub max_relay_depth: u32,
+    pub budget: SecretBudgetInput,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[serde(default)]
+    pub reveal: SecretRevealPolicy,
+    #[serde(default)]
+    pub acknowledgments: Vec<SecretAcknowledgment>,
+    /// Exactly one registered adapter domain for a key secret.
+    pub adapter_domain: Option<String>,
+    /// Require every mediated response to be charged to the lineage's Q_L budget (§7.11).
+    #[serde(default)]
+    pub require_charged: bool,
+    /// D3: twin-gate bearer reads where possible, charge other bearer uses, and refuse pass-through; key-bound MRA-1 needs neither twin nor charge.
+    #[serde(default)]
+    pub high_value: bool,
+    /// Require a currently verified attested custodian class; refuse a declared-only class (F2).
+    #[serde(default)]
+    pub require_attested: bool,
+    /// Optional lower lifetime leakage ceiling; cannot mint budget.
+    #[serde(default, deserialize_with = "leakage_ceiling")]
+    #[schemars(range(max = 48))]
+    pub q_l: Option<u32>,
+}
+
+fn leakage_ceiling<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let ceiling = Option::<u32>::deserialize(d)?;
+    if ceiling.is_some_and(|bits| bits > rtk_types::defaults::Q_L_CAP_BITS) {
+        return Err(serde::de::Error::custom("invalid lifetime leakage ceiling"));
+    }
+    Ok(ceiling)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoundUseInput {
+    pub adapter: String,
+    pub operation: String,
+    /// Closed constraints intersected with the registered adapter's parameter grammar.
+    pub parameters: BTreeMap<String, SecretParameterRule>,
+    pub charged: bool,
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub twin: Option<SecretHandleId>,
+}
+
+/// Policy rules supported by the custodian; no caller-supplied patterns or schema references.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretParameterRule {
+    Integer { min: i64, max: i64 },
+    Text { max_bytes: u32 },
+    Enumeration { values: Vec<String> },
+    Boolean {},
+}
+
+impl<'de> Deserialize<'de> for SecretParameterRule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretParameterRule",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Integer { min: i64, max: i64 },
+            Text { max_bytes: u32 },
+            Enumeration { values: Vec<String> },
+            Boolean {},
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContainedUseInput {
+    pub form: ContainedForm,
+    pub destination: SecretDestination,
+    /// Mandatory rate for every contained use, checked against §3.9 by the custodian.
+    pub rate: SecretUseRate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ContainedForm {
+    HttpHeader { name: String },
+    HttpBasic {},
+    FormFill { field: String },
+    Env { name: String },
+    File { path: String },
+    Stdin {},
+}
+
+impl<'de> Deserialize<'de> for ContainedForm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "ContainedForm",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            HttpHeader { name: String },
+            HttpBasic {},
+            FormFill { field: String },
+            Env { name: String },
+            File { path: String },
+            Stdin {},
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretDestination {
+    Origin {
+        origin: String,
+        method: Option<String>,
+        path_prefix: Option<String>,
+    },
+    Executable {
+        #[serde(with = "hex32")]
+        #[schemars(schema_with = "hex32::schema")]
+        digest: [u8; 32],
+        /// Exact permitted argument vector, including order.
+        arguments: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for SecretDestination {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretDestination",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Origin {
+                origin: String,
+                method: Option<String>,
+                path_prefix: Option<String>,
+            },
+            Executable {
+                #[serde(with = "hex32")]
+                digest: [u8; 32],
+                /// Exact permitted argument vector, including order.
+                arguments: Vec<String>,
+            },
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VeiledUseInput {
+    pub form: VeiledForm,
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub executable_digest: [u8; 32],
+    /// Exact permitted argument vector, including order.
+    pub arguments: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum VeiledForm {
+    Env { name: String },
+    File { path: String },
+    Stdin {},
+}
+
+impl<'de> Deserialize<'de> for VeiledForm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "VeiledForm",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Env { name: String },
+            File { path: String },
+            Stdin {},
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUseRate {
+    pub uses: u32,
+    #[schemars(with = "Via<DurationMs>")]
+    pub per: DurationMs,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretBudgetInput {
+    None {},
+    Sequenced {
+        uses: u64,
+    },
+    Partitioned {
+        uses: u64,
+        slices: Vec<SecretBudgetSlice>,
+    },
+}
+
+impl<'de> Deserialize<'de> for SecretBudgetInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretBudgetInput",
+            tag = "mode",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            None {},
+            Sequenced {
+                uses: u64,
+            },
+            Partitioned {
+                uses: u64,
+                slices: Vec<SecretBudgetSlice>,
+            },
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Creator-stated allocation; the endpoint resolves the recipient's custodian key.
+/// The executor checks recipient coverage, unique custodians and the total use count.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBudgetSlice {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recipient: PrincipalId,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRevealPolicy {
+    #[default]
+    Never,
+    Controller,
+    HumanRecipient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum SecretAcknowledgment {
+    #[serde(rename = "acknowledged: reveal-equivalent")]
+    RevealEquivalent,
+    #[serde(rename = "acknowledged: reviewed-not-tested")]
+    ReviewedNotTested,
+    #[serde(rename = "accept-unevidenced-recovery")]
+    AcceptUnevidencedRecovery,
+    /// Allow SC-2 only for signing-key, ssh-key, certificate or production secrets; never override the decryption or authority-minting hard floor (F2).
+    #[serde(rename = "acknowledged: same-host-custody")]
+    SameHostCustody,
+}
+
+/// Lowercase hexadecimal text for the protocol's 16-byte RevocationId.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct RevocationId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+impl From<rtk_proto::RevocationId> for RevocationId {
+    fn from(id: rtk_proto::RevocationId) -> Self {
+        Self(*id.as_bytes())
+    }
+}
+impl From<RevocationId> for rtk_proto::RevocationId {
+    fn from(id: RevocationId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+/// Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ControllerKeyId(
+    #[serde(with = "hex32")]
+    #[schemars(schema_with = "hex32::schema")]
+    pub [u8; 32],
+);
+impl From<rtk_proto::ControllerKeyId> for ControllerKeyId {
+    fn from(id: rtk_proto::ControllerKeyId) -> Self {
+        Self(*id.as_bytes())
+    }
+}
+impl From<ControllerKeyId> for rtk_proto::ControllerKeyId {
+    fn from(id: ControllerKeyId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+/// Lowercase hexadecimal text for the protocol's 16-byte LedgerId.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct LedgerId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+impl From<rtk_proto::LedgerId> for LedgerId {
+    fn from(id: rtk_proto::LedgerId) -> Self {
+        Self(*id.as_bytes())
+    }
+}
+impl From<LedgerId> for rtk_proto::LedgerId {
+    fn from(id: LedgerId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+/// Caller-owned staging transfer, distinct from a message request's idempotency key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct TransferId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
+mod hex16 {
+    use serde::Deserialize;
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8; 16], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&data_encoding::HEXLOWER.encode(bytes))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
+        let text = String::deserialize(d)?;
+        if text.len() != 32 {
+            return Err(serde::de::Error::custom("wrong ID length"));
+        }
+        data_encoding::HEXLOWER
+            .decode(text.as_bytes())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| serde::de::Error::custom("invalid lowercase hex ID"))
+    }
+    pub fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type":"string","pattern":"^[0-9a-f]{32}$"})
+    }
+}
+
+pub(super) mod hex32 {
+    use serde::Deserialize;
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&data_encoding::HEXLOWER.encode(bytes))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        let text = String::deserialize(d)?;
+        if text.len() != 64 {
+            return Err(serde::de::Error::custom("wrong ID length"));
+        }
+        data_encoding::HEXLOWER
+            .decode(text.as_bytes())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| serde::de::Error::custom("invalid lowercase hex ID"))
+    }
+    pub fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type":"string","pattern":"^[0-9a-f]{64}$"})
+    }
+}

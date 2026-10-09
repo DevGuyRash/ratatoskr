@@ -6,6 +6,8 @@
 //!
 //! `OutboundMachine` uses that same protocol for webhooks, bridge posts, notify notices, pings and burn deletions, adding authorization, byte-boundary semantics, payload commitments and C1 horizons. `ApprovalBook` verifies signatures and immutable bindings, returns a non-consuming plan, and applies consumption at the same commit point as the effect.
 //!
+//! `DeliveryQueue` owns bounded message/request handling, retries, poison quarantine and checked DLQ redrive. After a refused `begin`, the driver must `defer` transient refusals or `dead_letter` permanent ones so the next message can proceed. Persist each changed `DeliveryEntry` under the scheduling fence, including timeout records from `next_ready`.
+//!
 //! `RequestLifecycle`, `RequestBook`, `BudgetLedger`, `Register`, `SpendRegister`, `Workflow`, `CancellationTree`, `Andon`, `CooperativeInterrupt`, `NoticeBoard`, `TaintLineage`, floor control and commit-reveal expose the remaining pure decisions. `verify_succession` uses a separate trusted quorum policy; `SequencerView` admits successors and `EquivocationDetector` preserves contradictions. This is crash-fault succession and verified detection, not BFT ordering.
 //!
 //! All authority, consent, burn, wake, identity bindings, journal completeness and network-policy facts are explicit driver inputs. They must be current and authenticated. Time is always a supplied `Timestamp`; retry randomness is an injected `rtk_crypto::Rng`. There are no storage, transport, process, clock or OS-randomness calls in this crate. Every public error implements `rtk_types::HasOutcome`.
@@ -19,6 +21,7 @@ mod delegation;
 pub mod effect;
 mod error;
 mod federation;
+mod handling;
 mod outbound;
 mod patterns;
 mod register;
@@ -55,10 +58,14 @@ pub use federation::{
     SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
     verify_succession,
 };
+pub use handling::{
+    DeadLetterEntry, DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState,
+    QuarantineEntry,
+};
 pub use outbound::{
     AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
-    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundState, RedriveMode,
-    authorize_egress, authorize_notify, bridge_route, outbound_event_id,
+    NotifyAuthorization, OutboundKind, OutboundMachine, OutboundQuarantineEntry, OutboundState,
+    RedriveMode, authorize_egress, authorize_notify, bridge_route, outbound_event_id,
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,

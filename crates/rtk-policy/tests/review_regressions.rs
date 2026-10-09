@@ -105,6 +105,7 @@ fn link_serving_expiry_is_capped_and_unapproved_join_is_open_sealed() {
     assert!(evaluate_link(&OperationRegistry::core(), &request).is_ok());
     request.earliest_trigger = None;
     request.verb = LinkVerb::JoinGuest;
+    request.reader = rtk_types::ReachClass::R3;
     request.target_confidentiality = Confidentiality::Sealed;
     request.approve_on_redeem = false;
     assert_eq!(

@@ -11,6 +11,9 @@
 //! client. `accept` only accepts a socket and returns a pending connection; callers should move
 //! that value into the connection task and call [`UnauthenticatedUnixStream::authenticate`] so a
 //! slow handshake cannot block acceptance of other clients.
+//! HTTP servers use [`UnixPeerListener`] instead: it exposes the raw stream only after the
+//! kernel peer check; the HTTP layer must call [`TokenRegistry::verify_authorization`] on each
+//! request before dispatching an operation and receives the authenticated [`TokenId`].
 #![forbid(unsafe_code)]
 
 use rand_core::CryptoRngCore;
@@ -117,9 +120,9 @@ impl HasOutcome for IpcError {
             | IpcError::OriginRejected
             | IpcError::AuthorizationRejected
             | IpcError::InsecureSocketPath => Outcome::PolicyDenied,
-            IpcError::PeerRequired => Outcome::TargetUnavailable,
+            // Authentication has not completed, so no operation can have started.
+            IpcError::PeerRequired | IpcError::HandshakeTimedOut => Outcome::TargetUnavailable,
             IpcError::CapabilityAbsent => Outcome::CapabilityAbsent,
-            IpcError::HandshakeTimedOut => Outcome::TimedOut,
             IpcError::FrameTooLarge { .. }
             | IpcError::MalformedFrame
             | IpcError::UnexpectedEof
@@ -335,7 +338,7 @@ impl TokenRegistry {
     }
 
     /// Checks an encoded token value of the form `<id>.<64 lowercase hex characters>`.
-    pub fn verify_bearer(&self, value: &str) -> Result<(), IpcError> {
+    pub fn verify_bearer(&self, value: &str) -> Result<TokenId, IpcError> {
         let (id_text, secret_text) = value.split_once('.').ok_or(IpcError::TokenRejected)?;
         if id_text.is_empty()
             || (id_text.len() > 1 && id_text.starts_with('0'))
@@ -348,12 +351,12 @@ impl TokenRegistry {
             .map(TokenId)
             .map_err(|_| IpcError::TokenRejected)?;
         let secret = decode_token_hex(secret_text).ok_or(IpcError::TokenRejected)?;
-        self.verify(id, &*secret)
+        self.verify(id, &*secret).map(|()| id)
     }
 
     /// Checks a complete `Authorization: Bearer ...` header value. The authentication scheme is
     /// matched case-insensitively as required by RFC 9110 §11.1.
-    pub fn verify_authorization(&self, header: &str) -> Result<(), IpcError> {
+    pub fn verify_authorization(&self, header: &str) -> Result<TokenId, IpcError> {
         const SCHEME: &[u8] = b"Bearer ";
         let bytes = header.as_bytes();
         if bytes.len() <= SCHEME.len() || !bytes[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
@@ -686,6 +689,46 @@ pub struct UnixIpcListener {
     authorization: PeerAuthorization,
 }
 
+/// A hardened Unix listener for HTTP/1.1 or another caller-owned protocol (§17.5).
+/// Only OS identity is checked here. A returned stream is **not token authenticated**:
+/// the HTTP layer must verify each request's per-agent Authorization token before dispatch.
+#[cfg(unix)]
+pub struct UnixPeerListener {
+    listener: tokio::net::UnixListener,
+    expected_uid: u32,
+}
+
+#[cfg(unix)]
+impl UnixPeerListener {
+    /// Binds with the same path, stale-socket and permission checks as [`UnixIpcListener::bind`].
+    /// Use the current effective UID for a same-user local API (0700 directory, 0600 socket).
+    /// A different expected UID uses a 0711 parent directory and 0666 socket; kernel peer
+    /// credentials remain the authentication gate. A bare filename uses the current directory.
+    pub async fn bind(path: impl AsRef<Path>, expected_uid: u32) -> Result<Self, IpcError> {
+        Ok(Self {
+            listener: bind_secure_unix_socket(path, expected_uid).await?,
+            expected_uid,
+        })
+    }
+
+    /// Accepts and checks kernel credentials before exposing any application bytes. A refused
+    /// connection is closed; the listener remains usable. `PeerUidMismatch` and
+    /// `PeerCredentials` are per-connection errors, so an accept loop should drop that peer and
+    /// continue accepting. No bytes are read or written here, so a silent peer cannot delay
+    /// acceptance. Callers own HTTP limits and deadlines.
+    pub async fn accept(&self) -> Result<(tokio::net::UnixStream, PeerCredentials), IpcError> {
+        let (stream, _) = self.listener.accept().await?;
+        let peer = peer_credentials(&stream)?;
+        if peer.uid != self.expected_uid {
+            return Err(IpcError::PeerUidMismatch {
+                expected: self.expected_uid,
+                actual: peer.uid,
+            });
+        }
+        Ok((stream, peer))
+    }
+}
+
 #[cfg(unix)]
 impl UnixIpcListener {
     /// Binds a secure listener. A same-user listener uses a 0700 directory and 0600 socket; a
@@ -980,6 +1023,7 @@ impl LoopbackHttpGuard {
         let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
         self.tokens
             .verify_authorization(authorization)
+            .map(|_| ())
             .map_err(|_| IpcError::AuthorizationRejected)
     }
 

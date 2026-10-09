@@ -1,8 +1,8 @@
 //! Conditional S3 object protocol. rtk-net/rtk-broker supplies the pinned, no-redirect,
 //! no-proxy TLS client; rtk-custodian's AWS adapter supplies request signing. This crate
 //! constructs no outbound connections and stores no credentials. C3 deployment/retention
-//! evidence is owned by the broker's operator-statement verifier: until that hand-off is
-//! implemented this backend truthfully reports LocalOnly, never caller-asserted independence.
+//! facts come from the installation verifier; the qualified constructor checks C3 resource
+//! separation and durability, probes CAS and verifies compliance locks on every write.
 use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
@@ -13,14 +13,18 @@ use rtk_types::Generation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
+const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 #[derive(Clone)]
 pub struct ObjectJournalStore<S> {
     client: Client,
     endpoint: String,
     sign: S,
+    retention_days: Option<u64>,
+    clock: Arc<dyn rtk_env::Clock>,
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -30,7 +34,9 @@ struct HeadDocument {
 struct Object {
     status: StatusCode,
     tag: Option<String>,
+    version_id: Option<String>,
     body: Vec<u8>,
+    headers: reqwest::header::HeaderMap,
 }
 
 impl<S, F> ObjectJournalStore<S>
@@ -39,8 +45,8 @@ where
     F: Future<Output = StoreResult<Request>> + Send,
 {
     /// Accepts the network owner's configured client and a custodian signing operation.
-    /// HTTPS and a real stale-ETag CAS probe are mandatory. Deployment independence cannot
-    /// be claimed by configuration flags; qualification remains LocalOnly pending C3 evidence.
+    /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
+    /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
     pub async fn new(client: Client, endpoint: &str, sign: S) -> StoreResult<Self> {
         let url = reqwest::Url::parse(endpoint).map_err(|e| StoreError::Invalid(e.to_string()))?;
         if url.scheme() != "https"
@@ -58,6 +64,8 @@ where
             client,
             endpoint: endpoint.trim_end_matches('/').into(),
             sign,
+            retention_days: None,
+            clock: Arc::new(rtk_env::SystemClock),
         };
         // The probe has its own permanent reserved key; it is never a journal entry.
         let mut old = store
@@ -120,6 +128,47 @@ where
         }
         Ok(store)
     }
+    /// Installation supplies observed resource identities and the provider's synchronous
+    /// acknowledgement contract. Unknown topology cannot qualify. Actual retained versions
+    /// are checked here and on every write, including mutable head/registry versions.
+    pub async fn new_independent(
+        client: Client,
+        endpoint: &str,
+        sign: S,
+        deployment: crate::ObjectJournalDeployment,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> StoreResult<Self> {
+        deployment.validate()?;
+        let mut store = Self::new(client, endpoint, sign).await?;
+        store.retention_days = Some(deployment.compliance_retention_days);
+        store.clock = clock;
+        let old = store
+            .request(Method::GET, "_rtk_retention_probe", None, None)
+            .await?;
+        let condition = if old.status == StatusCode::NOT_FOUND {
+            ("if-none-match", "*".into())
+        } else if old.status.is_success() {
+            (
+                "if-match",
+                old.tag
+                    .ok_or_else(|| StoreError::Invalid("retention probe missing ETag".into()))?,
+            )
+        } else {
+            return Err(StoreError::Unavailable);
+        };
+        let result = store
+            .request(
+                Method::PUT,
+                "_rtk_retention_probe",
+                Some(vec![0]),
+                Some(condition),
+            )
+            .await?;
+        if !result.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(store)
+    }
     fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
@@ -135,10 +184,38 @@ where
                 "object body exceeds journal limit".into(),
             ));
         }
+        let retain_until = if method == Method::PUT {
+            self.retention_days
+                .map(|days| {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(
+                        i128::from(self.clock.now().as_millis()) * 1_000_000,
+                    )
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .replace_nanosecond(0)
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .checked_add(time::Duration::days(days as i64) + time::Duration::seconds(1))
+                    .ok_or_else(|| StoreError::Invalid("object retention date overflow".into()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut builder = self
             .client
             .request(method, format!("{}/{key}", self.endpoint))
             .timeout(Duration::from_secs(10));
+        if let Some(until) = retain_until {
+            let until = until
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            builder = builder
+                .header("x-amz-object-lock-mode", "COMPLIANCE")
+                .header("x-amz-object-lock-retain-until-date", &until)
+                // This signed metadata belongs to the same stored version as its lock.
+                // Readers compare the returned retention with this original request,
+                // never with the server's Last-Modified or a later client's clock.
+                .header(REQUESTED_RETENTION, until);
+        }
         if let Some(body) = body {
             builder = builder.body(body);
         }
@@ -173,11 +250,14 @@ where
                 "custodian must authenticate the original object request".into(),
             ));
         }
-        let mut response = self
-            .client
-            .execute(signed)
-            .await
-            .map_err(|_| StoreError::Unavailable)?;
+        let commit_write = method == Method::PUT && key.ends_with("/head");
+        let mut response = self.client.execute(signed).await.map_err(|error| {
+            if commit_write && !error.is_builder() {
+                StoreError::CommitUnknown
+            } else {
+                StoreError::Unavailable
+            }
+        })?;
         if response.url() != &url || response.status().is_redirection() {
             return Err(StoreError::Invalid("object redirect refused".into()));
         }
@@ -190,18 +270,26 @@ where
             ));
         }
         let status = response.status();
+        let response_headers = response.headers().clone();
         let tag = response
             .headers()
             .get(reqwest::header::ETAG)
             .map(|v| v.to_str().map(str::to_owned))
             .transpose()
             .map_err(|_| StoreError::Invalid("object ETag is not text".into()))?;
+        let version_id = response
+            .headers()
+            .get("x-amz-version-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| StoreError::Unavailable)?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            if commit_write {
+                StoreError::CommitUnknown
+            } else {
+                StoreError::Unavailable
+            }
+        })? {
             if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
                 return Err(StoreError::Invalid(
                     "object response exceeds journal limit".into(),
@@ -209,8 +297,84 @@ where
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(Object { status, tag, body })
+        if status.is_success()
+            && let Some(until) = retain_until
+        {
+            // GET exposes the retention of the stored version (PUT need not echo it).
+            let stored = Box::pin(self.request(Method::GET, key, None, None))
+                .await
+                .map_err(|error| {
+                    if commit_write {
+                        StoreError::CommitUnknown
+                    } else {
+                        error
+                    }
+                })?;
+            let version = stored
+                .headers
+                .get("x-amz-version-id")
+                .and_then(|v| v.to_str().ok());
+            let put_tag = tag.as_deref();
+            let stored_tag = stored.tag.as_deref();
+            let stored_version = stored.version_id.as_deref();
+            let mode = stored
+                .headers
+                .get("x-amz-object-lock-mode")
+                .and_then(|v| v.to_str().ok());
+            let retained = retention_date(&stored.headers, "x-amz-object-lock-retain-until-date");
+            if !stored.status.is_success()
+                || version.is_none_or(|v| v.is_empty() || v == "null")
+                || version_id.is_none()
+                || stored_version != version_id.as_deref()
+                || put_tag.is_none()
+                || stored_tag != put_tag
+                || mode != Some("COMPLIANCE")
+                || retained.is_none_or(|v| v < until)
+                || retention_date(&stored.headers, REQUESTED_RETENTION) != Some(until)
+            {
+                return Err(if commit_write {
+                    StoreError::CommitUnknown
+                } else {
+                    StoreError::Invalid(
+                        "object store did not retain a compliance-locked version".into(),
+                    )
+                });
+            }
+        }
+        Ok(Object {
+            status,
+            tag,
+            version_id,
+            body,
+            headers: response_headers,
+        })
     }
+    fn verify_retention(&self, object: &Object) -> StoreResult<()> {
+        if self.retention_days.is_none() {
+            return Ok(());
+        }
+        if !object.status.is_success() {
+            return Err(StoreError::CommitUnknown);
+        }
+        let version = object
+            .headers
+            .get("x-amz-version-id")
+            .and_then(|v| v.to_str().ok());
+        let mode = object
+            .headers
+            .get("x-amz-object-lock-mode")
+            .and_then(|v| v.to_str().ok());
+        let retained = retention_date(&object.headers, "x-amz-object-lock-retain-until-date");
+        let expected = retention_date(&object.headers, REQUESTED_RETENTION);
+        if version.is_none_or(|v| v.is_empty() || v == "null")
+            || mode != Some("COMPLIANCE")
+            || !matches!((retained, expected), (Some(retained), Some(expected)) if retained >= expected)
+        {
+            return Err(StoreError::CommitUnknown);
+        }
+        Ok(())
+    }
+
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
@@ -232,6 +396,13 @@ where
             return Err(StoreError::Invalid(
                 "object head scope or ETag mismatch".into(),
             ));
+        }
+        if self.verify_retention(&object).is_err() {
+            // A legacy head or a failed lock verification must not wedge the journal.
+            // Re-lock the same head under its ETag; a concurrent successor fences this
+            // repair. save_head verifies the newly written version before returning it.
+            let tag = self.save_head(&document, object.tag).await?;
+            return Ok((document, Some(tag)));
         }
         Ok((document, object.tag))
     }
@@ -259,7 +430,43 @@ where
         }
         Ok(entry)
     }
-    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<()> {
+    async fn dedup_index(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalHead>> {
+        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index = self.request(Method::GET, &index_key, None, None).await?;
+        if index.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !index.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        let prior: JournalHead = decode(&index.body)?;
+        if prior.scope != scope || prior.position == 0 {
+            return Err(StoreError::Invalid("dedup index scope or position".into()));
+        }
+        Ok(Some(prior))
+    }
+    async fn committed_dedup(
+        &self,
+        mut cursor: JournalHead,
+        key: DedupKey,
+    ) -> StoreResult<Option<JournalEntry>> {
+        // An append-only index may name an orphan. Only a matching entry reachable from
+        // the committed head counts, including a later retry that left the index intact.
+        while cursor.position > 0 {
+            let entry = self.entry(cursor).await?;
+            if entry.dedup_key() == key {
+                return Ok(Some(entry));
+            }
+            cursor = JournalHead {
+                scope: cursor.scope,
+                position: entry.position() - 1,
+                generation: entry.generation(),
+                hash: entry.prev_hash(),
+            };
+        }
+        Ok(None)
+    }
+    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<String> {
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -273,7 +480,8 @@ where
             .await?;
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
-            s if s.is_success() => Ok(()),
+            s if s.is_success() => response.tag.ok_or(StoreError::CommitUnknown),
+            s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -337,6 +545,12 @@ where
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         Ok(self.load_head(scope).await?.0.head)
     }
+    async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
+        if self.dedup_index(scope, key).await?.is_none() {
+            return Ok(None);
+        }
+        self.committed_dedup(self.head(scope).await?, key).await
+    }
     async fn read_from(
         &self,
         scope: Scope,
@@ -385,7 +599,7 @@ where
         }
         document.head.generation = generation;
         document.holder = holder;
-        self.save_head(&document, tag).await
+        self.save_head(&document, tag).await.map(|_| ())
     }
     async fn append_cas(
         &self,
@@ -402,34 +616,11 @@ where
             return Err(StoreError::Fenced);
         }
         let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
-        let index = self.request(Method::GET, &index_key, None, None).await?;
-        let prior: Option<JournalHead> = if index.status == StatusCode::NOT_FOUND {
-            None
-        } else if index.status.is_success() {
-            Some(decode(&index.body)?)
-        } else {
-            return Err(StoreError::Unavailable);
-        };
-        if let Some(prior) = prior {
-            if prior.scope != scope || prior.position == 0 {
-                return Err(StoreError::Invalid("dedup index scope or position".into()));
-            }
-            // The first reference is append-only. It may name an orphan, so only an
-            // entry reachable from the committed head is a deduplication result.
-            // New keys avoid this walk; retries never need to mutate a retained index.
-            let mut cursor = document.head;
-            while cursor.position > 0 {
-                let entry = self.entry(cursor).await?;
-                if entry.dedup_key() == key {
-                    return Ok(AppendOutcome::Deduplicated(entry));
-                }
-                cursor = JournalHead {
-                    scope,
-                    position: entry.position() - 1,
-                    generation: entry.generation(),
-                    hash: entry.prev_hash(),
-                };
-            }
+        let prior = self.dedup_index(scope, key).await?;
+        if prior.is_some()
+            && let Some(entry) = self.committed_dedup(document.head, key).await?
+        {
+            return Ok(AppendOutcome::Deduplicated(entry));
         }
         if Some(position) != document.head.position.checked_add(1)
             || prev_hash != document.head.hash
@@ -474,11 +665,25 @@ where
         Ok(AppendOutcome::Committed(entry.head()))
     }
     fn qualification(&self) -> Qualification {
-        Qualification::LocalOnly
+        if self.retention_days.is_some() {
+            Qualification::Independent {
+                kind: crate::IndependentKind::ObjectStore,
+            }
+        } else {
+            Qualification::LocalOnly
+        }
     }
 }
 fn encode<T: Serialize>(value: &T) -> StoreResult<Vec<u8>> {
     rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+fn retention_date(
+    headers: &reqwest::header::HeaderMap,
+    name: &str,
+) -> Option<time::OffsetDateTime> {
+    headers.get(name)?.to_str().ok().and_then(|value| {
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+    })
 }
 fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResult<T> {
     rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))

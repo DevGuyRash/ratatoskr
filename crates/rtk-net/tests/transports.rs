@@ -528,7 +528,8 @@ async fn c1_response_progress_never_restarts_the_twenty_second_attempt_clock() {
         }
     })
     .await;
-    tokio::time::advance(std::time::Duration::from_secs(8)).await;
+    // Pass the total 20 s budget even if Tokio rounds its deadline up by a millisecond.
+    tokio::time::advance(std::time::Duration::from_millis(8002)).await;
     let error = client.await.err().unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_secs(20));
     assert!(start.elapsed() < std::time::Duration::from_secs(21));
@@ -1001,7 +1002,8 @@ async fn websocket_upgrade_has_a_short_deadline_independent_of_session_operation
     ));
     tokio::select! { _ = ready_rx => {}, _ = &mut client => panic!("upgrade ended prematurely") }
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    // Tokio rounds timer deadlines up to the next millisecond; stay well below 60 s.
+    tokio::time::advance(std::time::Duration::from_millis(5002)).await;
     let result = futures::poll!(&mut client);
     tokio::time::resume();
     stop_tx.send(()).unwrap();
@@ -1121,7 +1123,8 @@ async fn websocket_session_operations_outlive_the_upgrade_budget_but_have_an_idl
     let mut idle = Box::pin(ws.receive());
     assert!(futures::poll!(&mut idle).is_pending());
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    // Pass the idle budget including Tokio's millisecond timer rounding.
+    tokio::time::advance(std::time::Duration::from_millis(60002)).await;
     assert_eq!(idle.await.err().unwrap().kind, ErrorKind::Deadline);
     tokio::time::resume();
     assert_eq!(ws.receive().await.err().unwrap().kind, ErrorKind::Deadline);

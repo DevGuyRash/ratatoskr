@@ -370,7 +370,7 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
     );
     let record = Signed::sign(
         machine
-            .withhold(Outcome::BurnedBeforeDelivery, t(2))
+            .withhold(Outcome::BurnedBeforeDelivery, Seq(2), t(2))
             .unwrap(),
         &key,
     )
@@ -385,7 +385,7 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
     let mut restored = EffectMachine::new(effect(1), r(1), machine.classification()).unwrap();
     assert_eq!(
         restored
-            .recover(
+            .recover_with_pre_call_failure(
                 attempt_record,
                 Some(RecoveredOutcome {
                     record,
@@ -396,7 +396,8 @@ fn withheld_attempt_retries_only_after_its_outcome_is_durable_and_policy_recover
                 &[1u8],
                 &r(1),
                 true,
-                &ek
+                &ek,
+                true,
             )
             .unwrap(),
         RecoveryAction::RetrySameKey
