@@ -1500,6 +1500,13 @@ where
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             Some(message) = normal_rx.recv() => {
+                // Cursor recovery uses solicited responses. No live content may leave a
+                // fail-closed sequencer or forwarding broker, even if it was already queued.
+                if matches!(message, PeerMessage::Deliver { .. })
+                    && shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
             message = wire.recv() => {
@@ -1691,6 +1698,23 @@ where
                 tracing::debug!(?peer, "refused a looping or spent route");
                 return true;
             }
+            // Apply the same restore policy before both local and relayed dispatch, including
+            // cached responses. A remote resume creates a live subscription, so recovery here
+            // permits explicit cursor/blob reads and session cleanup, not remote resumes.
+            let recovery_read = crate::session::is_read(frame.cap.as_str(), &frame.op)
+                && frame.op != rtk_proto::ops::SESSION_RESUME;
+            if !recovery_read && let Err(error) = shared.journals.require_not_fail_closed() {
+                let mut refusal = crate::session::refusal(&error);
+                refusal.corr = frame.corr;
+                federation.notify(
+                    peer,
+                    PeerMessage::Response {
+                        id,
+                        frames: vec![refusal],
+                    },
+                );
+                return true;
+            }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 let mut refusal = crate::session::refusal(&BrokerError::Overloaded {
                     retry_after: DurationMs::from_millis(shared.limits.retry_after_ms),
@@ -1752,6 +1776,9 @@ where
             device,
             frame,
         } => {
+            if shared.journals.require_not_fail_closed().is_err() {
+                return true;
+            }
             // Only to a homed device whose session forwarded to this peer, or along a relay of
             // the device's requests to this peer; once per message ID.
             let session = federation.forwarded_session(device, peer);
@@ -1865,6 +1892,10 @@ where
                 .is_ok();
         }
         PeerMessage::Lookup { id, identifier } => {
+            if shared.journals.require_not_fail_closed().is_err() {
+                federation.notify(peer, PeerMessage::Found { id, response: None });
+                return true;
+            }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 return true;
             };

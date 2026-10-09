@@ -94,7 +94,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
 /// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
 /// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
 /// read, and ending the session.
-fn is_read(cap: &str, op: &str) -> bool {
+pub(crate) fn is_read(cap: &str, op: &str) -> bool {
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
@@ -1692,6 +1692,9 @@ where
             }
             if let Some(federation) = &shared.federation {
                 for (peer, cursor) in remote {
+                    // A remote resume opens a live stream. During recovery use explicit
+                    // cursor reads; only local resumes can limit catch-up to stored data.
+                    shared.journals.require_not_fail_closed()?;
                     let space = cursor.space;
                     let frame = Frame::wrap(
                         frame.corr,

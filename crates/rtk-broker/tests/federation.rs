@@ -30,6 +30,8 @@ on_both! {
     revocations_cross_a_saturated_link_ahead_of_queued_traffic => revocation_priority;
     route_headers_stop_loops_and_each_message_id_counts_once => routing;
     a_forwarding_broker_carries_a_space_between_brokers_that_do_not_peer => relayed_space;
+    a_fail_closed_intermediary_refuses_writes_but_relays_recovery_reads => fail_closed_relay;
+    a_fail_closed_intermediary_drops_unsolicited_deliveries => fail_closed_deliveries;
     a_forwarding_broker_keeps_the_route_rules => relay_routes;
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
@@ -1712,6 +1714,303 @@ async fn relayed_space(env: Env) {
     alice.close().await;
     q.stop().await;
     h.stop().await;
+}
+
+/// Independent witnesses remember a revocation absent from the broker's restored journals.
+fn missing_revocation(principal: rtk_types::PrincipalId) -> rtk_broker::WitnessedHeads {
+    let event = AuthorityEvent::Revocation {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Principal(principal),
+        compromised_since: None,
+        at: now(),
+    };
+    let entry = rtk_proto::JournalEntry::after(
+        &rtk_proto::JournalHead::genesis(event.scope()),
+        rtk_types::Generation(1),
+        event.dedup_key().unwrap(),
+        event.to_body().unwrap(),
+    )
+    .unwrap();
+    witnessed(&[entry.head()], &log_key(37))
+}
+
+/// F8 / §19 step 3: a fail-closed R between real Q and H processes must not relay Bob's
+/// writes to Q or admit a live subscription. Explicit cursor and attachment reads still
+/// recover stored content through the same links, and rejected writes consume no sequence.
+async fn fail_closed_relay(env: Env) {
+    let ca = PeerCa::new();
+    let h_org = Org::new(false);
+    let r_org = Org::new(false);
+    let q_site = Site::main(&env, &ca, "q.peers.test", env.org.id, "q.example");
+    let r_site = Site::other(&env, &ca, "r.peers.test", r_org.id, "r.example").await;
+    let h_site = Site::other(&env, &ca, "h.peers.test", h_org.id, "h.example").await;
+    let anchors = [&env.org.anchor, &r_org.anchor, &h_org.anchor];
+    let mut r_at_q = r_site.as_peer(&ca);
+    r_at_q.orgs.insert(h_org.id);
+    r_at_q.kt.extend(peer_kt([h_org.id]));
+    let q_config = q_site.config(&env, &ca, &[r_at_q], &anchors, "");
+    let r_config = r_site.config(
+        &env,
+        &ca,
+        &[q_site.as_peer(&ca), h_site.as_peer(&ca)],
+        &anchors,
+        "[journal]\nwitnessed_heads = \"heads.rce\"",
+    );
+    std::fs::write(
+        r_config.parent().unwrap().join("heads.rce"),
+        rtk_codec::to_vec(&missing_revocation(r_org.identity().principal)).unwrap(),
+    )
+    .unwrap();
+    let h_config = h_site.config(&env, &ca, &[r_site.as_peer(&ca)], &anchors, "");
+    let q = Process::spawn(&q_config, None, false).await;
+    let r = Process::spawn(&r_config, None, false).await;
+    let h = Process::spawn(&h_config, None, false).await;
+    assert_eq!(q.mode, "Serving");
+    assert_eq!(r.mode, "FailClosed");
+    assert_eq!(h.mode, "Serving");
+
+    let alice_id = env.org.identity();
+    let bob_id = h_org.identity();
+    let mut alice = Client::connect(q.addr, &env.ca, &alice_id).await;
+    let mut bob = Https::new(h.addr, &env.ca);
+    bob.establish(&bob_id).await.unwrap();
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&bob_id]).await;
+    let stored = send_text(&mut alice, space, 1, b"stored before recovery").await;
+    let read = rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    };
+    // Reading the message through H-R-Q is also the barrier proving all links are ready.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut corr = 1;
+    loop {
+        let frames = bob.frames(vec![Frame::wrap(corr, &read).unwrap()]).await;
+        if frames
+            .iter()
+            .any(|frame| frame.open::<rtk_proto::CursorEnd>().is_ok())
+        {
+            assert!(frames.iter().filter_map(Item::from_frame).any(|item| {
+                item.body() == Some(b"stored before recovery".to_vec())
+                    && item.annotation().verify(&q_site.key).is_ok()
+            }));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recovery route: {frames:?}"
+        );
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let write = Frame::wrap(
+        1_000,
+        &message(&bob_id, space, 1, &Spec::text(), b"blocked"),
+    )
+    .unwrap();
+    // Spec 03 §8: an unprovable journal history is an evidence gap, not an outage.
+    let restore_refusal = Outcome::OutcomeUnknown {
+        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+    };
+    for _ in 0..2 {
+        let frames = bob.frames(vec![write.clone()]).await;
+        assert_eq!(refused(&frames[0]), restore_refusal);
+    }
+    let subscribe = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(added),
+        }],
+    };
+    let frames = bob
+        .frames(vec![Frame::wrap(1_001, &subscribe).unwrap()])
+        .await;
+    assert_eq!(refused(&frames[0]), restore_refusal);
+    let next = send_text(&mut alice, space, 1, b"still local").await;
+    assert_eq!(
+        next.annotation.statement.seq.0,
+        stored.annotation.statement.seq.0 + 1
+    );
+    assert!(
+        bob.poll(100).await.is_empty(),
+        "no live delivery through fail-closed R"
+    );
+    let frames = bob.frames(vec![Frame::wrap(1_002, &read).unwrap()]).await;
+    assert!(
+        frames
+            .iter()
+            .filter_map(Item::from_frame)
+            .any(|item| { item.body() == Some(b"still local".to_vec()) })
+    );
+
+    let chunk = b"stored attachment ciphertext".to_vec();
+    let blob = rtk_crypto::sha256(&chunk);
+    open_or_refusal::<Accepted>(
+        &alice
+            .call(&rtk_broker::blob::BlobPut {
+                space,
+                blob,
+                index: 0,
+                chunk: chunk.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &alice
+            .call(&rtk_broker::blob::BlobSeal {
+                space,
+                blob,
+                chunks: 1,
+            })
+            .await,
+    )
+    .unwrap();
+    let frames = bob
+        .frames(vec![
+            Frame::wrap(
+                1_003,
+                &rtk_broker::blob::BlobGet {
+                    space,
+                    blob,
+                    index: 0,
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    let recovered: rtk_broker::blob::BlobChunk = open_or_refusal(&frames[0]).unwrap();
+    assert_eq!(recovered.chunk, chunk);
+    alice.close().await;
+    h.stop().await;
+    r.stop().await;
+    q.stop().await;
+}
+
+/// A valid recovery read creates a route, not permission to stream content over it. Scripted
+/// peers inject an unsolicited delivery on that route; R must not pass it to the home peer.
+async fn fail_closed_deliveries(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let h_org = Org::new(false);
+    let q_org = Org::new(false);
+    let h_key = FakePeer::key_below(site.id());
+    let q_key = FakePeer::key_below(site.id());
+    let h_cert = ca.issue("h.peers.test");
+    let q_cert = ca.issue("q.peers.test");
+    let pin = |key: &SigningKey, name: &str, org: rtk_types::OrgId| Peer {
+        key: key.verifying_key(),
+        name: name.into(),
+        address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+        roots: vec![ca.root()],
+        orgs: [org].into(),
+        kt: peer_kt([org]),
+        handle_domains: BTreeSet::new(),
+    };
+    let broker = site
+        .start(
+            &env,
+            vec![
+                pin(&h_key, "h.peers.test", h_org.id),
+                pin(&q_key, "q.peers.test", q_org.id),
+            ],
+            Start {
+                trust: Some(vec![
+                    env.org.anchor.clone(),
+                    h_org.anchor.clone(),
+                    q_org.anchor.clone(),
+                ]),
+                witnessed: Some(missing_revocation(env.org.identity().principal)),
+                ..Start::default()
+            },
+        )
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+    let mut h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
+    let mut q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
+    wait_peered(&broker, h.id).await;
+    wait_peered(&broker, q.id).await;
+    let bob = h_org.identity();
+    let space = SpaceId::from_bytes(random16());
+    let home = SessionId::from_bytes(random16());
+    h.send(&forwarded(
+        1,
+        route(h.id, 1),
+        space,
+        home,
+        &bob,
+        Frame::wrap(
+            10,
+            &rtk_proto::CursorRead {
+                space,
+                after: Seq(0),
+                max: 1,
+            },
+        )
+        .unwrap(),
+    ))
+    .await;
+    let Some(PeerMessage::Locate { id, .. }) = q.recv(WAIT).await else {
+        panic!("the recovery read must locate its sequencer")
+    };
+    q.send(&PeerMessage::Located {
+        id,
+        relays: Some(0),
+    })
+    .await;
+    let Some(PeerMessage::Request { id, frame, .. }) = q.recv(WAIT).await else {
+        panic!("the recovery read must reach its sequencer")
+    };
+    let response = Frame::wrap(
+        frame.corr,
+        &rtk_proto::CursorEnd {
+            space,
+            through: Seq(0),
+        },
+    )
+    .unwrap();
+    q.send(&PeerMessage::Response {
+        id,
+        frames: vec![response.clone()],
+    })
+    .await;
+    assert_eq!(
+        response_keeping(&mut h, 1, &mut Vec::new()).await,
+        vec![response]
+    );
+    let chunk = rtk_broker::blob::BlobChunk {
+        blob: [0; 32],
+        index: 0,
+        chunks: 1,
+        chunk: b"unsolicited ciphertext".to_vec(),
+    };
+    q.send(&PeerMessage::Deliver {
+        route: route(q.id, 2),
+        device: bob.device,
+        frame: Frame::wrap(0, &chunk).unwrap(),
+    })
+    .await;
+    // A response on Q's ordered connection proves R consumed the preceding delivery.
+    q.send(&PeerMessage::Lookup {
+        id: 3,
+        identifier: rtk_kt::LookupIdentifier::Principal(bob.principal),
+    })
+    .await;
+    assert!(matches!(
+        q.recv(WAIT).await,
+        Some(PeerMessage::Found {
+            id: 3,
+            response: None
+        })
+    ));
+    assert!(
+        h.recv(QUIET).await.is_none(),
+        "a recovery route cannot relay unsolicited content"
+    );
+    drop(h);
+    drop(q);
+    broker.stop().await;
 }
 
 /// A forwarding broker keeps the route rules (AT-FED-9): A relays the requests a scripted peer
