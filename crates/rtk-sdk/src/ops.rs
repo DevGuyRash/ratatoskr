@@ -303,6 +303,15 @@ pub(crate) fn apply_sequenced(
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
             }
+            crate::admission_key::RECEIVER_CONTROL | crate::admission_key::KEY_CONTROL
+                if !history_only =>
+            {
+                if let Err(error) =
+                    crate::admission_key::apply(ctx, record.space, sender, name, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
             }

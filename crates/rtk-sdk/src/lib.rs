@@ -43,6 +43,7 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+mod admission_key;
 mod andon;
 mod approval;
 mod archive;
@@ -84,6 +85,9 @@ mod store;
 mod verification;
 mod wss;
 
+pub use admission_key::{
+    AdmissionPublicKey, AdmissionReceiver, EncryptedJoinRequest, JoinRequestData,
+};
 pub use andon::{Andon, AndonScope};
 pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,

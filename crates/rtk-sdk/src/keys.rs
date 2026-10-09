@@ -190,3 +190,8 @@ impl RngCore for SeedRng {
 }
 
 impl CryptoRng for SeedRng {}
+
+/// Reconstruct the admission HPKE key from its shared, zeroizing seed.
+pub(crate) fn agreement_from_seed(seed: &Zeroizing<[u8; 32]>) -> X25519Secret {
+    X25519Secret::generate(&mut SeedRng::new(seed))
+}
