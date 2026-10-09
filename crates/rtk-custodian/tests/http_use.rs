@@ -362,7 +362,11 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
             Some(Outcome::SecretUseDenied {
                 reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
             }),
-            None
+            Some(Outcome::SecretUseDenied {
+                reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+            }),
+            None,
+            Some(Outcome::SecretUseDenied { reason: None })
         ],
         "every admitted use and admission refusal is in the use ledger"
     );
@@ -595,6 +599,17 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     .await;
     assert_eq!(orders(), 0);
     let custodian = open().await;
+    let mut stopped = attempt(effect);
+    stopped.facts.andon_clear = false;
+    assert_eq!(
+        refusal(&custodian.use_secret(stopped).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        orders(),
+        0,
+        "a resumed operation must pass current admission"
+    );
     let answer = custodian.use_secret(attempt(effect)).await;
     assert_eq!(json_of(&done(&answer))["outcome"], "created");
     assert_eq!(orders(), 1);

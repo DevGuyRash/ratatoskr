@@ -2743,3 +2743,89 @@ async fn adapter_reviews_are_bound_to_the_exact_running_build() {
         assert_eq!(evidence.opacity_claim, review == reviewed("acme-http"));
     }
 }
+
+#[tokio::test]
+async fn authenticated_preparation_and_token_refusals_are_durable_over_ipc() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        executable(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(5),
+        env.now(),
+    );
+    import(&custodian, &creator, &p, &random32(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let gate = Gate::start(&env, custodian.clone(), &creator).await;
+    let mut calls = vec![cell.call(
+        &creator,
+        &p,
+        "unknown-operation",
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    )];
+    let mut bad_params = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    );
+    let mut request = bad_params.passport.statement;
+    request.parameters = vec![0xff].into();
+    bad_params.passport = Signed::sign(request, &cell.key).unwrap();
+    calls.push(bad_params);
+    let mut bad_token = cell.call(
+        &creator,
+        &p,
+        &clause.name,
+        &params(&[]),
+        effect(),
+        None,
+        env.now(),
+    );
+    bad_token.token = vec![0xff];
+    calls.push(bad_token);
+    for call in calls {
+        let answer = gate.call(call).await;
+        assert!(matches!(answer.result, rtk_proto::UseResult::Refused(_)));
+        let record = answer
+            .ledger
+            .expect("authenticated refusal has a signed ledger record");
+        assert_eq!(
+            record
+                .verify(&custodian.identity().statement_key)
+                .unwrap()
+                .handle,
+            p.handle
+        );
+    }
+    gate.close().await;
+    drop(custodian);
+    let reopened = env.open().await;
+    let panel = reopened.explain(p.handle).await.unwrap();
+    assert_eq!(
+        panel
+            .ledger
+            .iter()
+            .filter(|l| l.statement.event == rtk_custodian::LedgerEvent::Use)
+            .count(),
+        3
+    );
+    assert_eq!(panel.handle.budget_remaining(), Some(5));
+}

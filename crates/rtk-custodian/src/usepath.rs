@@ -156,16 +156,64 @@ fn request_digest(
 impl Custodian {
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
-        match Box::pin(self.use_inner(call)).await {
+        match Box::pin(self.use_inner(&call)).await {
             Ok(answer) => answer,
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
-                refused(e.outcome, None)
+                let ledger = self
+                    .record_refusal(&call, e.outcome.clone())
+                    .await
+                    .ok()
+                    .flatten();
+                refused(e.outcome, ledger)
             }
         }
     }
 
-    async fn use_inner(&self, call: UseCall) -> Result<UseAnswer> {
+    async fn record_refusal(
+        &self,
+        call: &UseCall,
+        outcome: Outcome,
+    ) -> Result<Option<Signed<UseLedgerEntry>>> {
+        let request = &call.passport.statement;
+        if call.passport.verify(&request.cell_key).is_err() {
+            return Ok(None);
+        }
+        self.transact(|txn, durable| {
+            if !durable
+                .state
+                .cells
+                .values()
+                .any(|cell| cell.key == request.cell_key && !cell.destroyed)
+            {
+                return Ok(None);
+            }
+            let Some(record) = txn.handle(&request.handle) else {
+                return Ok(None);
+            };
+            let clause = record.bundle.policy.clause(&request.use_name).ok();
+            let entry = UseLedgerEntry {
+                seq: 0,
+                handle: request.handle,
+                event: LedgerEvent::Use,
+                use_name: clause.map_or("unknown-use", |c| c.name.as_str()).to_owned(),
+                destination: clause
+                    .map(|c| destination_label(&c.destination))
+                    .unwrap_or_default(),
+                stamp: None,
+                at: self.now(),
+                outcome: Some(outcome),
+                reveal_equivalent: clause
+                    .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
+                echo_detected: false,
+                attempt: bound(request).map(|b| b.attempt),
+            };
+            txn.record(&self.inner.keys, entry).map(Some)
+        })
+        .await
+    }
+
+    async fn use_inner(&self, call: &UseCall) -> Result<UseAnswer> {
         let now = self.now();
         let request = call.passport.statement.clone();
         let _in_flight = if let Some(bound) = bound(&request) {
@@ -209,7 +257,7 @@ impl Custodian {
             None => None,
         };
         let admitted = self
-            .admit_use(&call, &request, content, &prepared, cell_id, register, now)
+            .admit_use(call, &request, content, &prepared, cell_id, register, now)
             .await?;
         match admitted {
             Admitted::Answer(answer) => {
@@ -721,6 +769,8 @@ impl Custodian {
                         Some(refused(Outcome::OutcomeUnknown { reason: None }, None))
                     }
                     AttemptStage::Calling | AttemptStage::Journaled | AttemptStage::RetryReady => {
+                        // E2's durable idempotency key permits another conditional claim.
+                        binding.stage = AttemptStage::RetryReady;
                         None
                     }
                 };
@@ -1266,9 +1316,18 @@ impl Custodian {
             return Ok(());
         };
         self.transact(|txn, _| {
-            if let Some(binding) = txn.attempt_mut(&attempt.key) {
-                binding.stage = AttemptStage::Calling;
+            let binding = txn
+                .attempt_mut(&attempt.key)
+                .ok_or_else(|| Error::denied("attempt missing"))?;
+            if binding.attempt != attempt.attempt
+                || !matches!(
+                    binding.stage,
+                    AttemptStage::Journaled | AttemptStage::RetryReady
+                )
+            {
+                return Err(Outcome::Overloaded.into());
             }
+            binding.stage = AttemptStage::Calling;
             Ok(())
         })
         .await?;

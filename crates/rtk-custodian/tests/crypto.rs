@@ -867,7 +867,10 @@ async fn a_passport_stays_single_use_across_a_restart() {
     let custodian = open(&env).await;
     let replay = custodian.use_secret(call).await;
     assert!(matches!(replay.result, UseResult::Refused(_)));
-    assert!(replay.ledger.is_none());
+    assert!(
+        replay.ledger.is_some(),
+        "authenticated replay refusal is recorded"
+    );
     // A fresh passport for the same use is performed.
     done(
         &custodian
