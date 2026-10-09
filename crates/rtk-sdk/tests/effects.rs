@@ -2360,6 +2360,20 @@ where
     p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
     let reopened = EffectRunner::new(p.bob.endpoint.clone());
     assert_eq!(
+        reopened
+            .outbound_arguments(p.space, request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.bob.endpoint.complete_resync().await.unwrap();
+    let bytes = reopened.outbound_arguments(p.space, request).await.unwrap();
+    let (restored, payload) = rtk_sdk::OutboundEvent::decode_arguments(&bytes).unwrap();
+    assert_eq!(restored, event);
+    assert_eq!(payload.as_slice(), b"fixed notice");
+    assert_eq!(
         reopened.known_attempts(p.space, request).await.unwrap(),
         attempts
     );

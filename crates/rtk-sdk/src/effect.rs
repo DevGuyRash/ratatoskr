@@ -535,6 +535,30 @@ pub(crate) type EffectLocks =
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
 impl EffectRunner {
+    /// Recover the original immutable outbound plan after a worker/process restart. This
+    /// uses the request's sealed argument store, never a second plaintext bridge spool.
+    pub async fn outbound_arguments(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::recovery_evidence::require_ready(ctx)?;
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.history_only {
+                    return Err(Outcome::BundleStale.into());
+                }
+                crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+                let record = space::load(ctx.tx, space)?;
+                crate::dispatch::revalidate(ctx, &record, held.message())
+                    .map_err(SdkError::Outcome)?;
+                crate::request::args(ctx.tx, space, request)?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))
+            })
+            .await
+    }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
         EffectRunner { endpoint }

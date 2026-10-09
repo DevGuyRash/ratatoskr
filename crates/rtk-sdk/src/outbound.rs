@@ -15,6 +15,17 @@ pub struct OutboundEvent {
     pub generation: Generation,
 }
 impl OutboundEvent {
+    /// Decode the bounded envelope after the endpoint has authenticated the request.
+    pub fn decode_arguments(bytes: &[u8]) -> Result<(Self, zeroize::Zeroizing<Vec<u8>>)> {
+        if bytes.len() > rtk_proto::MAX_FRAME_LEN / 2 {
+            return Err(Outcome::Malformed.into());
+        }
+        let bytes = bytes
+            .strip_prefix(PREFIX)
+            .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+        let (event, payload): (Self, serde_bytes::ByteBuf) = rtk_codec::from_slice(bytes)?;
+        Ok((event, zeroize::Zeroizing::new(payload.into_vec())))
+    }
     /// Pass these bytes as `RequestSpec.args`. The complete envelope remains the arguments
     /// the external system receives and the attempt commitment authenticates.
     pub fn arguments(&self, payload: &[u8]) -> Result<Vec<u8>> {
