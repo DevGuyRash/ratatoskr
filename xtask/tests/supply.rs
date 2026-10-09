@@ -83,15 +83,42 @@ case "$*" in
   'auditable --version'|'audit bin --help') exit 0 ;;
   'auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir '*)
     printf '%s\n' '{"reason":"compiler-artifact","profile":{"test":false},"executable":"/fixture/release/rtkd"}' ;;
-  'audit --no-fetch --no-yanked bin /fixture/release/rtkd') echo 'fixture: embedded dependencies missing' >&2; exit 2 ;;
+  'audit --no-fetch --no-yanked bin /fixture/release/rtkd') echo 'fixture: vulnerable-crate 1.0.0 RUSTSEC advisory details'; echo 'audit failed' >&2; exit 2 ;;
   *) echo 'unexpected or online command' >&2; exit 7 ;;
 esac
 "#).unwrap();
     let failure = supply::auditable(&cargo, dir.path(), &dir.path().join("target")).unwrap_err();
     assert!(
-        failure.contains("embedded dependencies missing"),
+        failure.contains("vulnerable-crate 1.0.0 RUSTSEC advisory details")
+            && failure.contains("audit failed"),
         "{failure}"
     );
+    let script = std::fs::read_to_string(&cargo).unwrap();
+    for report in [
+        "warning: was not built with 'cargo auditable', the report will be incomplete",
+        "",
+        "Found 'cargo auditable' data in /other/binary (1 dependencies)",
+        "Found 'cargo auditable' data in /fixture/release/rtkd (1 dependencies)",
+    ] {
+        let script = script.replace(
+            "echo 'fixture: vulnerable-crate 1.0.0 RUSTSEC advisory details'; echo 'audit failed' >&2; exit 2",
+            &format!("echo \"{report}\" >&2; exit 0"),
+        );
+        std::fs::write(&cargo, script).unwrap();
+        let result = supply::auditable(&cargo, dir.path(), &dir.path().join("target"));
+        if report.starts_with("Found 'cargo auditable' data in /fixture/release/rtkd ") {
+            assert_eq!(
+                result.unwrap(),
+                [std::path::PathBuf::from("/fixture/release/rtkd")]
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("did not confirm an embedded dependency list")
+            );
+        }
+    }
 }
 
 proptest::proptest! {
@@ -114,7 +141,7 @@ fn vet_requires_in_repo_records_and_propagates_missing_audits() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let cargo = dir.path().join("cargo-fixture");
-    std::fs::write(&cargo, "#!/bin/sh\ncase \"$*\" in\n'vet --version') exit 0;;\n'vet --locked --frozen --store-path '*) echo 'missing audit: fixture@1.0.0' >&2; exit 1;;\n*) exit 9;;\nesac\n").unwrap();
+    std::fs::write(&cargo, "#!/bin/sh\ncase \"$*\" in\n'vet --version') exit 0;;\n'vet --locked --frozen --store-path '*) echo 'missing audit: fixture@1.0.0'; exit 1;;\n*) exit 9;;\nesac\n").unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         supply::vet(&cargo, dir.path())

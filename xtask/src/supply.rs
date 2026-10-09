@@ -23,8 +23,9 @@ pub fn run(command: &mut Command) -> Result<Output, String> {
         .map_err(|e| format!("cannot run {description}: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "{description} failed ({}):\n{}",
+            "{description} failed ({}):\n{}{}",
             output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -76,10 +77,23 @@ pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf
         .arg(target))?;
     let executables = executables(&output.stdout)?;
     for binary in &executables {
-        run(Command::new(cargo)
+        let audit = run(Command::new(cargo)
             .current_dir(root)
+            .env("CARGO_TERM_COLOR", "never")
             .args(["audit", "--no-fetch", "--no-yanked", "bin"])
             .arg(binary))?;
+        let embedded = format!("Found 'cargo auditable' data in {} (", binary.display());
+        if !String::from_utf8_lossy(&audit.stderr)
+            .lines()
+            .any(|line| line.trim_start().starts_with(&embedded))
+        {
+            return Err(format!(
+                "{}: cargo audit did not confirm an embedded dependency list:\n{}{}",
+                binary.display(),
+                String::from_utf8_lossy(&audit.stdout),
+                String::from_utf8_lossy(&audit.stderr),
+            ));
+        }
     }
     Ok(executables)
 }
