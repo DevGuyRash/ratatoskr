@@ -3,8 +3,8 @@ use super::*;
 use rtk_proto::Payload;
 use rtk_sdk::{HistoryStatus, VisibleMessage};
 
-fn diagnostics_capability_absent(operation: OperationId, reason: &'static str) -> Result<Value> {
-    crate::api::reported(operation, Outcome::CapabilityAbsent, None, Some(reason))
+fn diagnostics_unavailable(operation: OperationId, reason: &'static str) -> Result<Value> {
+    crate::api::reported(operation, Outcome::TargetUnavailable, None, Some(reason))
 }
 
 pub async fn dispatch(
@@ -30,10 +30,10 @@ pub async fn dispatch(
         }
         (OperationId::Explain, Request::Explain(_))
         | (OperationId::Preflight, Request::Preflight(_)) => {
-            diagnostics_capability_absent(operation, "diagnostic executor assembly")
+            diagnostics_unavailable(operation, "diagnostic executor assembly")
         }
         (OperationId::Rehearse, Request::Rehearse(_)) => {
-            diagnostics_capability_absent(operation, "rehearsal harness is not linked into rtkd")
+            diagnostics_unavailable(operation, "rehearsal harness is not linked into rtkd")
         }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
