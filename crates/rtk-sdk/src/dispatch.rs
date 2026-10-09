@@ -1161,7 +1161,7 @@ pub struct SealedBodyView {
 }
 
 impl SealedBodyView {
-    fn of(
+    pub(crate) fn of(
         body: &SealedBody,
         reply: Option<crate::ops::ReplyState>,
         reply_meta: Option<crate::ops::ReplyMeta>,

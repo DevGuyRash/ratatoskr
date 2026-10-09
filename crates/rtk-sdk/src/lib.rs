@@ -45,6 +45,7 @@
 
 mod andon;
 mod approval;
+mod archive;
 mod attachment;
 mod authority;
 mod bundle;
@@ -81,6 +82,7 @@ mod verification;
 mod wss;
 
 pub use andon::{Andon, AndonScope};
+pub use archive::{ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext};
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
 pub use authority::{AuthorityRules, AuthoritySnapshot};
 pub use bundle::{BundleImport, ImportedItem};

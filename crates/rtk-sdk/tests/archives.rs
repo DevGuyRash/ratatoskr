@@ -1,0 +1,280 @@
+mod common;
+use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{
+    ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, DerivativeValue, Payload,
+    PrincipalKind, Signed, TextPayload,
+};
+use rtk_sdk::{
+    ArchiveId, ArchivePackage, ArchivePlan, AuthorityRules, BrokerClient, Compose, EffectOutcome,
+    EffectRunner, RequestSpec, SdkError, SpaceKind,
+};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
+use std::collections::BTreeSet;
+
+async fn archives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 6201, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 6202, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            AuthorityRules {
+                rights: Some(
+                    [
+                        "send",
+                        "read",
+                        "claim",
+                        "declassify",
+                        "approval:sign",
+                        "approval:verify",
+                    ]
+                    .into_iter()
+                    .map(|r| Right::new(r).unwrap())
+                    .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let id = alice
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let mut sources = Vec::new();
+    for text in ["archive erased canary", "archive surviving canary"] {
+        let mut message = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        message.derivative_policy.snapshot = DerivativeValue::Allow;
+        let id = alice.endpoint.send(message).await.unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        sources.push(alice.endpoint.sent_ref(id).await.unwrap());
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+    let archive = ArchiveId([31; 16]);
+    let retention = DurationMs::from_days(1);
+    let expires = pki.now().saturating_add(retention);
+    let consent_a = alice
+        .endpoint
+        .consent_to_archive(archive, space, retention, expires, 1)
+        .await
+        .unwrap();
+    let consent_b = bob
+        .endpoint
+        .consent_to_archive(archive, space, retention, expires, 1)
+        .await
+        .unwrap();
+    let plan = ArchivePlan {
+        archive,
+        space,
+        sources: sources.clone(),
+        retention,
+        custodians: vec![consent_a, consent_b],
+    };
+    let system = bob.endpoint.archive_system(plan.clone()).await.unwrap();
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            [Right::new("declassify").unwrap()].into_iter().collect(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "declassify".into(),
+            args: rtk_codec::to_vec(&plan).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    runner
+        .claim(&b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let ask = bob.endpoint.approval_request(space, request).await.unwrap();
+    let SdkError::CeremonyRequired(proposal) = bob
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            pki.now().saturating_add(DurationMs::from_mins(10)),
+        )
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected ceremony")
+    };
+    bob.endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = bob.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let id = bob
+        .endpoint
+        .approve_with_ceremony(proposal, confirmation)
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let EffectOutcome::Done { response, .. } =
+        runner.run(&b, space, request, &system).await.unwrap()
+    else {
+        panic!("archive should commit")
+    };
+    assert!(
+        !response
+            .body
+            .windows(b"archive erased canary".len())
+            .any(|b| b == b"archive erased canary")
+    );
+    let original: Signed<ArchivePackage> = rtk_codec::from_slice(&response.body).unwrap();
+    assert_ne!(
+        original.statement.entries[0].wrapped_key,
+        original.statement.entries[1].wrapped_key
+    );
+    alice
+        .endpoint
+        .import_archive(original.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(alice.endpoint.archived_body(archive,sources[0]).await.unwrap().payload, Payload::Text(t) if t.text == "archive erased canary")
+    );
+    alice.endpoint.burn_local(sources[0]).await.unwrap();
+    bob.endpoint.burn_local(sources[0]).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .archived_body(archive, sources[0])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    // Replaying a package never restores a deleted wrapping, even before rotation.
+    alice
+        .endpoint
+        .import_archive(original.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .archived_body(archive, sources[0])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    let next_a = alice
+        .endpoint
+        .consent_to_archive(archive, space, retention, expires, 2)
+        .await
+        .unwrap();
+    let next_b = bob
+        .endpoint
+        .consent_to_archive(archive, space, retention, expires, 2)
+        .await
+        .unwrap();
+    let next = bob
+        .endpoint
+        .rotate_archive(archive, vec![next_a, next_b])
+        .await
+        .unwrap();
+    assert_eq!(next.statement.entries.len(), 1);
+    assert_eq!(next.statement.epoch, 2);
+    assert_ne!(
+        next.statement.entries[0].wrapped_key,
+        original.statement.entries[1].wrapped_key
+    );
+    alice.endpoint.import_archive(next).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .import_archive(original)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(
+        matches!(alice.endpoint.archived_body(archive,sources[1]).await.unwrap().payload, Payload::Text(t) if t.text == "archive surviving canary")
+    );
+    a.close().await;
+    b.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archives_on_sqlite() {
+    let pki = common::system_pki();
+    archives(&pki, &pki.sqlite_broker()).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archives_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    archives(&pki, &broker).await;
+}

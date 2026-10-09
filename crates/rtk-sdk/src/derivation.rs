@@ -251,30 +251,17 @@ fn prepare(
         if !with_attachments && !body.attachments.is_empty() {
             return Err(Outcome::CapabilityAbsent.into());
         }
-        let mut projections = rtk_policy::ProjectionStore::default();
-        if let Some(projection) = ctx
-            .tx
-            .get(CONSENT, &rtk_codec::to_vec(&(source, held.sender))?)?
-        {
-            projections.accept(projection)?;
-        }
-        let decision = rtk_policy::evaluate_derivative_export_kind(
-            ctx.now,
+        author_consent(
+            ctx,
+            *reference,
             held.sender,
-            source,
-            &body.derivative_policy,
-            &projections,
+            &body,
             if plan.projection {
                 rtk_policy::DerivativeKind::Project
             } else {
                 rtk_policy::DerivativeKind::CrossPost
             },
-            None,
-            rtk_types::defaults::CONSENT_FRESHNESS,
         )?;
-        if decision != rtk_policy::DerivativeExportDecision::Allowed {
-            return Err(Outcome::DeclinedByRecipientPolicy.into());
-        }
         classes.push(rtk_retention::derivatives::SourceClass {
             source: *reference,
             sequenced_at: held.annotation.statement.delivered_at,
@@ -656,4 +643,34 @@ impl Endpoint {
         })
         .await
     }
+}
+
+pub(crate) fn author_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &SealedBody,
+    kind: rtk_policy::DerivativeKind,
+) -> Result<()> {
+    let mut projections = rtk_policy::ProjectionStore::default();
+    if let Some(projection) = ctx
+        .tx
+        .get(CONSENT, &rtk_codec::to_vec(&(reference.space, author))?)?
+    {
+        projections.accept(projection)?;
+    }
+    if rtk_policy::evaluate_derivative_export_kind(
+        ctx.now,
+        author,
+        reference.space,
+        &body.derivative_policy,
+        &projections,
+        kind,
+        None,
+        rtk_types::defaults::CONSENT_FRESHNESS,
+    )? != rtk_policy::DerivativeExportDecision::Allowed
+    {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
 }

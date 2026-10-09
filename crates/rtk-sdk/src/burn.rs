@@ -68,6 +68,7 @@ pub(crate) fn derived(
 ) -> Result<()> {
     let message = record.reference();
     crate::search::remove(tx, message)?;
+    crate::archive::burn(tx, message)?;
     let key = seq_key(message.space, message.seq);
     let header = &record.header.statement;
     if header.kind == Kind::Request
@@ -216,7 +217,8 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
     };
     let outbox_left = record.status == MessageStatus::Own
         && crate::outbox::holds_body(tx, header.idempotency_key)?;
-    Ok(tx.get_secret(kind::MESSAGE, &key)?.is_some()
+    Ok(crate::archive::remaining(tx, message)?
+        || tx.get_secret(kind::MESSAGE, &key)?.is_some()
         || !record.mls.is_empty()
         || request_left
         || outbox_left
