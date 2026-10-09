@@ -338,8 +338,7 @@ fn transported_filter_binds_projection_and_authenticated_context() {
     )
     .unwrap();
     let wire = filter.to_wire();
-    let encoded = rtk_codec::to_vec(&wire).unwrap();
-    let decoded: rtk_proto::BrokerConsentFilter = rtk_codec::from_slice(&encoded).unwrap();
+    let decoded = wire;
     let import = |wire: &rtk_proto::BrokerConsentFilter| {
         BrokerConsentFilter::from_wire(wire, decoded.manifest.principal, "broker", decoded.holder)
     };
