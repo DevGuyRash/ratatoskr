@@ -39,6 +39,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+pub fn reviewed(adapter: &str) -> String {
+    rtk_custodian::adapter::review_identity(adapter)
+}
+
 pub const START: Timestamp = Timestamp::from_millis(1_791_000_000_000);
 
 pub fn principal(n: u8) -> PrincipalId {
@@ -862,8 +866,8 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
         reviewed_adapters: BTreeSet::from([
-            "acme-http".to_owned(),
-            "assertion-exchange".to_owned(),
+            reviewed("acme-http"),
+            reviewed("assertion-exchange"),
         ]),
     }
 }

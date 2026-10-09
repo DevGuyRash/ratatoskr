@@ -179,7 +179,7 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
     }).await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-    config.reviewed_adapters.insert("aws-sigv4".into());
+    config.reviewed_adapters.insert(reviewed("aws-sigv4"));
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
@@ -309,7 +309,7 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
         }).await;
         let mut config = env.config();
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-        config.reviewed_adapters.insert(provider.into());
+        config.reviewed_adapters.insert(reviewed(provider));
         let custodian = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
         let mut clause = bound(
@@ -1084,7 +1084,7 @@ async fn registry_install_is_authenticated_and_never_grants_publish() {
         }).await;
         let mut config = env.config();
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-        config.reviewed_adapters.insert(adapter.into());
+        config.reviewed_adapters.insert(reviewed(adapter));
         let custodian = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
         let mut clause = bound(
@@ -1311,7 +1311,7 @@ async fn git_smart_http_fetch_returns_verified_canonical_objects_without_the_log
     .await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-    config.reviewed_adapters.insert("git-http".into());
+    config.reviewed_adapters.insert(reviewed("git-http"));
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut refs = bound(
@@ -1457,7 +1457,7 @@ async fn concurrent_retries_do_not_call_twice_and_replays_recheck_current_policy
     .await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-    config.reviewed_adapters.insert("acme-http".into());
+    config.reviewed_adapters.insert(reviewed("acme-http"));
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
@@ -1552,7 +1552,7 @@ async fn charged_projection_uses_the_full_schema_alphabet_and_replays_exact_byte
     .await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-    config.reviewed_adapters.insert("webhook-v1".into());
+    config.reviewed_adapters.insert(reviewed("webhook-v1"));
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut clause = bound(
@@ -1743,7 +1743,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
     let ca = rtk_testkit::TestCa::new();
     let mut config = env.config();
     config.network = Some(network(&ca, &[&origin], env.clock.clone()));
-    config.reviewed_adapters.insert("ssh".into());
+    config.reviewed_adapters.insert(reviewed("ssh"));
     let c = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let cell = Cell::register(&c, env.now()).await;
@@ -1907,7 +1907,7 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     let env = Env::new();
     let mut config = env.config();
     config.network = Some(network(&ca, &[&origin], env.clock.clone()));
-    config.reviewed_adapters.insert("postgres".into());
+    config.reviewed_adapters.insert(reviewed("postgres"));
     let c = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let cell = Cell::register(&c, env.now()).await;
@@ -2056,7 +2056,7 @@ async fn online_verifier_authorizes_real_commits_and_an_outage_cannot_spend_a_us
             )
             .unwrap(),
         );
-        config.reviewed_adapters.insert("jwt".into());
+        config.reviewed_adapters.insert(reviewed("jwt"));
         config
     };
     let c = Custodian::open(make_config()).await.unwrap();
@@ -2186,7 +2186,7 @@ async fn postgres_refuses_cleartext_md5_and_trust_without_a_password_response() 
         });
         let mut config = env.config();
         config.network = Some(network(&ca, &[&origin], env.clock.clone()));
-        config.reviewed_adapters.insert("postgres".into());
+        config.reviewed_adapters.insert(reviewed("postgres"));
         let c = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
         let cell = Cell::register(&c, env.now()).await;
@@ -2337,7 +2337,7 @@ async fn separate_registry_publication_grants_send_the_provider_wire_format() {
         .await;
         let mut config = env.config();
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
-        config.reviewed_adapters.insert(adapter.into());
+        config.reviewed_adapters.insert(reviewed(adapter));
         let c = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
         let cell = Cell::register(&c, env.now()).await;
@@ -2486,7 +2486,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         ));
         config
             .reviewed_adapters
-            .extend(["assertion-exchange".into(), "acme-http".into()]);
+            .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
         let mut c = Custodian::open(config).await.unwrap();
         let creator = Creator::new(1);
         let cell = Cell::register(&c, env.now()).await;
@@ -2632,7 +2632,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             ));
             config
                 .reviewed_adapters
-                .extend(["assertion-exchange".into(), "acme-http".into()]);
+                .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
             c = Custodian::open(config).await.unwrap();
             gate = Gate::start(&env, c.clone(), &creator).await;
             call.passport = cell.passport(
@@ -2734,3 +2734,24 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
 async fn cloud_crash_child() {
     run_child().await;
 }
+
+#[tokio::test]
+async fn adapter_reviews_are_bound_to_the_exact_running_build() {
+    for review in [
+        "acme-http".to_owned(),
+        format!("acme-http@{}", "00".repeat(32)),
+        reviewed("acme-http"),
+    ] {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters.insert(review.clone());
+        let custodian = Custodian::open(config).await.unwrap();
+        let evidence = custodian
+            .adapters()
+            .into_iter()
+            .find(|a| a.id == "secret.adapter.acme-http")
+            .unwrap();
+        assert_eq!(evidence.opacity_claim, review == reviewed("acme-http"));
+    }
+}
+

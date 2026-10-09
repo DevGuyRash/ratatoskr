@@ -34,7 +34,7 @@ const REVIEWED: [&str; 8] = [
 
 async fn open(env: &Env) -> Custodian {
     let mut config = env.config();
-    config.reviewed_adapters = REVIEWED.iter().map(|a| (*a).to_owned()).collect();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
     Custodian::open(config).await.unwrap()
 }
 
@@ -399,7 +399,7 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     let ca = rtk_testkit::TestCa::new();
     let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
     let mut config = env.config();
-    config.reviewed_adapters = REVIEWED.iter().map(|a| (*a).to_owned()).collect();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
     config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);

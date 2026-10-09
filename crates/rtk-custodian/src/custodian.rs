@@ -46,7 +46,7 @@ pub struct CustodianConfig {
     pub rng: Box<dyn Rng + Send>,
     /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
     pub gate_minted_lifetime: DurationMs,
-    /// Adapters with a recorded independent review (§22.3, §22.4). Empty in this build: every
+    /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
     /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
     /// opaque.
     pub reviewed_adapters: std::collections::BTreeSet<String>,

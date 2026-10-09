@@ -69,6 +69,16 @@ pub fn review_label(review: ReviewState) -> &'static str {
     }
 }
 
+/// Exact review record key for this build, including source, schema, dependencies
+/// and features. Put this key in `CustodianConfig::reviewed_adapters` only after
+/// recording an independent review of that build (§22.4).
+pub fn review_identity(adapter: &str) -> String {
+    format!(
+        "{adapter}@{}",
+        data_encoding::HEXLOWER.encode(&super::schema::REVIEW_BUILD_DIGEST)
+    )
+}
+
 /// The adapters compiled into this build.
 pub(crate) struct Registry {
     adapters: BTreeMap<&'static str, Arc<dyn BoundAdapter>>,
@@ -87,7 +97,7 @@ impl Registry {
     /// Whether an adapter's uses may be admitted at their reviewed class and labeled opaque:
     /// only once an independent review is recorded for it.
     pub(crate) fn reviewed(&self, manifest: &AdapterManifest) -> bool {
-        manifest.review == ReviewState::Reviewed || self.reviewed.contains(manifest.id)
+        self.reviewed.contains(&review_identity(manifest.id))
     }
 
     pub(crate) fn review_state(&self, manifest: &AdapterManifest) -> ReviewState {

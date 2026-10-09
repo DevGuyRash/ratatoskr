@@ -121,7 +121,7 @@ impl World {
         let mut config = env.config();
         config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
         if reviewed {
-            config.reviewed_adapters = BTreeSet::from(["acme-http".to_owned()]);
+            config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
         }
         let custodian = Custodian::open(config).await.unwrap();
         Self {
