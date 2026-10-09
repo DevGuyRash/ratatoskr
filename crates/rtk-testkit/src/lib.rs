@@ -1,6 +1,7 @@
 //! Dev: test support for Ratatoskr's integration and end-to-end tests.
 //!
-//! PRD: §21.2 (harness fakes: conforming and non-conforming external systems, webhook sinks),
+//! PRD: §21.2 (external systems, adversarial destinations, DNS/S3, shorteners, bridge
+//! platforms, scripted models and naive agents), §21.3 (canary scans over every sink),
 //! §21.3–§21.4 (real-runtime suite on real PostgreSQL and real TLS), §19 and Appendix C3
 //! (a local stand-in for C3's replication settings: primary with two synchronous standbys and
 //! fenced failover; not the C3 deployment), §10.2 (the E2 idempotency and outcome lookup
@@ -24,10 +25,19 @@
 //!   next requests can fail before the effect or lose the answer after it.
 //! - [`WebhookSink`] ([`Reply`], [`Delivery`]): an HTTPS webhook sink that records deliveries
 //!   and can fail, delay, or respond slowly.
+//! - [`canary`]: planted values and scans of captures, files and streams; diagnostics contain
+//!   only canary indices, representations and offsets.
+//! - [`FakeDns`] and [`s3`]: rebinding/mixed answers and authenticated conditional object writes.
+//! - [`destinations`]: echo/extraction, reflection-declaration violations and redirectors.
+//! - [`shortener`]: shlink create/lookup/list/edit/delete, author isolation and malicious redirects.
+//! - [`platform`]: signed Slack/GitHub commands and events, rate limits, re-ingest and deletion.
+//! - [`agents`]: R0/R1/R2 tool restrictions, unfurlers and deterministic model scripts.
 //!
-//! The servers here need a Tokio runtime (`#[tokio::test]`); dropping one stops it.
+//! The servers here need a Tokio runtime (`#[tokio::test]`); dropping a server stops it.
+//! The migrated [`s3::fake_s3`] instead returns an owned task: abort and await it to stop it.
 #![forbid(unsafe_code)]
 
+pub mod agents;
 mod bin;
 pub mod canary;
 pub mod destinations;
@@ -35,6 +45,7 @@ mod dns;
 mod external;
 mod https;
 mod pg;
+pub mod platform;
 mod port;
 pub mod s3;
 pub mod shortener;
