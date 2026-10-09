@@ -414,7 +414,7 @@ impl SequencedTxn for PgSequencedTxn {
             }
             client
                 .execute(
-                    "INSERT INTO queue_pointers VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                    "INSERT INTO queue_pointers SELECT $1,$2,$3 WHERE $3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2),0) ON CONFLICT DO NOTHING",
                     &[
                         &space_bytes(self.space),
                         &pointer.recipient.as_bytes().as_slice(),

@@ -191,6 +191,17 @@ async fn queue_reclamation<P: PrimaryStore>(store: P) {
         0,
         "retry is idempotent"
     );
+    tx.queue_pointer(QueuePointer {
+        recipient: recipients[0],
+        seq: Seq(1),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tx.queue(recipients[0]).await.unwrap(),
+        vec![Seq(3)],
+        "acknowledged pointers cannot be reintroduced"
+    );
     assert_eq!(
         tx.queue(recipients[1]).await.unwrap(),
         vec![Seq(1), Seq(2), Seq(3)]

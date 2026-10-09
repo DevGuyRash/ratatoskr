@@ -278,7 +278,8 @@ pub trait SequencedTxn: Sized + Send {
         dedup_key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> impl Future<Output = StoreResult<SequencedItem>> + Send;
-    /// Adds a pointer into the space log for a recipient.
+    /// Adds a pointer into the space log for a recipient. Already acknowledged positions
+    /// are ignored, so replay or a cursor ahead of the log cannot resurrect dead pointers.
     fn queue_pointer(
         &mut self,
         pointer: QueuePointer,
