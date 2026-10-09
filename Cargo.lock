@@ -8883,6 +8883,10 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-labels",
+ "rtk-types",
  "serde",
  "serde_json",
  "sha2 0.11.0",

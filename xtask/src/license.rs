@@ -118,3 +118,50 @@ pub fn stage(root: &Path, packages: &[Package], destination: &Path) -> Result<()
     }
     Ok(())
 }
+
+/// Package a prepared artifact directory with both own-license texts. Temporary archive
+/// creation followed by rename avoids publishing a partial tar after a tool failure.
+pub fn archive(
+    root: &Path,
+    packages: &[Package],
+    staging: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    stage(root, packages, staging)?;
+    let staging = staging.canonicalize().map_err(|e| e.to_string())?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if parent.starts_with(&staging) {
+        return Err("release archive must be outside its staging directory".into());
+    }
+    let archive = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    crate::supply::run(
+        Command::new("tar")
+            .arg("--create")
+            .arg("--file")
+            .arg(archive.path())
+            .arg("--directory")
+            .arg(&staging)
+            .arg("."),
+    )?;
+    let entries = crate::supply::run(
+        Command::new("tar")
+            .arg("--list")
+            .arg("--file")
+            .arg(archive.path()),
+    )?;
+    let entries = String::from_utf8_lossy(&entries.stdout);
+    for license in ["./LICENSE-APACHE", "./LICENSE-MIT"] {
+        if !entries.lines().any(|entry| entry == license) {
+            return Err(format!("release archive lacks {license}"));
+        }
+    }
+    archive
+        .persist(output)
+        .map_err(|e| format!("cannot publish release archive: {e}"))?;
+    Ok(())
+}

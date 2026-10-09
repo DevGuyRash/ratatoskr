@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod deps;
+pub mod evidence;
 pub mod forbid_unsafe;
 pub mod inventory;
 pub mod license;

@@ -83,15 +83,29 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
     let packages = [package];
     let out = root.join("release");
     license::stage(root, &packages, &out).unwrap();
+    let archive = root.join("release.tar");
+    license::archive(root, &packages, &out, &archive).unwrap();
+    assert!(license::archive(root, &packages, &out, &out.join("nested.tar")).is_err());
     for name in ["LICENSE-APACHE", "LICENSE-MIT"] {
         assert_eq!(
             std::fs::read(root.join(name)).unwrap(),
             std::fs::read(out.join(name)).unwrap()
         );
+        let extracted = Command::new("tar")
+            .arg("--extract")
+            .arg("--to-stdout")
+            .arg("--file")
+            .arg(&archive)
+            .arg(format!("./{name}"))
+            .output()
+            .unwrap();
+        assert!(extracted.status.success());
+        assert_eq!(extracted.stdout, std::fs::read(root.join(name)).unwrap());
     }
     std::fs::write(&packages[0].manifest_path, "[package]\nlicense = 'MIT'\n").unwrap();
     assert!(license::check(root, &packages).unwrap()[0].contains("member"));
     assert!(license::stage(root, &packages, &root.join("bad-release")).is_err());
+    assert!(license::archive(root, &packages, &out, &root.join("bad.tar")).is_err());
     std::fs::write(
         &packages[0].manifest_path,
         "[package]\nlicense.workspace = true\n",

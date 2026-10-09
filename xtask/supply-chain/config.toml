@@ -1,0 +1,3 @@
+# Local-only audit authority. No blanket exemptions or unrecorded remote imports.
+[cargo-vet]
+version = "0.10"

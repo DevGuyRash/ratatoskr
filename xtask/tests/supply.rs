@@ -99,4 +99,41 @@ proptest::proptest! {
     fn arbitrary_cargo_output_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
         let _ = supply::executables(&bytes);
     }
+    #[test]
+    fn arbitrary_vendor_lock_never_panics(text in ".{0,2048}") {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), text).unwrap();
+        std::fs::create_dir(dir.path().join("vendor")).unwrap();
+        let _ = vendor::verify(&dir.path().join("Cargo.lock"), &dir.path().join("vendor"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vet_requires_in_repo_records_and_propagates_missing_audits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo-fixture");
+    std::fs::write(&cargo, "#!/bin/sh\ncase \"$*\" in\n'vet --version') exit 0;;\n'vet --locked --frozen --store-path '*) echo 'missing audit: fixture@1.0.0' >&2; exit 1;;\n*) exit 9;;\nesac\n").unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        supply::vet(&cargo, dir.path())
+            .unwrap_err()
+            .contains("missing in-repo vet record")
+    );
+    let store = dir.path().join("xtask/supply-chain");
+    std::fs::create_dir_all(&store).unwrap();
+    for name in ["config.toml", "audits.toml", "imports.lock"] {
+        std::fs::write(store.join(name), "").unwrap();
+    }
+    assert!(
+        supply::vet(&cargo, dir.path())
+            .unwrap_err()
+            .contains("missing audit: fixture@1.0.0")
+    );
+    assert!(
+        supply::vet(Path::new("/nonexistent-cargo"), dir.path())
+            .unwrap_err()
+            .contains("cargo-vet")
+    );
 }

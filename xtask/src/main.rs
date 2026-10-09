@@ -7,13 +7,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::{
-    deps, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io, secrets,
-    supply, tiers, workspace,
+    deps, evidence, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io,
+    secrets, supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  vet        frozen cargo-vet using only the committed xtask/supply-chain store
+  release-archive <staging-dir> <output.tar>
+           package prepared artifacts with both verified first-party license texts
+  evidence <binary> <configuration> <results-dir> <output.json>
+           derive and sign the complete capability manifest from actual .rce results
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 18 configuration probe
   auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
@@ -62,10 +67,26 @@ fn main() -> ExitCode {
         (Some("license"), None) => check_license(),
         (Some("dco"), None) => check_dco(),
         (Some("sans-io"), None) => check_sans_io(),
-        (Some("auditable"), None) => check_auditable(),
+        (Some("auditable"), None) => check_auditable().map(|_| ()),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
+        (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
         (Some("src"), None) => check_src(),
+        (Some("release-archive"), Some(staging)) => match (args.next(), args.next()) {
+            (Some(output), None) => release_archive(&staging, &output),
+            _ => Err(USAGE.to_owned()),
+        },
+        (Some("evidence"), Some(binary)) => {
+            match (args.next(), args.next(), args.next(), args.next()) {
+                (Some(configuration), Some(results), Some(output), None) => evidence::publish(
+                    std::path::Path::new(&binary),
+                    &configuration,
+                    std::path::Path::new(&results),
+                    std::path::Path::new(&output),
+                ),
+                _ => Err(USAGE.to_owned()),
+            }
+        }
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -88,6 +109,7 @@ fn ci() -> Step {
     check_sans_io()?;
     check_src()?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
+    supply::vet(&supply::cargo_path(), &workspace::root())?;
     supply::vendor(&workspace::root())?;
     check_inventory()?;
     cargo(&[
@@ -122,18 +144,67 @@ fn ci() -> Step {
         ])?;
     }
     check_minimal()?;
-    check_auditable()?;
+    let binaries = check_auditable()?;
     let results = fresh_results_dir()?;
-    cargo_with(
-        &["test", "--locked", "--workspace"],
-        &[(results::RESULTS_ENV, results.as_os_str())],
-    )?;
+    let configuration = format!(
+        "release;all-features;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    let builds = results.join("builds.json");
+    let mut contexts = std::collections::BTreeMap::new();
+    for binary in &binaries {
+        let name = binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("non UTF-8 binary name")?;
+        let result_dir = results.join(name);
+        std::fs::create_dir(&result_dir).map_err(|e| e.to_string())?;
+        contexts.insert(name, serde_json::json!({
+            "build_hash": rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?),
+            "configuration": configuration,
+            "results_dir": result_dir,
+        }));
+    }
+    std::fs::write(
+        &builds,
+        serde_json::to_vec_pretty(&contexts).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let env = [
+        (results::RESULTS_ENV, results.as_os_str()),
+        ("RTK_EVIDENCE_BUILDS", builds.as_os_str()),
+    ];
+    let mut test_result = cargo_with(&["test", "--locked", "--workspace"], &env);
     for package in ALL_FEATURES_PACKAGES {
-        cargo_with(
-            &["test", "--locked", "-p", package, "--all-features"],
-            &[(results::RESULTS_ENV, results.as_os_str())],
+        if test_result.is_err() {
+            break;
+        }
+        test_result = cargo_with(&["test", "--locked", "-p", package, "--all-features"], &env);
+    }
+    // Publish failed/skipped results too. A cargo-test summary is never promoted to
+    // per-capability coverage: collectors emit explicit, build-bound EvidenceRun artifacts.
+    for binary in &binaries {
+        let name = binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("non UTF-8 binary name")?;
+        let dir = results.join(name);
+        if results.join(results::POSTGRES_SKIPPED).is_file() {
+            std::fs::copy(
+                results.join(results::POSTGRES_SKIPPED),
+                dir.join(results::POSTGRES_SKIPPED),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        evidence::publish(
+            binary,
+            &configuration,
+            &dir,
+            &results.join(format!("{name}-evidence.json")),
         )?;
     }
+    test_result?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
@@ -173,6 +244,19 @@ fn check_license() -> Step {
     )
 }
 
+fn release_archive(staging: &str, output: &str) -> Step {
+    supply::vendor_into(
+        &workspace::root(),
+        &std::path::Path::new(staging).join("vendor"),
+    )?;
+    license::archive(
+        &workspace::root(),
+        &workspace::packages()?,
+        std::path::Path::new(staging),
+        std::path::Path::new(output),
+    )
+}
+
 fn check_dco() -> Step {
     report("dco", license::dco(&workspace::root(), license::DCO_START)?)
 }
@@ -181,14 +265,14 @@ fn check_sans_io() -> Step {
     report("sans-io", sans_io::check(&workspace::packages()?)?)
 }
 
-fn check_auditable() -> Step {
+fn check_auditable() -> Result<Vec<PathBuf>, String> {
     let binaries = supply::auditable(
         &supply::cargo_path(),
         &workspace::root(),
         &workspace::root().join("target/xtask-auditable"),
     )?;
     println!("xtask auditable: audited {} binaries", binaries.len());
-    Ok(())
+    Ok(binaries)
 }
 
 fn check_inventory() -> Step {

@@ -116,10 +116,44 @@ pub fn cargo_path() -> PathBuf {
 pub fn vendor(root: &Path) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let destination = dir.path().join("vendor");
+    vendor_into(root, &destination)
+}
+
+/// Stage checked dependency sources, including original licenses/notices and MPL sources.
+pub fn vendor_into(root: &Path, destination: &Path) -> Result<(), String> {
     run(workspace::cargo()
         .current_dir(root)
         .args(["vendor", "--offline", "--locked", "--versioned-dirs"])
-        .arg(&destination))?;
-    crate::vendor::verify(&root.join("Cargo.lock"), &destination)?;
+        .arg(destination))?;
+    crate::vendor::verify(&root.join("Cargo.lock"), destination)?;
+    Ok(())
+}
+
+/// Cargo-vet's audits and frozen imports live in the repository, never in a hidden global
+/// trust store. No exemption is created to turn missing audit evidence into success.
+pub fn vet(cargo: &Path, root: &Path) -> Result<(), String> {
+    run(Command::new(cargo)
+        .current_dir(root)
+        .args(["vet", "--version"]))
+    .map_err(|e| format!("missing required tool: cargo-vet: {e}"))?;
+    let store = root.join("xtask/supply-chain");
+    let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
+    for name in ["config.toml", "audits.toml", "imports.lock"] {
+        let file = store.join(name);
+        let metadata = std::fs::symlink_metadata(&file)
+            .map_err(|e| format!("missing in-repo vet record {name}: {e}"))?;
+        if !metadata.is_file()
+            || !file
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(&canonical_root)
+        {
+            return Err(format!("vet record {name} must be a regular in-repo file"));
+        }
+    }
+    run(Command::new(cargo)
+        .current_dir(root)
+        .args(["vet", "--locked", "--frozen", "--store-path"])
+        .arg(store))?;
     Ok(())
 }
