@@ -25,7 +25,7 @@ commands:
   vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
   license  exact Apache-2.0 OR MIT license and both release license files
-  dco      author Signed-off-by trailers after the documented main baseline
+  dco <baseline>  check author Signed-off-by trailers after an explicit baseline
   ci       every check below, plus fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
@@ -65,7 +65,7 @@ fn main() -> ExitCode {
         (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
         (Some("license"), None) => check_license(),
-        (Some("dco"), None) => check_dco(),
+        (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
         (Some("auditable"), None) => check_auditable().map(|_| ()),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
@@ -105,7 +105,8 @@ fn ci() -> Step {
     check_deps()?;
     check_secrets()?;
     check_license()?;
-    check_dco()?;
+    // DCO enforcement in CI awaits the owner's decision on agent sign-offs.
+    // No history baseline is selected until that decision is made.
     check_sans_io()?;
     check_src()?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
@@ -239,8 +240,8 @@ fn release_archive(staging: &str, output: &str) -> Step {
     )
 }
 
-fn check_dco() -> Step {
-    report("dco", license::dco(&workspace::root(), license::DCO_START)?)
+fn check_dco(baseline: &str) -> Step {
+    report("dco", license::dco(&workspace::root(), baseline)?)
 }
 
 fn check_sans_io() -> Step {

@@ -6,6 +6,17 @@ use xtask::{license, workspace::Package};
 fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .output()
         .unwrap();
@@ -54,6 +65,20 @@ fn dco_grandfathers_only_the_baseline_and_checks_author_trailers() {
     );
     assert_eq!(license::dco(root, &base).unwrap().len(), 3);
     assert!(license::dco(root, "0000000000000000000000000000000000000000").is_err());
+    let future = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "--detach", &base]);
+    assert!(
+        license::dco(root, &future)
+            .unwrap_err()
+            .contains("not an ancestor")
+    );
+    git(root, &["checkout", "--orphan", "unrelated"]);
+    git(root, &["commit", "--allow-empty", "-m", "separate root"]);
+    assert!(
+        license::dco(root, &base)
+            .unwrap_err()
+            .contains("not an ancestor")
+    );
 }
 
 #[test]

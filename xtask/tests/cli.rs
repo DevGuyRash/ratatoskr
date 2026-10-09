@@ -29,3 +29,16 @@ fn unknown_or_missing_commands_print_usage_and_fail() {
         assert!(String::from_utf8_lossy(&output.stderr).starts_with("usage: cargo xtask"));
     }
 }
+
+#[test]
+fn dco_requires_an_explicit_baseline_and_checks_it() {
+    let missing = xtask(&["dco"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("dco <baseline>"));
+    let empty_range = xtask(&["dco", "HEAD"]);
+    assert!(empty_range.status.success(), "{empty_range:?}");
+    assert_eq!(empty_range.stdout, b"xtask dco: ok\n");
+    let unknown = xtask(&["dco", "refs/heads/does-not-exist"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("not an ancestor"));
+}

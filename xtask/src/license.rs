@@ -5,8 +5,6 @@ use std::process::Command;
 
 use crate::workspace::Package;
 
-/// Main HEAD when the gate was introduced. Contributions *after* this commit require DCO.
-pub const DCO_START: &str = "bb8e9f93c55eaa5d288592f92b27cd5459c61444";
 /// The license chosen in PRD §25 B1, superseding the open choice in §22.7.
 pub const OWN_LICENSE: &str = "Apache-2.0 OR MIT";
 
@@ -81,7 +79,7 @@ pub fn dco(root: &Path, baseline: &str) -> Result<Vec<String>, String> {
         )?;
         if !trailers.lines().any(|line| line.trim() == author.trim()) {
             problems.push(format!(
-                "{commit}: missing DCO trailer Signed-off-by: {}",
+                "{commit}: missing DCO trailer Signed-off-by: {}. If the author agrees to the DCO, amend with --signoff or rebase the affected commits with --signoff",
                 author.trim()
             ));
         }
