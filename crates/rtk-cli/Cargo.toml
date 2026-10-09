@@ -13,6 +13,36 @@ name = "rtk"
 path = "src/main.rs"
 
 [dependencies]
+rtk-api.workspace = true
+rtk-ipc.workspace = true
+rtk-links.workspace = true
+rtk-net.workspace = true
+rtk-types.workspace = true
+rtkd-core.workspace = true
+clap.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+nix = { workspace = true, features = ["user"] }
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[features]
+default = ["rehearse"]
+rehearse = ["dep:rtk-harness"]
+
+[dependencies.rtk-harness]
+workspace = true
+optional = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,6 +1,11 @@
-//! Surfaces: the rtk command-line interface.
-//!
-//! PRD: §17.2, §17.5.
+//! `rtk` binary entry point.
 #![forbid(unsafe_code)]
 
-fn main() {}
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("surface runtime");
+    let code = runtime.block_on(rtk_cli::command::run(std::env::args_os()));
+    std::process::exit(code);
+}

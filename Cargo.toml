@@ -52,6 +52,7 @@ rtk-bridges = { path = "crates/rtk-bridges" }
 rtk-adapters = { path = "crates/rtk-adapters" }
 rtk-calls = { path = "crates/rtk-calls" }
 rtkd-core = { path = "crates/rtkd-core" }
+rtk-cli = { path = "crates/rtk-cli", default-features = false }
 rtk-mcp = { path = "crates/rtk-mcp" }
 rtk-gateway = { path = "crates/rtk-gateway" }
 rtk-ffi = { path = "crates/rtk-ffi" }
