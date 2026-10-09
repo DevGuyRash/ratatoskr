@@ -3,14 +3,15 @@
 //! No endpoint ever accepts a remote address other than its configured forwarder.
 use crate::{
     BuildGate, Error,
-    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, FRAME_MILLIS, MediaCrypto},
+    audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
+    keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
     machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
 };
 use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     time::{Duration, Instant},
@@ -22,7 +23,6 @@ use str0m::{
     net::{Protocol, Receive},
     rtp::{Extension, ExtensionMap},
 };
-use zeroize::Zeroizing;
 
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 2048;
@@ -35,7 +35,7 @@ pub struct Datagram {
     pub contents: Vec<u8>,
 }
 
-/// Synthetic 32 kbit/s, 20 ms Opus-sized input; not an Opus encoder or audible audio.
+/// Compatibility test source. Real callers queue PCM and call `Endpoint::tick_audio`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "test-support", derive(Serialize, Deserialize))]
 pub enum Voice {
@@ -44,15 +44,22 @@ pub enum Voice {
     Silent,
 }
 impl Voice {
-    pub fn frame(self) -> [u8; FRAME_BYTES] {
-        [if self == Self::Speaking { 0x55 } else { 0 }; FRAME_BYTES]
+    fn pcm(self) -> PcmFrame {
+        let mut frame = vec![0; SAMPLES_PER_FRAME];
+        if self == Self::Speaking {
+            // A 400 Hz tone with an integral number of cycles per 20 ms slot.
+            for (i, sample) in frame.iter_mut().enumerate() {
+                *sample = (12_000.0 * (std::f64::consts::TAU * i as f64 / 120.0).sin()) as i16;
+            }
+        }
+        PcmFrame::new(frame).expect("fixed frame size")
     }
 }
 
 /// Plaintext stays at the endpoint and is zeroized when the consumer releases it.
 pub struct ReceivedFrame {
     pub sender: DeviceId,
-    pub plaintext: Zeroizing<Vec<u8>>,
+    pub audio: ReceivedAudio,
 }
 
 #[derive(Default)]
@@ -168,6 +175,14 @@ pub struct Endpoint {
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
+    encoder: Encoder,
+    decoders: BTreeMap<DeviceId, (Decoder, Instant)>,
+    decode_clock: Instant,
+    decode_slot: u128,
+    decode_counts: BTreeMap<DeviceId, u8>,
+    receive_cap: usize,
+    audio: VecDeque<PcmFrame>,
+    muted: bool,
 }
 impl Endpoint {
     pub fn new(
@@ -216,6 +231,14 @@ impl Endpoint {
             next_frame: None,
             media_ticks: 0,
             last_now: now,
+            encoder: Encoder::new()?,
+            decoders: BTreeMap::new(),
+            decode_clock: now,
+            decode_slot: 0,
+            decode_counts: BTreeMap::new(),
+            receive_cap: cap - 1,
+            audio: VecDeque::new(),
+            muted: false,
         };
         let out = endpoint.output(batch, now)?;
         Ok((endpoint, offer, out))
@@ -226,11 +249,19 @@ impl Endpoint {
     pub fn is_closed(&self) -> bool {
         self.session.is_none()
     }
+    /// Resource-bound evidence only; no codec internals or audio are exposed.
+    #[cfg(feature = "test-support")]
+    pub fn decoder_senders_for_test(&self) -> Vec<DeviceId> {
+        self.decoders.keys().copied().collect()
+    }
     pub fn close(&mut self) {
         self.session = None;
         self.crypto = None;
         self.pending = None;
         self.next_frame = None;
+        self.audio.clear();
+        self.decoders.clear();
+        self.decode_counts.clear();
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.session
@@ -241,7 +272,34 @@ impl Endpoint {
         self.crypto
             .as_mut()
             .ok_or(Error::Inactive)?
-            .install_epoch(keys)
+            .install_epoch(keys)?;
+        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
+        self.decoders
+            .retain(|device, _| context.members.contains(device));
+        self.decode_counts
+            .retain(|device, _| context.members.contains(device));
+        Ok(())
+    }
+    /// Enqueue a 20 ms capture frame. Backpressure is `overloaded`, never unbounded.
+    pub fn queue_audio(&mut self, frame: PcmFrame) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::Inactive);
+        }
+        if self.muted {
+            return Ok(());
+        }
+        if self.audio.len() == MAX_QUEUED_AUDIO {
+            return Err(Error::AudioQueueFull);
+        }
+        self.audio.push_back(frame);
+        Ok(())
+    }
+    /// Muting erases pending capture; hidden-mode packets continue on the call clock.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            self.audio.clear();
+        }
     }
     pub fn accept_answer(&mut self, answer: &str, now: Instant) -> Result<EndpointOutput, Error> {
         let result = (|| {
@@ -265,6 +323,27 @@ impl Endpoint {
             self.close();
         }
         result
+    }
+    /// Bind an authenticated broker answer to this endpoint's call, epoch and SFU.
+    /// The broker/SDK verifies the enclosing session signature and correlation ID.
+    pub fn accept_signal_answer(
+        &mut self,
+        answer: &crate::signaling::Answer,
+        now: Instant,
+    ) -> Result<EndpointOutput, Error> {
+        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
+        crate::signaling::check_context(
+            answer.call,
+            answer.space,
+            answer.epoch,
+            context.call,
+            context.space,
+            context.epoch,
+        )?;
+        if answer.forwarder != self.forwarder {
+            return Err(Error::PolicyDenied);
+        }
+        self.accept_answer(answer.sdp.as_str(), now)
     }
     pub fn receive(
         &mut self,
@@ -292,15 +371,28 @@ impl Endpoint {
         result
     }
     /// Run on the call clock. Missed slots are skipped, never emitted as a burst.
-    /// Network scheduling can affect timing, voice never affects hidden-mode timing.
+    /// Slot selection is voice-independent; encoding has content-dependent cost.
+    /// I/O drivers must hold packets until a fixed offset from the job's wake
+    /// (see `process::run`) instead of transmitting on encode completion.
     pub fn tick(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+        self.tick_with_source(now, Some(voice))
+    }
+    /// Production clock driver: queued PCM, or encoded silence on capture underflow.
+    pub fn tick_audio(&mut self, now: Instant) -> Result<EndpointOutput, Error> {
+        self.tick_with_source(now, None)
+    }
+    fn tick_with_source(
+        &mut self,
+        now: Instant,
+        voice: Option<Voice>,
+    ) -> Result<EndpointOutput, Error> {
         let result = self.tick_inner(now, voice);
         if result.is_err() {
             self.close();
         }
         result
     }
-    fn tick_inner(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+    fn tick_inner(&mut self, now: Instant, voice: Option<Voice>) -> Result<EndpointOutput, Error> {
         self.check_time(now)?;
         let session = self.session.as_mut().ok_or(Error::Inactive)?;
         let batch = if now >= session.timeout {
@@ -327,12 +419,24 @@ impl Endpoint {
                 .media_ticks
                 .checked_add(slots)
                 .ok_or(Error::CounterExhausted)?;
-            if self.mode == SpeakingMode::Hidden || voice == Voice::Speaking {
+            // Drop capture corresponding to missed slots instead of replaying stale speech.
+            for _ in 1..slots.min(MAX_QUEUED_AUDIO as u64 + 1) {
+                self.audio.pop_front();
+            }
+            let pcm = if self.muted {
+                PcmFrame::silence()
+            } else {
+                self.audio
+                    .pop_front()
+                    .unwrap_or_else(|| voice.map_or_else(PcmFrame::silence, Voice::pcm))
+            };
+            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
+                let encoded = self.encoder.encode(&pcm)?;
                 let data = self
                     .crypto
                     .as_mut()
                     .ok_or(Error::Inactive)?
-                    .encrypt(&voice.frame())?;
+                    .encrypt(&encoded)?;
                 let session = self.session.as_mut().ok_or(Error::Inactive)?;
                 guarded(|| {
                     let writer = session.rtc.writer(self.send_mid).ok_or(Error::Transport)?;
@@ -394,7 +498,57 @@ impl Endpoint {
                 .ok_or(Error::Inactive)?
                 .decrypt(&media.data)
             {
-                Ok((sender, plaintext)) => out.media.push(ReceivedFrame { sender, plaintext }),
+                Ok((sender, plaintext)) => {
+                    let slot = now.duration_since(self.decode_clock).as_millis()
+                        / u128::from(FRAME_MILLIS);
+                    if slot != self.decode_slot {
+                        self.decode_slot = slot;
+                        self.decode_counts.clear();
+                    }
+                    // Only authenticated roster identities enter this map. Keep
+                    // budgets independent of decoder errors/eviction so cycling
+                    // identities or malformed Opus cannot reset a sender's budget.
+                    let count = self.decode_counts.entry(sender).or_default();
+                    if *count >= 2 {
+                        out.rejected_frames += 1;
+                        continue;
+                    }
+                    *count += 1;
+                    if !self.decoders.contains_key(&sender) {
+                        let decoder = Decoder::new()?;
+                        if self.decoders.len() >= self.receive_cap {
+                            // Call membership may change without an MLS commit. A
+                            // departed sender must not reserve a decoder forever.
+                            if let Some(oldest) = self
+                                .decoders
+                                .iter()
+                                .min_by_key(|(_, (_, received))| *received)
+                                .map(|(device, _)| *device)
+                            {
+                                self.decoders.remove(&oldest);
+                            }
+                        }
+                        self.decoders.insert(sender, (decoder, now));
+                    }
+                    let (decoder, received) =
+                        self.decoders.get_mut(&sender).ok_or(Error::Inactive)?;
+                    *received = now;
+                    let decoded = decoder.decode(&plaintext);
+                    match decoded {
+                        Ok(pcm) => out.media.push(ReceivedFrame {
+                            sender,
+                            audio: ReceivedAudio {
+                                sender,
+                                timestamp: media.time.numer(),
+                                pcm,
+                            },
+                        }),
+                        Err(_) => {
+                            self.decoders.remove(&sender);
+                            out.rejected_frames += 1;
+                        }
+                    }
+                }
                 Err(_) => out.rejected_frames += 1, // expected during staggered epoch delivery
             }
         }
@@ -455,6 +609,35 @@ impl Forwarder {
     pub fn participant_count(&self) -> usize {
         self.legs.len()
     }
+    /// The device and Call come from the broker's authenticated, committed admission,
+    /// never from the wire body. This adapter does not dial or serve signaling.
+    pub fn join_signal(
+        &mut self,
+        call: &Call,
+        device: DeviceId,
+        offer: &crate::signaling::Offer,
+        now: Instant,
+    ) -> Result<(crate::signaling::Answer, ForwarderOutput), Error> {
+        offer.profile(call)?;
+        let (sdp, out) = self.join(call, device, offer.sdp.as_str(), now)?;
+        let sdp = match crate::signaling::Sdp::new(sdp) {
+            Ok(sdp) => sdp,
+            Err(error) => {
+                self.legs.remove(&device);
+                return Err(error);
+            }
+        };
+        Ok((
+            crate::signaling::Answer {
+                call: call.id(),
+                space: call.space(),
+                epoch: call.epoch(),
+                forwarder: self.local,
+                sdp,
+            },
+            out,
+        ))
+    }
     pub fn deadline(&self) -> Option<Instant> {
         self.legs.values().map(|l| l.session.timeout).min()
     }
@@ -505,6 +688,19 @@ impl Forwarder {
         ))
     }
     pub fn sync_call(&mut self, call: &Call) -> Result<Vec<DeviceId>, Error> {
+        // An explicit mode change retires every negotiated leg. Only a strictly
+        // newer authenticated call snapshot may change metadata visibility.
+        if call.mode() != self.mode {
+            if call.id() != self.call || call.cap() != self.cap || call.revision() <= self.revision
+            {
+                return Err(Error::PolicyDenied);
+            }
+            let removed = self.legs.keys().copied().collect();
+            self.legs.clear();
+            self.mode = call.mode();
+            self.revision = call.revision();
+            return Ok(removed);
+        }
         self.check_call(call)?;
         let removed = self
             .legs

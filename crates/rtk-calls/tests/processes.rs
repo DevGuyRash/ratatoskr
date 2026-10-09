@@ -16,6 +16,9 @@ struct ChildProcess {
 }
 impl ChildProcess {
     async fn start(binary: &str, seed: u64) -> Self {
+        Self::start_with_failpoints(binary, seed, "").await
+    }
+    async fn start_with_failpoints(binary: &str, seed: u64, failpoints: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sock");
         let bootstrap = Bootstrap::generate(&mut rtk_crypto::SeededRng::from_u64(seed)).unwrap();
@@ -25,7 +28,8 @@ impl ChildProcess {
             .unwrap();
         let uid = std::fs::metadata(directory.path()).unwrap().uid();
         let child = Process::new(binary)
-            .args(["--synthetic-test", path.to_str().unwrap(), &uid.to_string()])
+            .env("RTK_FAILPOINTS", failpoints)
+            .args(["--media-test", path.to_str().unwrap(), &uid.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -83,6 +87,246 @@ impl Drop for ChildProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+async fn connect_media(
+    fixture: &mut CallFixture,
+    forwarder: &mut ChildProcess,
+    address: std::net::SocketAddr,
+    index: usize,
+    seed: u64,
+) -> ChildProcess {
+    let mut child = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-calls-media"), seed).await;
+    assert!(matches!(
+        child
+            .request(Command::InstallEpoch(fixture.keys(index)))
+            .await,
+        Response::Ack
+    ));
+    let offer = match child
+        .control(Control::StartMedia {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            forwarder: address,
+            cap: fixture.call.cap(),
+            mode: fixture.call.mode(),
+        })
+        .await
+    {
+        Response::Ready {
+            offer: Some(offer), ..
+        } => offer,
+        Response::Refused { reason, .. } => panic!("{reason}"),
+        _ => panic!("media ready"),
+    };
+    let answer = match forwarder
+        .control(Control::Join {
+            call: fixture.call.clone(),
+            device: fixture.devices[index].certificate.device,
+            offer,
+        })
+        .await
+    {
+        Response::Answer(answer) => answer,
+        Response::Refused { reason, .. } => panic!("{reason}"),
+        _ => panic!("SDP answer"),
+    };
+    assert!(matches!(
+        child.control(Control::AcceptAnswer { sdp: answer }).await,
+        Response::Ack
+    ));
+    child
+}
+
+/// B4 audio evidence through the production PCM protocol, two actual media processes
+/// and the keyless forwarder. The reference signal is calculated independently here.
+#[tokio::test(flavor = "current_thread")]
+async fn known_waveform_crosses_two_media_processes_as_opus() {
+    use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+    let mut fixture = CallFixture::new();
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 390).await;
+    let address = match forwarder
+        .control(Control::StartForwarder {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            call: fixture.call.clone(),
+        })
+        .await
+    {
+        Response::Ready { local, .. } => local,
+        _ => panic!("forwarder ready"),
+    };
+    let mut media = Vec::new();
+    for i in 0..2 {
+        media.push(connect_media(&mut fixture, &mut forwarder, address, i, 391 + i as u64).await);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if media[0].stats().await.connected && media[1].stats().await.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sender = fixture.devices[0].certificate.device;
+    let signal: Vec<i16> = (0..SAMPLES_PER_FRAME)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * i as f64 / 240.0;
+            (10_000.0 * phase.sin() + 4_000.0 * (3.0 * phase).sin()) as i16
+        })
+        .collect();
+    media[1].control(Control::ReadAudio).await;
+    for _ in 0..40 {
+        assert!(matches!(
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await,
+            Response::Ack
+        ));
+    }
+    let mut decoded = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("decoded audio");
+            };
+            for frame in frames {
+                assert_eq!(frame.sender, sender);
+                assert_eq!(frame.pcm.samples().len(), 960);
+                let energy: f64 = frame
+                    .pcm
+                    .samples()
+                    .iter()
+                    .map(|s| f64::from(*s).powi(2))
+                    .sum();
+                if energy / 960.0 > 1_000_000.0 {
+                    decoded.extend_from_slice(frame.pcm.samples());
+                }
+            }
+            if decoded.len() >= 25 * 960 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Ignore startup filter convergence and allow Opus algorithmic delay (a phase
+    // shift within this 200 Hz signal's 240-sample period). Silence/noise cannot pass.
+    let decoded = &decoded[5 * 960..];
+    let best = (0..240)
+        .map(|delay| {
+            let (mut cross, mut expected_energy, mut actual_energy) = (0.0, 0.0, 0.0);
+            for (i, &actual) in decoded.iter().enumerate() {
+                let expected = f64::from(signal[(i + delay) % signal.len()]);
+                let actual = f64::from(actual);
+                cross += expected * actual;
+                expected_energy += expected * expected;
+                actual_energy += actual * actual;
+            }
+            cross / (expected_energy * actual_energy).sqrt()
+        })
+        .fold(-1.0_f64, f64::max);
+    assert!(best > 0.95, "decoded waveform correlation {best}");
+    assert!(forwarder.stats().await.forwarded >= 25);
+    // Muting is a production operation, and the peer still gets clocked silence.
+    assert!(matches!(
+        media[0].control(Control::SetMuted(true)).await,
+        Response::Ack
+    ));
+    let stale = fixture.call.clone();
+    let change = fixture
+        .call
+        .set_speaking_mode(
+            rtk_calls::BuildGate::for_test(),
+            rtk_calls::machine::Authority {
+                device: sender,
+                start: true,
+                join: true,
+                administer: true,
+            },
+            SpeakingMode::Visible,
+        )
+        .unwrap();
+    assert!(change.disconnect.contains(&sender));
+    assert!(matches!(
+        forwarder
+            .control(Control::SyncCall(fixture.call.clone()))
+            .await,
+        Response::Ack
+    ));
+    assert!(!forwarder.stats().await.connected);
+    assert!(matches!(
+        forwarder.control(Control::SyncCall(stale)).await,
+        Response::Refused {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    for child in &mut media {
+        child.stop().await;
+    }
+    media.clear();
+    // Fulfill the mode-change effects through actual replacement processes and
+    // new stream reservations, then prove audible media reaches the peer again.
+    for i in 0..2 {
+        fixture
+            .call
+            .join(
+                rtk_calls::BuildGate::for_test(),
+                rtk_calls::machine::Authority {
+                    device: fixture.devices[i].certificate.device,
+                    start: true,
+                    join: true,
+                    administer: false,
+                },
+                rtk_calls::machine::SendProfile::HIDDEN_AUDIO,
+            )
+            .unwrap();
+        media.push(connect_media(&mut fixture, &mut forwarder, address, i, 501 + i as u64).await);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if media[0].stats().await.connected && media[1].stats().await.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        assert!(matches!(
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await,
+            Response::Ack
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut audible = 0;
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("playback after rejoin");
+            };
+            for frame in frames {
+                assert_eq!(frame.sender, sender);
+                if frame.pcm.samples().iter().any(|sample| sample.abs() > 500) {
+                    audible += 1;
+                }
+            }
+            if audible >= 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for child in &mut media {
+        child.stop().await;
+    }
+    forwarder.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -267,4 +511,215 @@ proptest::proptest! {
     fn ipc_parsers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
         let _=Command::decode(&bytes);let _=Response::decode(&bytes);
     }
+}
+
+/// B4-5 wall-clock evidence: an observer at the forwarder must not see the
+/// amplified cost of active audio in the sender's departure phase on the call grid.
+#[tokio::test(flavor = "current_thread")]
+async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
+    use rtk_calls::{BuildGate, media::Forwarder};
+    use std::time::Instant;
+    use tokio::{
+        net::UdpSocket,
+        sync::{mpsc, oneshot},
+    };
+
+    let mut fixture = CallFixture::new();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut child = ChildProcess::start_with_failpoints(
+        env!("CARGO_BIN_EXE_rtk-calls-media"),
+        610,
+        "calls.encode_active=sleep(1)",
+    )
+    .await;
+    assert!(matches!(
+        child.request(Command::InstallEpoch(fixture.keys(0))).await,
+        Response::Ack
+    ));
+    let Response::Ready {
+        offer: Some(offer), ..
+    } = child
+        .control(Control::StartMedia {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            forwarder: address,
+            cap: fixture.call.cap(),
+            mode: SpeakingMode::Hidden,
+        })
+        .await
+    else {
+        panic!("media ready");
+    };
+    let origin = Instant::now();
+    let mut forwarder =
+        Forwarder::new(BuildGate::for_test(), &fixture.call, address, origin).unwrap();
+    let (answer, out) = forwarder
+        .join(
+            &fixture.call,
+            fixture.devices[0].certificate.device,
+            &offer,
+            origin,
+        )
+        .unwrap();
+    for packet in out.datagrams {
+        socket
+            .send_to(&packet.contents, packet.destination)
+            .await
+            .unwrap();
+    }
+    let (samples, mut arrivals) = mpsc::channel(512);
+    let (stop, mut stopped) = oneshot::channel();
+    let observer = async {
+        let mut buffer = [0; 2048];
+        loop {
+            let wait = forwarder.deadline().map_or(Duration::from_secs(1), |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            let out = tokio::select! {
+                _ = &mut stopped => break,
+                received = socket.recv_from(&mut buffer) => {
+                    let (n, source) = received.unwrap();
+                    let arrived = Instant::now();
+                    // SRTP leaves the RTP timestamp visible. Exclude RTCP/control.
+                    if n >= 12 && buffer[0] >> 6 == 2 && !(64..=95).contains(&(buffer[1] & 0x7f)) {
+                        let timestamp = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
+                        samples.try_send((arrived, timestamp)).unwrap();
+                    }
+                    forwarder.receive(arrived, source, &buffer[..n]).unwrap()
+                }
+                () = tokio::time::sleep(wait) => forwarder.tick(Instant::now()).unwrap(),
+            };
+            for packet in out.datagrams {
+                socket
+                    .send_to(&packet.contents, packet.destination)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let controller = async {
+        assert!(matches!(
+            child.control(Control::AcceptAnswer { sdp: answer }).await,
+            Response::Ack
+        ));
+        let (base_time, base_stamp) = arrivals.recv().await.unwrap();
+        let mut residuals = [Vec::new(), Vec::new()];
+        // Balanced interleaved phases cancel slow clock/load drift. Discard frames
+        // already in flight when the authenticated voice-change command completes.
+        for active in [false, true, true, false].repeat(3) {
+            assert!(matches!(
+                child
+                    .control(Control::SetVoice(if active {
+                        Voice::Speaking
+                    } else {
+                        Voice::Silent
+                    }))
+                    .await,
+                Response::Ack
+            ));
+            while arrivals.try_recv().is_ok() {}
+            for i in 0..36 {
+                let (arrival, stamp) = arrivals.recv().await.unwrap();
+                if i >= 4 {
+                    residuals[usize::from(active)].push(
+                        arrival.duration_since(base_time).as_secs_f64()
+                            - f64::from(stamp.wrapping_sub(base_stamp)) / 48_000.0,
+                    );
+                }
+            }
+        }
+        for class in &mut residuals {
+            class.sort_by(f64::total_cmp);
+        }
+        let silence = residuals[0][residuals[0].len() / 2];
+        let active = residuals[1][residuals[1].len() / 2];
+        child.stop().await;
+        stop.send(()).unwrap();
+        let difference = (active - silence).abs();
+        eprintln!(
+            "active-minus-silent arrival phase: {} us",
+            (active - silence) * 1_000_000.0
+        );
+        assert!(
+            difference < 0.00075,
+            "active-minus-silent arrival phase: {} us (1 ms timer quantum)",
+            (active - silence) * 1_000_000.0
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(observer, controller);
+    })
+    .await
+    .unwrap();
+}
+
+/// The actual IPC consumer may stall; playback must keep the newest bounded tail.
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_playback_keeps_only_the_newest_frames() {
+    use rtk_calls::audio::MAX_PLAYBACK_FRAMES;
+    let mut fixture = CallFixture::new();
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 620).await;
+    let Response::Ready { local: address, .. } = forwarder
+        .control(Control::StartForwarder {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            call: fixture.call.clone(),
+        })
+        .await
+    else {
+        panic!("forwarder ready");
+    };
+    let mut sender = connect_media(&mut fixture, &mut forwarder, address, 0, 621).await;
+    let mut receiver = connect_media(&mut fixture, &mut forwarder, address, 1, 622).await;
+    let device = fixture.devices[0].certificate.device;
+    let initial = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = receiver
+                .stats()
+                .await
+                .received
+                .get(&device)
+                .copied()
+                .unwrap_or(0);
+            if n >= 10 {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Response::Audio(before) = receiver.control(Control::ReadAudio).await else {
+        panic!("playback");
+    };
+    let last = before.last().unwrap().timestamp;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // Stats does not drain playback. Wait for actual validated frames,
+            // not elapsed wall time, to exceed its capacity by a known margin.
+            let n = receiver.stats().await.received[&device];
+            if n >= initial + MAX_PLAYBACK_FRAMES as u64 + 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Response::Audio(frames) = receiver.control(Control::ReadAudio).await else {
+        panic!("playback");
+    };
+    assert_eq!(frames.len(), MAX_PLAYBACK_FRAMES);
+    assert!(frames.iter().all(|frame| frame.sender == device));
+    assert!(
+        frames
+            .windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp)
+    );
+    // Allow command/packet interleaving at the two snapshots. A stopped queue or
+    // dropping the newest frame instead of the oldest cannot satisfy this margin.
+    assert!(frames[0].timestamp >= last + 30 * 960);
+    assert!(frames.last().unwrap().timestamp >= last + (MAX_PLAYBACK_FRAMES as u64 + 30) * 960);
+    sender.stop().await;
+    receiver.stop().await;
+    forwarder.stop().await;
 }

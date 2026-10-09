@@ -18,11 +18,12 @@ path = "src/bin/rtk-forwarder.rs"
 
 [features]
 default = []
-# Enables synthetic transport evidence only; never a production vetting record.
+# Enables transport/audio evidence only; never a production vetting record.
 test-support = []
 
 [dependencies]
 rtk-types.workspace = true
+rtk-wake.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-env.workspace = true
@@ -32,6 +33,7 @@ rtk-ipc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+opus-pure.workspace = true
 sframe.workspace = true
 str0m.workspace = true
 tokio.workspace = true

@@ -9,6 +9,8 @@ pub enum Error {
     Nonconforming,
     #[error("call-participant-cap")]
     ParticipantCap,
+    #[error("call-audio-queue-full")]
+    AudioQueueFull,
     #[error("video: capability-absent")]
     VideoUnavailable,
     #[error("policy-denied")]
@@ -40,7 +42,7 @@ impl HasOutcome for Error {
         match self {
             Self::Unproven | Self::VideoUnavailable => Outcome::CapabilityAbsent,
             Self::Nonconforming | Self::PolicyDenied | Self::Conflict => Outcome::PolicyDenied,
-            Self::ParticipantCap => Outcome::Overloaded,
+            Self::ParticipantCap | Self::AudioQueueFull => Outcome::Overloaded,
             Self::Inactive => Outcome::TargetUnavailable,
             Self::Malformed => Outcome::Malformed,
             Self::EpochStale => Outcome::EpochStale,

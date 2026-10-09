@@ -3,6 +3,7 @@
 //! is pinned across UDP and timer events, so partial key frames cannot be cancelled.
 use crate::{
     BuildGate, Error,
+    audio::{MAX_PLAYBACK_FRAMES, ReceivedAudio},
     ipc::{Bootstrap, Command, Control, Response, Stats},
     keys::EpochKeys,
     media::{Datagram, Endpoint, EndpointOutput, Forwarder, ForwarderOutput, Voice},
@@ -11,12 +12,17 @@ use rtk_crypto::ComputePool;
 use rtk_env::{Clock, SystemClock};
 use rtk_types::HasOutcome;
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
 use zeroize::Zeroizing;
+
+// Cover the measured worst-case Opus encode time (~0.4 ms), including jobs
+// that release a previously queued packet after network feedback or a timeout.
+const MEDIA_SEND_OFFSET: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -31,7 +37,8 @@ enum Engine {
 struct State {
     engine: Engine,
     keys: Option<EpochKeys>,
-    voice: Voice,
+    voice: Option<Voice>,
+    audio: VecDeque<ReceivedAudio>,
     stats: Stats,
     role: Role,
     gate: BuildGate,
@@ -41,6 +48,11 @@ impl State {
         for frame in out.media {
             let n = self.stats.received.entry(frame.sender).or_default();
             *n = n.saturating_add(1);
+            // Live playback favors fresh audio when its consumer stalls.
+            if self.audio.len() == MAX_PLAYBACK_FRAMES {
+                self.audio.pop_front();
+            }
+            self.audio.push_back(frame.audio);
         }
         self.stats.rejected = self.stats.rejected.saturating_add(out.rejected_frames);
         out.datagrams
@@ -53,7 +65,10 @@ impl State {
         match &mut self.engine {
             Engine::Empty => Ok(Vec::new()),
             Engine::Media(endpoint) => {
-                let out = endpoint.tick(now, self.voice)?;
+                let out = match self.voice {
+                    Some(voice) => endpoint.tick(now, voice)?,
+                    None => endpoint.tick_audio(now)?,
+                };
                 Ok(self.collect_media(out))
             }
             Engine::Forwarder(forwarder) => {
@@ -88,6 +103,14 @@ impl State {
     ) -> Result<(Response, Vec<Datagram>), Error> {
         let mut packets = Vec::new();
         let response = match command {
+            Command::Audio(frame) => {
+                let Engine::Media(endpoint) = &mut self.engine else {
+                    return Err(Error::PolicyDenied);
+                };
+                endpoint.queue_audio(frame)?;
+                self.voice = None;
+                Response::Ack
+            }
             Command::InstallEpoch(keys) => {
                 if self.role != Role::Media {
                     return Err(Error::PolicyDenied);
@@ -146,8 +169,21 @@ impl State {
                     if self.role != Role::Media {
                         return Err(Error::PolicyDenied);
                     }
-                    self.voice = voice;
+                    self.voice = Some(voice);
                     Response::Ack
+                }
+                Control::SetMuted(muted) => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    endpoint.set_muted(muted);
+                    Response::Ack
+                }
+                Control::ReadAudio => {
+                    if !matches!(self.engine, Engine::Media(_)) {
+                        return Err(Error::PolicyDenied);
+                    }
+                    Response::Audio(self.audio.drain(..).collect())
                 }
                 Control::Join {
                     call,
@@ -179,6 +215,7 @@ impl State {
                 Control::Stop => {
                     self.engine = Engine::Empty;
                     self.keys = None;
+                    self.audio.clear();
                     Response::Ack
                 }
             },
@@ -208,7 +245,8 @@ pub async fn run(
     let mut state = State {
         engine: Engine::Empty,
         keys: None,
-        voice: Voice::Silent,
+        voice: None,
+        audio: VecDeque::new(),
         stats: Stats::default(),
         role,
         gate,
@@ -240,6 +278,7 @@ pub async fn run(
                     received = receive_udp(&socket, &mut buffer) => {
                         let (size, source) = received?;
                         let current = now(&mut last);
+                        let started = Instant::now();
                         let (next, result) = pool
                             .submit(move || {
                                 let result = state.receive(current, source, &buffer[..size]);
@@ -250,13 +289,15 @@ pub async fn run(
                             .map_err(|_| Error::Transport)?;
                         state = next;
                         match result {
-                            Ok(packets) => transmit(&socket, packets).await?,
+                            Ok(packets) if !packets.is_empty() => transmit(&socket, packets, role, started).await?,
+                            Ok(_) => {},
                             Err(Error::Malformed | Error::PolicyDenied) => {},
                             Err(error) => return Err(error),
                         }
                     }
                     () = tokio::time::sleep(wait) => {
                         let current = now(&mut last);
+                        let started = Instant::now();
                         let (next, result) = pool
                             .submit(move || {
                                 let result = state.tick(current);
@@ -266,14 +307,17 @@ pub async fn run(
                             .await
                             .map_err(|_| Error::Transport)?;
                         state = next;
-                        transmit(&socket, result?).await?;
+                        // str0m may queue encoded media for the next timer job.
+                        // Pad this job even when it returns no datagrams, so that
+                        // next wake cannot inherit the encoding cost either.
+                        transmit(&socket, result?, role, started).await?;
                     }
                 }
             }
         };
         // The SFU rejects the key opcode before interpreting any secret-bearing
         // payload. It never constructs EpochKeys even for a hostile controller.
-        if role == Role::Forwarder && bytes.first() == Some(&1) {
+        if role == Role::Forwarder && matches!(bytes.first(), Some(1 | 2)) {
             return Err(Error::PolicyDenied);
         }
         let command = Command::decode(&bytes)?;
@@ -292,6 +336,7 @@ pub async fn run(
         }
         let local = socket.as_ref().map(UdpSocket::local_addr).transpose()?;
         let current = now(&mut last);
+        let started = Instant::now();
         let (next, result) = pool
             .submit(move || {
                 let result = state.command(command, local, current);
@@ -303,7 +348,9 @@ pub async fn run(
         state = next;
         let response = match result {
             Ok((response, packets)) => {
-                transmit(&socket, packets).await?;
+                if !packets.is_empty() {
+                    transmit(&socket, packets, role, started).await?;
+                }
                 response
             }
             Err(error) => Response::Refused {
@@ -313,7 +360,8 @@ pub async fn run(
         };
         // A stuck controller cannot keep keys alive indefinitely while responses queue.
         // Cancelling a partial send here is safe because run ends and drops the socket.
-        tokio::time::timeout(Duration::from_secs(1), control.send(&response.encode()?))
+        let encoded = Zeroizing::new(response.encode()?);
+        tokio::time::timeout(Duration::from_secs(1), control.send(&encoded))
             .await
             .map_err(|_| Error::Transport)??;
         if stop {
@@ -330,7 +378,17 @@ async fn receive_udp(
         None => std::future::pending().await,
     }
 }
-async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<(), Error> {
+async fn transmit(
+    socket: &Option<UdpSocket>,
+    packets: Vec<Datagram>,
+    role: Role,
+    started: Instant,
+) -> Result<(), Error> {
+    if role == Role::Media {
+        // Anchor to the job's wake, never its content-dependent completion time.
+        // An overloaded job already past the offset sends without another delay.
+        tokio::time::sleep_until((started + MEDIA_SEND_OFFSET).into()).await;
+    }
     for packet in packets {
         let socket = socket.as_ref().ok_or(Error::Inactive)?;
         if socket.local_addr()? != packet.source {
@@ -346,12 +404,13 @@ async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<
     Ok(())
 }
 
-/// Binaries accept only `--synthetic-test SOCKET EXPECTED_DAEMON_UID` in a build
-/// explicitly compiled with test-support. Normal invocation always preserves the gate.
+/// Binaries accept `--media-test SOCKET EXPECTED_DAEMON_UID` only in a build
+/// explicitly compiled with test-support.
+/// Normal invocation always preserves the gate.
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
         let mut args = std::env::args().skip(1);
-        let test = args.next().as_deref() == Some("--synthetic-test");
+        let test = args.next().as_deref() == Some("--media-test");
         let gate = match test {
             #[cfg(feature = "test-support")]
             true => BuildGate::for_test(),

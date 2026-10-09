@@ -8,9 +8,10 @@
 //!
 //! No §22.4 record is shipped: [`BuildGate::current`] refuses with `capability-absent`
 //! and the exact reason "unproven in this build". The `test-support` feature enables
-//! explicit synthetic-media evidence, not a reviewed release or a capability advertisement.
+//! explicit media evidence, not a reviewed release or a capability advertisement.
 #![forbid(unsafe_code)]
 
+pub mod audio;
 mod error;
 pub mod ipc;
 pub mod keys;
@@ -18,6 +19,7 @@ pub mod machine;
 pub mod media;
 #[cfg(unix)]
 pub mod process;
+pub mod signaling;
 
 pub use error::Error;
 

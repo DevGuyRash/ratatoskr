@@ -5,6 +5,7 @@
 use crate::media::Voice;
 use crate::{
     Error,
+    audio::{MAX_PLAYBACK_FRAMES, PcmFrame, ReceivedAudio},
     keys::EpochKeys,
     machine::{Call, SpeakingMode},
 };
@@ -26,6 +27,9 @@ pub enum Control {
     },
     #[cfg(feature = "test-support")]
     SetVoice(Voice),
+    SetMuted(bool),
+    /// Drain the bounded playback queue. Each frame identifies its sender and RTP time.
+    ReadAudio,
     StartForwarder {
         bind: SocketAddr,
         call: Call,
@@ -43,6 +47,8 @@ pub enum Control {
 pub enum Command {
     Control(Control),
     InstallEpoch(EpochKeys),
+    /// Production capture input; PCM only, so codec parsing stays in the media process.
+    Audio(PcmFrame),
 }
 
 impl Command {
@@ -56,6 +62,12 @@ impl Command {
             Self::InstallEpoch(keys) => {
                 bytes.push(1);
                 bytes.extend_from_slice(&keys.encode_handoff()?);
+            }
+            Self::Audio(frame) => {
+                bytes.push(2);
+                let encoded =
+                    Zeroizing::new(rtk_codec::to_vec(frame).map_err(|_| Error::Malformed)?);
+                bytes.extend_from_slice(&encoded);
             }
         }
         if bytes.len() > rtk_ipc::MAX_FRAME_SIZE {
@@ -72,6 +84,9 @@ impl Command {
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
             Some((1, bytes)) => Ok(Self::InstallEpoch(EpochKeys::decode_handoff(bytes)?)),
+            Some((2, bytes)) => Ok(Self::Audio(
+                rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
+            )),
             _ => Err(Error::Malformed),
         }
     }
@@ -93,6 +108,7 @@ pub enum Response {
     },
     Answer(String),
     Stats(Stats),
+    Audio(Vec<ReceivedAudio>),
     Ack,
     Refused {
         outcome: Outcome,
@@ -101,10 +117,18 @@ pub enum Response {
 }
 impl Response {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if matches!(self, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+            return Err(Error::Malformed);
+        }
         rtk_codec::to_vec(self).map_err(|_| Error::Malformed)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)
+        let response =
+            rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?;
+        if matches!(&response, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+            return Err(Error::Malformed);
+        }
+        Ok(response)
     }
 }
 fn limits() -> rtk_codec::Limits {
