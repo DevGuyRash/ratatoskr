@@ -1,0 +1,693 @@
+//! Assembling and running a broker over any primary store and journal store.
+
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rtk_crypto::{ComputePool, VerifyingKey};
+use rtk_env::Clock;
+use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
+use rtk_proto::{BrokerId, Scope};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{CapabilityId, Discoverability, DurationMs, Timestamp};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::{Limits, RateLimits};
+use crate::context::Shared;
+use crate::directory::Directory;
+use crate::error::{BrokerError, BrokerResult};
+use crate::journal::{Journals, RestoreReport, ServingMode, policy_key};
+use crate::keys::BrokerKeys;
+use crate::lease::Leases;
+use crate::limits::RateLimiter;
+use crate::push::{PushDispatcher, Registrations};
+use crate::router::{FrameService, Router};
+use crate::server::{Server, serve};
+use crate::session::Sessions;
+use crate::space::{Command, handle};
+use crate::wire::{TrustAnchor, decode};
+
+/// Everything a broker is built from.
+pub struct BrokerBuilder<P, J> {
+    primary: P,
+    authority: J,
+    evidence: J,
+    keys: BrokerKeys,
+    leases: Leases,
+    clock: Arc<dyn Clock>,
+    limits: Limits,
+    rates: RateLimits,
+    trust: Vec<TrustAnchor>,
+    operator: OperatorStatement,
+    tls: Arc<rustls::ServerConfig>,
+    listen: SocketAddr,
+    allowed_origins: Vec<String>,
+    push: Arc<dyn PushDispatcher>,
+    router: Router,
+    state_dir: PathBuf,
+    kt_origin: String,
+    restored: bool,
+    postgres: bool,
+    behind_proxy: bool,
+    federation: Option<crate::federation::FederationSettings>,
+    links: Option<Arc<dyn crate::router::LinkService>>,
+    witnessed: Option<crate::journal::WitnessedHeads>,
+    inclusion: Option<OperatorInclusion>,
+    secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
+}
+
+/// The operator statement's inclusion in the release transparency log (§3.8), as that log's
+/// operator returned it for this broker's statement: endpoints check it against a fresh,
+/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A broker without one
+/// serves its statement unlogged, and endpoints flag it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperatorInclusion {
+    /// The release log's origin.
+    pub origin: String,
+    /// A checkpoint of the release log that includes the statement.
+    pub checkpoint: rtk_kt::CheckpointNote,
+    /// The statement digest's position in the log.
+    pub log_index: u64,
+    /// Its inclusion proof under the checkpoint.
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+}
+
+impl<P, J> BrokerBuilder<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// A builder over `primary` and the two journals (which must be separate stores), keeping
+    /// its KT log and attachment chunks under `state_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        primary: P,
+        authority: J,
+        evidence: J,
+        keys: BrokerKeys,
+        leases: Leases,
+        clock: Arc<dyn Clock>,
+        tls: Arc<rustls::ServerConfig>,
+        listen: SocketAddr,
+        operator: OperatorStatement,
+        push: Arc<dyn PushDispatcher>,
+        state_dir: PathBuf,
+    ) -> Self {
+        Self {
+            primary,
+            authority,
+            evidence,
+            keys,
+            leases,
+            clock,
+            limits: Limits::default(),
+            rates: RateLimits::default(),
+            trust: Vec::new(),
+            operator,
+            tls,
+            listen,
+            allowed_origins: Vec::new(),
+            push,
+            router: Router::default(),
+            secret_revocations: None,
+            state_dir,
+            kt_origin: "rtk.broker/kt".to_owned(),
+            restored: false,
+            postgres: false,
+            behind_proxy: false,
+            federation: None,
+            links: None,
+            witnessed: None,
+            inclusion: None,
+        }
+    }
+
+    /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
+    /// include this broker's statement, or the broker does not start.
+    pub fn operator_inclusion(mut self, inclusion: OperatorInclusion) -> Self {
+        self.inclusion = Some(inclusion);
+        self
+    }
+
+    /// Check the journals against their last witnessed heads at start (§19): a journal behind
+    /// one (or a head that does not verify) starts the broker fail-closed.
+    pub fn witnessed_heads(mut self, heads: crate::journal::WitnessedHeads) -> Self {
+        self.witnessed = Some(heads);
+        self
+    }
+
+    /// Serve link fetches on `/l/<id>` through `service` (§13.4); without one every link
+    /// fetch gets the uniform not-found.
+    pub fn links(mut self, service: Arc<dyn crate::router::LinkService>) -> Self {
+        self.links = Some(service);
+        self
+    }
+
+    /// Install the secret owner/custodian's entitlement check for local and peered revocations.
+    pub fn secret_revocations(
+        mut self,
+        service: Arc<dyn crate::router::SecretRevocations>,
+    ) -> Self {
+        self.secret_revocations = Some(service);
+        self
+    }
+
+    /// Peer with other brokers (§18).
+    pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
+        self.federation = Some(settings);
+        self
+    }
+
+    /// Operational limits.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Rate limits.
+    pub fn rates(mut self, rates: RateLimits) -> Self {
+        self.rates = rates;
+        self
+    }
+
+    /// Pinned org roots.
+    pub fn trust(mut self, trust: Vec<TrustAnchor>) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Browser origins allowed to open WSS sessions.
+    pub fn allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = origins;
+        self
+    }
+
+    /// The KT log's origin name.
+    pub fn kt_origin(mut self, origin: impl Into<String>) -> Self {
+        self.kt_origin = origin.into();
+        self
+    }
+
+    /// Start as a restore from a backup (§19): a journal that cannot prove its completeness
+    /// (including any `LocalOnly` journal) makes the broker fail closed.
+    pub fn restored(mut self, restored: bool) -> Self {
+        self.restored = restored;
+        self
+    }
+
+    /// Serve behind a TLS-terminating reverse proxy (§4.9): `tls` must require the proxy's
+    /// client certificate, and session proofs then carry no TLS exporter.
+    pub fn behind_proxy(mut self, behind_proxy: bool) -> Self {
+        self.behind_proxy = behind_proxy;
+        self
+    }
+
+    /// Offer the PostgreSQL fencing capability (`store.postgres.fenced`).
+    pub fn postgres(mut self, postgres: bool) -> Self {
+        self.postgres = postgres;
+        self
+    }
+
+    /// Register a service for `(cap, op)` (links, webhooks, federation). The capability must be
+    /// registered and active (§23.4); the broker then offers it in negotiation, and the service
+    /// receives the frames of sessions that selected it.
+    pub fn service(
+        mut self,
+        cap: CapabilityId,
+        op: &str,
+        service: Arc<dyn FrameService>,
+    ) -> BrokerResult<Self> {
+        self.router.register(cap, op, service)?;
+        Ok(self)
+    }
+
+    /// Repair and check the journals, then serve.
+    pub async fn start(self) -> BrokerResult<Broker<P, J>> {
+        let threads = NonZeroUsize::new(self.limits.compute_threads)
+            .or_else(|| std::thread::available_parallelism().ok())
+            .unwrap_or(NonZeroUsize::MIN);
+        let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
+        let compute = Arc::new(ComputePool::new(threads, queue)?);
+        let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
+        let report = journals
+            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
+            .await;
+        for (kind, scope, failure) in &report.failures {
+            tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
+        }
+        for (space, gap) in &report.evidence_gaps {
+            tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        tracing::info!(mode = ?report.mode, "journals checked");
+        std::fs::create_dir_all(&self.state_dir).map_err(|e| {
+            BrokerError::Config(format!("cannot create {}: {e}", self.state_dir.display()))
+        })?;
+        let kt = crate::kt::KtLog::open(
+            &self.state_dir.join("kt.db"),
+            &self.kt_origin,
+            self.keys.kt_vrf(),
+        )?;
+        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
+        let statement: SignedOperatorStatement =
+            rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
+        let inclusion = match &self.inclusion {
+            Some(inclusion) => {
+                let head = inclusion.checkpoint.head();
+                if head.origin != inclusion.origin
+                    || rtk_kt::verify_inclusion(
+                        head,
+                        inclusion.log_index,
+                        &statement.statement.digest()?,
+                        &inclusion.inclusion_proof,
+                    )
+                    .is_err()
+                {
+                    return Err(BrokerError::Config(
+                        "the operator statement's log inclusion does not include this statement"
+                            .into(),
+                    ));
+                }
+                Some(Bytes::from(rtk_codec::to_vec(inclusion)?))
+            }
+            None => None,
+        };
+        let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
+        let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
+        let sessions = Arc::new(Sessions::new(self.limits.max_connections));
+        let router = Arc::new(self.router);
+        let federation = match self.federation {
+            Some(settings) => {
+                let id = self.keys.broker_id();
+                let clock = self.clock.clone();
+                let sessions = sessions.clone();
+                let router = router.clone();
+                let prepared = journals.compute().submit(move || {
+                    crate::federation::Federation::new(id, settings, clock, sessions, router)
+                })?;
+                Some(Arc::new(prepared.await??))
+            }
+            None => None,
+        };
+        // Every fallible step comes before the first task starts, so a start that fails leaves
+        // nothing running.
+        let listener = TcpListener::bind(self.listen)
+            .await
+            .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let peer_listener = match &federation {
+            Some(federation) => Some(crate::federation::bind(federation).await?),
+            None => None,
+        };
+        let shared = Arc::new(Shared {
+            secret_revocations: self.secret_revocations,
+            journals,
+            keys: Arc::new(self.keys),
+            limits: self.limits,
+            rates: self.rates,
+            leases: self.leases,
+            clock: self.clock,
+            hub: crate::hub::Hub::recorded(self.state_dir.join("device-duplicates"))?,
+            registry: crate::policy::registry(),
+            directory: Directory::default(),
+            push: self.push,
+            push_queue,
+            push_registrations: Registrations::default(),
+            limiter: RateLimiter::new(100_000),
+            trust: self.trust,
+            tracker: TaskTracker::new(),
+            cancel: CancellationToken::new(),
+            revoked: Default::default(),
+            consent: Default::default(),
+            scope_locks: Default::default(),
+            spaces: Default::default(),
+            kt: Arc::new(kt),
+            blobs,
+            federation,
+            pools: crate::pool::Pools::new(
+                self.limits.pool_workers,
+                self.limits.pool_queue,
+                self.limits.pool_per_sink,
+                DurationMs::from_millis(self.limits.retry_after_ms),
+            ),
+            offer: crate::session::broker_offer(self.postgres, router.capabilities()),
+        });
+        #[cfg(feature = "raft")]
+        if let Err(error) = shared
+            .leases
+            .start_raft(
+                shared.federation.as_ref(),
+                shared.journals.compute().clone(),
+                shared.tracker.clone(),
+                shared.cancel.clone(),
+            )
+            .await
+        {
+            shared.cancel.cancel();
+            shared.tracker.close();
+            shared.tracker.wait().await;
+            return Err(error);
+        }
+        rebuild_directory(&shared).await;
+        shared.tracker.spawn(crate::device_sessions::run(
+            shared.clone(),
+            sessions.clone(),
+        ));
+        let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
+        for _ in 0..PUSH_WORKERS {
+            shared
+                .tracker
+                .spawn(push_worker(shared.clone(), push_rx.clone()));
+        }
+        if let Some(interval) = shared.leases.renew_interval() {
+            let renewer = shared.clone();
+            shared.tracker.spawn(async move {
+                let period = std::time::Duration::from_millis(interval.as_millis());
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(period) => {}
+                        () = renewer.cancel.cancelled() => return,
+                    }
+                    for scope in renewer.leases.renew().await {
+                        if let Scope::Space(space) = scope {
+                            handle(&renewer, space)
+                                .submit_wait(Command::LeaseLost)
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+        let server = Arc::new(Server {
+            shared: shared.clone(),
+            sessions: sessions.clone(),
+            router,
+            tls: self.tls,
+            allowed_origins: self.allowed_origins,
+            behind_proxy: self.behind_proxy,
+            links: self.links,
+            statement,
+            inclusion,
+        });
+        shared.tracker.spawn(serve(server, listener));
+        let federation_addr = match peer_listener {
+            Some((peer_listener, addr)) => {
+                crate::federation::start(&shared, peer_listener);
+                Some(addr)
+            }
+            None => None,
+        };
+        tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
+        Ok(Broker {
+            shared,
+            sessions,
+            local_addr,
+            federation_addr,
+            report,
+        })
+    }
+}
+
+/// Push workers: provider calls never run on a space actor or a connection task (§15.1).
+const PUSH_WORKERS: usize = 4;
+/// Pings waiting for a worker.
+const PUSH_QUEUE: usize = 1_024;
+
+async fn push_worker<P, J>(
+    shared: Arc<Shared<P, J>>,
+    queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<crate::push::PushPing>>>,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let ping = tokio::select! {
+            ping = async { queue.lock().await.recv().await } => ping,
+            () = shared.cancel.cancelled() => None,
+        };
+        let Some(ping) = ping else { return };
+        shared.push_queue.taken(ping.device);
+        let sent = tokio::select! {
+            sent = shared.push.ping(ping) => sent,
+            () = shared.cancel.cancelled() => return,
+        };
+        if let Err(outcome) = sent {
+            tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
+        }
+    }
+}
+
+/// Re-list every Listed space and principal from the applied authority journal.
+async fn rebuild_directory<P, J>(shared: &Arc<Shared<P, J>>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Ok(scopes) = shared.journals.authority.scopes().await else {
+        return;
+    };
+    for scope in scopes {
+        if let Scope::Principal(principal) = scope {
+            if let Ok((Discoverability::Listed, Some(stored))) =
+                crate::authority::principal_listing(shared, principal).await
+            {
+                shared.directory.set(
+                    rtk_proto::CardSubject::Principal(principal),
+                    Some(stored.card),
+                );
+            }
+            continue;
+        }
+        let Scope::Space(space) = scope else { continue };
+        let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
+            continue;
+        };
+        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
+            && policy.visibility == Discoverability::Listed
+        {
+            shared
+                .directory
+                .set(rtk_proto::CardSubject::Space(space), policy.card);
+        }
+    }
+}
+
+/// A running broker.
+pub struct Broker<P, J> {
+    shared: Arc<Shared<P, J>>,
+    sessions: Arc<Sessions>,
+    local_addr: SocketAddr,
+    federation_addr: Option<SocketAddr>,
+    report: RestoreReport,
+}
+
+impl<P, J> Drop for Broker<P, J> {
+    fn drop(&mut self) {
+        self.shared.cancel.cancel();
+    }
+}
+
+impl<P, J> Broker<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    /// The trusted hosted-service interface for durable lifecycle changes and replay.
+    pub fn authority(&self) -> crate::router::Authority {
+        crate::context::authority(&self.shared)
+    }
+
+    /// The sequencer's persisted transport outcome for one device's copy (§8.5). Intended for
+    /// trusted service/report assembly; a cursor recovery read does not claim a live delivery.
+    pub async fn delivery_outcome(
+        &self,
+        target: rtk_types::MessageRef,
+        device: rtk_types::DeviceId,
+    ) -> BrokerResult<Option<rtk_retention::copy::CopyState>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        crate::space::handle(&self.shared, target.space).submit(
+            crate::space::Command::DeliveryState {
+                target,
+                device,
+                reply,
+            },
+            rtk_types::DurationMs::from_millis(self.shared.limits.retry_after_ms),
+        )?;
+        response
+            .await
+            .map_err(|_| BrokerError::refused(rtk_types::Outcome::TargetUnavailable))?
+    }
+
+    /// The durable head to checkpoint or mirror through `rtk-kt`. The witness driver retains
+    /// the resulting `WitnessedJournalHead` outside this primary and supplies it through
+    /// `BrokerBuilder::witnessed_heads` when starting a restored broker.
+    pub async fn journal_head(
+        &self,
+        kind: rtk_store::JournalKind,
+        scope: rtk_proto::Scope,
+    ) -> BrokerResult<rtk_proto::JournalHead> {
+        let journal = match kind {
+            rtk_store::JournalKind::Authority => &self.shared.journals.authority,
+            rtk_store::JournalKind::Evidence => &self.shared.journals.evidence,
+        };
+        Ok(journal.head(scope).await?)
+    }
+
+    /// The address it listens on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// The address its peer listener listens on, when it federates.
+    pub fn federation_addr(&self) -> Option<SocketAddr> {
+        self.federation_addr
+    }
+
+    /// Attach a socketless session for a device homed here (§17.3: the member delivery webhook;
+    /// bridge posting and notify delivery likewise), authenticated like any session by the
+    /// device's certificate and its principal's credential and subscribed from `cursors`. The
+    /// frames a WSS session would carry go to `sink`, in order, inside `class`'s worker pool.
+    /// Refused `device-duplicate` while the device has a live session; it ends when the device
+    /// connects, is revoked, its pool has no room, the sink gives up, or it is closed, and a new
+    /// one resumes from the member's cursors.
+    pub async fn attach_sink(
+        &self,
+        class: crate::pool::PoolClass,
+        certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+        credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+        cursors: Vec<rtk_proto::Cursor>,
+        sink: Arc<dyn crate::router::FrameSink>,
+    ) -> BrokerResult<crate::sink::SinkSession> {
+        crate::sink::attach(
+            &self.shared,
+            &self.sessions,
+            class,
+            certificate,
+            credential,
+            cursors,
+            sink,
+        )
+        .await
+    }
+
+    /// Whether a link to `peer` is up.
+    pub fn peered(&self, peer: BrokerId) -> bool {
+        self.shared
+            .federation
+            .as_ref()
+            .is_some_and(|federation| federation.is_linked(peer))
+    }
+
+    /// Refresh an org's witnessed KT checkpoint for a pinned peer. The log key and witness
+    /// policy remain operator-pinned; changed heads need a valid consistency proof.
+    pub async fn peer_checkpoint(
+        &self,
+        peer: BrokerId,
+        org: rtk_types::OrgId,
+        checkpoint: rtk_kt::CheckpointNote,
+        consistency: Vec<u8>,
+    ) -> BrokerResult<()> {
+        let federation = self
+            .shared
+            .federation
+            .as_ref()
+            .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::CapabilityAbsent))?;
+        let (mut input, old) = federation.checkpoint_input(peer, org)?;
+        input.checkpoint = checkpoint;
+        let previous = old.clone();
+        let now = self.shared.now();
+        let fresh = crate::space::run_compute(&self.shared, move || {
+            input.verify(Some(&previous), &consistency, now)
+        })
+        .await?;
+        federation.update_checkpoint(peer, org, &old, fresh)
+    }
+
+    /// Its broker ID.
+    pub fn broker_id(&self) -> BrokerId {
+        self.shared.broker_id()
+    }
+
+    /// Its signing key (endpoints pin it as the sequencer key).
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.shared.keys.verifying_key()
+    }
+
+    /// What the startup repair and restore check found (the restore report, §19).
+    pub fn restore_report(&self) -> &RestoreReport {
+        &self.report
+    }
+
+    /// The serving mode.
+    pub fn serving_mode(&self) -> ServingMode {
+        self.shared.journals.mode()
+    }
+
+    /// Record an identity authority's signed enrollment status before issuing a link-enrolled
+    /// principal's credential. The journal is the commit point; updates end existing sessions
+    /// so they must authenticate again under the new status.
+    pub async fn principal_status(
+        &self,
+        status: rtk_proto::Signed<crate::wire::PrincipalStatus>,
+    ) -> BrokerResult<crate::wire::AuthorityAck> {
+        crate::authority::principal_status(
+            &self.shared,
+            &self.sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await
+    }
+
+    /// Append a principal's state to the hosted KT log (the identity authority's path).
+    pub fn kt_append(
+        &self,
+        identifier: LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+        at: Timestamp,
+    ) -> BrokerResult<LogAppend> {
+        self.shared.kt.append(identifier, entry, at)
+    }
+
+    /// The current KT checkpoint's signer key.
+    pub fn kt_log_key(&self) -> rtk_kt::TransparencyPublicKey {
+        self.shared.keys.kt_log().public_key()
+    }
+
+    /// The KT VRF public key.
+    pub fn kt_vrf_key(&self) -> rtk_kt::VrfPublicKey {
+        self.shared.keys.kt_vrf().public_key()
+    }
+
+    /// Stop accepting work, cancel every task, and wait for them to end. Every task ends on
+    /// cancellation (each wait it makes is cancellable or bounded), so this returns only once
+    /// none is left; a task still running after each ten seconds is reported.
+    pub async fn shutdown(&self) {
+        self.shared.cancel.cancel();
+        self.sessions.end_all(&self.shared);
+        self.shared.leases.stop();
+        self.shared.tracker.close();
+        while tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.shared.tracker.wait(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                tasks = self.shared.tracker.len(),
+                "broker tasks are still ending"
+            );
+        }
+    }
+
+    /// The number of broker tasks still running (none after [`Broker::shutdown`]).
+    pub fn task_count(&self) -> usize {
+        self.shared.tracker.len()
+    }
+}

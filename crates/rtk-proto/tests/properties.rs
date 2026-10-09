@@ -218,6 +218,17 @@ fn decoders() -> Vec<(&'static str, Vec<u8>, Decoder)> {
             canonical::<Signed<CustodianKeyCertificate>>,
         ),
         (
+            "broker-consent-filter",
+            enc(&BrokerConsentFilter {
+                manifest: consent_manifest(),
+                token: vec![1, 2, 3],
+                root: [4; 32],
+                holder: [5; 32],
+                audience: "broker".into(),
+            }),
+            canonical::<BrokerConsentFilter>,
+        ),
+        (
             "consent-narrowing",
             enc(&Signed::sign(consent_manifest(), &keys.device).unwrap()),
             canonical::<Signed<ConsentManifest>>,

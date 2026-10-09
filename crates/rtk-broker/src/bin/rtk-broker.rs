@@ -1,4 +1,84 @@
-//! `rtk-broker` binary.
+//! `rtk-broker`: the standalone broker and sequencer server.
+//!
+//! ```text
+//! rtk-broker [--restore] <config.toml>
+//! ```
+//!
+//! `--restore` marks a start after loading the primary store from a backup (§19): the broker
+//! then fails closed over any journal that cannot prove its completeness. Logging follows
+//! `RUST_LOG` (default `info`); nothing secret is ever logged.
 #![forbid(unsafe_code)]
 
-fn main() {}
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use rtk_types::HasOutcome;
+
+fn usage() -> ExitCode {
+    eprintln!("usage: rtk-broker [--restore] <config.toml>");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let mut restore = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--restore" {
+            restore = true;
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return usage();
+        }
+    }
+    let Some(path) = path else {
+        return usage();
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("rtk-broker: cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async move {
+        let config = match rtk_broker::BrokerConfig::load(&path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("rtk-broker: {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let broker = match rtk_broker::launch(&config, restore).await {
+            Ok(broker) => broker,
+            Err(error) => {
+                eprintln!("rtk-broker: {error} ({})", error.outcome());
+                return ExitCode::FAILURE;
+            }
+        };
+        // One line a supervisor (or a test) can wait for.
+        println!(
+            "rtk-broker listening on {} mode {:?}",
+            broker.local_addr,
+            broker.mode()
+        );
+        for (space, gap) in &broker.report.evidence_gaps {
+            println!(
+                "evidence-gap space={space} request={} outcome={}",
+                gap.request_id, gap.outcome
+            );
+        }
+        let _ = tokio::signal::ctrl_c().await;
+        broker.shutdown().await;
+        ExitCode::SUCCESS
+    })
+}

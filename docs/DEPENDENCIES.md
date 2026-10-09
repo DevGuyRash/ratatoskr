@@ -57,7 +57,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `serde_json`
 
 - **Version · license:** 1.0.151 · `MIT OR Apache-2.0`
-- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `xtask` reads `cargo metadata`.
+- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `rtk-broker` renders the JSON Feed of a Listed transparent space (§17.5; it only writes JSON); `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
 - **Features:** `default-features = false`; `std`. `rtk-adapters` adds `preserve_order` in its own manifest to retain the key order of unrelated entries in the harness dotfiles it edits. `rtk-api` adds `raw_value` to preserve argument JSON and duplicate fields until the operation-specific decoder handles them.
@@ -84,7 +84,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std`. Its first user, `rtk-custodian`, emits events only, so the `attributes` default and its `tracing-attributes` proc macro are not built.
+- **Features:** `default-features = false`; `std`. Both `rtk-custodian` and `rtk-broker` use event macros, so the `attributes` default and its `tracing-attributes` proc macro are not built.
 
 ### `tracing-subscriber`
 
@@ -92,7 +92,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** the binaries' log output (human and JSON) and `RUST_LOG`-style filtering.
 - **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
 - **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** defaults (`smallvec`, `fmt`, `ansi`, `tracing-log`, `std`) plus `env-filter`, `fmt`, `json`.
+- **Features:** `std`, `fmt`, `env-filter`, `json`, with default features off: the broker's plain-text output and the workspace's JSON logging retain `RUST_LOG`-style filtering without ANSI colors or a `log` bridge.
 
 ## MLS and the cryptographic stack
 
@@ -198,7 +198,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `sha2`
 
 - **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
-- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), and `rtk-net`'s SPKI and OHTTP configuration hashes.
+- **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), `rtk-net`'s SPKI and OHTTP configuration hashes, and `rtk-broker`'s streaming check that an attachment's stored chunks hash to its name (§7.9).
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; none (the default `alloc` and `oid` are unused).
@@ -355,7 +355,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `h2`
 
 - **Version · license:** 0.4.20 · `MIT`
-- **Why:** HTTP/2 for APNs through `rtk-net`'s pinned TLS 1.3 connections, with an explicitly owned connection future and bounded headers, bodies and deadlines; already used transitively by hyper.
+- **Why:** HTTP/2 for APNs through `rtk-net`'s pinned TLS 1.3 connections, with an explicitly owned connection future and bounded headers, bodies and deadlines; already used transitively by hyper. `rtk-broker` also uses it in tests for a local APNs sink that checks ALPN, authentication and content-free payloads.
 - **Alternatives considered:** hyper's HTTP/2 executor interface (requires ownership of internally spawned tasks); a first-party HTTP/2 parser (rejected by P16).
 - **Attack surface:** parses untrusted HTTP/2 frames and HPACK headers from policy-approved servers; bounds are enforced by the client builder and bounded response reads. Maintained by hyperium.
 - **Features:** `default-features = false`; none. Server support is used by local protocol tests.
@@ -451,7 +451,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `rcgen`
 
 - **Version · license:** 0.14.10 · `MIT OR Apache-2.0`
-- **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments.
+- **Why:** X.509 generation for the test CA (`rtk-testkit`), the custodian egress proxy's local CA, and private-CA deployments; `rtk-broker`'s tests issue broker peer certificates valid for both TLS server and client authentication (federation's mutual TLS), which the testkit's server-only CA does not.
 - **Alternatives considered:** OpenSSL CLI at test time (an external program and files); `x509-cert` builder (lower level).
 - **Attack surface:** privileged position — creates CA keys (in production, the custodian's local CA); unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); its `aws_lc_rs` backend reuses the aws-lc already in the tree (the default `ring` backend is off); reachable code — DER encoding of locally chosen parameters only; publishers — 59 crates beneath it; maintenance — active; ownership — rustls project.
 - **Features:** `default-features = false`; `aws_lc_rs` (the provider `rustls` already uses; implies `crypto`) and `pem`; `rtk-net`'s dev-dependencies add `x509-parser`, to verify and sign the ACME test CSR. The default `ring` is dropped, so `ring` is not in the tree. `rtk-net`'s integration tests use it for a real private CA and matching leaf keys; production has no test bypass and no invalid-certificate switch.
@@ -712,6 +712,14 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+### `openraft`
+
+- **Version · license:** 0.9.25 · `MIT OR Apache-2.0`.
+- **Why:** adopted Raft for the majority-backed sequencer lease coordinator required by PRD §18.3 and §22.6. SQLite persists each node's vote, log, state machine and snapshots; the primary and journal fences remain separate write-safety checks.
+- **Alternatives considered:** PostgreSQL lease rows alone do not provide the specified broker-majority behavior; a local Raft implementation would duplicate a security-critical adopted protocol.
+- **Attack surface:** parses authenticated cluster RPCs, owns election/replication tasks and touches durable metadata. Broker admission bounds client writes, RPC sizes and snapshot offsets; outbound connections use rtk-net and pinned mutual TLS. The upstream dependency tree includes serialization, Tokio and command-configuration helpers; the broker does not expose an unauthenticated administrative API. No independent review status is claimed.
+- **Features:** `default-features = false`, `serde`, `storage-v2`; optional through rtk-broker's `raft` feature, absent from its minimal build.
 
 ### `vt100`
 

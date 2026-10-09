@@ -104,6 +104,7 @@ pub struct BudgetLedger {
     reservations: BTreeMap<AttemptId, Reservation>,
     slices: BTreeMap<BudgetId, u64>,
     advisory_spend: u128,
+    compacted_settled: u64,
 }
 impl BudgetLedger {
     pub fn new(
@@ -123,6 +124,7 @@ impl BudgetLedger {
             reservations: BTreeMap::new(),
             slices: BTreeMap::new(),
             advisory_spend: 0,
+            compacted_settled: 0,
         }
     }
     /// Rebuild a freshly constructed ledger from its locked reservation projection. The driver
@@ -156,6 +158,18 @@ impl BudgetLedger {
         }
         Ok(self)
     }
+    /// Restore the charged total of immutable settled rows removed from the active projection.
+    /// Call on a new ledger before restoring its active/disputed reservations.
+    pub fn restore_compacted_settled(mut self, amount: u64) -> Result<Self> {
+        if !self.reservations.is_empty() || self.compacted_settled != 0 {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if amount > self.ceiling {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        self.compacted_settled = amount;
+        Ok(self)
+    }
     pub fn reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.values()
     }
@@ -166,13 +180,16 @@ impl BudgetLedger {
         self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
     pub fn totals(&self) -> (u128, u128, u128) {
-        self.reservations.values().fold((0, 0, 0), |(r, s, d), v| {
-            if v.state == ReservationState::Reserved {
-                (r + u128::from(v.maximum.amount), s, d)
-            } else {
-                (r, s + u128::from(v.settled), d + u128::from(v.disputed))
-            }
-        })
+        self.reservations.values().fold(
+            (0, u128::from(self.compacted_settled), 0),
+            |(r, s, d), v| {
+                if v.state == ReservationState::Reserved {
+                    (r + u128::from(v.maximum.amount), s, d)
+                } else {
+                    (r, s + u128::from(v.settled), d + u128::from(v.disputed))
+                }
+            },
+        )
     }
     fn committed(&self) -> u128 {
         let (r, s, _) = self.totals();

@@ -522,3 +522,25 @@ impl SignedControllerStatement {
 
 /// A device-signed narrowing of a consent manifest.
 pub type DeviceNarrowing = Signed<ConsentManifest>;
+
+/// The explicitly opted-in, host-visible consent projection and its holder-bound Biscuit.
+/// The token's signed authority block binds the exact projection; `rtk-policy` imports and
+/// evaluates it. Publication must authenticate the principal, audience, and holder. This wire
+/// value is untrusted until imported; token bytes are deliberately omitted from diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerConsentFilter {
+    pub manifest: ConsentManifest,
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    pub root: [u8; 32],
+    pub holder: [u8; 32],
+    pub audience: String,
+}
+impl core::fmt::Debug for BrokerConsentFilter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BrokerConsentFilter")
+            .field("principal", &self.manifest.principal)
+            .field("version", &self.manifest.version)
+            .finish_non_exhaustive()
+    }
+}

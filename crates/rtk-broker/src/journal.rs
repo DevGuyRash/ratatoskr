@@ -1,0 +1,1244 @@
+//! The broker's journal driver: the authority and execution-evidence journals through
+//! `rtk-store`'s journal-first commit protocol, startup repair, and the restore decision.
+//!
+//! - **Commit (§19, §10.3).** Every authority event and every evidence event goes through
+//!   [`rtk_store::commit_authority_event`] / [`rtk_store::commit_evidence_event`]: validate under
+//!   the scope's fence, append at `applied_through + 1` with a generation check, and apply with
+//!   the broker's handlers in the same primary transaction that advances `applied_through`. The
+//!   requester is acknowledged and the consequence enforced only after that returns: a
+//!   revocation ends sessions, a burn's notice is sequenced, an attempt is acknowledged.
+//! - **Startup repair (JNL-19-STARTUP-REPAIR).** Before serving anything the broker replays every
+//!   journal entry after `applied_through`, for every scope either the journal or the primary's
+//!   scope registry names.
+//! - **Restore (§19).** Each journal's health is inspected ([`rtk_store::inspect_journal`]);
+//!   [`rtk_store::decide_restore`] decides. When either journal is unavailable, has a gap in its
+//!   hash chain, or is behind its last witnessed head, the broker is fail-closed (§19 step 3): no
+//!   dispatch, admission, claims, links, webhooks, bridge posts, notices, E2/E3 attempts or
+//!   authority events; cursor reads only. An incomplete evidence journal also marks every E2/E3
+//!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
+//!   from a backup (`restored = true`) over a `LocalOnly` journal, which can never prove its
+//!   completeness, keeps E2/E3 work and authority changes fail-closed while messages flow
+//!   (§5.1). Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
+//!   heads, completeness is judged against the primary's applied positions, and the gap window
+//!   starts at the epoch (over-marking, never under-marking).
+//!
+//! Failpoints: `journal.before_append`, `journal.after_append`, `journal.after_domain_write`
+//! and `journal.after_apply` (in `rtk-store`), plus `broker.after_authority_commit` before the
+//! broker acts on a committed authority event.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::RwLock;
+
+use rtk_crypto::ComputePool;
+use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, Scope};
+use rtk_store::{
+    AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
+    JournalStore, PrimaryStore, Qualification, RestoreDecision, RestoreFailure, SequencerLease,
+    StateTable, StoreError, decide_restore, evidence_gap_id, inspect_journal, mark_evidence_gaps,
+    replay_journal,
+};
+use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BrokerError, BrokerResult};
+use crate::wire::{decode, encode, state_key};
+
+/// Broker data needed to replay an authority event from the journal alone. Core events that
+/// need no supplement retain their original wire encoding; earlier entries remain readable.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AuthorityData {
+    pub(crate) card: Option<crate::authority::StoredCard>,
+    pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+    pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuthorityRecord {
+    event: AuthorityEvent,
+    data: AuthorityData,
+}
+
+pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
+    let record: AuthorityRecord = decode(body)?;
+    Ok((record.event, record.data))
+}
+
+/// Whether the broker serves, and what it refuses (§19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServingMode {
+    /// Both journals are complete.
+    Serving,
+    /// Restored from a backup over a journal with no independent store, which can never prove
+    /// its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
+    /// and new E2/E3 attempts and authority events are refused; messages flow.
+    EvidenceGap,
+    /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
+    /// head (§19 step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
+    /// notices, E2/E3 attempts or authority events; cursor reads only.
+    FailClosed,
+}
+
+/// The last journal heads the witnesses co-signed (§19: "the journal is complete" means its
+/// hash chain is unbroken and its head is at or beyond the last witnessed head). Checkpointing
+/// journal heads with the witnesses is `rtk-kt`'s; a start (a restore above all) takes the
+/// heads kept apart from the broker, from the witnesses or a peer's mirror, and fails closed
+/// over a journal behind one of them, or when one does not verify.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WitnessedHeads {
+    /// The witnesses and how many independent ones must co-sign a checkpoint.
+    pub policy: rtk_kt::WitnessPolicy,
+    /// The origin of the log the journal heads are checkpointed in.
+    pub origin: String,
+    /// That log's key.
+    pub log_key: rtk_kt::TransparencyPublicKey,
+    /// The authority journal's last witnessed head of each scope.
+    pub authority: Vec<rtk_kt::WitnessedJournalHead>,
+    /// The execution-evidence journal's.
+    pub evidence: Vec<rtk_kt::WitnessedJournalHead>,
+}
+
+impl WitnessedHeads {
+    /// The heads of `kind`'s journal by scope: verified (the checkpoint signed by the log key,
+    /// co-signed by enough independent witnesses, and including the head), or not.
+    fn verified(
+        &self,
+        kind: JournalKind,
+        now: Timestamp,
+    ) -> std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>> {
+        let heads = match kind {
+            JournalKind::Authority => &self.authority,
+            JournalKind::Evidence => &self.evidence,
+        };
+        let mut verified_heads =
+            std::collections::BTreeMap::<Scope, Option<rtk_proto::JournalHead>>::new();
+        for witnessed in heads {
+            let head = witnessed.journal_head;
+            let verified = rtk_kt::check_journal_mirror(
+                witnessed,
+                &head,
+                &self.policy,
+                &self.origin,
+                &self.log_key,
+                now,
+            )
+            .is_ok();
+            let candidate = verified.then_some(head);
+            verified_heads
+                .entry(head.scope)
+                .and_modify(|previous| {
+                    *previous = match (*previous, candidate) {
+                        (Some(old), Some(new))
+                            if old.position == new.position && old.hash != new.hash =>
+                        {
+                            None
+                        }
+                        (Some(old), Some(new)) => Some(if old.position >= new.position {
+                            old
+                        } else {
+                            new
+                        }),
+                        _ => None,
+                    };
+                })
+                .or_insert(candidate);
+        }
+        verified_heads
+    }
+}
+
+/// What a startup found and decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// The mode the broker serves in.
+    pub mode: ServingMode,
+    /// Every journal problem found, by journal and scope.
+    pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
+    /// Every request marked `outcome-unknown: evidence-gap`, by space.
+    pub evidence_gaps: Vec<(SpaceId, EvidenceGap)>,
+}
+
+/// The primary store, the two journals and the serving mode.
+pub(crate) struct Journals<P, J> {
+    pub(crate) primary: P,
+    pub(crate) authority: J,
+    pub(crate) evidence: J,
+    compute: Arc<ComputePool>,
+    registered: std::sync::Mutex<BTreeSet<(u8, Scope)>>,
+    mode: RwLock<ServingMode>,
+    refusal: RwLock<Option<Outcome>>,
+    /// Authority scopes whose primary view may be behind their journal (a commit failed after
+    /// its append might have landed, and replay could not settle it): nothing reads their
+    /// derived state until a replay succeeds.
+    unrepaired: std::sync::Mutex<BTreeSet<Scope>>,
+    /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
+    /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
+    pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
+}
+
+impl<P, J> Journals<P, J> {
+    /// The bounded compute pool.
+    pub(crate) fn compute(&self) -> &Arc<ComputePool> {
+        &self.compute
+    }
+}
+
+/// The primary-side registry of every scope ever journaled, kept so a restore notices a journal
+/// that lost a scope entirely (the journal alone could not say what it no longer has).
+const REGISTRY: &str = "broker.scope-registry";
+
+fn kind_tag(kind: JournalKind) -> u8 {
+    match kind {
+        JournalKind::Authority => 0,
+        JournalKind::Evidence => 1,
+    }
+}
+
+impl<P, J> Journals<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    pub(crate) fn new(primary: P, authority: J, evidence: J, compute: Arc<ComputePool>) -> Self {
+        Self {
+            primary,
+            authority,
+            evidence,
+            compute,
+            registered: std::sync::Mutex::new(BTreeSet::new()),
+            mode: RwLock::new(ServingMode::FailClosed),
+            refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
+            unrepaired: std::sync::Mutex::new(BTreeSet::new()),
+            pending_e1: std::sync::Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// The current serving mode.
+    pub(crate) fn mode(&self) -> ServingMode {
+        *self.mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_mode(&self, mode: ServingMode) {
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub(crate) fn restore_refusal(&self) -> Outcome {
+        self.refusal
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or(Outcome::JournalUnavailable)
+    }
+
+    /// Refuse when the broker is fail-closed: everything but cursor reads.
+    pub(crate) fn require_not_fail_closed(&self) -> BrokerResult<()> {
+        if self.mode() == ServingMode::FailClosed {
+            return Err(BrokerError::refused(self.restore_refusal()));
+        }
+        Ok(())
+    }
+
+    /// Refuse an authority event unless both journals are complete.
+    fn require_serving(&self) -> BrokerResult<()> {
+        if self.mode() != ServingMode::Serving {
+            return Err(BrokerError::refused(self.restore_refusal()));
+        }
+        Ok(())
+    }
+
+    fn journal(&self, kind: JournalKind) -> &J {
+        match kind {
+            JournalKind::Authority => &self.authority,
+            JournalKind::Evidence => &self.evidence,
+        }
+    }
+
+    /// Record `(kind, scope)` in the primary's scope registry before its first append.
+    async fn ensure_registered(&self, kind: JournalKind, scope: Scope) -> BrokerResult<()> {
+        let entry = (kind_tag(kind), scope);
+        if self
+            .registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&entry)
+        {
+            return Ok(());
+        }
+        let mut tx = self
+            .primary
+            .begin_apply(JournalKind::Authority, Scope::Deployment, None)
+            .await?;
+        let key = state_key(REGISTRY, &[]);
+        let mut set: BTreeSet<(u8, Scope)> = match tx.get(key).await? {
+            Some(bytes) => decode(&bytes)?,
+            None => BTreeSet::new(),
+        };
+        if set.insert(entry) {
+            tx.put(key, encode(&set)?).await?;
+            tx.commit().await?;
+        } else {
+            drop(tx);
+        }
+        self.registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entry);
+        Ok(())
+    }
+
+    async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
+        match self
+            .primary
+            .state(
+                JournalKind::Authority,
+                Scope::Deployment,
+                state_key(REGISTRY, &[]),
+            )
+            .await?
+        {
+            Some(bytes) => decode(&bytes),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
+    /// Commit an authority event journal-first and apply it. `validate` runs under the scope's
+    /// fence after any catch-up and before the append; nothing is acknowledged before this
+    /// returns.
+    ///
+    /// The durable append is the commit point (§19), so a failure after it (the apply, or the
+    /// primary commit) does not mean the event did not happen: the scope is settled from its
+    /// journal before answering, and an event the journal holds is answered as committed. When
+    /// the scope cannot be settled, it stays blocked (every read of its derived state refuses
+    /// `journal-unavailable`) until a replay succeeds, so nothing acts on the stale view.
+    pub(crate) async fn commit_authority<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
+        self.commit_authority_keyed(lease, event, event.dedup_key()?, validate)
+            .await
+    }
+
+    /// [`Journals::commit_authority`] under the deduplication key `key`, for an event whose own
+    /// content does not tell one occurrence from the next (a principal listed, unlisted and
+    /// listed again): the key names the occurrence, so a retry of it is recognized and a later
+    /// one is not mistaken for it.
+    pub(crate) async fn commit_authority_keyed<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        key: rtk_proto::DedupKey,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
+        self.commit_authority_data(lease, event, key, AuthorityData::default(), validate)
+            .await
+    }
+
+    pub(crate) async fn commit_authority_data<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        key: rtk_proto::DedupKey,
+        data: AuthorityData,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
+        let body = encode(&AuthorityRecord {
+            event: event.clone(),
+            data,
+        })?;
+        self.commit_authority_body(lease, event.scope(), key, body, validate)
+            .await
+    }
+
+    pub(crate) async fn commit_authority_body<V>(
+        &self,
+        lease: SequencerLease,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+        body: Vec<u8>,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+    {
+        self.require_serving()?;
+        self.settle(scope).await?;
+        self.ensure_registered(JournalKind::Authority, scope)
+            .await?;
+        let before = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?
+            .position;
+        // Keep the scope blocked from before the first possibly durable write until its
+        // application is known complete. Dropping this future at any await must not leave a
+        // committed suffix invisible to the next operation.
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope);
+        let outcome = match rtk_store::commit_journal_first(
+            &self.primary,
+            &self.authority,
+            JournalKind::Authority,
+            lease,
+            (scope, key, body),
+            validate,
+            &apply_authority::<P::ApplyTxn>,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                self.unrepaired
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&scope);
+                outcome
+            }
+            Err(error) => {
+                self.repair(scope).await?;
+                match self.appended(scope, before, key).await? {
+                    // Durable in the journal and now applied: committed.
+                    Some(entry) => AppendOutcome::Committed(entry.head()),
+                    None => return Err(journal_error(error)),
+                }
+            }
+        };
+        rtk_env::failpoint!("broker.after_authority_commit")
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        Ok(outcome)
+    }
+
+    /// Whether `scope`'s derived state may be behind its authority journal.
+    pub(crate) fn needs_repair(&self, scope: Scope) -> bool {
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&scope)
+    }
+
+    /// Recovery reads must honor burns at their durable commit point even when the primary
+    /// cannot apply them. Read the journal itself; unavailable evidence never permits release.
+    pub(crate) async fn journaled_burns(
+        &self,
+        space: SpaceId,
+        requested: &BTreeSet<rtk_types::Seq>,
+    ) -> BrokerResult<BTreeSet<rtk_types::Seq>> {
+        let mut burns = BTreeSet::new();
+        let mut from = 1;
+        // Keep only this bounded release page, regardless of the space's journal length.
+        while burns.len() < requested.len() {
+            let entries = self
+                .authority
+                .read_from(Scope::Space(space), from, 128)
+                .await
+                .map_err(journal_error)?;
+            let Some(last) = entries.last() else { break };
+            from = last
+                .position()
+                .checked_add(1)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+            for entry in entries {
+                if let AuthorityEvent::Burn(notice) = authority_record(entry.body())?.0
+                    && requested.contains(&notice.seq)
+                {
+                    burns.insert(notice.seq);
+                }
+            }
+        }
+        Ok(burns)
+    }
+
+    /// Repair `scope` if it needs it; `journal-unavailable` while it cannot be.
+    pub(crate) async fn settle(&self, scope: Scope) -> BrokerResult<()> {
+        if self.needs_repair(scope) {
+            self.repair(scope).await?;
+        }
+        Ok(())
+    }
+
+    /// Apply every authority-journal entry of `scope` past the primary's `applied_through`
+    /// (§19). The scope stays blocked while this fails.
+    pub(crate) async fn repair(&self, scope: Scope) -> BrokerResult<()> {
+        self.unrepaired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope);
+        let replayed = replay_journal(
+            &self.primary,
+            &self.authority,
+            JournalKind::Authority,
+            scope,
+            &apply_authority::<P::ApplyTxn>,
+        )
+        .await;
+        let mut unrepaired = self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
+        if replayed.is_ok() {
+            unrepaired.remove(&scope);
+            Ok(())
+        } else {
+            unrepaired.insert(scope);
+            tracing::warn!(
+                ?scope,
+                "the authority journal could not be applied; scope blocked"
+            );
+            Err(BrokerError::refused(Outcome::JournalUnavailable))
+        }
+    }
+
+    /// Whether `scope`'s authority journal holds an entry carrying `key`.
+    pub(crate) async fn holds(&self, scope: Scope, key: rtk_proto::DedupKey) -> BrokerResult<bool> {
+        Ok(self.appended(scope, 0, key).await?.is_some())
+    }
+
+    /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.
+    async fn appended(
+        &self,
+        scope: Scope,
+        after: u64,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<Option<JournalEntry>> {
+        let mut from = after.saturating_add(1);
+        loop {
+            let entries = self
+                .authority
+                .read_from(scope, from, 128)
+                .await
+                .map_err(journal_error)?;
+            let Some(last) = entries.last().map(JournalEntry::position) else {
+                return Ok(None);
+            };
+            if let Some(entry) = entries.into_iter().find(|entry| entry.dedup_key() == key) {
+                return Ok(Some(entry));
+            }
+            from = last.saturating_add(1);
+        }
+    }
+
+    /// Settle any durable E1 append before another writer can use its sequence or ledger state.
+    pub(crate) async fn repair_evidence(&self, space: SpaceId, acquired: bool) -> BrokerResult<()> {
+        if !acquired
+            && !self
+                .pending_e1
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&space)
+        {
+            return Ok(());
+        }
+        replay_journal(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            Scope::Space(space),
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
+        Ok(())
+    }
+
+    pub(crate) async fn commit_e1(
+        &self,
+        lease: SequencerLease,
+        record: crate::e1::Record,
+        before_state: Vec<u8>,
+        before_ledger: Option<Vec<u8>>,
+    ) -> BrokerResult<AppendOutcome> {
+        // A backup without independent evidence cannot prove an approval still unused.
+        self.require_serving()?;
+        let space = record.operation.space;
+        let scope = Scope::Space(space);
+        self.ensure_registered(JournalKind::Evidence, scope).await?;
+        let state_key = record.state_key;
+        let ledger_key = crate::budget::key(&record.operation.ledger);
+        let approvals = record.approvals.clone();
+        let key = crate::e1::key(record.item.dedup_key);
+        let expected_operation = record.operation.clone();
+        let expected_approvals = record.approvals.clone();
+        let body = encode(&crate::e1::Envelope { e1: record })?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(space);
+        let outcome = rtk_store::commit_journal_first(
+            &self.primary,
+            &self.evidence,
+            JournalKind::Evidence,
+            lease,
+            (scope, key, body),
+            move |tx| {
+                Box::pin(async move {
+                    if tx.get_sequenced(StateTable::Registers, state_key).await?
+                        != Some(before_state)
+                        || tx
+                            .get_sequenced(StateTable::LedgerSlices, ledger_key)
+                            .await?
+                            != before_ledger
+                    {
+                        return Err(StoreError::Fenced);
+                    }
+                    for approval in approvals {
+                        if tx
+                            .get(crate::wire::state_key("approval", &approval.0))
+                            .await?
+                            .is_some()
+                        {
+                            return Err(StoreError::Refused(Outcome::PolicyDenied));
+                        }
+                    }
+                    Ok(())
+                })
+            },
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)?;
+        self.pending_e1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&space);
+        if let AppendOutcome::Deduplicated(entry) = &outcome {
+            let prior: crate::e1::Envelope = decode(entry.body())?;
+            if prior.e1.operation != expected_operation || prior.e1.approvals != expected_approvals
+            {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Commit an execution-evidence event journal-first (§10.3): the attempt is committed when
+    /// its append is durable, and only then acknowledged. New attempts are refused unless the
+    /// broker is fully serving.
+    pub(crate) async fn commit_evidence<V>(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+        event: &EvidenceEvent,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
+    {
+        self.require_not_fail_closed()?;
+        if let EvidenceEvent::Attempt(attempt) = event {
+            // A request marked by restore stays `outcome-unknown: evidence-gap` until a
+            // reconciler resolves it; no executor re-executes it (§10.3).
+            let request = attempt.record().statement.request_id;
+            if self
+                .primary
+                .state(
+                    JournalKind::Evidence,
+                    Scope::Space(space),
+                    evidence_gap_id(request),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                }));
+            }
+            if self.mode() != ServingMode::Serving {
+                // An evidence journal that cannot be shown complete takes no new attempts.
+                return Err(BrokerError::refused(self.restore_refusal()));
+            }
+        }
+        self.ensure_registered(JournalKind::Evidence, Scope::Space(space))
+            .await?;
+        rtk_store::commit_evidence_event(
+            &self.primary,
+            &self.evidence,
+            space,
+            lease,
+            event,
+            self.compute.clone(),
+            validate,
+            &apply_evidence::<P::ApplyTxn>,
+        )
+        .await
+        .map_err(journal_error)
+    }
+
+    /// Record a reconciler's admitted device key in the space's evidence state, so its signed
+    /// resolutions verify (§10.2). The caller checked the `reconcile` right.
+    pub(crate) async fn admit_reconciler(
+        &self,
+        space: SpaceId,
+        lease: SequencerLease,
+        device: DeviceId,
+        key: rtk_crypto::VerifyingKey,
+    ) -> BrokerResult<()> {
+        let mut tx = self
+            .primary
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), Some(lease))
+            .await?;
+        tx.put(rtk_store::device_key_id(device), key.to_bytes().to_vec())
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Read an authority-derived state record (`journal-unavailable` while its scope cannot be
+    /// repaired).
+    pub(crate) async fn authority_state(
+        &self,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<Option<Vec<u8>>> {
+        self.settle(scope).await?;
+        Ok(self
+            .primary
+            .state(JournalKind::Authority, scope, key)
+            .await?)
+    }
+
+    /// Whether `device` (of `principal`) or `principal` is revoked, from the applied authority
+    /// journal.
+    pub(crate) async fn is_revoked(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        let scope = Scope::Principal(principal);
+        Ok(self
+            .authority_state(scope, revoked_device_key(device))
+            .await?
+            .is_some()
+            || self
+                .authority_state(scope, revoked_principal_key())
+                .await?
+                .is_some())
+    }
+
+    /// Startup: repair every scope, inspect both journals against their last witnessed heads
+    /// (when given), and decide the serving mode.
+    pub(crate) async fn restore(
+        &self,
+        restored: bool,
+        witnessed: Option<&WitnessedHeads>,
+        now: Timestamp,
+    ) -> RestoreReport {
+        let registry = self.registry().await.unwrap_or_default();
+        let mut failures = Vec::new();
+        let mut healths = Vec::new();
+        let mut evidence_heads = std::collections::BTreeMap::new();
+        for kind in [JournalKind::Authority, JournalKind::Evidence] {
+            let journal = self.journal(kind);
+            let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
+            // A restored independent journal needs independently retained completeness
+            // evidence. An explicitly supplied but incomplete anchor bundle cannot silently
+            // downgrade to the local-only exception of §5.1.
+            let anchors_required = restored
+                && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
+            if anchors_required && heads.is_empty() {
+                failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
+                healths.push((kind, JournalHealth::unavailable()));
+            }
+            // A scope with a witnessed head is inspected even when neither the journal nor
+            // the (possibly older) primary names it any more.
+            let mut scopes: BTreeSet<Scope> = registry
+                .iter()
+                .filter(|(tag, _)| *tag == kind_tag(kind))
+                .map(|(_, scope)| *scope)
+                .chain(heads.keys().copied())
+                .collect();
+            match journal.scopes().await {
+                Ok(listed) => scopes.extend(listed),
+                Err(_) => {
+                    failures.push((kind, Scope::Deployment, RestoreFailure::Unavailable));
+                    healths.push((kind, JournalHealth::unavailable()));
+                    continue;
+                }
+            }
+            for scope in scopes {
+                let health = match heads.get(&scope) {
+                    // Witness evidence that does not verify cannot show completeness.
+                    Some(None) => {
+                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        healths.push((kind, JournalHealth::unavailable()));
+                        continue;
+                    }
+                    Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
+                    None if anchors_required => {
+                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        healths.push((kind, JournalHealth::unavailable()));
+                        continue;
+                    }
+                    None => self.repair_scope(kind, scope, None).await,
+                };
+                for failure in health.failures() {
+                    failures.push((kind, scope, failure.clone()));
+                }
+                healths.push((kind, health));
+            }
+            if kind == JournalKind::Evidence {
+                evidence_heads = heads;
+            }
+            self.registered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(registry.iter().copied());
+        }
+        let mut worst = Vec::new();
+        for kind in [JournalKind::Authority, JournalKind::Evidence] {
+            let found = healths
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .find(|(_, h)| !h.complete())
+                .map(|(_, h)| h.clone());
+            worst.push(match found {
+                Some(health) => health,
+                // No scope failed: the journal's (empty) deployment scope stands for it, so an
+                // unreachable journal still reads as unavailable.
+                None => inspect_journal(self.journal(kind), Scope::Deployment, 0, None).await,
+            });
+        }
+        let qualification = |journal: &J| {
+            if restored {
+                journal.qualification()
+            } else {
+                // A LocalOnly journal is a failure only for a restore from backup.
+                Qualification::Independent {
+                    kind: rtk_store::IndependentKind::PostgresSynchronous,
+                }
+            }
+        };
+        let decision = decide_restore(
+            &worst[0],
+            &worst[1],
+            qualification(&self.authority),
+            qualification(&self.evidence),
+            Vec::new(),
+        );
+        if restored {
+            if self.authority.qualification() == Qualification::LocalOnly {
+                failures.push((
+                    JournalKind::Authority,
+                    Scope::Deployment,
+                    RestoreFailure::LocalOnly,
+                ));
+            }
+            if self.evidence.qualification() == Qualification::LocalOnly {
+                failures.push((
+                    JournalKind::Evidence,
+                    Scope::Deployment,
+                    RestoreFailure::LocalOnly,
+                ));
+            }
+        }
+        let mode = if decision.local_only() {
+            ServingMode::EvidenceGap
+        } else if matches!(decision, RestoreDecision::Serve) {
+            ServingMode::Serving
+        } else {
+            ServingMode::FailClosed
+        };
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = decision.refusal();
+        // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
+        // complete (§19 step 4), not because the authority journal could not.
+        let evidence_incomplete = match &decision {
+            RestoreDecision::Serve => false,
+            RestoreDecision::FailClosed {
+                failures: decided, ..
+            } => decided
+                .iter()
+                .any(|(kind, _)| *kind == JournalKind::Evidence),
+        };
+        let mut evidence_gaps = Vec::new();
+        if evidence_incomplete {
+            evidence_gaps = self.mark_gaps(&evidence_heads).await;
+        }
+        self.set_mode(mode);
+        RestoreReport {
+            mode,
+            failures,
+            evidence_gaps,
+        }
+    }
+
+    /// Replay one scope past `applied_through` and inspect its chain, against its last
+    /// witnessed head when there is one.
+    async fn repair_scope(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        witnessed: Option<rtk_proto::JournalHead>,
+    ) -> JournalHealth {
+        let journal = self.journal(kind);
+        let replayed = match kind {
+            JournalKind::Authority => {
+                replay_journal(
+                    &self.primary,
+                    journal,
+                    kind,
+                    scope,
+                    &apply_authority::<P::ApplyTxn>,
+                )
+                .await
+            }
+            JournalKind::Evidence => {
+                replay_journal(
+                    &self.primary,
+                    journal,
+                    kind,
+                    scope,
+                    &apply_evidence::<P::ApplyTxn>,
+                )
+                .await
+            }
+        };
+        let applied = match self.primary.applied_head(kind, scope).await {
+            Ok(head) => head.position,
+            Err(_) => return JournalHealth::unavailable(),
+        };
+        let health = inspect_journal(journal, scope, applied, witnessed).await;
+        match replayed {
+            Ok(()) => health,
+            Err(StoreError::Unavailable) => JournalHealth::unavailable(),
+            Err(_) if health.complete() => {
+                // Replay refused a suffix the inspection could not see (for example a primary
+                // ahead of the journal): never treat that as complete.
+                inspect_journal(journal, scope, u64::MAX, witnessed).await
+            }
+            Err(_) => health,
+        }
+    }
+
+    /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
+    /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
+    /// configured, so the window starts at the epoch.
+    async fn mark_gaps(
+        &self,
+        witnessed: &std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>>,
+    ) -> Vec<(SpaceId, EvidenceGap)> {
+        let mut spaces = BTreeSet::new();
+        if let Ok(claims) = self.primary.claims_since(Timestamp::UNIX_EPOCH).await {
+            spaces.extend(claims.into_iter().map(|(space, _)| space));
+        }
+        let mut gaps = Vec::new();
+        for space in spaces {
+            let witness = witnessed.get(&Scope::Space(space)).copied().flatten();
+            if let Ok(marked) = mark_evidence_gaps(
+                &self.primary,
+                &self.evidence,
+                space,
+                Timestamp::UNIX_EPOCH,
+                witness,
+            )
+            .await
+            {
+                gaps.extend(marked.into_iter().map(|gap| (space, gap)));
+            }
+        }
+        gaps
+    }
+}
+
+fn journal_error(error: StoreError) -> BrokerError {
+    match error {
+        StoreError::Invalid(_) | StoreError::Backend(_) => {
+            BrokerError::refused(Outcome::JournalUnavailable)
+        }
+        other => BrokerError::from(other),
+    }
+}
+
+/// The state key a device revocation is recorded under (in the principal's scope).
+pub(crate) fn revoked_device_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("revoked-device", device.as_bytes())
+}
+
+/// The state key a principal revocation is recorded under (in the principal's scope).
+pub(crate) fn revoked_principal_key() -> rtk_proto::DedupKey {
+    state_key("revoked-principal", &[])
+}
+
+pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::DedupKey) {
+    let key = match target {
+        RevocationTarget::Device { device, .. } => revoked_device_key(*device),
+        RevocationTarget::Principal(_) => revoked_principal_key(),
+        RevocationTarget::Secret { handle, .. } => state_key("revoked-secret", handle.as_bytes()),
+        RevocationTarget::ExternalBinding { key, .. } => {
+            state_key("revoked-binding", key.as_bytes())
+        }
+    };
+    let scope = match target {
+        RevocationTarget::Device { principal, .. }
+        | RevocationTarget::ExternalBinding { principal, .. }
+        | RevocationTarget::Principal(principal) => Scope::Principal(*principal),
+        RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+    };
+    (scope, key)
+}
+
+/// The state key of a space's current broker-enforced policy.
+pub(crate) fn policy_key() -> rtk_proto::DedupKey {
+    state_key("policy", &[])
+}
+
+/// The state key of a principal's broker-enforced consent filter.
+pub(crate) fn consent_filter_key() -> rtk_proto::DedupKey {
+    state_key("consent-filter", &[])
+}
+
+/// The state key of a principal's visibility (in the principal's scope).
+pub(crate) fn visibility_key() -> rtk_proto::DedupKey {
+    state_key("visibility", &[])
+}
+
+/// The state key of a principal's directory card (in the principal's scope).
+pub(crate) fn card_key() -> rtk_proto::DedupKey {
+    state_key("card", &[])
+}
+
+/// The state key of a link's end (in its space's scope).
+pub(crate) fn link_ended_key(link: rtk_types::LinkId) -> rtk_proto::DedupKey {
+    state_key("link-ended", link.as_bytes())
+}
+
+/// The state key of a registration's removal (in its space's scope).
+pub(crate) fn registration_removed_key(
+    registration: rtk_types::RegistrationId,
+) -> rtk_proto::DedupKey {
+    state_key("registration-removed", registration.as_bytes())
+}
+
+/// The state key of a burn record.
+pub(crate) fn burn_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    state_key("burn", &seq.0.to_be_bytes())
+}
+
+/// The key of a space's sequencing state in its `Registers` table.
+pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
+    state_key("space-state", &[])
+}
+
+/// A space's sequencing state, read and written under its fence in every sequenced
+/// transaction (§19: decisions re-read stored state under the lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SpaceState {
+    /// The next sequence number (mirrors the store's own counter; checked on every append).
+    pub(crate) next_seq: rtk_types::Seq,
+    /// The space's current MLS epoch.
+    pub(crate) epoch: u64,
+    /// The roster version: bumped by every membership commit.
+    pub(crate) roster_version: u64,
+    /// The policy generation in force.
+    pub(crate) policy_generation: rtk_types::Generation,
+    /// The authority-journal position through which notices have been sequenced.
+    pub(crate) noticed_through: u64,
+}
+
+impl Default for SpaceState {
+    fn default() -> Self {
+        Self {
+            next_seq: rtk_types::Seq(1),
+            epoch: 0,
+            roster_version: 0,
+            policy_generation: rtk_types::Generation(0),
+            noticed_through: 0,
+        }
+    }
+}
+
+/// What the evidence apply handler keeps of an attempt (the broker-visible metadata only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttemptSummary {
+    pub(crate) request: rtk_types::RequestId,
+    pub(crate) effect_id: rtk_types::EffectId,
+    pub(crate) claim_generation: rtk_types::Generation,
+    pub(crate) executor: DeviceId,
+    pub(crate) effect_class: rtk_types::EffectClass,
+}
+
+fn store_invalid(error: impl std::fmt::Display) -> StoreError {
+    StoreError::Invalid(error.to_string())
+}
+
+fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+    rtk_codec::to_vec(value).map_err(store_invalid)
+}
+
+/// The authority apply handler: derive the primary's view from one committed entry.
+fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
+    Box::pin(async move {
+        if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
+            let key = crate::authority::principal_status_key(record.status.statement.org);
+            return tx.put(key, store_encode(&record.status)?).await;
+        }
+        let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(card) = data.card {
+            tx.put(card_key(), store_encode(&card)?).await?;
+        }
+        if let Some(credential) = data.credential {
+            tx.put(
+                crate::authority::credential_key(),
+                store_encode(&credential)?,
+            )
+            .await?;
+        }
+        if let Some(delivery) = data.delivery {
+            tx.put_sequenced(
+                StateTable::Registers,
+                crate::delivery_outcome::key(delivery.target.seq),
+                store_encode(&delivery)?,
+            )
+            .await?;
+            if delivery.burned {
+                // The journaled history now owns these decisions, including on restore.
+                // Reclaim the per-recipient rows and candidate list atomically with it.
+                let candidates_key = crate::delivery_outcome::candidates_key(delivery.target.seq);
+                let mut devices = tx
+                    .get_sequenced(StateTable::Registers, candidates_key)
+                    .await?
+                    .map(|bytes| decode::<BTreeSet<DeviceId>>(&bytes).map_err(store_invalid))
+                    .transpose()?
+                    .unwrap_or_default();
+                devices.extend(delivery.delivered);
+                for device in devices {
+                    tx.delete_sequenced(
+                        StateTable::Registers,
+                        crate::delivery_outcome::recipient_key(delivery.target.seq, device),
+                    )
+                    .await?;
+                }
+                tx.delete_sequenced(StateTable::Registers, candidates_key)
+                    .await?;
+            }
+        }
+        match &event {
+            AuthorityEvent::Revocation { target, at, .. } => {
+                let (_, key) = revocation_state(target);
+                tx.put(key, store_encode(at)?).await
+            }
+            AuthorityEvent::Burn(notice) => {
+                tx.burn_ciphertext(notice.seq).await?;
+                tx.put(burn_key(notice.seq), store_encode(notice)?).await
+            }
+            AuthorityEvent::PolicyGeneration {
+                generation, policy, ..
+            } => {
+                tx.put(policy_key(), policy.clone()).await?;
+                let mut state: SpaceState = match tx
+                    .get_sequenced(StateTable::Registers, space_state_key())
+                    .await?
+                {
+                    Some(bytes) => rtk_codec::from_slice(&bytes).map_err(store_invalid)?,
+                    None => SpaceState::default(),
+                };
+                state.policy_generation = *generation;
+                tx.put_sequenced(
+                    StateTable::Registers,
+                    space_state_key(),
+                    store_encode(&state)?,
+                )
+                .await
+            }
+            AuthorityEvent::ConsentFilterChange {
+                version, filter, ..
+            } => {
+                tx.put(consent_filter_key(), store_encode(&(*version, filter))?)
+                    .await
+            }
+            AuthorityEvent::VisibilityChange { visibility, .. } => {
+                tx.put(visibility_key(), store_encode(visibility)?).await
+            }
+            AuthorityEvent::LinkEnded { link, end, .. } => {
+                tx.put(link_ended_key(*link), store_encode(end)?).await
+            }
+            AuthorityEvent::RegistrationRemoved {
+                registration, kind, ..
+            } => {
+                tx.put(registration_removed_key(*registration), store_encode(kind)?)
+                    .await
+            }
+            AuthorityEvent::DeviceRemoval { device, .. } => {
+                tx.put(state_key("device-removed", device.as_bytes()), Vec::new())
+                    .await
+            }
+            // Hosted services replay every event through Authority::committed. The journal
+            // retains independent objects and their ordering; a latest-per-category row
+            // cannot represent that state and must not be treated as a restore projection.
+            _ => Ok(()),
+        }
+    })
+}
+
+/// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
+/// resolutions (which clear an evidence-gap mark) and approval consumptions.
+fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
+    Box::pin(async move {
+        if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
+            return crate::e1::apply(tx, envelope.e1).await;
+        }
+        let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
+        match &event {
+            EvidenceEvent::Attempt(attempt) => {
+                let record = &attempt.record().statement;
+                // These consumptions share the attempt's one durable append (§6.9). Replay
+                // must reconstruct them before another executor can claim the approval.
+                for approval in attempt.approvals() {
+                    tx.put(
+                        state_key("approval", &approval.0),
+                        store_encode(&(record.request_id, record.time, entry.dedup_key()))?,
+                    )
+                    .await?;
+                }
+                let summary = AttemptSummary {
+                    request: record.request_id,
+                    effect_id: record.effect_id,
+                    claim_generation: record.claim_generation,
+                    executor: record.executor,
+                    effect_class: record.effect_class,
+                };
+                tx.put(
+                    state_key("attempt", record.attempt_id.as_bytes()),
+                    store_encode(&summary)?,
+                )
+                .await
+            }
+            EvidenceEvent::Outcome(outcome) => {
+                let record = &outcome.statement;
+                tx.put(
+                    state_key("outcome", record.attempt_id.as_bytes()),
+                    store_encode(&(record.status, record.details_seq))?,
+                )
+                .await
+            }
+            EvidenceEvent::Reconciliation(resolution) => {
+                let record = &resolution.statement;
+                tx.put(
+                    state_key("reconciliation", record.attempt_id.as_bytes()),
+                    store_encode(&record.resolution)?,
+                )
+                .await?;
+                tx.delete(evidence_gap_id(record.request_id)).await
+            }
+            EvidenceEvent::ApprovalConsumption(consumption) => {
+                tx.put(
+                    state_key("approval", &consumption.approval.0),
+                    store_encode(&(consumption.request_id, consumption.time))?,
+                )
+                .await
+            }
+        }
+    })
+}

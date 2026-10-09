@@ -212,7 +212,7 @@ impl SequencedTxn for SqliteSequencedTxn {
                     ));
                 }
                 db.execute(
-                    "INSERT INTO queue_pointers VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+                    "INSERT INTO queue_pointers SELECT ?1,?2,?3 WHERE ?3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2),0) ON CONFLICT DO NOTHING",
                     params![
                         s.as_bytes(),
                         pointer.recipient.as_bytes(),
@@ -247,6 +247,16 @@ impl SequencedTxn for SqliteSequencedTxn {
     async fn queue(&mut self, recipient: DeviceId) -> StoreResult<Vec<Seq>> {
         let s = self.space;
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
+    }
+    async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
+        let space = self.space;
+        self.session.call(move |db| {
+            let removed = db.execute(
+                "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq <= (SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2)",
+                params![space.as_bytes(), recipient.as_bytes()],
+            ).map_err(sqlite_error)?;
+            Ok(removed as u64)
+        }).await
     }
     async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
         let s = self.space;
@@ -483,6 +493,44 @@ impl JournalApplier for SqlitePrimaryStore {
     }
 }
 impl ApplyTxn for SqliteApplyTxn {
+    async fn apply_sequenced(
+        &mut self,
+        item: SequencedItem,
+        recipients: Vec<DeviceId>,
+        acknowledgement: Vec<u8>,
+    ) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session.call(move |db| {
+            if space_scope(scope)? != item.space { return Err(StoreError::Invalid("message scope mismatch".into())); }
+            let space = item.space;
+            let prior: Option<(i64, i64, Vec<u8>, bool)> = db.query_row(
+                "SELECT seq,generation,ciphertext,burned FROM space_log WHERE space_id=?1 AND dedup_key=?2",
+                params![space.as_bytes(), item.dedup_key.0], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+            ).optional().map_err(sqlite_error)?;
+            if let Some((seq, generation, ciphertext, burned)) = prior {
+                if seq != u64_i64(item.seq.0,"sequence")? || generation != u64_i64(item.generation.0,"generation")?
+                    || (!burned && ciphertext != item.ciphertext) {
+                    return Err(StoreError::Invalid("journaled message conflict".into()));
+                }
+                let saved: Vec<u8> = db.query_row("SELECT value FROM sequenced_dedup WHERE space_id=?1 AND dedup_key=?2",
+                    params![space.as_bytes(),item.dedup_key.0], |r|r.get(0)).map_err(sqlite_error)?;
+                if saved != acknowledgement { return Err(StoreError::Invalid("acknowledgement conflict".into())); }
+                return Ok(());
+            }
+            let seq = u64_i64(item.seq.0,"sequence")?;
+            let next=seq.checked_add(1).ok_or_else(||StoreError::Invalid("sequence overflow".into()))?;
+            db.execute("INSERT INTO space_log(space_id,seq,generation,dedup_key,ciphertext) VALUES (?1,?2,?3,?4,?5)",
+                params![space.as_bytes(),seq,u64_i64(item.generation.0,"generation")?,item.dedup_key.0,item.ciphertext]).map_err(sqlite_error)?;
+            db.execute("UPDATE sequencer SET next_seq=MAX(next_seq,?2) WHERE space_id=?1",params![space.as_bytes(),next]).map_err(sqlite_error)?;
+            db.execute("INSERT INTO sequenced_dedup(space_id,dedup_key,value) VALUES (?1,?2,?3)",params![space.as_bytes(),item.dedup_key.0,acknowledgement]).map_err(sqlite_error)?;
+            for recipient in recipients {
+                db.execute("INSERT INTO queue_pointers SELECT ?1,?2,?3 WHERE ?3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=?1 AND recipient=?2),0) ON CONFLICT DO NOTHING",
+                    params![space.as_bytes(),recipient.as_bytes(),seq]).map_err(sqlite_error)?;
+            }
+            Ok(())
+        }).await
+    }
+
     async fn claims(&mut self) -> StoreResult<Vec<SeqClaim>> {
         let Scope::Space(space) = self.head.scope else {
             return Ok(Vec::new());
@@ -549,6 +597,19 @@ impl ApplyTxn for SqliteApplyTxn {
         let scope = self.head.scope;
         self.session
             .call(move |db| write_state(db, space_scope(scope)?, table, key, &value))
+            .await
+    }
+    async fn delete_sequenced(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    &format!("DELETE FROM {} WHERE space_id=?1 AND key=?2", table.name()),
+                    params![space_scope(scope)?.as_bytes(), key.0],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
             .await
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {

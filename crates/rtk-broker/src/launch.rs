@@ -1,0 +1,442 @@
+//! Building a broker from its configuration: the binary's path. The concrete store types are
+//! chosen here, at startup; everything else is generic over the store traits.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use rtk_env::{Clock, SystemClock};
+use rtk_kt::{IndependenceStatement, OperatorStatement};
+use rtk_net::tls::TlsIdentity;
+use rtk_proto::BrokerId;
+use rtk_store::{
+    JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use zeroize::Zeroizing;
+
+use crate::broker::BrokerBuilder;
+use crate::config::{BrokerConfig, JournalTarget, LeaseConfig, OperatorConfig, StoreConfig};
+use crate::error::{BrokerError, BrokerResult};
+use crate::journal::{RestoreReport, ServingMode};
+use crate::keys::BrokerKeys;
+use crate::lease::Leases;
+use crate::push::{FCM_ENDPOINT, Fcm, ProviderPush};
+use crate::wire::{TrustAnchor, decode};
+
+/// The KT checkpoint signer's key name.
+const KT_KEY_NAME: &str = "rtk.broker.kt";
+/// The KT log's origin.
+const KT_ORIGIN: &str = "rtk.broker/kt/1";
+
+type Stop = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// A broker started from its configuration.
+pub struct Launched {
+    /// The address it listens on.
+    pub local_addr: SocketAddr,
+    /// Its broker ID.
+    pub broker_id: BrokerId,
+    /// What its startup repair and restore check found.
+    pub report: RestoreReport,
+    stop: Stop,
+}
+
+impl Launched {
+    /// The serving mode it started in.
+    pub fn mode(&self) -> ServingMode {
+        self.report.mode
+    }
+
+    /// Stop it and wait for every task to end.
+    pub async fn shutdown(self) {
+        (self.stop)().await;
+    }
+}
+
+/// The signed operator statement's content from the configuration (§3.8): retention per
+/// metadata category, storage encryption, backup retention *B*, roles, legal-demand policy and
+/// transparency-report cadence.
+pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
+    OperatorStatement {
+        operator: config.operator.clone(),
+        jurisdiction: config.jurisdiction.clone(),
+        independence: IndependenceStatement::default(),
+        client_ip_retention: config.client_ip_retention.clone(),
+        session_log_retention: config.session_log_retention.clone(),
+        audit_log_retention: config.audit_log_retention.clone(),
+        delivery_record_retention: config.delivery_record_retention.clone(),
+        link_webhook_log_retention: config.link_webhook_log_retention.clone(),
+        join_request_retention: config.join_request_retention.clone(),
+        call_metadata_retention: config.call_metadata_retention.clone(),
+        roles: config.roles.iter().copied().collect(),
+        at_rest_encryption: config.at_rest_encryption.clone(),
+        backup_retention_ms: config
+            .backup_retention_days
+            .map(|days| days.saturating_mul(86_400_000)),
+        legal_demand_policy: config.legal_demand_policy.clone(),
+        transparency_report_cadence: config.transparency_report_cadence.clone(),
+        gateway_configs: Vec::new(),
+    }
+}
+
+fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
+    std::fs::read(path)
+        .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))
+}
+
+fn tls_config(
+    config: &BrokerConfig,
+    clock: Arc<dyn Clock>,
+) -> BrokerResult<Arc<rustls::ServerConfig>> {
+    let cert_pem = read(&config.state_path(&config.server.tls_cert))?;
+    let mut chain = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(&cert_pem) {
+        chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
+    }
+    let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
+    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+        .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
+    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+        .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+    let proxy = match &config.server.proxy_ca {
+        None => None,
+        Some(path) => {
+            let pem = read(&config.state_path(path))?;
+            let mut roots = Vec::new();
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                roots.push(
+                    cert.map_err(|_| BrokerError::Config("malformed proxy CA certificate".into()))?,
+                );
+            }
+            Some(rtk_net::tls::TrustRoots::Private(roots))
+        }
+    };
+    rtk_net::tls::server_config(&identity, proxy, clock)
+        .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))
+}
+
+fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
+    let mut certificates = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        certificates.push(cert.map_err(|_| BrokerError::Config(format!("malformed {what}")))?);
+    }
+    Ok(certificates)
+}
+
+/// The federation settings from the configuration's `[federation]` section.
+fn federation(
+    config: &BrokerConfig,
+) -> BrokerResult<Option<crate::federation::FederationSettings>> {
+    let Some(federation) = &config.federation else {
+        return Ok(None);
+    };
+    let chain = certificates(
+        &read(&config.state_path(&federation.tls_cert))?,
+        "federation certificate",
+    )?;
+    let key_pem = Zeroizing::new(read(&config.state_path(&federation.tls_key))?);
+    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+        .map_err(|_| BrokerError::Config("the federation key must be a PKCS#8 PEM key".into()))?;
+    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+        .map_err(|_| BrokerError::Config("unusable federation certificate or key".into()))?;
+    let mut peers = Vec::new();
+    for peer in &federation.peers {
+        let key = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(peer.key.as_bytes())
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+            .ok_or_else(|| BrokerError::Config("a peer key must be 64 hex digits".into()))?;
+        let orgs = peer
+            .orgs
+            .iter()
+            .map(|org| org.parse::<rtk_types::OrgId>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| BrokerError::Config("a peer org must be an org: ID".into()))?;
+        peers.push(crate::federation::Peer {
+            key,
+            name: peer.name.clone(),
+            address: peer.address,
+            roots: certificates(&read(&config.state_path(&peer.ca))?, "peer CA certificate")?,
+            kt: match &peer.kt {
+                Some(path) => decode(&read(&config.state_path(path))?)?,
+                None => Default::default(),
+            },
+            orgs,
+            handle_domains: peer
+                .handle_domains
+                .iter()
+                .map(|domain| domain.to_ascii_lowercase())
+                .collect(),
+        });
+    }
+    Ok(Some(crate::federation::FederationSettings {
+        listen: federation.listen,
+        identity,
+        peers,
+    }))
+}
+
+fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
+    config
+        .trust
+        .anchors
+        .iter()
+        .map(|path| decode::<TrustAnchor>(&read(&config.state_path(path))?))
+        .collect()
+}
+
+/// Start a broker from `config`. `restored` marks a start after loading the primary from a
+/// backup (§19).
+pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    std::fs::create_dir_all(&config.state.dir)
+        .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    match (
+        &config.store,
+        &config.journal.authority,
+        &config.journal.evidence,
+    ) {
+        (
+            StoreConfig::Sqlite { path },
+            JournalTarget::Sqlite { path: a },
+            JournalTarget::Sqlite { path: e },
+        ) => {
+            let primary = open_sqlite(config.state_path(path), |path| {
+                SqlitePrimaryStore::open(path)
+            })
+            .await?;
+            let authority =
+                open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
+            let evidence =
+                open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
+            start(config, primary, authority, evidence, false, restored).await
+        }
+        #[cfg(feature = "postgres")]
+        (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
+            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
+            match (journals_a, journals_e) {
+                (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
+                    let (authority, evidence) = pg_journals(config, &primary).await?;
+                    start(config, primary, authority, evidence, true, restored).await
+                }
+                (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
+                    let authority =
+                        open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path))
+                            .await?;
+                    let evidence =
+                        open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
+                            .await?;
+                    start(config, primary, authority, evidence, true, restored).await
+                }
+                _ => Err(BrokerError::Config(
+                    "both journals must use the same backend".into(),
+                )),
+            }
+        }
+        _ => Err(BrokerError::Config(
+            "unsupported store combination: both journals use the same backend, PostgreSQL \
+             journals need a PostgreSQL primary (their independence is judged against its \
+             cluster), and PostgreSQL needs the `postgres` feature"
+                .into(),
+        )),
+    }
+}
+
+/// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
+/// transition happens before the backend installs busy_timeout, so simultaneous first starts
+/// otherwise fail with SQLITE_BUSY before the sequencer's transaction fencing can run.
+async fn open_sqlite<T>(
+    path: std::path::PathBuf,
+    open: impl FnOnce(&std::path::Path) -> rtk_store::StoreResult<T>,
+) -> BrokerResult<T> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&path)
+        .map_err(|_| BrokerError::Failed("open SQLite database"))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(_) => return Err(BrokerError::Failed("SQLite initialization lock")),
+        }
+    }
+    let store = open(&path)?;
+    drop(lock);
+    Ok(store)
+}
+
+#[cfg(feature = "postgres")]
+async fn pg_journals(
+    config: &BrokerConfig,
+    primary: &rtk_store_pg::PostgresPrimaryStore,
+) -> BrokerResult<(
+    rtk_store_pg::PostgresJournalStore,
+    rtk_store_pg::PostgresJournalStore,
+)> {
+    let mut stores = Vec::new();
+    for target in [&config.journal.authority, &config.journal.evidence] {
+        let JournalTarget::Postgres { conninfo, ca } = target else {
+            return Err(BrokerError::Config(
+                "both journals must use the same backend".into(),
+            ));
+        };
+        let pool = crate::pg::pool(conninfo, &config.state_path(ca), 8)?;
+        stores.push(rtk_store_pg::PostgresJournalStore::from_pool(pool, primary).await?);
+    }
+    let evidence = stores.pop().ok_or(BrokerError::Failed("journal"))?;
+    let authority = stores.pop().ok_or(BrokerError::Failed("journal"))?;
+    Ok((authority, evidence))
+}
+
+async fn start<P, J>(
+    config: &BrokerConfig,
+    primary: P,
+    authority: J,
+    evidence: J,
+    postgres: bool,
+    restored: bool,
+) -> BrokerResult<Launched>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
+    let holder = keys.broker_id();
+    let leases = match &config.lease {
+        LeaseConfig::Single => Leases::single(holder),
+        #[cfg(feature = "raft")]
+        LeaseConfig::Raft {
+            members,
+            path,
+            ttl_ms,
+        } => {
+            let members = members
+                .iter()
+                .map(|id| {
+                    let bytes = data_encoding::HEXLOWER.decode(id.as_bytes()).map_err(|_| {
+                        BrokerError::Config("a Raft member ID must be 64 hex digits".into())
+                    })?;
+                    Ok(rtk_proto::BrokerId::from_bytes(bytes.try_into().map_err(
+                        |_| BrokerError::Config("a Raft member ID must be 64 hex digits".into()),
+                    )?))
+                })
+                .collect::<BrokerResult<_>>()?;
+            Leases::raft(
+                holder,
+                clock.clone(),
+                config.state_path(path),
+                members,
+                rtk_types::DurationMs::from_millis(*ttl_ms),
+            )
+        }
+        #[cfg(not(feature = "raft"))]
+        LeaseConfig::Raft { .. } => {
+            return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+        }
+        #[cfg(feature = "postgres")]
+        LeaseConfig::Postgres {
+            conninfo,
+            ca,
+            ttl_ms,
+        } => {
+            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 4)?;
+            Leases::postgres(
+                holder,
+                clock.clone(),
+                pool,
+                rtk_types::DurationMs::from_millis(*ttl_ms),
+            )
+            .await?
+        }
+        #[cfg(not(feature = "postgres"))]
+        LeaseConfig::Postgres { .. } => {
+            return Err(BrokerError::Config(
+                "the PostgreSQL lease needs the `postgres` feature".into(),
+            ));
+        }
+    };
+    let fcm = match &config.push.fcm_credentials {
+        Some(path) => {
+            let account = Zeroizing::new(read(&config.state_path(path))?);
+            Some(Fcm::new(
+                &account,
+                Fcm::network(clock.clone())?,
+                FCM_ENDPOINT,
+                clock.clone(),
+            )?)
+        }
+        None => None,
+    };
+    let apns = match &config.push.apns_credentials {
+        Some(path) => Some(crate::push::Apns::new(
+            config.state_path(path),
+            config
+                .push
+                .apns_topic
+                .as_deref()
+                .ok_or_else(|| BrokerError::Config("APNs: apns_topic is required".into()))?,
+            Fcm::network(clock.clone())?,
+            crate::push::APNS_ENDPOINT,
+        )?),
+        None => None,
+    };
+    let push = Arc::new(ProviderPush::new(apns, fcm));
+    let broker = BrokerBuilder::new(
+        primary,
+        authority,
+        evidence,
+        keys,
+        leases,
+        clock.clone(),
+        tls_config(config, clock)?,
+        config.server.listen,
+        operator_statement(&config.operator),
+        push,
+        config.state.dir.clone(),
+    )
+    .limits(config.limits)
+    .rates(config.rate)
+    .trust(trust(config)?)
+    .allowed_origins(config.server.allowed_origins.clone())
+    .behind_proxy(config.server.proxy_ca.is_some())
+    .kt_origin(KT_ORIGIN)
+    .restored(restored)
+    .postgres(postgres);
+    let broker = match &config.operator.inclusion {
+        Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
+        None => broker,
+    };
+    let broker = match &config.journal.witnessed_heads {
+        Some(path) => broker.witnessed_heads(decode(&read(&config.state_path(path))?)?),
+        None => broker,
+    };
+    let broker = match federation(config)? {
+        Some(settings) => broker.federation(settings),
+        None => broker,
+    }
+    .start()
+    .await?;
+    let local_addr = broker.local_addr();
+    let broker_id = broker.broker_id();
+    let report = broker.restore_report().clone();
+    Ok(Launched {
+        local_addr,
+        broker_id,
+        report,
+        stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
+    })
+}

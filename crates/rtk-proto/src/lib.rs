@@ -112,10 +112,10 @@ pub use ceremony::{
     RenderedDigest, rendered_digest,
 };
 pub use consent::{
-    AskAnswer, BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest,
-    ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange, ControllerSignature,
-    ControllerStatement, ControllerStatementBody, DerivativePolicy, DerivativeValue,
-    DeviceNarrowing, RoleBinding, SignedControllerStatement,
+    AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
+    ConsentManifest, ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange,
+    ControllerSignature, ControllerStatement, ControllerStatementBody, DerivativePolicy,
+    DerivativeValue, DeviceNarrowing, RoleBinding, SignedControllerStatement,
 };
 pub use custodian::{
     CustodianRecipient, ExternalClass, IngestOrigin, IngestRequest, IngestResult, RelayRequest,

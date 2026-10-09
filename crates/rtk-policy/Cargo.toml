@@ -19,6 +19,7 @@ biscuit-auth.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rtk-codec.workspace = true
 proptest.workspace = true
 
 [lints]

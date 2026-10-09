@@ -1,0 +1,304 @@
+//! The broker-enforced space policy and the header-level rights checks built on `rtk-policy`.
+//!
+//! A space's broker-enforced policy is the document carried by its `PolicyGeneration` authority
+//! events (§19 category 6): roles with their rights, which roles each principal holds, the
+//! membership lock, the visibility (with the directory card when Listed, §13.1, so a listing is
+//! a sequenced policy-generation change visible to every member, T-AX-2), the join mode and the
+//! hop limit. The broker decides only what the header lets it decide (§6.4, SEC-24-T5): who may
+//! send, react, root a request, claim, wake (and how high), spend against a ledger, invite,
+//! remove, burn, list and administer. Endpoints re-check everything from their own role proofs;
+//! for a right enforced at both places the stricter result governs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rtk_identity::MembershipLock;
+use rtk_policy::{
+    AuthorityInput, Boundary, InheritedConstraints, MandatoryRestrictions, OperationRegistry,
+    OperationRequest, Right, effective_authority,
+};
+use rtk_proto::{Card, CardSubject, JoinMode, Signed};
+use rtk_types::{
+    Confidentiality, Discoverability, Generation, Outcome, PrincipalId, SpaceId, Timestamp,
+    WakeLevel,
+};
+use rtk_wake::{WakeRights, WakeTargetScope};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{BrokerError, BrokerResult};
+
+/// The rights the broker enforces from the header.
+pub mod rights {
+    /// Send ordinary messages.
+    pub const SEND: &str = "send";
+    /// Read and react (`reaction.send` in the operation registry needs only this, so
+    /// announcement readers react without `send`).
+    pub const READ: &str = "read";
+    /// Spend against a ledger named by the header's budget claim (`spend:<ledger>`).
+    pub const SPEND: &str = "spend";
+    /// Start a root request (§6.4).
+    pub const REQUEST_ROOT: &str = "request:root";
+    /// Claim a request (§14.2).
+    pub const CLAIM: &str = "claim";
+    /// Wake at `normal`.
+    pub const WAKE_NORMAL: &str = "wake:normal";
+    /// Wake at `urgent`.
+    pub const WAKE_URGENT: &str = "wake:urgent";
+    /// Start a two-phase interrupt (§14.6).
+    pub const WAKE_INTERRUPT: &str = "wake:interrupt";
+    /// Wake every member of a role (§11.5).
+    pub const WAKE_MULTICAST: &str = "wake:multicast";
+    /// Add devices to the space (§4.3).
+    pub const INVITE: &str = "invite";
+    /// Approve admissions (§13.9).
+    pub const ADMIT: &str = "admit";
+    /// Remove another principal's devices.
+    pub const REMOVE: &str = "remove";
+    /// Burn a message explicitly (§8.4).
+    pub const BURN: &str = "burn";
+    /// List the space in the directory (§13.1, §13.9).
+    pub const LIST: &str = "list";
+    /// Administer the space policy, and step visibility between Private and Unlisted.
+    pub const ADMIN: &str = "space:admin";
+    /// Record reconciler resolutions (§10.2).
+    pub const RECONCILE: &str = "reconcile";
+}
+
+/// The broker-enforced policy of one space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpacePolicy {
+    /// The policy generation; each change is the previous generation plus one.
+    pub generation: Generation,
+    /// Roles by name, with the rights each grants.
+    pub roles: BTreeMap<String, BTreeSet<Right>>,
+    /// The roles each named principal holds.
+    pub assignments: BTreeMap<PrincipalId, BTreeSet<String>>,
+    /// The roles every other member holds.
+    pub default_roles: BTreeSet<String>,
+    /// The membership lock of a direct, solo or bridged-pair space (§6.11).
+    pub lock: MembershipLock,
+    /// Axis A (§6.2).
+    pub visibility: Discoverability,
+    /// Axis B (§6.2).
+    pub confidentiality: Confidentiality,
+    /// How a Listed space admits (§13.2); request-to-join is the default for a Listed space.
+    pub join_mode: JoinMode,
+    /// The directory card, present exactly when the space is Listed.
+    pub card: Option<Signed<Card>>,
+    /// The largest request hop count (§6.4); bounded by the broker's own limit too.
+    pub max_hops: u32,
+    /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
+    pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+}
+
+impl SpacePolicy {
+    /// The default policy of a new space: Sealed and Private (§6.2), with `creator` holding an
+    /// `owner` role that administers the space and every other member holding `member`.
+    pub fn new_private(creator: PrincipalId) -> Self {
+        let owner: BTreeSet<Right> = [
+            rights::SEND,
+            rights::READ,
+            rights::REQUEST_ROOT,
+            rights::CLAIM,
+            rights::SPEND,
+            rights::WAKE_NORMAL,
+            rights::WAKE_URGENT,
+            rights::WAKE_INTERRUPT,
+            rights::INVITE,
+            rights::ADMIT,
+            rights::REMOVE,
+            rights::BURN,
+            rights::LIST,
+            rights::ADMIN,
+            rights::RECONCILE,
+        ]
+        .into_iter()
+        .filter_map(|right| Right::new(right).ok())
+        .collect();
+        let member: BTreeSet<Right> = [
+            rights::SEND,
+            rights::READ,
+            rights::REQUEST_ROOT,
+            rights::CLAIM,
+            rights::WAKE_NORMAL,
+        ]
+        .into_iter()
+        .filter_map(|right| Right::new(right).ok())
+        .collect();
+        Self {
+            generation: Generation(1),
+            roles: BTreeMap::from([("owner".to_owned(), owner), ("member".to_owned(), member)]),
+            assignments: BTreeMap::from([(creator, BTreeSet::from(["owner".to_owned()]))]),
+            default_roles: BTreeSet::from(["member".to_owned()]),
+            lock: MembershipLock::None,
+            visibility: Discoverability::Private,
+            confidentiality: Confidentiality::Sealed,
+            join_mode: JoinMode::InviteOnly,
+            card: None,
+            max_hops: 8,
+            budgets: BTreeMap::new(),
+        }
+    }
+
+    /// The rights `principal` holds under this policy.
+    pub fn rights_of(&self, principal: PrincipalId) -> BTreeSet<Right> {
+        let roles = self
+            .assignments
+            .get(&principal)
+            .unwrap_or(&self.default_roles);
+        roles
+            .iter()
+            .filter_map(|role| self.roles.get(role))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `principal` may be a member under the membership lock.
+    pub fn lock_permits(&self, principal: PrincipalId) -> bool {
+        // `rtk_identity::MembershipLock::permits` is private to that crate; the lock's member
+        // set is plain data, read here the same way.
+        match &self.lock {
+            MembershipLock::None => true,
+            MembershipLock::Pair { first, second } => principal == *first || principal == *second,
+            MembershipLock::Solo(owner) => principal == *owner,
+            MembershipLock::BridgedPair { parties } => {
+                parties.len() == 3 && parties.contains(&principal)
+            }
+        }
+    }
+
+    /// Check the policy's own invariants against the space it governs.
+    pub fn validate(&self, space: SpaceId) -> BrokerResult<()> {
+        let listed = self.visibility == Discoverability::Listed;
+        let card_ok = match &self.card {
+            None => !listed,
+            Some(card) => listed && card.statement.subject == CardSubject::Space(space),
+        };
+        let locked = !matches!(self.lock, MembershipLock::None);
+        if !card_ok
+            || self.budgets.len() > 128
+            || self.budgets.iter().any(|(name, slice)| {
+                name.is_empty()
+                    || name.len() > 128
+                    || slice.concurrency == 0
+                    || slice.concurrency > 4096
+            })
+            || (locked && self.visibility != Discoverability::Private)
+            || self.max_hops == 0
+            || self
+                .assignments
+                .values()
+                .flatten()
+                .chain(&self.default_roles)
+                .any(|role| !self.roles.contains_key(role))
+        {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        Ok(())
+    }
+
+    /// Whether this policy may replace `current` when submitted by `principal`: the next
+    /// generation, the administrator right for any change, `list` for every step into or out of
+    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11).
+    pub fn check_change(&self, current: &SpacePolicy, principal: PrincipalId) -> BrokerResult<()> {
+        if current.generation.next() != Some(self.generation) {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
+        let held = current.rights_of(principal);
+        if !holds(&held, rights::ADMIN) || self.lock != current.lock {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        // Removing a slice must not erase its outstanding or settled charges.
+        if current
+            .budgets
+            .keys()
+            .any(|name| !self.budgets.contains_key(name))
+        {
+            return Err(BrokerError::refused(Outcome::BudgetDenied));
+        }
+        let listing_step = (self.visibility == Discoverability::Listed)
+            != (current.visibility == Discoverability::Listed);
+        let relisting = self.visibility == Discoverability::Listed && self.card != current.card;
+        if (listing_step || relisting) && !holds(&held, rights::LIST) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a right set covers `required` (exact or through a parameter wildcard).
+pub fn holds(rights: &BTreeSet<Right>, required: &str) -> bool {
+    let Ok(required) = Right::new(required) else {
+        return false;
+    };
+    rights.iter().any(|granted| granted.covers(&required))
+}
+
+/// The header-level authority decision for one operation, through `rtk-policy`'s single
+/// evaluator: role rights only (the broker holds no capability tokens of its own), no delegation
+/// constraints, and the space's current restrictions.
+pub fn authorize(
+    registry: &OperationRegistry,
+    principal: PrincipalId,
+    role_rights: &BTreeSet<Right>,
+    op: &str,
+    space: SpaceId,
+    budget: Option<String>,
+    now: Timestamp,
+) -> BrokerResult<()> {
+    let mut operation = OperationRequest::new(op, Vec::new());
+    operation.space = Some(space);
+    operation.budget = budget;
+    let decision = effective_authority(&AuthorityInput {
+        registry,
+        principal,
+        operation: &operation,
+        role_rights,
+        grants: &[],
+        token: None,
+        inherited: &InheritedConstraints::default(),
+        restrictions: &MandatoryRestrictions::default(),
+        member: None,
+        space_minimums: None,
+        consent: None,
+        // Revoked parties are refused before any header check (their sessions end and their
+        // sends are denied, §4.7).
+        revoked: false,
+        boundary: Boundary::Dispatch,
+        now,
+    });
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(BrokerError::refused(
+            decision.outcome.unwrap_or(Outcome::PolicyDenied),
+        ))
+    }
+}
+
+/// The wake rights a principal's roles give it (§11.3): `wake:normal` and `wake:urgent` set the
+/// ordinary ceiling, `wake:interrupt` is its own right, `wake:multicast` wakes a whole role, and
+/// a probationary identity never multicasts (§13.3).
+pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRights {
+    let ceiling = if holds(role_rights, rights::WAKE_URGENT) {
+        WakeLevel::Urgent
+    } else if holds(role_rights, rights::WAKE_NORMAL) {
+        WakeLevel::Normal
+    } else {
+        WakeLevel::None
+    };
+    WakeRights {
+        ceiling,
+        interrupt: holds(role_rights, rights::WAKE_INTERRUPT),
+        multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
+        targets: WakeTargetScope::Any,
+        valid_from: None,
+        valid_until: None,
+    }
+}
+
+/// The operation registry the broker evaluates header operations against: `rtk-policy`'s core
+/// registry, whose descriptors name the rights each core operation requires.
+pub fn registry() -> OperationRegistry {
+    OperationRegistry::core()
+}

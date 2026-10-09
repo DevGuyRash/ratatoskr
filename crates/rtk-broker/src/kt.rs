@@ -1,0 +1,90 @@
+//! Key-transparency serving (§7.6, §13.9): the org's VRF-indexed log, answered by exact match
+//! only.
+//!
+//! The broker hosts the log `rtk-kt` implements and serves three reads: an exact-match lookup
+//! (principal ID or normalized handle), the signed checkpoint, and a consistency proof. There is
+//! no list, prefix or search operation, and an identifier the log does not hold gets the same
+//! uniform not-found as every other unknown identifier (DISC-13.9-NONDISCOVERABLE,
+//! SEC-24-T37). Appends come from the org's identity authority through
+//! [`crate::Broker::kt_append`]. VRF proofs and checkpoint signatures are CPU-bound and run on
+//! the compute pool.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rtk_kt::{
+    CheckpointNote, KtEntry, LogAppend, LogHead, LookupIdentifier, LookupResult, SqliteStore,
+    TransparencyLog, TransparencySigningKey, VrfKey,
+};
+use rtk_types::{PrincipalId, Timestamp};
+
+use crate::error::{BrokerError, BrokerResult};
+
+/// The hosted log.
+pub struct KtLog {
+    log: Mutex<TransparencyLog<SqliteStore>>,
+}
+
+impl KtLog {
+    /// Open (or create) the log `origin` stored at `path`.
+    pub fn open(path: &Path, origin: &str, vrf: VrfKey) -> BrokerResult<Self> {
+        let storage = SqliteStore::open(path)?;
+        Ok(Self {
+            log: Mutex::new(TransparencyLog::open(origin, vrf, storage)?),
+        })
+    }
+
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut TransparencyLog<SqliteStore>) -> BrokerResult<T>,
+    ) -> BrokerResult<T> {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut log)
+    }
+
+    /// Append a principal's current state (identity authority only).
+    pub fn append(
+        &self,
+        identifier: LookupIdentifier,
+        entry: KtEntry,
+        at: Timestamp,
+    ) -> BrokerResult<LogAppend> {
+        self.with(|log| Ok(log.append(identifier, entry, at)?))
+    }
+
+    /// An exact-match lookup.
+    pub fn lookup(&self, identifier: LookupIdentifier) -> BrokerResult<LookupResult> {
+        self.with(|log| Ok(log.lookup(identifier)?))
+    }
+
+    /// The principal's current entry, if the log holds one.
+    pub fn entry(&self, principal: PrincipalId) -> Option<KtEntry> {
+        match self.lookup(LookupIdentifier::Principal(principal)) {
+            Ok(LookupResult::Found(found)) => Some(found.entry),
+            _ => None,
+        }
+    }
+
+    /// The current head.
+    pub fn head(&self) -> LogHead {
+        self.with(|log| Ok(log.head())).unwrap_or_else(|_| LogHead {
+            origin: String::new(),
+            size: 0,
+            root: [0; 32],
+        })
+    }
+
+    /// The current head as a checkpoint signed by `signer`.
+    pub fn checkpoint(&self, signer: &TransparencySigningKey) -> BrokerResult<CheckpointNote> {
+        let head = self.with(|log| Ok(log.head()))?;
+        Ok(CheckpointNote::sign(head, signer)?)
+    }
+
+    /// A consistency proof from the head of size `size` (with `root`) to the current head.
+    pub fn consistency(&self, old: &LogHead) -> BrokerResult<Vec<u8>> {
+        self.with(|log| {
+            log.consistency_proof(old)
+                .map_err(|_| BrokerError::not_found())
+        })
+    }
+}

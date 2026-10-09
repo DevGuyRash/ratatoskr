@@ -1,0 +1,284 @@
+//! What every broker task shares: the stores and journals, the keys, the limits, and the
+//! broker-wide caches derived from the authority journal.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use rtk_env::Clock;
+use rtk_policy::{BrokerConsentFilter, OperationRegistry};
+use rtk_proto::{BrokerId, Scope};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{DeviceId, OrgId, PrincipalId, SpaceId, Timestamp};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::{Limits, RateLimits};
+use crate::directory::Directory;
+use crate::error::BrokerResult;
+use crate::hub::Hub;
+use crate::journal::{Journals, consent_filter_key};
+use crate::keys::BrokerKeys;
+use crate::lease::Leases;
+use crate::limits::RateLimiter;
+use crate::push::PushDispatcher;
+use crate::wire::{Signer, TrustAnchor, decode};
+
+/// The authenticated party behind a request: a session's device and principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The device.
+    pub device: DeviceId,
+    /// Its principal.
+    pub principal: PrincipalId,
+    /// The principal's org.
+    pub org: OrgId,
+    /// The device's key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// Whether the principal is probationary (§13.3).
+    pub probationary: bool,
+    /// The device's certificate, as presented at session establishment.
+    pub certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+    /// The principal's credential, as presented at session establishment.
+    pub credential: rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+}
+
+/// Broker-wide state.
+pub(crate) struct Shared<P, J> {
+    pub(crate) journals: Journals<P, J>,
+    pub(crate) keys: Arc<BrokerKeys>,
+    pub(crate) limits: Limits,
+    pub(crate) rates: RateLimits,
+    pub(crate) leases: Leases,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) hub: Hub,
+    pub(crate) registry: OperationRegistry,
+    pub(crate) directory: Directory,
+    pub(crate) push: Arc<dyn PushDispatcher>,
+    pub(crate) push_queue: crate::push::PushQueue,
+    pub(crate) push_registrations: crate::push::Registrations,
+    pub(crate) limiter: RateLimiter,
+    pub(crate) trust: Vec<TrustAnchor>,
+    pub(crate) tracker: TaskTracker,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
+    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
+    pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
+    pub(crate) kt: Arc<crate::kt::KtLog>,
+    pub(crate) blobs: crate::blob::BlobStore,
+    pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    pub(crate) pools: crate::pool::Pools,
+    /// What the broker offers in capability negotiation (§23.4).
+    pub(crate) offer: rtk_proto::CapabilityOffer,
+    pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
+}
+
+impl<P, J> Shared<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    pub(crate) fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    pub(crate) fn broker_id(&self) -> BrokerId {
+        self.keys.broker_id()
+    }
+
+    pub(crate) fn signer(&self) -> Signer<'_> {
+        self.keys.signer()
+    }
+
+    /// The serialization lock of a non-space scope (authority events of one scope are
+    /// processed serially, INV-JNL-9).
+    pub(crate) fn scope_lock(&self, scope: Scope) -> Arc<tokio::sync::Mutex<()>> {
+        self.scope_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(scope)
+            .or_default()
+            .clone()
+    }
+
+    /// Whether `device` of `principal` (or the whole principal) is revoked; positive answers are
+    /// cached, the journal-derived state is consulted otherwise.
+    pub(crate) async fn is_revoked(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> BrokerResult<bool> {
+        {
+            let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+            if revoked.contains(&(principal, None)) || revoked.contains(&(principal, Some(device)))
+            {
+                return Ok(true);
+            }
+        }
+        let revoked = self.journals.is_revoked(principal, device).await?;
+        if revoked {
+            self.revoked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((principal, Some(device)));
+        }
+        Ok(revoked)
+    }
+
+    /// The principal's broker-enforced consent filter projection, if it published one.
+    pub(crate) async fn consent_filter(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<Arc<BrokerConsentFilter>>> {
+        if let Some(cached) = self
+            .consent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&principal)
+        {
+            return Ok(cached.clone());
+        }
+        let stored = self
+            .journals
+            .authority_state(Scope::Principal(principal), consent_filter_key())
+            .await?;
+        let filter = match stored {
+            Some(bytes) => {
+                let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
+                let wire: rtk_proto::BrokerConsentFilter = decode(&filter)?;
+                let audience = data_encoding::HEXLOWER.encode(self.broker_id().as_bytes());
+                // Only this trusted journal-load path may use the stored holder: publication
+                // already authenticated it against the principal and the live session.
+                let imported = self
+                    .journals
+                    .compute()
+                    .submit(move || {
+                        BrokerConsentFilter::from_wire(&wire, principal, &audience, wire.holder)
+                    })?
+                    .await??;
+                Some(Arc::new(imported))
+            }
+            None => None,
+        };
+        self.consent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(principal, filter.clone());
+        Ok(filter)
+    }
+
+    /// The trust anchor of `org`, if pinned.
+    pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
+        self.trust.iter().find(|anchor| anchor.org == org)
+    }
+
+    /// Org-level probation and independently certified enrollment-link probation both apply.
+    pub(crate) async fn probationary(
+        &self,
+        org: OrgId,
+        principal: PrincipalId,
+    ) -> BrokerResult<bool> {
+        if self.anchor(org).is_some_and(|anchor| anchor.probationary) {
+            return Ok(true);
+        }
+        let status = self
+            .journals
+            .authority_state(
+                Scope::Principal(principal),
+                crate::authority::principal_status_key(org),
+            )
+            .await?;
+        Ok(status
+            .map(|bytes| decode::<rtk_proto::Signed<crate::wire::PrincipalStatus>>(&bytes))
+            .transpose()?
+            .is_some_and(|status| status.statement.probationary))
+    }
+}
+
+/// The authority journal as the hosted services see it ([`crate::router::Authority`]).
+struct Hosted<P, J>(std::sync::Arc<Shared<P, J>>);
+
+impl<P, J> crate::router::AuthorityOps for Hosted<P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn commit(
+        &self,
+        space: SpaceId,
+        event: rtk_proto::AuthorityEvent,
+    ) -> crate::router::Pending<'_, BrokerResult<crate::wire::AuthorityAck>> {
+        Box::pin(async move {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let retry = rtk_types::DurationMs::from_millis(self.0.limits.retry_after_ms);
+            crate::space::handle(&self.0, space)
+                .submit(crate::space::Command::Authority { event, reply }, retry)?;
+            response.await.map_err(|_| {
+                crate::error::BrokerError::refused(rtk_types::Outcome::TargetUnavailable)
+            })?
+        })
+    }
+
+    fn state(
+        &self,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> crate::router::Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async move { self.0.journals.authority_state(scope, key).await })
+    }
+
+    fn committed(
+        &self,
+        scope: Scope,
+        after: u64,
+        max: usize,
+    ) -> crate::router::Pending<'_, BrokerResult<Vec<crate::router::CommittedAuthority>>> {
+        Box::pin(async move {
+            self.0.journals.require_not_fail_closed()?;
+            self.0.journals.settle(scope).await?;
+            let head = self
+                .0
+                .journals
+                .primary
+                .applied_head(rtk_store::JournalKind::Authority, scope)
+                .await?;
+            if after >= head.position {
+                return Ok(Vec::new());
+            }
+            let entries = self
+                .0
+                .journals
+                .authority
+                .read_from(scope, after + 1, max)
+                .await?;
+            entries
+                .into_iter()
+                .take_while(|entry| entry.position() <= head.position)
+                .map(|entry| {
+                    let change = if let Ok(record) =
+                        decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
+                    {
+                        crate::router::AuthorityChange::PrincipalStatus(record.status)
+                    } else {
+                        crate::router::AuthorityChange::Core(
+                            crate::journal::authority_record(entry.body())?.0,
+                        )
+                    };
+                    Ok(crate::router::CommittedAuthority {
+                        head: entry.head(),
+                        change,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+/// The authority seam handed to a hosted service with each request.
+pub(crate) fn authority<P, J>(shared: &std::sync::Arc<Shared<P, J>>) -> crate::router::Authority
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    crate::router::Authority(std::sync::Arc::new(Hosted(shared.clone())))
+}

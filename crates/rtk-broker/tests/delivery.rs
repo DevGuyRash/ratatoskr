@@ -1,0 +1,1271 @@
+//! Delivery over real TLS: ordered fan-out with send deduplication, cursor resume, the HTTPS
+//! fallback bindings, backpressure, catch-up of a lagging recipient, concurrency, and store-once
+//! fan-out. Every scenario runs on SQLite and on PostgreSQL.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::*;
+use rtk_broker::blob::{BlobChunk, BlobDelete, BlobGet, BlobPut, BlobSeal};
+use rtk_broker::config::Limits;
+use rtk_broker::wire::{Accepted, AuthorityAck, BurnSubmit};
+use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed};
+use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
+
+on_both! {
+    send_commit_ambiguity_is_typed_and_retries_preserve_the_result => send_commit_ambiguity;
+    acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
+    two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
+    a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
+    a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
+    a_batch_of_reads_cannot_amplify_its_response => response_budget;
+    nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
+    https_long_poll_and_events_deliver_the_same_frames => https_fallback;
+    a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
+    a_lagging_recipient_catches_up_by_cursor_with_burns_first => lagging_recipient;
+    concurrent_senders_get_one_gap_free_order_per_space => concurrent_senders;
+    a_message_to_a_large_space_is_stored_once => store_once_fan_out;
+    attachments_move_as_encrypted_chunks => attachments;
+    a_burst_past_the_fan_out_limit_gets_overloaded => fan_out_limit;
+}
+
+/// Two authenticated clients interleave sends; both see one order, the broker's, with every
+/// annotation signed; a resent message is deduplicated (same position, no second delivery) and
+/// a different message under the same idempotency key is refused.
+async fn send_receive_in_order(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+
+    let mut accepted: Vec<SendAccepted> = Vec::new();
+    let mut sent = Vec::new();
+    for round in 0..5u8 {
+        let a = message(&alice.id, space, 1, &Spec::text(), &[b'a', round]);
+        let reply = alice.call(&a).await;
+        accepted.push(open_or_refusal(&reply).unwrap());
+        sent.push((a, vec![b'a', round]));
+        let b = message(&bob.id, space, 1, &Spec::text(), &[b'b', round]);
+        let reply = bob.call(&b).await;
+        accepted.push(open_or_refusal(&reply).unwrap());
+        sent.push((b, vec![b'b', round]));
+    }
+    let seqs: Vec<u64> = accepted
+        .iter()
+        .map(|a| a.annotation.statement.seq.0)
+        .collect();
+    let expected: Vec<u64> = (added + 1..=added + 10).collect();
+    assert_eq!(seqs, expected, "each send is sequenced next");
+    for a in &accepted {
+        a.annotation.verify(&broker.key).unwrap();
+        a.receipt.verify(&broker.key).unwrap();
+        assert!(!a.deduplicated);
+    }
+
+    let at_alice = items(&mut alice, 10, WAIT).await;
+    let at_bob = items(&mut bob, 10, WAIT).await;
+    assert_seqs(&at_alice, &broker.key, &expected);
+    assert_seqs(&at_bob, &broker.key, &expected);
+    let bodies: Vec<Vec<u8>> = at_bob.iter().filter_map(Item::body).collect();
+    let sent_bodies: Vec<Vec<u8>> = sent.iter().map(|(_, body)| body.clone()).collect();
+    assert_eq!(
+        bodies, sent_bodies,
+        "ciphertext delivered unchanged, in order"
+    );
+
+    // The same message again: deduplicated at its original position, delivered to no one.
+    let (third, _) = &sent[2];
+    let reply = alice.call(third).await;
+    let again: SendAccepted = open_or_refusal(&reply).unwrap();
+    assert!(again.deduplicated);
+    assert_eq!(
+        again.annotation.statement.seq,
+        accepted[2].annotation.statement.seq
+    );
+    assert_eq!(
+        again.annotation, accepted[2].annotation,
+        "re-derived byte for byte"
+    );
+    // A different message under the same send key is refused.
+    let mut spec = Spec::text();
+    spec.request = third.header.statement.request_id;
+    spec.idempotency = third.header.statement.idempotency_key.0;
+    let other = message(&alice.id, space, 1, &spec, b"different");
+    let reply = alice.call(&other).await;
+    assert_eq!(refused(&reply), Outcome::HeaderMismatch);
+    assert!(
+        items(&mut bob, 1, QUIET).await.is_empty(),
+        "no duplicate delivery"
+    );
+    assert!(
+        items(&mut alice, 1, QUIET).await.is_empty(),
+        "no duplicate delivery"
+    );
+
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// A recipient whose connection drops resumes from its cursor and receives exactly what it
+/// missed, in order (T-RESUME-2). A send transmitted just before a drop, whose response never
+/// arrived, is retried after reconnecting with the same idempotency key and is sequenced once
+/// (T-RESUME-1).
+async fn reconnect_resumes_from_cursor(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+
+    for i in 0..3u8 {
+        send_text(&mut alice, space, 1, &[i]).await;
+    }
+    let first = items(&mut bob, 3, WAIT).await;
+    assert_seqs(&first, &broker.key, &[added + 1, added + 2, added + 3]);
+    let cursor = first.last().unwrap().seq();
+    // Bob's endpoint goes away without a close handshake.
+    bob.abort();
+
+    for i in 3..8u8 {
+        send_text(&mut alice, space, 1, &[i]).await;
+    }
+    // Alice reads her own deliveries too.
+    items_through(&mut alice, cursor + 5, WAIT).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    resume(&mut bob, space, cursor).await;
+    let rest = items(&mut bob, 5, WAIT).await;
+    let expected: Vec<u64> = (cursor + 1..=cursor + 5).collect();
+    assert_seqs(&rest, &broker.key, &expected);
+    let bodies: Vec<Vec<u8>> = rest.iter().filter_map(Item::body).collect();
+    assert_eq!(bodies, (3..8u8).map(|i| vec![i]).collect::<Vec<_>>());
+    assert!(items(&mut bob, 1, QUIET).await.is_empty(), "nothing twice");
+
+    // A send goes out and the connection drops before its response arrives.
+    let unacknowledged = message(&bob.id, space, 1, &Spec::text(), b"retried");
+    let frame = bob.frame(&unacknowledged);
+    bob.send_frames(vec![frame]).await;
+    let landed = items(&mut alice, 1, WAIT).await;
+    assert_eq!(landed.len(), 1, "the send was sequenced before the drop");
+    bob.abort();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let reply = bob.call(&unacknowledged).await;
+    let retried: SendAccepted = open_or_refusal(&reply).unwrap();
+    assert!(retried.deduplicated, "the retry is deduplicated");
+    assert_eq!(retried.annotation.statement.seq.0, landed[0].seq());
+    assert!(
+        items(&mut alice, 1, QUIET).await.is_empty(),
+        "the retried send is delivered once"
+    );
+
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// A resume cursor is client input. Positions are signed 64-bit in both stores, so a cursor at or
+/// past the last one is refused `malformed` (never a panic, a wrapped position or a failed store
+/// read), a refused resume subscribes nothing, and the session keeps working; a cursor just
+/// below the bound, or ahead of the head, is accepted and delivers nothing until something is
+/// sequenced past it. Cursor reads follow the same rule.
+async fn cursor_domain(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    // Bob's later sessions come one at a time (two live sessions of a device are a clone).
+    bob.close().await;
+
+    let last = i64::MAX as u64;
+    let mut fresh = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    for after in [u64::MAX, last + 1, last] {
+        let reply = fresh
+            .call(&SessionResume {
+                cursors: vec![Cursor {
+                    space,
+                    after: Seq(after),
+                }],
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::Malformed, "resume after {after}");
+        let reply = fresh
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 16,
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::Malformed, "read after {after}");
+    }
+    let sent = send_text(&mut alice, space, 1, b"after the refusals").await;
+    assert!(
+        items(&mut fresh, 1, QUIET).await.is_empty(),
+        "the refused resumes subscribed nothing"
+    );
+    resume(&mut fresh, space, added).await;
+    let got = items_through(&mut fresh, sent.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"after the refusals".to_vec()),
+        "the session still works"
+    );
+    fresh.close().await;
+
+    for after in [last - 1, sent.annotation.statement.seq.0 + 1_000] {
+        let mut ahead = Client::connect(broker.addr, &env.ca, &bob_id).await;
+        resume(&mut ahead, space, after).await;
+        let read = ahead
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 16,
+            })
+            .await;
+        let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
+        assert_eq!(end.through, Seq(after), "nothing is past the cursor yet");
+        send_text(&mut alice, space, 1, b"behind the cursor").await;
+        assert!(
+            items(&mut ahead, 1, QUIET).await.is_empty(),
+            "a cursor at {after} is past everything sequenced"
+        );
+        ahead.close().await;
+    }
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// Small requests cannot amplify into an unbounded response: a cursor read answers at most a
+/// response body's worth of records (the reader continues from its `through`), and an HTTPS
+/// batch stops running requests once a body's worth of responses is collected, answering the
+/// rest `overloaded` so the client sends them again.
+async fn response_budget(env: Env) {
+    let budget = 256 * 1024;
+    let broker = env
+        .start(Start {
+            limits: Limits {
+                max_body_bytes: budget,
+                compute_threads: 2,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut last = 0;
+    for i in 0..10u8 {
+        last = send_text(&mut alice, space, 1, &vec![i; 60 * 1024])
+            .await
+            .annotation
+            .statement
+            .seq
+            .0;
+    }
+
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    let read = |corr: u64, after: u64| {
+        Frame::wrap(
+            corr,
+            &rtk_proto::CursorRead {
+                space,
+                after: Seq(after),
+                max: 128,
+            },
+        )
+        .unwrap()
+    };
+    let reply = https
+        .authed(
+            "POST",
+            "/v1/frames",
+            rtk_codec::to_vec(&(1..=64).map(|corr| read(corr, added)).collect::<Vec<_>>()).unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.len() < 2 * budget + 64 * 1024,
+        "the batch's response is bounded: {} bytes",
+        reply.body.len()
+    );
+    let answers: Vec<Frame> = rtk_codec::from_slice(&reply.body).unwrap();
+    let first: Vec<&Frame> = answers.iter().filter(|frame| frame.corr == 1).collect();
+    let end: rtk_proto::CursorEnd = first.last().unwrap().open().unwrap();
+    assert!(
+        end.through.0 > added && end.through.0 < last,
+        "one read stops at a body's worth: through {} of {last}",
+        end.through.0
+    );
+    assert!(
+        answers
+            .iter()
+            .any(|frame| frame.corr == 64 && refused(frame) == Outcome::Overloaded),
+        "requests past the response budget are not run"
+    );
+
+    // Reading on from `through` delivers the rest.
+    let mut after = end.through.0;
+    let mut seen = first.len() - 1;
+    while after < last {
+        let answers = https.frames(vec![read(1, after)]).await;
+        let end: rtk_proto::CursorEnd = answers.last().unwrap().open().unwrap();
+        assert!(end.through.0 > after, "progress");
+        seen += answers.len() - 1;
+        after = end.through.0;
+    }
+    assert_eq!(seen, 10, "every message once across the reads");
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// A burn request for the message `accepted` of `space`, signed by `by`.
+fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) -> BurnSubmit {
+    BurnSubmit {
+        request: Signed::sign(
+            BurnRequest {
+                target: MessageRef {
+                    space,
+                    seq: accepted.annotation.statement.seq,
+                    header_digest: accepted.annotation.statement.header_digest,
+                },
+                requester: by.device,
+                requested_at: now(),
+            },
+            &by.key,
+        )
+        .unwrap(),
+    }
+}
+
+/// Nothing is delivered after its burn is decided (§8.5, SEC-8.5-SEQUENCER-BURN): a recipient
+/// whose session holds messages it has not fetched yet (an HTTPS session between polls) never
+/// gets the ciphertext of one burned in the meantime, only the burn notice, whether the burn is
+/// among the space's recent burns or so many burns came after it that the broker checks the
+/// store; the messages not burned arrive.
+async fn burn_after_queueing(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    https
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![Cursor {
+                        space,
+                        after: Seq(added),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    assert!(https.poll(200).await.is_empty(), "caught up");
+
+    let kept = send_text(&mut alice, space, 1, b"kept").await;
+    let early = send_text(&mut alice, space, 1, b"burned early").await;
+    let mut later = Vec::new();
+    for i in 0..70u8 {
+        later.push(send_text(&mut alice, space, 1, &[b'x', i]).await);
+    }
+    let last = send_text(&mut alice, space, 1, b"burned last").await;
+    items_through(&mut alice, last.annotation.statement.seq.0, WAIT).await;
+    let register_rows = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id = $1",
+            &[SqlParam::Bytes(space.as_bytes().to_vec())],
+        )
+        .await;
+    // Every burn is acknowledged before Bob fetches anything.
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &early)).await).unwrap();
+    for accepted in &later {
+        open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, accepted)).await)
+            .unwrap();
+    }
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &last)).await).unwrap();
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id = $1",
+            &[SqlParam::Bytes(space.as_bytes().to_vec())]
+        )
+        .await,
+        register_rows - 72,
+        "each burn replaces its candidate list and delivered-recipient row with one durable history"
+    );
+
+    let mut bodies = Vec::new();
+    let mut notices = 0;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while notices < 72 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the burn notices arrive"
+        );
+        for frame in https.poll(1_000).await {
+            match Item::from_frame(&frame) {
+                Some(Item::Notice(_)) => notices += 1,
+                Some(item) => bodies.extend(item.body()),
+                None => {}
+            }
+        }
+    }
+    assert_eq!(
+        bodies,
+        vec![b"kept".to_vec()],
+        "no burned ciphertext was delivered after its burn"
+    );
+    use rtk_retention::copy::CopyState;
+    let target = |sent: &SendAccepted| sent.annotation.statement.message_ref();
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), bob_id.device)
+            .await,
+        Some(CopyState::BurnedBeforeDelivery)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), alice_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Delivered)
+    );
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &kept)).await).unwrap();
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    alice.close().await;
+    broker.stop().await;
+    let mut restored = Stores::main(&env);
+    // The journal must retain the decision even if the primary backup predates delivery.
+    restored.primary = Stores::named(&env, "before-delivery").await.primary;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), bob_id.device)
+            .await,
+        Some(CopyState::BurnedBeforeDelivery)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&early), alice_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target(&kept), bob_id.device)
+            .await,
+        Some(CopyState::Burned)
+    );
+    broker.stop().await;
+}
+
+/// With WebSockets unavailable, one recipient long-polls and another reads server-sent events;
+/// both get the same frames a WSS recipient gets, byte for byte, including a message sent over
+/// HTTPS request/response (T-FALLBACK-1). Opening the event stream first does not hold up the
+/// resume that follows it. Every HTTPS response carries HSTS (T-TLS-3).
+async fn https_fallback(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let carol_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&bob_id, &carol_id]).await;
+    resume(&mut alice, space, 0).await;
+    items_through(&mut alice, added, WAIT).await;
+
+    let mut bob = Https::new(broker.addr, &env.ca);
+    bob.establish(&bob_id).await.unwrap();
+    let mut carol = Https::new(broker.addr, &env.ca);
+    carol.establish(&carol_id).await.unwrap();
+    let resume_frame = Frame::wrap(
+        1,
+        &SessionResume {
+            cursors: vec![Cursor {
+                space,
+                after: Seq(0),
+            }],
+        },
+    )
+    .unwrap();
+    let mut events = carol.events().await;
+    for client in [&bob, &carol] {
+        let replies = client.frames(vec![resume_frame.clone()]).await;
+        open_or_refusal::<Accepted>(&replies[0]).unwrap();
+    }
+
+    let mut last = 0;
+    for i in 0..3u8 {
+        last = send_text(&mut alice, space, 1, &[i])
+            .await
+            .annotation
+            .statement
+            .seq
+            .0;
+    }
+    // Bob sends over HTTPS request/response.
+    let from_bob = message(&bob_id, space, 1, &Spec::text(), b"over https");
+    let replies = bob.frames(vec![Frame::wrap(9, &from_bob).unwrap()]).await;
+    let accepted: SendAccepted = open_or_refusal(&replies[0]).unwrap();
+    assert_eq!(replies[0].corr, 9);
+    assert_eq!(accepted.annotation.statement.seq.0, last + 1);
+    last += 1;
+
+    let at_alice = items_through(&mut alice, last, WAIT).await;
+    let mut polled: Vec<Item> = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while polled.last().is_none_or(|item| item.seq() < last) {
+        assert!(tokio::time::Instant::now() < deadline, "long-poll delivers");
+        polled.extend(bob.poll(2_000).await.iter().filter_map(Item::from_frame));
+    }
+    let mut streamed: Vec<Item> = Vec::new();
+    while streamed.last().is_none_or(|item| item.seq() < last) {
+        let frame = tokio::time::timeout(WAIT, events.recv())
+            .await
+            .expect("events within the wait")
+            .expect("the event stream stays open");
+        streamed.extend(Item::from_frame(&frame));
+    }
+    let expected: Vec<u64> = (added..=last).collect();
+    assert_seqs(&polled, &broker.key, &expected);
+    assert_seqs(&streamed, &broker.key, &expected);
+    assert!(matches!(polled[0], Item::Welcome(_)));
+    let wss: Vec<_> = at_alice
+        .iter()
+        .map(|item| item.annotation().clone())
+        .collect();
+    for over_https in [&polled, &streamed] {
+        let annotations: Vec<_> = over_https[1..]
+            .iter()
+            .map(|item| item.annotation().clone())
+            .collect();
+        assert_eq!(annotations, wss, "the same annotations on every binding");
+    }
+
+    let reply = bob.authed("GET", "/v1/poll?wait_ms=1", Vec::new()).await;
+    assert!(
+        reply.headers.contains_key("strict-transport-security"),
+        "HSTS on every HTTP surface"
+    );
+    let reply = bob
+        .request("GET", "/v1/operator-statement", Vec::new(), &[])
+        .await;
+    assert!(reply.headers.contains_key("strict-transport-security"));
+
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// A space whose actor mailbox holds one waiting request, flooded by six concurrent senders:
+/// senders get typed `overloaded` refusals carrying the configured retry delay, retry with the
+/// same idempotency key after it, and every message is sequenced exactly once and delivered
+/// (AT-SCL-4: never a silent drop).
+async fn backpressure(env: Env) {
+    let limits = Limits {
+        space_mailbox: 1,
+        retry_after_ms: 20,
+        compute_threads: 2,
+        ..Limits::default()
+    };
+    let broker = env
+        .start(Start {
+            limits,
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut senders = Vec::new();
+    for _ in 0..6 {
+        senders.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut refs: Vec<&mut Client> = senders.iter_mut().collect();
+    let (space, added) = space_with(&mut owner, &mut refs).await;
+
+    const PER_SENDER: usize = 15;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (n, mut sender) in senders.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut overloaded = Vec::new();
+            for i in 0..PER_SENDER {
+                let body = format!("{n}:{i}").into_bytes();
+                let message = message(&sender.id, space, 1, &Spec::text(), &body);
+                loop {
+                    let reply = sender.call(&message).await;
+                    if let Some(delay) = retry_after(&reply) {
+                        overloaded.push(delay);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.as_millis()))
+                            .await;
+                        continue;
+                    }
+                    let accepted: SendAccepted = open_or_refusal(&reply).unwrap();
+                    assert!(!accepted.deduplicated);
+                    break;
+                }
+            }
+            (sender, overloaded)
+        });
+    }
+    let mut overloaded = Vec::new();
+    let mut done = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (sender, refusals) = result.unwrap();
+        overloaded.extend(refusals);
+        done.push(sender);
+    }
+    assert!(!overloaded.is_empty(), "the flood met backpressure");
+    assert!(
+        overloaded
+            .iter()
+            .all(|delay| *delay == DurationMs::from_millis(20)),
+        "overloaded carries the retry delay"
+    );
+    let total = 6 * PER_SENDER as u64;
+    let delivered = items_through(&mut owner, added + total, WAIT).await;
+    let expected: Vec<u64> = (added + 1..=added + total).collect();
+    assert_seqs(&delivered, &broker.key, &expected);
+    let mut bodies: Vec<Vec<u8>> = delivered.iter().filter_map(Item::body).collect();
+    bodies.sort();
+    bodies.dedup();
+    assert_eq!(bodies.len() as u64, total, "every message exactly once");
+
+    for sender in done {
+        sender.close().await;
+    }
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A recipient that stops reading falls behind a 300-message burst: the broker stops queueing
+/// pointers for it at its queue limit (its per-recipient state stops growing), and when it
+/// reads again it catches up from the space log by cursor, with a burn sequenced during the lag
+/// delivered before the messages after its position and the burned message never delivered
+/// (§15.2, AT-SCL-3).
+async fn lagging_recipient(env: Env) {
+    let limits = Limits {
+        subscription_buffer: 2,
+        recipient_queue_limit: 8,
+        catch_up_page: 16,
+        write_timeout_ms: 120_000,
+        compute_threads: 2,
+        ..Limits::default()
+    };
+    let broker = env
+        .start(Start {
+            limits,
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect_slow(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+
+    // Bob stops reading. Alice sends 300 messages of 32 KiB, far more than the connection,
+    // the read-ahead and the live channel hold together.
+    const COUNT: u64 = 300;
+    let payload = vec![7u8; 32 * 1024];
+    let mut accepted = BTreeMap::new();
+    for i in 0..COUNT {
+        let mut body = payload.clone();
+        body[..8].copy_from_slice(&i.to_be_bytes());
+        let a = send_text(&mut alice, space, 1, &body).await;
+        accepted.insert(a.annotation.statement.seq.0, a);
+    }
+    let pointers = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Bytes(bob_id.device.as_bytes().to_vec()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        pointers, 8,
+        "queueing stops at the recipient's queue limit; the rest is read by cursor"
+    );
+
+    // While Bob lags, Alice burns a late message.
+    let burned_seq = added + COUNT - 10;
+    let target = &accepted[&burned_seq];
+    let burn = BurnSubmit {
+        request: Signed::sign(
+            BurnRequest {
+                target: MessageRef {
+                    space,
+                    seq: Seq(burned_seq),
+                    header_digest: target.annotation.statement.header_digest,
+                },
+                requester: alice_id.device,
+                requested_at: now(),
+            },
+            &alice_id.key,
+        )
+        .unwrap(),
+    };
+    let reply = alice.call(&burn).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let burn_notice_seq = added + COUNT + 1;
+
+    // Bob reads again and gets everything except the burned message (COUNT - 1 messages and
+    // the notice), the burn notice before any message he had not yet been sent.
+    let got = items(&mut bob, COUNT as usize, WAIT).await;
+    assert_eq!(got.len(), COUNT as usize, "everything arrives");
+    let notice_at = got
+        .iter()
+        .position(|item| matches!(item, Item::Notice(_)))
+        .expect("the burn notice is delivered");
+    assert_eq!(got[notice_at].seq(), burn_notice_seq);
+    let before: Vec<u64> = got[..notice_at].iter().map(Item::seq).collect();
+    let after: Vec<u64> = got[notice_at + 1..].iter().map(Item::seq).collect();
+    let live_prefix = before.last().copied().unwrap_or(added);
+    assert!(
+        live_prefix < burned_seq,
+        "the catch-up started before the burned message"
+    );
+    let expected_after: Vec<u64> = (live_prefix + 1..=added + COUNT)
+        .filter(|seq| *seq != burned_seq)
+        .collect();
+    assert_eq!(
+        after, expected_after,
+        "catch-up resumes after the live prefix, without the burned message"
+    );
+    let expected_before: Vec<u64> = (added + 1..=live_prefix).collect();
+    assert_eq!(before, expected_before, "the live prefix is contiguous");
+    for item in &got {
+        item.annotation().verify(&broker.key).unwrap();
+    }
+    assert!(items(&mut bob, 1, QUIET).await.is_empty(), "nothing twice");
+
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+/// Eight senders race into one space while a pair talks in another: the first space's order
+/// is gap-free and duplicate-free with each sender's own messages in its send order, and the
+/// second space sequences independently (§15.1 single-writer actor per space).
+async fn concurrent_senders(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut senders = Vec::new();
+    for _ in 0..8 {
+        senders.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut refs: Vec<&mut Client> = senders.iter_mut().collect();
+    let (busy, added) = space_with(&mut owner, &mut refs).await;
+    let mut x = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut y = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (quiet, quiet_added) = space_with(&mut x, &mut [&mut y]).await;
+
+    const PER_SENDER: u8 = 20;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (n, mut sender) in senders.into_iter().enumerate() {
+        tasks.spawn(async move {
+            for i in 0..PER_SENDER {
+                send_text(&mut sender, busy, 1, &[n as u8, i]).await;
+            }
+            sender
+        });
+    }
+    let quiet_task = tokio::spawn(async move {
+        for i in 0..PER_SENDER {
+            send_text(&mut x, quiet, 1, &[0xff, i]).await;
+        }
+        x
+    });
+    let mut done = Vec::new();
+    while let Some(sender) = tasks.join_next().await {
+        done.push(sender.unwrap());
+    }
+    let x = quiet_task.await.unwrap();
+
+    let total = 8 * u64::from(PER_SENDER);
+    let delivered = items_through(&mut owner, added + total, WAIT).await;
+    let expected: Vec<u64> = (added + 1..=added + total).collect();
+    assert_seqs(&delivered, &broker.key, &expected);
+    let mut per_sender: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    for body in delivered.iter().filter_map(Item::body) {
+        per_sender.entry(body[0]).or_default().push(body[1]);
+    }
+    assert_eq!(per_sender.len(), 8);
+    for order in per_sender.values() {
+        assert_eq!(
+            order,
+            &(0..PER_SENDER).collect::<Vec<_>>(),
+            "sender order kept"
+        );
+    }
+    let quiet_items = items_through(&mut y, quiet_added + u64::from(PER_SENDER), WAIT).await;
+    let expected: Vec<u64> = (quiet_added + 1..=quiet_added + u64::from(PER_SENDER)).collect();
+    assert_seqs(&quiet_items, &broker.key, &expected);
+
+    for sender in done {
+        sender.close().await;
+    }
+    x.close().await;
+    y.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// A message to a 300-member space is stored once in the space log, and each recipient's
+/// queue holds a pointer to it, not a copy (§15.1, SEC-15.1-FANOUT-POINTERS).
+async fn store_once_fan_out(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let space = create_space(&mut owner).await;
+    let members: Vec<Identity> = (0..300).map(|_| env.org.identity()).collect();
+    let refs: Vec<&Identity> = members.iter().collect();
+    let added = add_members(&mut owner, space, 0, &refs).await;
+    let accepted = send_text(&mut owner, space, 1, b"to everyone").await;
+    let seq = accepted.annotation.statement.seq.0;
+    assert_eq!(seq, added + 1);
+
+    let space_bytes = SqlParam::Bytes(space.as_bytes().to_vec());
+    let stored = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id = $1",
+            std::slice::from_ref(&space_bytes),
+        )
+        .await;
+    assert_eq!(
+        stored, seq as i64,
+        "the creation notice, the commit and the message, each stored once"
+    );
+    let pointers = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND seq = $2",
+            &[space_bytes, SqlParam::Int(seq as i64)],
+        )
+        .await;
+    assert_eq!(pointers, 300, "one pointer per recipient");
+
+    // A member connecting later reads the one stored ciphertext.
+    let mut member = Client::connect(broker.addr, &env.ca, &members[123]).await;
+    resume(&mut member, space, 0).await;
+    let got = items_through(&mut member, seq, WAIT).await;
+    assert_eq!(
+        got.last().and_then(Item::body),
+        Some(b"to everyone".to_vec())
+    );
+
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// Attachments move as encrypted chunks (TRN-5-HTTPS, §7.9): the sender seals a file under its
+/// own key and uploads the chunks over WSS, a member downloads them over HTTPS and opens them,
+/// and the broker's storage holds only ciphertext. A blob is served only once sealed and only
+/// if its chunks hash to its name; a chunk is written once and only by the blob's owner; a
+/// non-member gets the uniform not-found; and deleting takes the owner or `burn`.
+async fn attachments(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut file = b"PLAINTEXT-MARKER ".repeat(13_000);
+    file.extend_from_slice(b"end of file");
+    let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, &file).unwrap();
+    assert!(chunks.len() > 2);
+    let blob = sealed.ciphertext_hash;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        let reply = alice
+            .call(&BlobPut {
+                space,
+                blob,
+                index: index as u32,
+                chunk: chunk.clone(),
+            })
+            .await;
+        open_or_refusal::<Accepted>(&reply).unwrap();
+    }
+    let get = BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    assert_eq!(
+        refused(&bob.call(&get).await),
+        Outcome::NotFound,
+        "not served unsealed"
+    );
+    let reply = bob
+        .call(&BlobPut {
+            space,
+            blob,
+            index: 99,
+            chunk: vec![1; 16],
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied, "the owner's blob");
+    let reply = alice
+        .call(&BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: vec![0; 32],
+        })
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::CasConflict,
+        "a chunk is written once"
+    );
+    let reply = alice
+        .call(&BlobSeal {
+            space,
+            blob,
+            chunks: chunks.len() as u32 - 1,
+        })
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::HeaderMismatch,
+        "the chunks must hash to the name"
+    );
+    let reply = alice
+        .call(&BlobSeal {
+            space,
+            blob,
+            chunks: chunks.len() as u32,
+        })
+        .await;
+    open_or_refusal::<Accepted>(&reply).unwrap();
+
+    // Bob downloads over HTTPS request/response.
+    bob.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&bob_id).await.unwrap();
+    let mut downloaded = Vec::new();
+    for index in 0..chunks.len() as u32 {
+        let replies = https
+            .frames(vec![
+                rtk_proto::Frame::wrap(index.into(), &BlobGet { space, blob, index }).unwrap(),
+            ])
+            .await;
+        let chunk: BlobChunk = open_or_refusal(&replies[0]).unwrap();
+        assert_eq!(chunk.chunks, chunks.len() as u32);
+        downloaded.push(chunk.chunk);
+    }
+    let opened =
+        rtk_crypto::open_attachment(&sealed.key, sealed.ciphertext_hash, &downloaded).unwrap();
+    assert_eq!(opened, file);
+
+    let mut stored = Vec::new();
+    let mut pending = vec![env.path("state").join("blobs")];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                stored.extend(std::fs::read(path).unwrap());
+            }
+        }
+    }
+    assert!(stored.len() >= file.len(), "the chunks are stored");
+    assert!(
+        !stored
+            .windows(b"PLAINTEXT-MARKER".len())
+            .any(|window| window == b"PLAINTEXT-MARKER"),
+        "the broker stores only ciphertext"
+    );
+
+    let mut outsider = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    assert_eq!(refused(&outsider.call(&get).await), Outcome::NotFound);
+    let unknown = BlobGet {
+        space,
+        blob: [9; 32],
+        index: 0,
+    };
+    assert_eq!(refused(&alice.call(&unknown).await), Outcome::NotFound);
+    let delete = BlobDelete { space, blob };
+    let replies = https
+        .frames(vec![rtk_proto::Frame::wrap(1, &delete).unwrap()])
+        .await;
+    assert_eq!(
+        refused(&replies[0]),
+        Outcome::PolicyDenied,
+        "a member without burn cannot delete another's blob"
+    );
+    open_or_refusal::<Accepted>(&alice.call(&delete).await).unwrap();
+    assert_eq!(
+        refused(&alice.call(&get).await),
+        Outcome::NotFound,
+        "deleted"
+    );
+
+    outsider.close().await;
+    alice.close().await;
+    broker.stop().await;
+}
+
+/// Fan-out amplification is bounded (SEC-15.2-FANOUT-COALESCE): a broker process whose fan-out
+/// is slowed (a failpoint) holds at most its space queue limit of accepted messages awaiting
+/// fan-out; a burst from four senders into a space with subscribed members past that limit gets
+/// typed `overloaded` with the configured delay, the senders retry with the same idempotency
+/// key, and every message is sequenced once and reaches every member in order.
+async fn fan_out_limit(env: Env) {
+    let config = write_config(
+        &env,
+        &env.path("state"),
+        "space_queue_limit = 2\nretry_after_ms = 20\n",
+    );
+    // The fan-out must be clearly slower than the senders even on a loaded machine (a send round
+    // trip on PostgreSQL can take tens of milliseconds there), or the burst never backs up.
+    let process = Process::spawn(&config, Some("broker.before_fanout=sleep(80)"), false).await;
+    let owner_id = env.org.identity();
+    let mut owner = Client::connect(process.addr, &env.ca, &owner_id).await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        members.push(Client::connect(process.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut senders = Vec::new();
+    for _ in 0..4 {
+        senders.push(Client::connect(process.addr, &env.ca, &env.org.identity()).await);
+    }
+    let mut everyone: Vec<&mut Client> = members.iter_mut().chain(senders.iter_mut()).collect();
+    let (space, added) = space_with(&mut owner, &mut everyone).await;
+
+    const PER_SENDER: usize = 10;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (n, mut sender) in senders.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut overloaded = Vec::new();
+            for i in 0..PER_SENDER {
+                let body = format!("{n}:{i}").into_bytes();
+                let message = message(&sender.id, space, 1, &Spec::text(), &body);
+                loop {
+                    let reply = sender.call(&message).await;
+                    if let Some(delay) = retry_after(&reply) {
+                        overloaded.push(delay);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay.as_millis()))
+                            .await;
+                        continue;
+                    }
+                    open_or_refusal::<SendAccepted>(&reply).unwrap();
+                    break;
+                }
+            }
+            (sender, overloaded)
+        });
+    }
+    let mut overloaded = Vec::new();
+    let mut done = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let (sender, refusals) = result.unwrap();
+        overloaded.extend(refusals);
+        done.push(sender);
+    }
+    assert!(!overloaded.is_empty(), "the burst met the fan-out limit");
+    assert!(
+        overloaded
+            .iter()
+            .all(|delay| *delay == DurationMs::from_millis(20))
+    );
+    let total = 4 * PER_SENDER as u64;
+    let expected: Vec<u64> = (added + 1..=added + total).collect();
+    for member in &mut members {
+        let got = items_through(member, added + total, WAIT).await;
+        let messages: Vec<Item> = got.into_iter().filter(|item| item.seq() > added).collect();
+        let seqs: Vec<u64> = messages.iter().map(Item::seq).collect();
+        assert_eq!(seqs, expected, "every message once, in order");
+    }
+    for client in done.into_iter().chain(members) {
+        client.close().await;
+    }
+    owner.close().await;
+    process.stop().await;
+}
+
+async fn acknowledged_queues(env: Env) {
+    let options = || Start {
+        limits: Limits {
+            recipient_queue_limit: 8,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let broker = env.start(options()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    for _ in 0..12 {
+        let mut last = None;
+        for _ in 0..8 {
+            last = Some(send_text(&mut alice, space, 1, b"bounded queue").await);
+        }
+        let last = last.unwrap().annotation.statement;
+        let queued = env
+            .query_count(
+                Db::Primary,
+                "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+                &[
+                    SqlParam::Bytes(space.as_bytes().to_vec()),
+                    SqlParam::Bytes(bob_id.device.as_bytes().to_vec()),
+                ],
+            )
+            .await;
+        assert!(queued <= 8);
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(MessageRef {
+                space,
+                seq: last.seq,
+                header_digest: last.header_digest,
+            }),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        let future = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::DeliveredToEndpoint,
+            rtk_proto::ReceiptSubject::Message(MessageRef {
+                space,
+                seq: Seq(last.seq.0 + 10_000),
+                header_digest: last.header_digest,
+            }),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        let invalid = rtk_proto::Receipts {
+            receipts: vec![Signed::sign(future, &bob_id.key).unwrap()],
+        };
+        assert_eq!(refused(&bob.call(&invalid).await), Outcome::Malformed);
+        let receipts = rtk_proto::Receipts {
+            receipts: vec![Signed::sign(receipt, &bob_id.key).unwrap()],
+        };
+        open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+        assert_eq!(
+            env.query_count(
+                Db::Primary,
+                "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+                &[
+                    SqlParam::Bytes(space.as_bytes().to_vec()),
+                    SqlParam::Bytes(bob_id.device.as_bytes().to_vec())
+                ]
+            )
+            .await,
+            0,
+            "acknowledged pointer rows are reclaimed in every batch"
+        );
+    }
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+    let broker = env.start(options()).await;
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Bytes(bob_id.device.as_bytes().to_vec())
+            ]
+        )
+        .await,
+        0
+    );
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let read = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: Seq(0),
+            max: 4,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some(),
+        "pruning pointers retains cursor history"
+    );
+    bob.close().await;
+    broker.stop().await;
+}
+
+async fn send_commit_ambiguity(env: Env) {
+    let config = write_config(&env, &env.path("broker"), "");
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    client.close().await;
+    process.stop().await;
+    for (boundary, expected, landed) in [
+        ("broker.before_send_commit=error", Outcome::Failed, false),
+        (
+            "broker.after_send_commit=error",
+            Outcome::OutcomeUnknown { reason: None },
+            true,
+        ),
+    ] {
+        let sent = message(&id, space, 0, &Spec::text(), b"durable result");
+        let process = Process::spawn(&config, Some(boundary), false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        assert_eq!(refused(&client.call(&sent).await), expected);
+        client.close().await;
+        process.stop().await;
+        let process = Process::spawn(&config, None, false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        let result = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+        assert_eq!(result.deduplicated, landed);
+        let retry = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(
+            retry.annotation.statement.seq,
+            result.annotation.statement.seq
+        );
+        client.close().await;
+        process.stop().await;
+    }
+}

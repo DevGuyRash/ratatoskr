@@ -41,12 +41,31 @@ pub trait ApplyTxn: Send {
         key: DedupKey,
         value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes obsolete domain metadata in the same fenced transaction as its journaled
+    /// replacement. An absent key is inert, including during replay.
+    fn delete_sequenced(
+        &mut self,
+        table: crate::StateTable,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     fn put_claim(&mut self, claim: crate::SeqClaim)
     -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,
         seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Apply a journaled E1 record at its assigned sequence, with its acknowledgement
+    /// and unacknowledged recipient pointers. The scope fence is already held. Domain state
+    /// and approval consumption written through this transaction commit with the record.
+    /// A conflicting position or deduplication result is refused; identical replay is inert.
+    /// Restoring an earlier record never regresses the sequence high-water mark.
+    fn apply_sequenced(
+        &mut self,
+        item: crate::SequencedItem,
+        recipients: Vec<rtk_types::DeviceId>,
+        acknowledgement: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Actual progress read under the primary's scope lock, including the recorded hash.

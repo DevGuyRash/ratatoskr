@@ -278,7 +278,8 @@ pub trait SequencedTxn: Sized + Send {
         dedup_key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> impl Future<Output = StoreResult<SequencedItem>> + Send;
-    /// Adds a pointer into the space log for a recipient.
+    /// Adds a pointer into the space log for a recipient. Already acknowledged positions
+    /// are ignored, so replay or a cursor ahead of the log cannot resurrect dead pointers.
     fn queue_pointer(
         &mut self,
         pointer: QueuePointer,
@@ -296,6 +297,14 @@ pub trait SequencedTxn: Sized + Send {
     ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
     /// Reads the recipient's queued pointers under the lock.
     fn queue(&mut self, recipient: DeviceId) -> impl Future<Output = StoreResult<Vec<Seq>>> + Send;
+    /// Deletes this recipient's pointers at or below its stored acknowledgement cursor.
+    /// Runs under the space fence; cursor advancement and pruning can commit atomically.
+    /// Neither ciphertext nor another recipient's pointers are removed. A missing cursor
+    /// removes nothing. Backends must implement this before offering queue reclamation.
+    fn prune_acknowledged(
+        &mut self,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Reads the current claim under the sequencer lock.
     fn get_claim(
         &mut self,
@@ -346,8 +355,8 @@ pub trait SequencedTxn: Sized + Send {
     fn commit(self) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
 }
 
-/// One ciphertext in the sequenced space log.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One ciphertext or public notice in the sequenced space log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequencedItem {
     /// The space.
     pub space: SpaceId,
@@ -358,6 +367,7 @@ pub struct SequencedItem {
     /// The scoped idempotency key.
     pub dedup_key: DedupKey,
     /// Exactly one ciphertext stored per space.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 

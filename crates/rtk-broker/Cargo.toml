@@ -12,7 +12,112 @@ publish.workspace = true
 name = "rtk-broker"
 path = "src/bin/rtk-broker.rs"
 
+[features]
+default = ["postgres", "raft"]
+raft = ["dep:openraft"]
+# PostgreSQL primary and journal stores and the PostgreSQL lease row. Off in the minimal daemon
+# build (`rtkd --no-default-features`), which embeds the broker over SQLite only.
+postgres = ["dep:rtk-store-pg", "dep:tokio-postgres", "dep:deadpool-postgres"]
+
 [dependencies]
+openraft = { workspace = true, optional = true }
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-retention.workspace = true
+rtk-wake.workspace = true
+rtk-delivery.workspace = true
+rtk-net.workspace = true
+rtk-store.workspace = true
+rtk-store-pg = { workspace = true, optional = true }
+rtk-kt.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+futures = { workspace = true, features = ["std"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+deadpool-postgres = { workspace = true, optional = true }
+toml.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+h2.workspace = true
+rtk-testkit.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
+tempfile.workspace = true
+rusqlite.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+rcgen.workspace = true
+ct-merkle.workspace = true
+
+# The scenario tests run every case on SQLite and on PostgreSQL.
+[[test]]
+name = "delivery"
+required-features = ["postgres"]
+
+[[test]]
+name = "journals"
+required-features = ["postgres"]
+
+[[test]]
+name = "fencing"
+required-features = ["postgres"]
+
+[[test]]
+name = "sessions"
+required-features = ["postgres"]
+
+[[test]]
+name = "discovery"
+required-features = ["postgres"]
+
+[[test]]
+name = "requests"
+required-features = ["postgres"]
+
+[[test]]
+name = "federation"
+required-features = ["postgres"]
+
+[[test]]
+name = "seams"
+required-features = ["postgres"]
+
+[[test]]
+name = "serial"
+required-features = ["postgres"]
+
+[[test]]
+name = "timing"
+required-features = ["postgres"]
+
+[[test]]
+name = "repair"
+required-features = ["postgres"]
+
+[[test]]
+name = "raft"
+required-features = ["postgres", "raft"]
 
 [lints]
 workspace = true

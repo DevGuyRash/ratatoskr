@@ -1,0 +1,1555 @@
+//! The network bindings (§5, §4.9): one TLS 1.3 listener (rustls through `rtk-net`'s recorded
+//! server profile: no TLS 1.2, no 0-RTT, no session tickets) serving
+//!
+//! - **WSS** at `/v1/ws` (primary): session establishment frames, then session-key-signed frame
+//!   batches in, streaming deliveries out;
+//! - **HTTPS**: `POST /v1/session/hello` and `/v1/session/prove`; `POST /v1/frames` for
+//!   request/response; `GET /v1/poll` (long-poll) and `GET /v1/events` (server-sent events) as
+//!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
+//!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
+//!   and nonce;
+//! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
+//!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
+//!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
+//!
+//! Channel binding (§4.9): on native direct TLS a session proof signs the connection's TLS
+//! exporter value; a browser (a request carrying an allowed `Origin`, answered with CORS headers)
+//! has no exporter and must hold a `host-trusting` device certificate; behind the configured
+//! TLS-terminating proxy, which must present a client certificate from the proxy CA, proofs carry
+//! no exporter and no forwarded binding value is accepted. A disallowed `Origin` is refused before
+//! any session exists.
+//!
+//! Every HTTP response carries HSTS. Every unknown path and every identifier that does not
+//! exist, is private, or may not be seen gets the same 404 response (§13.9). Edge hardening
+//! (ID-4.9-EDGE): a bounded number of connections, a TLS-handshake and header deadline, bounded
+//! frames and bodies, an idle timeout, and a write deadline after which a slow client is
+//! dropped; one connection's failure never touches another's.
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rtk_kt::{LogHead, LookupIdentifier, LookupResult};
+use rtk_proto::{
+    ClientHello, Frame, FrameBatch, HttpRequestProof, SessionProve, Signed, caps, ops as core_ops,
+};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::Outcome;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+
+use crate::context::Shared;
+use crate::error::{BrokerError, BrokerResult};
+use crate::hub::Liveness;
+use crate::limits::Subject;
+use crate::router::Router;
+use crate::session::{
+    ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
+    ready_frame, refusal,
+};
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// The TLS exporter label binding a session proof to its connection (§4.9).
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
+/// The header carrying an HTTPS request's proof of possession.
+pub const PROOF_HEADER: &str = "rtk-proof";
+
+/// Everything a connection needs.
+pub(crate) struct Server<P, J> {
+    pub(crate) shared: Arc<Shared<P, J>>,
+    pub(crate) sessions: Arc<Sessions>,
+    pub(crate) router: Arc<Router>,
+    pub(crate) tls: Arc<rustls::ServerConfig>,
+    pub(crate) allowed_origins: Vec<String>,
+    pub(crate) behind_proxy: bool,
+    pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
+    pub(crate) statement: Bytes,
+    /// The statement's inclusion in the release transparency log, when the operator gave it.
+    pub(crate) inclusion: Option<Bytes>,
+}
+
+impl<P, J> Server<P, J> {
+    /// The binding a session established over this request gets.
+    fn binding(&self, browser: bool, exporter: [u8; 32]) -> ChannelBinding {
+        if self.behind_proxy {
+            ChannelBinding::Proxied
+        } else if browser {
+            ChannelBinding::Browser
+        } else {
+            ChannelBinding::Exporter(exporter)
+        }
+    }
+}
+
+/// Accept connections until the broker shuts down.
+pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: TcpListener)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let permits = Arc::new(Semaphore::new(shared.limits.max_connections));
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = shared.cancel.cancelled() => break,
+        };
+        let Ok((tcp, peer)) = accepted else {
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            // At the connection bound: refuse at once rather than queue.
+            drop(tcp);
+            continue;
+        };
+        let server = server.clone();
+        shared.tracker.spawn(async move {
+            if let Err(error) = connection(server, tcp, peer, permit).await {
+                tracing::debug!(%peer, %error, "connection ended");
+            }
+        });
+    }
+}
+
+/// What a request knows of the connection it arrived on.
+#[derive(Clone)]
+struct Conn {
+    ip: IpAddr,
+    exporter: [u8; 32],
+    /// The connection's place under the connection bound. An upgrade hands it to the WebSocket
+    /// session it starts, which keeps it for its whole life (the HTTP connection ends there).
+    permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+async fn connection<P, J>(
+    server: Arc<Server<P, J>>,
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let _ = tcp.set_nodelay(true);
+    let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server.tls.clone());
+    let shared = server.shared.clone();
+    let tls = tokio::select! {
+        tls = tokio::time::timeout(deadline, acceptor.accept(tcp)) => tls
+            .map_err(|_| BrokerError::Failed("TLS handshake deadline"))?
+            .map_err(|_| BrokerError::Failed("TLS handshake"))?,
+        () = shared.cancel.cancelled() => return Ok(()),
+    };
+    let mut exporter = [0u8; 32];
+    tls.get_ref()
+        .1
+        .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
+        .map_err(|_| BrokerError::Failed("TLS exporter"))?;
+    let conn = Conn {
+        ip: peer.ip(),
+        exporter,
+        permit: Arc::new(std::sync::Mutex::new(Some(permit))),
+    };
+    let service = hyper::service::service_fn(move |request| {
+        let server = server.clone();
+        let conn = conn.clone();
+        async move { Ok::<_, Infallible>(route(server, request, conn).await) }
+    });
+    let server_limits = shared.limits;
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(deadline)
+        .keep_alive(true)
+        .max_buf_size(64 * 1024);
+    let connection = http
+        .serve_connection(
+            TokioIo::new(WriteDeadline::new(
+                tls,
+                Duration::from_millis(server_limits.write_timeout_ms),
+            )),
+            service,
+        )
+        .with_upgrades();
+    tokio::pin!(connection);
+    tokio::select! {
+        result = connection.as_mut() => {
+            result.map_err(|_| BrokerError::Failed("HTTP connection"))?;
+        }
+        () = shared.cancel.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+    Ok(())
+}
+
+/// A connection whose writes must make progress within a deadline: a reader that stops reading
+/// fails the pending write (`TimedOut`), which ends the connection, instead of holding it and
+/// its task forever. It covers every response body (long-polls, event streams) and the
+/// WebSocket an upgrade hands on.
+struct WriteDeadline<T> {
+    io: T,
+    deadline: Duration,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> WriteDeadline<T> {
+    fn new(io: T, deadline: Duration) -> Self {
+        Self {
+            io,
+            deadline,
+            stalled: None,
+        }
+    }
+
+    /// A write is pending: fail it once it has been pending for the whole deadline.
+    fn stall<R>(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<R>> {
+        let deadline = self.deadline;
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(deadline)));
+        match timer.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the reader stopped reading",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    /// Run one write-side poll, timing a pending one against the deadline.
+    fn write_side<R>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: impl FnOnce(&mut T, &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<R>>,
+    ) -> std::task::Poll<std::io::Result<R>> {
+        match poll(&mut self.io, cx) {
+            std::task::Poll::Ready(result) => {
+                self.stalled = None;
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => self.stall(cx),
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteDeadline<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut().write_side(cx, |io, cx| {
+            std::pin::Pin::new(io).poll_write_vectored(cx, bufs)
+        })
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut()
+            .write_side(cx, |io, cx| std::pin::Pin::new(io).poll_shutdown(cx))
+    }
+}
+
+fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Body> {
+    let mut response = Response::new(Full::new(body).boxed_unsync());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+/// The one response for every identifier that does not exist, is private, or may not be seen
+/// (§13.9): identical status, headers and body.
+pub(crate) fn not_found() -> Response<Body> {
+    respond(
+        StatusCode::NOT_FOUND,
+        "text/plain",
+        Bytes::from_static(b"not-found"),
+    )
+}
+
+fn unauthorized() -> Response<Body> {
+    respond(
+        StatusCode::UNAUTHORIZED,
+        "text/plain",
+        Bytes::from_static(b"signature-invalid"),
+    )
+}
+
+fn frames_response(frames: &[Frame]) -> Response<Body> {
+    match rtk_codec::to_vec(frames) {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.frames",
+            bytes.into(),
+        ),
+        Err(_) => respond(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            Bytes::from_static(b"failed"),
+        ),
+    }
+}
+
+fn frame_response(frame: &Frame) -> Response<Body> {
+    match frame.encode() {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.frame",
+            bytes.into(),
+        ),
+        Err(_) => respond(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            Bytes::from_static(b"failed"),
+        ),
+    }
+}
+
+/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
+/// deadline) or the broker is shutting down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyRefused {
+    TooLarge,
+    Stalled,
+}
+
+impl BodyRefused {
+    /// The answer: `413 malformed` or `408 timed-out`. The connection then closes, since the
+    /// rest of the body was never read.
+    fn response(self) -> Response<Body> {
+        let (status, body): (StatusCode, &'static [u8]) = match self {
+            BodyRefused::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, b"malformed"),
+            BodyRefused::Stalled => (StatusCode::REQUEST_TIMEOUT, b"timed-out"),
+        };
+        closing(respond(status, "text/plain", Bytes::from_static(body)))
+    }
+}
+
+/// `response`, closing the connection after it.
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// Read a request body of at most `limit` bytes, each part arriving within the idle deadline of
+/// the one before: a client that declares a body and withholds it holds its connection no
+/// longer than that, and never past shutdown.
+async fn read_body<P, J>(
+    shared: &Shared<P, J>,
+    body: Incoming,
+    limit: usize,
+) -> Result<Bytes, BodyRefused> {
+    let idle = Duration::from_millis(shared.limits.idle_timeout_ms);
+    let mut body = Limited::new(body, limit);
+    let mut collected = bytes::BytesMut::new();
+    loop {
+        let frame = tokio::select! {
+            frame = tokio::time::timeout(idle, body.frame()) => {
+                frame.map_err(|_| BodyRefused::Stalled)?
+            }
+            () = shared.cancel.cancelled() => return Err(BodyRefused::Stalled),
+        };
+        match frame {
+            None => return Ok(collected.freeze()),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    collected.extend_from_slice(&data);
+                }
+            }
+            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+        }
+    }
+}
+
+async fn route<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    conn: Conn,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let started = tokio::time::Instant::now();
+    let response = route_inner(server, request, conn).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        tokio::time::sleep_until(started + crate::session::NOT_FOUND_FLOOR).await;
+    }
+    response
+}
+
+async fn route_inner<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    conn: Conn,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (ip, exporter) = (conn.ip, conn.exporter);
+    let path = request.uri().path().to_owned();
+    let method = request.method().clone();
+    let session_path = matches!(
+        path.as_str(),
+        "/v1/ws"
+            | "/v1/session/hello"
+            | "/v1/session/prove"
+            | "/v1/frames"
+            | "/v1/poll"
+            | "/v1/events"
+    );
+    let fail_closed = server.shared.journals.mode() == crate::journal::ServingMode::FailClosed;
+    if fail_closed
+        && (path.starts_with("/l/") || path.starts_with("/v1/feeds/") || path == "/v1/directory")
+    {
+        // Fail-closed (§19 step 3): no link is served, and nothing derived from an authority
+        // journal that cannot be shown complete (listings, feeds) is published.
+        return closing(respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from(server.shared.journals.restore_refusal().to_string()),
+        ));
+    }
+    if !session_path {
+        return match (method, path.as_str()) {
+            (Method::GET, "/v1/operator-statement") => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.operator-statement",
+                server.statement.clone(),
+            ),
+            (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
+                Some(inclusion) => respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-inclusion",
+                    inclusion.clone(),
+                ),
+                None => not_found(),
+            },
+            (Method::GET, "/v1/directory") => directory(server, request, ip),
+            (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request, ip).await,
+            (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
+            (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+            (Method::GET, path) if path.starts_with("/v1/feeds/") => feed(server, path).await,
+            (Method::GET | Method::POST, path) if path.starts_with("/l/") => {
+                link(server, request, ip).await
+            }
+            (Method::GET, path) if path == "/r" || path.starts_with("/r/") => locator_page(),
+            _ => not_found(),
+        };
+    }
+    // A browser names its origin; only allowed origins may open or use sessions (§4.9).
+    let origin = match request.headers().get(header::ORIGIN) {
+        None => None,
+        Some(origin) => match origin.to_str() {
+            Ok(text) if server.allowed_origins.iter().any(|a| a == text) => Some(origin.clone()),
+            _ => {
+                return respond(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    Bytes::from_static(b"policy-denied"),
+                );
+            }
+        },
+    };
+    let browser = origin.is_some();
+    let mut response = match (method, path.as_str()) {
+        (Method::OPTIONS, _) if browser => preflight(),
+        (Method::GET, "/v1/ws") => websocket(server, request, &conn),
+        (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
+        (Method::POST, "/v1/session/prove") => {
+            let binding = server.binding(browser, exporter);
+            session_prove(server, request, binding).await
+        }
+        (Method::POST, "/v1/frames") => frames(server, request).await,
+        (Method::GET, "/v1/poll") => poll(server, request).await,
+        (Method::GET, "/v1/events") => events(server, request).await,
+        _ => not_found(),
+    };
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(header::VARY, HeaderValue::from_static("origin"));
+    }
+    response
+}
+
+/// The CORS preflight answer for an allowed browser origin.
+fn preflight() -> Response<Body> {
+    let mut response = respond(StatusCode::NO_CONTENT, "text/plain", Bytes::new());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, rtk-proof"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
+}
+
+async fn session_hello<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let limit = server.shared.limits.max_frame_bytes;
+    let body = match read_body(&server.shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
+    };
+    let result = decode_frame(&body, limit)
+        .and_then(|frame| Ok(frame.open::<ClientHello>()?))
+        .and_then(|hello| server.sessions.hello(&server.shared, hello))
+        .and_then(|challenge| Ok(Frame::wrap(0, &challenge)?));
+    match result {
+        Ok(frame) => frame_response(&frame),
+        Err(error) => frame_response(&refusal(&error)),
+    }
+}
+
+async fn session_prove<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    binding: ChannelBinding,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let limit = server.shared.limits.max_frame_bytes;
+    let body = match read_body(&server.shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
+    };
+    let prove = match decode_frame(&body, limit).and_then(|frame| Ok(frame.open::<SessionProve>()?))
+    {
+        Ok(prove) => prove,
+        Err(error) => return frame_response(&refusal(&error)),
+    };
+    let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
+    match server
+        .sessions
+        .prove(&server.shared, prove, binding, Liveness::https(idle))
+        .await
+        .and_then(|session| ready_frame(&session))
+    {
+        Ok(frame) => frame_response(&frame),
+        Err(error) => frame_response(&refusal(&error)),
+    }
+}
+
+/// The session behind an HTTPS request, after checking its proof of possession: refused
+/// `signature-invalid`, or `overloaded` with a retry delay when the session's replay memory is
+/// full (see [`unauthenticated`]).
+fn authenticate<P, J>(
+    server: &Server<P, J>,
+    parts: &http::request::Parts,
+    body: &[u8],
+) -> BrokerResult<Arc<Session>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let invalid = || BrokerError::refused(Outcome::SignatureInvalid);
+    let proof = parts
+        .headers
+        .get(PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 4_096)
+        .and_then(|value| data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).ok())
+        .and_then(|bytes| decode_body::<Signed<HttpRequestProof>>(&bytes).ok())
+        .ok_or_else(invalid)?;
+    let now = shared.now();
+    let session = server
+        .sessions
+        .get(proof.statement.session, now)
+        .ok_or_else(invalid)?;
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
+    session.verify_request(
+        &proof,
+        parts.method.as_str(),
+        &path,
+        body,
+        now,
+        &shared.limits,
+    )?;
+    session.liveness.heard();
+    Ok(session)
+}
+
+/// The answer to a request that failed [`authenticate`].
+fn unauthenticated(error: BrokerError) -> Response<Body> {
+    match error {
+        BrokerError::Overloaded { retry_after } => {
+            overloaded(StatusCode::TOO_MANY_REQUESTS, retry_after)
+        }
+        _ => unauthorized(),
+    }
+}
+
+/// An `overloaded` answer with its retry delay in `Retry-After` (whole seconds, at least one).
+fn overloaded(status: StatusCode, retry_after: rtk_types::DurationMs) -> Response<Body> {
+    let mut response = respond(status, "text/plain", Bytes::from_static(b"overloaded"));
+    let seconds = retry_after.as_millis().div_ceil(1_000).max(1);
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+async fn frames<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, body) = request.into_parts();
+    let body = match read_body(&server.shared, body, server.shared.limits.max_body_bytes).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
+    };
+    let session = match authenticate(&server, &parts, &body) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
+    };
+    let Ok(requests) = decode_body::<Vec<Frame>>(&body) else {
+        return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
+    };
+    if requests.len() > 256 {
+        return frames_response(&[refusal(&BrokerError::refused(Outcome::Malformed))]);
+    }
+    // Each frame is held to the frame limit that bounds a WSS message, before anything is
+    // dispatched: the body limit bounds only the whole request.
+    let max_frame = server.shared.limits.max_frame_bytes;
+    if requests
+        .iter()
+        .any(|frame| frame.encode().map_or(true, |bytes| bytes.len() > max_frame))
+    {
+        return respond(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            Bytes::from_static(b"malformed"),
+        );
+    }
+    // The responses are held until the batch ends, so their total is bounded too: once a
+    // response body's worth is collected, the remaining requests are not run and are answered
+    // `overloaded` (the client sends them again), never amplified into an unbounded response.
+    let budget = server.shared.limits.max_body_bytes;
+    let retry_after = rtk_types::DurationMs::from_millis(server.shared.limits.retry_after_ms);
+    let mut size = 0usize;
+    let mut responses = Vec::new();
+    for frame in requests {
+        // A request in the batch after the session ended (a `session.close` earlier in the
+        // batch, a revocation, expiry) is not run: the batch stops with the close.
+        if let Some(reason) = session.ended(server.shared.now()) {
+            responses.extend(close_frame(reason));
+            break;
+        }
+        if size >= budget {
+            let mut answer = refusal(&BrokerError::Overloaded { retry_after });
+            answer.corr = frame.corr;
+            responses.push(answer);
+            continue;
+        }
+        for response in dispatch(
+            &server.shared,
+            &server.sessions,
+            &server.router,
+            &session,
+            frame,
+        )
+        .await
+        {
+            size = size.saturating_add(response.body.len());
+            responses.push(response);
+        }
+    }
+    frames_response(&responses)
+}
+
+fn query_value<'a>(uri: &'a http::Uri, key: &str) -> Option<&'a str> {
+    uri.query()?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+async fn poll<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, _) = request.into_parts();
+    let session = match authenticate(&server, &parts, &[]) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
+    };
+    let shared = server.shared.clone();
+    let wait = query_value(&parts.uri, "wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(shared.limits.long_poll_ms)
+        .min(shared.limits.long_poll_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
+    let page = shared.limits.catch_up_page;
+    let _open = session.liveness.stream();
+    let mut delivery_changed = session.delivery_changed.subscribe();
+    loop {
+        let frames = match session.ready_frames(&shared, page).await {
+            Ok(frames) => frames,
+            Err(error) => return frames_response(&[refusal(&error)]),
+        };
+        if !frames.is_empty() {
+            return frames_response(&frames);
+        }
+        if let Some(reason) = session.closer.reason() {
+            return frames_response(&close_frame(reason).into_iter().collect::<Vec<_>>());
+        }
+        let catching_up = session.catching_up().await;
+        tokio::select! {
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            _ = delivery_changed.changed() => {}
+            live = session.next_live() => match live {
+                Some(live) => session.absorb(live).await,
+                None => return frames_response(&[]),
+            },
+            () = tokio::time::sleep_until(deadline) => return frames_response(&[]),
+            () = session.closer.closed() => {}
+            () = shared.cancel.cancelled() => return frames_response(&[]),
+        }
+    }
+}
+
+async fn events<P, J>(server: Arc<Server<P, J>>, request: Request<Incoming>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (parts, _) = request.into_parts();
+    let session = match authenticate(&server, &parts, &[]) {
+        Ok(session) => session,
+        Err(error) => return unauthenticated(error),
+    };
+    let shared = server.shared.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(shared.limits.catch_up_page);
+    let pump_shared = shared.clone();
+    shared.tracker.spawn(async move {
+        let shared = pump_shared;
+        let page = shared.limits.catch_up_page;
+        let keepalive = Duration::from_secs(15);
+        let mut next_keepalive = tokio::time::Instant::now() + keepalive;
+        let write = Duration::from_millis(shared.limits.write_timeout_ms);
+        // A reader that stops reading fills the stream's channel: past the write deadline it is
+        // dropped like any slow client, and shutdown never waits on it.
+        let push = |chunk: Bytes| {
+            let tx = &tx;
+            let cancel = &shared.cancel;
+            async move {
+                tokio::select! {
+                    sent = tokio::time::timeout(write, tx.send(chunk)) => matches!(sent, Ok(Ok(()))),
+                    () = cancel.cancelled() => false,
+                }
+            }
+        };
+        let event = |frame: &Frame| {
+            frame.encode().ok().map(|bytes| {
+                Bytes::from(format!(
+                    "data: {}\n\n",
+                    data_encoding::BASE64URL_NOPAD.encode(&bytes)
+                ))
+            })
+        };
+        let _open = session.liveness.stream();
+        let mut delivery_changed = session.delivery_changed.subscribe();
+        loop {
+            let frames = match session.ready_frames(&shared, page).await {
+                Ok(frames) => frames,
+                Err(error) => vec![refusal(&error)],
+            };
+            for frame in &frames {
+                let Some(chunk) = event(frame) else { continue };
+                if !push(chunk).await {
+                    return;
+                }
+            }
+            if let Some(reason) = session.closer.reason() {
+                if let Some(chunk) = close_frame(reason).as_ref().and_then(event) {
+                    push(chunk).await;
+                }
+                return;
+            }
+            if !frames.is_empty() { continue; }
+            let catching_up = session.catching_up().await;
+            tokio::select! {
+                () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+                _ = delivery_changed.changed() => {}
+                live = session.next_live() => match live {
+                    Some(live) => session.absorb(live).await,
+                    None => return,
+                },
+                () = tokio::time::sleep_until(next_keepalive) => {
+                    if !push(Bytes::from_static(b": keep-alive\n\n")).await {
+                        return;
+                    }
+                    next_keepalive = tokio::time::Instant::now() + keepalive;
+                }
+                () = session.closer.closed() => {}
+                () = shared.cancel.cancelled() => return,
+                () = tx.closed() => return,
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, Infallible>(hyper::body::Frame::data(chunk)), rx))
+    });
+    let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+/// A Listed transparent space's feed (§17.5): `/v1/feeds/<space>.atom` or `.json`.
+async fn feed<P, J>(server: Arc<Server<P, J>>, path: &str) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let name = &path["/v1/feeds/".len()..];
+    let Some((hex, format)) = name.split_once('.') else {
+        return not_found();
+    };
+    let space = data_encoding::HEXLOWER
+        .decode(hex.as_bytes())
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .map(rtk_types::SpaceId::from_bytes);
+    let (Some(space), "atom" | "json") = (space, format) else {
+        return not_found();
+    };
+    let shared = &server.shared;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let retry = rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms);
+    if crate::space::handle(shared, space)
+        .submit(crate::space::Command::Feed { reply }, retry)
+        .is_err()
+    {
+        return respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let Ok(Ok(feed)) = response.await else {
+        return not_found();
+    };
+    if format == "atom" {
+        respond(
+            StatusCode::OK,
+            "application/atom+xml; charset=utf-8",
+            Bytes::from(crate::feed::atom(space, &feed)),
+        )
+    } else {
+        respond(
+            StatusCode::OK,
+            "application/feed+json",
+            Bytes::from(crate::feed::json_feed(space, &feed)),
+        )
+    }
+}
+
+fn directory<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if !shared.limiter.allow(
+        "directory-search",
+        &[(Subject::Address(ip), shared.rates.directory_searches)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let query = query_value(request.uri(), "q").unwrap_or("");
+    if query.len() > 256 {
+        return not_found();
+    }
+    let query = percent_decode(query);
+    let cards = shared.directory.search(&query);
+    match rtk_codec::to_vec(&cards) {
+        Ok(bytes) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.cards",
+            bytes.into(),
+        ),
+        Err(_) => not_found(),
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let escaped = (byte == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (byte, escaped) {
+            (_, Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (other, None) => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn kt_lookup<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    if !shared.limiter.allow(
+        "kt-lookup",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let Ok(body) = read_body(&shared, request.into_body(), 4_096).await else {
+        return closing(not_found());
+    };
+    let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
+        return not_found();
+    };
+    // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
+    // (§18.1); its answer passes through unchanged and the client verifies it.
+    if let LookupIdentifier::Handle(handle) = &identifier
+        && let Some(federation) = &shared.federation
+        && let Some(peer) = federation.kt_home(handle)
+    {
+        return match federation.lookup(peer, identifier).await {
+            Some(bytes) => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.kt-lookup",
+                bytes.into(),
+            ),
+            None => not_found(),
+        };
+    }
+    let kt = shared.kt.clone();
+    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    match result {
+        Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
+            Ok(bytes) => respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.kt-lookup",
+                bytes.into(),
+            ),
+            Err(_) => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+/// The page every web-form locator opens (§6.12): `https://<home-broker>/r#<locator>` keeps the
+/// whole locator in the fragment, which a browser never sends, so this one static page is the
+/// same bytes for every locator. It carries no script (a script could read the fragment) and
+/// loads nothing; the locator is resolved locally.
+const LOCATOR_PAGE: &[u8] = b"<!doctype html>\n\
+<html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"referrer\" content=\"no-referrer\"><title>Ratatoskr locator</title></head>\n\
+<body><h1>Open this locator with Ratatoskr</h1>\n\
+<p>This link points to a message in a Ratatoskr space. The part after the <code>#</code> is the \
+sealed locator; your browser did not send it to this server, and only members of the space can \
+open it.</p>\n\
+<p>Open it on one of your enrolled devices: run <code>rtk open</code> with the whole link, or \
+open the link in your Ratatoskr app.</p>\n\
+</body></html>\n";
+
+/// The static locator page, byte-identical for every request under `/r`.
+fn locator_page() -> Response<Body> {
+    let mut response = respond(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        Bytes::from_static(LOCATOR_PAGE),
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'"),
+    );
+    response
+}
+
+/// The longest link ID served.
+const MAX_LINK_ID: usize = 128;
+
+/// A link fetch, `GET` or `POST` on `/l/<id>` (§13.4), answered by the link service in the
+/// links worker pool. The broker owns the URL rules (a short URL-safe ID; no query, since a
+/// link URL never carries a credential), the per-address rate limit, the response headers
+/// (`Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-store`; never
+/// a redirect) and the uniform not-found for every link that is unknown, expired, revoked or
+/// already redeemed, or when no link service runs.
+async fn link<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let Some(service) = server.links.clone() else {
+        return not_found();
+    };
+    let id = request.uri().path()["/l/".len()..].to_owned();
+    if request.uri().query().is_some()
+        || id.is_empty()
+        || id.len() > MAX_LINK_ID
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return not_found();
+    }
+    if !shared.limiter.allow(
+        "links",
+        &[(Subject::Address(ip), shared.rates.link_fetches)],
+        shared.now(),
+    ) {
+        return respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        );
+    }
+    let post = request.method() == Method::POST;
+    let accept = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = if post {
+        match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
+            Ok(body) => body,
+            Err(_) => return closing(not_found()),
+        }
+    } else {
+        Bytes::new()
+    };
+    let fetch = crate::router::LinkRequest {
+        post,
+        id: id.clone(),
+        accept,
+        body,
+        authority: crate::context::authority(&shared),
+    };
+    let served = shared
+        .pools
+        .get(crate::pool::PoolClass::Links)
+        .run(id.as_bytes(), service.serve(fetch));
+    // A stalled link service never holds the request past shutdown.
+    let answer = tokio::select! {
+        answer = served => answer,
+        () = shared.cancel.cancelled() => return closing(not_found()),
+    };
+    match answer {
+        Ok(Some(answer)) => {
+            let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
+                return not_found();
+            };
+            let mut response = respond(StatusCode::OK, "application/octet-stream", answer.body);
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+            response
+        }
+        Ok(None) => not_found(),
+        Err(BrokerError::Overloaded { retry_after }) => {
+            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
+        }
+        Err(_) => not_found(),
+    }
+}
+
+async fn kt_checkpoint<P, J>(server: Arc<Server<P, J>>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    let kt = shared.kt.clone();
+    let keys = shared.keys.clone();
+    let note = crate::space::run_compute(&shared, move || kt.checkpoint(keys.kt_log())).await;
+    match note {
+        Ok(note) => respond(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            Bytes::copy_from_slice(note.as_bytes()),
+        ),
+        Err(_) => not_found(),
+    }
+}
+
+async fn kt_consistency<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let size = query_value(request.uri(), "size").and_then(|v| v.parse::<u64>().ok());
+    let root = query_value(request.uri(), "root")
+        .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let (Some(size), Some(root)) = (size, root) else {
+        return not_found();
+    };
+    let shared = &server.shared;
+    let old = LogHead {
+        origin: shared.kt.head().origin,
+        size,
+        root,
+    };
+    match shared.kt.consistency(&old) {
+        Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
+        Err(_) => not_found(),
+    }
+}
+
+/// Accept a WebSocket upgrade. A browser (`Origin` present) must come from an allowed origin.
+fn websocket<P, J>(
+    server: Arc<Server<P, J>>,
+    mut request: Request<Incoming>,
+    conn: &Conn,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let headers = request.headers();
+    let upgrade = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let version = headers
+        .get(header::SEC_WEBSOCKET_VERSION)
+        .is_some_and(|v| v.as_bytes() == b"13");
+    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).cloned() else {
+        return not_found();
+    };
+    if !upgrade || !version {
+        return not_found();
+    }
+    // The route allowed any `Origin` present: a browser, which has no TLS exporter to bind.
+    let binding = server.binding(headers.contains_key(header::ORIGIN), conn.exporter);
+    // The WebSocket session keeps the connection's place under the connection bound.
+    let Some(permit) = conn.permit.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return not_found();
+    };
+    let upgraded = hyper::upgrade::on(&mut request);
+    let shared = server.shared.clone();
+    shared.tracker.spawn(async move {
+        let _permit = permit;
+        let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
+        let upgraded = tokio::select! {
+            upgraded = tokio::time::timeout(deadline, upgraded) => upgraded,
+            () = server.shared.cancel.cancelled() => return,
+        };
+        let Ok(Ok(upgraded)) = upgraded else {
+            return;
+        };
+        let limits = server.shared.limits;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(limits.max_frame_bytes))
+            .max_frame_size(Some(limits.max_frame_bytes));
+        let ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
+                .await;
+        if let Err(error) = ws_session(server, ws, binding).await {
+            tracing::debug!(%error, "websocket session ended");
+        }
+    });
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let mut response = Response::new(Full::new(Bytes::new()).boxed_unsync());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    if let Ok(accept) = HeaderValue::from_str(&accept) {
+        headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    }
+    rtk_net::tls::insert_hsts(headers);
+    response
+}
+
+async fn ws_send<S>(
+    ws: &mut WebSocketStream<S>,
+    frame: &Frame,
+    timeout: Duration,
+) -> BrokerResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let bytes = frame.encode()?;
+    tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
+        .await
+        .map_err(|_| BrokerError::Failed("slow client"))?
+        .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// One WSS session: establishment frames, then signed batches in and deliveries out.
+async fn ws_session<P, J, S>(
+    server: Arc<Server<P, J>>,
+    mut ws: WebSocketStream<S>,
+    binding: ChannelBinding,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = server.shared.clone();
+    let limits = shared.limits;
+    let write_timeout = Duration::from_millis(limits.write_timeout_ms);
+    // Liveness probes from the hub (§4.4) arrive here and are answered by pongs.
+    let (probes, mut probe_rx) = tokio::sync::mpsc::channel(4);
+    // Establishment: hello and prove within the handshake deadline.
+    let handshake = Duration::from_millis(limits.handshake_timeout_ms);
+    let establish = tokio::time::timeout(handshake, async {
+        loop {
+            let Some(Ok(message)) = ws.next().await else {
+                return Err(BrokerError::Failed("closed during establishment"));
+            };
+            let Message::Binary(bytes) = message else {
+                continue;
+            };
+            let frame = decode_frame(&bytes, limits.max_frame_bytes)?;
+            if frame.cap.as_str() != caps::SIGNATURE_BINDING {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            match frame.op.as_str() {
+                core_ops::SESSION_HELLO => {
+                    let reply = frame
+                        .open::<ClientHello>()
+                        .map_err(BrokerError::from)
+                        .and_then(|hello| server.sessions.hello(&shared, hello))
+                        .and_then(|challenge| Ok(Frame::wrap(frame.corr, &challenge)?));
+                    let reply = reply.unwrap_or_else(|error| refusal(&error));
+                    ws_send(&mut ws, &reply, write_timeout).await?;
+                }
+                core_ops::SESSION_PROVE => {
+                    let prove = frame.open::<SessionProve>()?;
+                    let liveness = Liveness::wss(probes.clone());
+                    match server
+                        .sessions
+                        .prove(&shared, prove, binding, liveness)
+                        .await
+                    {
+                        Ok(session) => {
+                            let mut ready = ready_frame(&session)?;
+                            ready.corr = frame.corr;
+                            ws_send(&mut ws, &ready, write_timeout).await?;
+                            return Ok(session);
+                        }
+                        Err(error) => {
+                            let mut refused = refusal(&error);
+                            refused.corr = frame.corr;
+                            ws_send(&mut ws, &refused, write_timeout).await?;
+                            return Err(error);
+                        }
+                    }
+                }
+                _ => return Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        }
+    });
+    let session = tokio::select! {
+        session = establish => session
+            .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
+        () = shared.cancel.cancelled() => return Ok(()),
+    };
+    drop(probes);
+    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
+    server.sessions.end(&shared, &session);
+    if let Some(reason) = session.closer.reason()
+        && let Some(frame) = close_frame(reason)
+    {
+        let _ = ws_send(&mut ws, &frame, write_timeout).await;
+    }
+    let _ = tokio::time::timeout(write_timeout, ws.close(None)).await;
+    result
+}
+
+/// Liveness probes waiting for the client's pong.
+type Probes = Vec<tokio::sync::oneshot::Sender<()>>;
+
+async fn ws_serve<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    probe_rx: &mut tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = server.shared.clone();
+    let limits = shared.limits;
+    let write_timeout = Duration::from_millis(limits.write_timeout_ms);
+    let idle = Duration::from_millis(limits.idle_timeout_ms);
+    let mut last_heard = tokio::time::Instant::now();
+    let mut probes: Probes = Vec::new();
+    let mut delivery_changed = session.delivery_changed.subscribe();
+    loop {
+        if session.ended(shared.now()).is_some() {
+            return Ok(());
+        }
+        // Deliver what is ready, including at most one catch-up page.
+        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
+        for frame in &frames {
+            ws_send(ws, frame, write_timeout).await?;
+        }
+        if frames.is_empty() && session.catching_up().await {
+            tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+        }
+        if !frames.is_empty() || session.catching_up().await {
+            // Keep catching up, but stay responsive to the client and to probes.
+            if let Ok(probe) = probe_rx.try_recv() {
+                ping(ws, &mut probes, probe, write_timeout).await?;
+            }
+            if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
+                last_heard = tokio::time::Instant::now();
+                handle_message(server, ws, session, message, &mut probes).await?;
+            }
+            continue;
+        }
+        let expires_in =
+            Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
+        tokio::select! {
+            message = ws.next() => {
+                let Some(message) = message else { return Ok(()) };
+                last_heard = tokio::time::Instant::now();
+                handle_message(server, ws, session, message, &mut probes).await?;
+            }
+            _ = delivery_changed.changed() => {}
+            live = session.next_live() => {
+                match live {
+                    Some(live) => session.absorb(live).await,
+                    None => return Ok(()),
+                }
+            }
+            Some(probe) = probe_rx.recv() => {
+                ping(ws, &mut probes, probe, write_timeout).await?;
+            }
+            () = session.closer.closed() => return Ok(()),
+            () = tokio::time::sleep_until(last_heard + idle) => {
+                return Err(BrokerError::Failed("idle timeout"));
+            }
+            () = tokio::time::sleep(expires_in) => {
+                session.closer.close(Outcome::TimedOut);
+                return Ok(());
+            }
+            () = shared.cancel.cancelled() => return Ok(()),
+        }
+    }
+}
+
+/// Probe the client: a WebSocket ping it must answer with a pong.
+async fn ping<S>(
+    ws: &mut WebSocketStream<S>,
+    probes: &mut Probes,
+    probe: tokio::sync::oneshot::Sender<()>,
+    timeout: Duration,
+) -> BrokerResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    probes.push(probe);
+    tokio::time::timeout(timeout, ws.send(Message::Ping(Bytes::from_static(b"rtk"))))
+        .await
+        .map_err(|_| BrokerError::Failed("slow client"))?
+        .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+async fn handle_message<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    message: Result<Message, tokio_tungstenite::tungstenite::Error>,
+    probes: &mut Probes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let shared = &server.shared;
+    let write_timeout = Duration::from_millis(shared.limits.write_timeout_ms);
+    let message = message.map_err(|_| BrokerError::Failed("websocket read"))?;
+    match message {
+        Message::Binary(bytes) => {
+            let batch: Signed<FrameBatch> = match decode_body(&bytes) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    ws_send(ws, &refusal(&error), write_timeout).await?;
+                    return Err(error);
+                }
+            };
+            let frames = match session.verify_batch(shared, batch).await {
+                Ok(frames) => frames,
+                Err(error) => {
+                    // An unsigned, mis-signed or replayed batch ends the session (§4.9).
+                    ws_send(ws, &refusal(&error), write_timeout).await?;
+                    return Err(error);
+                }
+            };
+            if frames.len() > 256 {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            for frame in frames {
+                // Nothing in the batch runs once the session ended (closed by the client,
+                // revoked, expired); the connection then closes with the reason.
+                if session.ended(shared.now()).is_some() {
+                    return Ok(());
+                }
+                for response in
+                    dispatch(shared, &server.sessions, &server.router, session, frame).await
+                {
+                    ws_send(ws, &response, write_timeout).await?;
+                }
+            }
+            Ok(())
+        }
+        Message::Ping(payload) => {
+            tokio::time::timeout(write_timeout, ws.send(Message::Pong(payload)))
+                .await
+                .map_err(|_| BrokerError::Failed("slow client"))?
+                .map_err(|_| BrokerError::Failed("websocket write"))
+        }
+        Message::Pong(_) => {
+            for probe in probes.drain(..) {
+                let _ = probe.send(());
+            }
+            Ok(())
+        }
+        Message::Frame(_) => Ok(()),
+        Message::Text(_) => Err(BrokerError::refused(Outcome::Malformed)),
+        Message::Close(_) => {
+            session.closer.close(Outcome::Failed);
+            Ok(())
+        }
+    }
+}

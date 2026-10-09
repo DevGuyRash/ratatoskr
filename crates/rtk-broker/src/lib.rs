@@ -1,4 +1,103 @@
-//! Services: broker and sequencer server.
+//! Services: the Ratatoskr broker and sequencer.
 //!
-//! PRD: §5, §10, §11, §13.1, §15, §18, §19.
+//! PRD sections implemented: §3.3 (the broker sees only host-visible metadata and
+//! ciphertext), §3.8 (the signed operator statement), §4.4 (`device-duplicate`), §4.7
+//! (revocation enforced after its journal commit), §4.9 (session proof of possession on every
+//! binding, edge hardening), §5 (WSS, HTTPS, SSE and long-poll bindings over TLS 1.3, cursor
+//! resume, scoped send idempotency, content-free push, attachments as ciphertext chunks), §6.3–
+//! §6.4 (broker-signed delivery annotations; header-level checks only; ancestry, also across
+//! brokers by the parent's signed receipt), §10.1 and §10.3 (acceptance, deduplication and
+//! scheduling in one fenced transaction; the journal-first execution-evidence protocol), §11.2
+//! (wake grants), §13.1 and §13.3 (the directory of listed spaces and principals; rate limits
+//! and probation), §13.4 and §13.9 (link fetches through the link service; non-enumeration and
+//! the uniform not-found), §15.1–§15.2 (one single-writer actor per space, store-once fan-out
+//! with pointer queues, catch-up, bounded channels and worker pools, `overloaded`), §17.3
+//! (socketless members through frame sinks), §17.5 (feeds of Listed transparent spaces),
+//! §18.1–§18.3 and §18.6–§18.7 (federation by peering: forwarding to a space's one sequencer,
+//! handle resolution through the hosting peer's KT, revocations first, route headers and
+//! message-ID deduplication; sequencer leases and generations), §19 (the authority and
+//! execution-evidence journals, startup repair, restore and its two fail-closed modes),
+//! Appendix A (the broker as the MLS delivery service, reading framing only).
+//!
+//! # Public API
+//!
+//! - [`BrokerBuilder`] assembles a [`Broker`] over any `rtk-store` [`PrimaryStore`] and
+//!   [`JournalStore`]; [`launch`] builds one from a [`BrokerConfig`] (the `rtk-broker` binary).
+//! - [`BrokerKeys`] (one seed file), [`Leases`] (single node, PostgreSQL row, or Raft cluster),
+//!   [`PushDispatcher`] ([`ProviderPush`], [`RecordingPush`]).
+//! - The service seams: [`Router`] and [`FrameService`] (frames by `(capability, op)`),
+//!   [`LinkService`] (link fetches on `/l/<id>`), [`FrameSink`] with [`Broker::attach_sink`]
+//!   and [`SinkSession`] (socketless members), each kind of outbound work in its own
+//!   [`PoolClass`] pool; [`Authority`], with every service request, commits the authority
+//!   events a service owns (link ends, registration removals) journal-first and reads them.
+//! - [`federation`]: peering settings ([`federation::FederationSettings`],
+//!   [`federation::Peer`]) and the link protocol ([`federation::PeerMessage`]).
+//! - The broker's domain frames and records ([`wire`], [`blob`]), its space policy
+//!   ([`SpacePolicy`]), the MLS framing reader ([`mls`]), and its outcomes ([`BrokerError`],
+//!   every variant typed).
+//!
+//! [`PrimaryStore`]: rtk_store::PrimaryStore
+//! [`JournalStore`]: rtk_store::JournalStore
 #![forbid(unsafe_code)]
+
+mod authority;
+pub mod blob;
+mod broker;
+pub mod budget;
+pub mod config;
+mod context;
+mod delivery_outcome;
+mod device_sessions;
+mod directory;
+mod e1;
+mod error;
+pub mod federation;
+mod feed;
+mod hub;
+mod journal;
+mod keys;
+mod kt;
+mod launch;
+mod lease;
+mod limits;
+pub mod mls;
+mod peer_trust;
+#[cfg(feature = "postgres")]
+pub mod pg;
+pub mod policy;
+mod pool;
+mod push;
+#[cfg(feature = "raft")]
+mod raft;
+#[cfg(feature = "raft")]
+mod raft_store;
+mod router;
+mod server;
+mod session;
+mod sink;
+mod space;
+pub mod wire;
+
+pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
+pub use config::BrokerConfig;
+pub use context::Caller;
+pub use directory::Directory;
+pub use error::{BrokerError, BrokerResult};
+pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
+pub use keys::BrokerKeys;
+pub use kt::KtLog;
+pub use launch::{launch, operator_statement};
+pub use lease::Leases;
+pub use peer_trust::PeerKt;
+pub use policy::SpacePolicy;
+pub use pool::PoolClass;
+pub use push::{
+    APNS_ENDPOINT, Apns, FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush,
+};
+pub use router::{
+    Authority, AuthorityChange, CommittedAuthority, FrameService, FrameSink, LinkRequest,
+    LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,
+};
+pub use server::{EXPORTER_LABEL, PROOF_HEADER};
+pub use sink::SinkSession;
+pub use wire::TrustAnchor;

@@ -414,7 +414,7 @@ impl SequencedTxn for PgSequencedTxn {
             }
             client
                 .execute(
-                    "INSERT INTO queue_pointers VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                    "INSERT INTO queue_pointers SELECT $1,$2,$3 WHERE $3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2),0) ON CONFLICT DO NOTHING",
                     &[
                         &space_bytes(self.space),
                         &pointer.recipient.as_bytes().as_slice(),
@@ -458,6 +458,16 @@ impl SequencedTxn for PgSequencedTxn {
             "primary transaction unavailable".into(),
         ))?;
         let result=async { client.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
+        client.finish(&mut self.client, result)
+    }
+    async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = client.execute(
+            "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq <= (SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2)",
+            &[&space_bytes(self.space), &recipient.as_bytes().as_slice()],
+        ).await.map_err(pg_error);
         client.finish(&mut self.client, result)
     }
     async fn get_claim(&mut self, request: RequestId) -> StoreResult<Option<SeqClaim>> {
@@ -963,6 +973,41 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn apply_sequenced(
+        &mut self,
+        item: SequencedItem,
+        recipients: Vec<DeviceId>,
+        acknowledgement: Vec<u8>,
+    ) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            if self.head.scope != Scope::Space(item.space) { return Err(StoreError::Invalid("message scope mismatch".into())); }
+            let space = space_bytes(item.space);
+            if let Some(row) = client.query_opt("SELECT seq,generation,ciphertext,burned FROM space_log WHERE space_id=$1 AND dedup_key=$2", &[&space,&item.dedup_key.0.as_slice()]).await.map_err(pg_error)? {
+                if row.get::<_,i64>(0) != u64_i64(item.seq.0,"sequence")? || row.get::<_,i64>(1) != u64_i64(item.generation.0,"generation")?
+                    || (!row.get::<_,bool>(3) && row.get::<_,Vec<u8>>(2) != item.ciphertext) {
+                    return Err(StoreError::Invalid("journaled message conflict".into()));
+                }
+                let saved: Vec<u8> = client.query_one("SELECT value FROM sequenced_dedup WHERE space_id=$1 AND dedup_key=$2", &[&space,&item.dedup_key.0.as_slice()]).await.map_err(pg_error)?.get(0);
+                if saved != acknowledgement { return Err(StoreError::Invalid("acknowledgement conflict".into())); }
+                return Ok(());
+            }
+            let seq = u64_i64(item.seq.0,"sequence")?;
+            let next=seq.checked_add(1).ok_or_else(||StoreError::Invalid("sequence overflow".into()))?;
+            client.execute("INSERT INTO space_log(space_id,seq,generation,dedup_key,ciphertext) VALUES ($1,$2,$3,$4,$5)",
+                &[&space,&seq,&u64_i64(item.generation.0,"generation")?,&item.dedup_key.0.as_slice(),&item.ciphertext]).await.map_err(pg_error)?;
+            client.execute("UPDATE sequencer SET next_seq=GREATEST(next_seq,$2) WHERE space_id=$1", &[&space,&next]).await.map_err(pg_error)?;
+            client.execute("INSERT INTO sequenced_dedup(space_id,dedup_key,value) VALUES ($1,$2,$3)", &[&space,&item.dedup_key.0.as_slice(),&acknowledgement]).await.map_err(pg_error)?;
+            for recipient in recipients {
+                client.execute("INSERT INTO queue_pointers SELECT $1,$2,$3 WHERE $3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2),0) ON CONFLICT DO NOTHING", &[&space,&recipient.as_bytes().as_slice(),&seq]).await.map_err(pg_error)?;
+            }
+            Ok(())
+        }.await;
+        client.finish(&mut self.client, result)
+    }
+
     fn head(&self) -> JournalHead {
         self.head
     }
@@ -1112,6 +1157,24 @@ impl ApplyTxn for PgApplyTxn {
         let result =
             async { write_state(&client, space_scope(self.head.scope)?, table, key, &value).await }
                 .await;
+        client.finish(&mut self.client, result)
+    }
+    async fn delete_sequenced(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let space = space_scope(self.head.scope)?;
+            client
+                .execute(
+                    &format!("DELETE FROM {} WHERE space_id=$1 AND key=$2", table.name()),
+                    &[&space_bytes(space), &key.0.as_slice()],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
+        }
+        .await;
         client.finish(&mut self.client, result)
     }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
