@@ -2985,3 +2985,77 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
         );
     }
 }
+
+/// Dropping a caller cannot strand an admitted use or its durable release/commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fake = Fake::start(&ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            entered.notify_one();
+            Reply::Wait(
+                release.clone(),
+                Box::new(Reply::Json(201, json!({"outcome":"created","id":"one"}))),
+            )
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut clause = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        fake.destination(),
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    clause.parameters = BTreeMap::from([
+        ("sku".into(), ParameterRule::Text { max_bytes: 32 }),
+        (
+            "quantity".into(),
+            ParameterRule::Integer { min: 1, max: 1000 },
+        ),
+    ]);
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![clause.clone()],
+        Some(2),
+        env.now(),
+    );
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let args = params(&[("sku", text("widget")), ("quantity", Parameter::Integer(1))]);
+    let eff = effect();
+    let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
+    let service = custodian.clone();
+    let call = make();
+    let caller = tokio::spawn(async move { service.use_secret(call).await });
+    entered.notified().await;
+    // Hold the real SQLite writer while the completed network call reaches delivery/commit.
+    let database = rusqlite::Connection::open(env.db()).unwrap();
+    database.execute_batch("BEGIN IMMEDIATE").unwrap();
+    release.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    database.execute_batch("ROLLBACK").unwrap();
+    // A distinct call on the same cell waits for its predecessor to finish.
+    let mut next = make();
+    next.passport = cell.passport(p.handle, &clause.name, &args, effect());
+    release.notify_one();
+    done(&custodian.use_secret(next).await);
+    done(&custodian.use_secret(make()).await);
+    assert_eq!(fake.seen().len(), 2);
+    assert_eq!(custodian.halted().await, None);
+}

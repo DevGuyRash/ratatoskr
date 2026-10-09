@@ -156,6 +156,29 @@ fn request_digest(
 impl Custodian {
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut tasks = self
+                .inner
+                .use_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while tasks.try_join_next().is_some() {}
+            if tasks.len() >= crate::serve::MAX_CONNECTIONS {
+                return refused(Outcome::Overloaded, None);
+            }
+            let custodian = self.clone();
+            tasks.spawn(async move {
+                let answer = custodian.use_owned(call).await;
+                let _ = send.send(answer);
+            });
+        }
+        receive
+            .await
+            .unwrap_or_else(|_| refused(Outcome::OutcomeUnknown { reason: None }, None))
+    }
+
+    async fn use_owned(&self, call: UseCall) -> UseAnswer {
         match Box::pin(self.use_inner(&call)).await {
             Ok(answer) => answer,
             Err(e) => {
@@ -232,6 +255,26 @@ impl Custodian {
         } else {
             None
         };
+        // One cell has one ordered release channel. Queue its local uses before
+        // admission so a live release barrier is never reported as a policy refusal.
+        let cell_lock = {
+            let mut cells = self
+                .inner
+                .cell_uses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cells.retain(|_, value| value.strong_count() != 0);
+            let key = request.cell_key.to_bytes();
+            match cells.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    cells.insert(key, Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        let _cell_use = cell_lock.lock().await;
         let content = call.content.as_ref().map(|c| c.as_slice());
         let (record, cell_id) = self
             .read(|state, _| {

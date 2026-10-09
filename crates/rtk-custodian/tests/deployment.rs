@@ -488,12 +488,11 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
     while let Some(answer) = tasks.join_next().await {
         match answer.unwrap().result {
             rtk_proto::UseResult::Done { .. } => successes += 1,
-            // Concurrent releases in one cell are serialized by its durable barrier.
-            rtk_proto::UseResult::Refused(rtk_types::Outcome::SecretUseDenied { .. }) => {}
+
             result => panic!("ordinary shared-head contention must not fence: {result:?}"),
         }
     }
-    assert!(successes >= 2);
+    assert_eq!(successes, 12);
     assert_eq!(fake.seen().len(), successes);
     let mut prefixes = std::collections::BTreeSet::new();
     for seen in fake.seen() {
