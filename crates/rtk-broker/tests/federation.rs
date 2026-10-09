@@ -45,6 +45,7 @@ on_both! {
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
     a_large_snapshot_is_backpressured_and_resumed => large_snapshot;
     real_brokers_replay_a_thousand_revocations => real_snapshot;
+    two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
     secret_revocations_require_explicit_entitlement => secret_entitlement;
     secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
@@ -2608,4 +2609,90 @@ async fn real_snapshot(env: Env) {
     client.close().await;
     a.stop().await;
     b.stop().await;
+}
+
+/// Two real brokers stream ciphertext in both directions through a TCP relay. Pausing the
+/// relay after subscription fills both socket buffers without filling either bounded lane.
+/// Neither link loop can read or run its idle timer while writing: the write deadline must
+/// reset both links, even though the TCP connections remain open (§18.6 partition recovery).
+async fn blocked_writes(env: Env) {
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let a_site = Site::main(&env, &ca, "blocked-a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "blocked-b.peers.test", foreign.id, "b.example").await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let listener = socket.listen(8).unwrap();
+    let address = listener.local_addr().unwrap();
+    let target = if a_site.id() < b_site.id() {
+        b_site.address()
+    } else {
+        a_site.address()
+    };
+    let (pause_tx, pause_rx) = tokio::sync::oneshot::channel();
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cancelled = stop.clone();
+    let relay = tokio::spawn(async move {
+        let (mut incoming, _) = listener.accept().await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut outgoing = socket.connect(target).await.unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing) => {
+                panic!("the link ended before the test stalled it: {result:?}");
+            }
+            _ = pause_rx => {}
+        }
+        paused_tx.send(()).unwrap();
+        cancelled.cancelled().await;
+        drop((incoming, outgoing, listener));
+    });
+    let mut a_peer = b_site.as_peer(&ca);
+    let mut b_peer = a_site.as_peer(&ca);
+    a_peer.address = address;
+    b_peer.address = address;
+    let a = a_site
+        .start(&env, vec![a_peer], Pair::options(&env, &foreign))
+        .await;
+    let b = b_site
+        .start(&env, vec![b_peer], Pair::options(&env, &foreign))
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &foreign.identity()).await;
+    let a_reader = env.org.identity();
+    let b_reader = foreign.identity();
+    let mut at_a = Client::connect(a.addr, &env.ca, &a_reader).await;
+    let mut at_b = Client::connect(b.addr, &env.ca, &b_reader).await;
+    let (a_space, _) = space_with(&mut alice, &mut [&mut at_b]).await;
+    let (b_space, _) = space_with(&mut bob, &mut [&mut at_a]).await;
+    pause_tx.send(()).unwrap();
+    paused_rx.await.unwrap();
+    let started = tokio::time::Instant::now();
+    let flood = |mut client: Client, space| async move {
+        for _ in 0..64 {
+            send_text(&mut client, space, 1, &vec![7; 128 << 10]).await;
+        }
+        client
+    };
+    let (alice, bob) = tokio::join!(flood(alice, a_space), flood(bob, b_space));
+    // 25 s is below the 40 s idle deadline. Without a write deadline these sockets wedge.
+    while a.running.peered(b_site.id()) || b.running.peered(a_site.id()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "blocked federation writes must reset both links"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    alice.close().await;
+    bob.close().await;
+    at_a.close().await;
+    at_b.close().await;
+    a.stop().await;
+    b.stop().await;
+    stop.cancel();
+    relay.await.unwrap();
 }

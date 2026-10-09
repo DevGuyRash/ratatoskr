@@ -1012,14 +1012,16 @@ impl Drop for Forget<'_> {
 }
 
 /// Send `message` on the link; false when that fails or the link is reset first (a write blocked
-/// on a peer that stopped reading still ends with a reset, or at shutdown).
+/// on a peer that stopped reading still ends with a reset, or at shutdown). Both ends may be
+/// writing more than the socket buffers hold, so the heartbeat in the link loop cannot enforce
+/// this deadline. A timed-out, possibly partial frame ends the link; it is never reused.
 async fn send_or_reset(
     wire: &mut Wire,
     message: &PeerMessage,
     reset: &tokio_util::sync::CancellationToken,
 ) -> bool {
     tokio::select! {
-        sent = wire.send(message) => sent.is_ok(),
+        sent = tokio::time::timeout(HEARTBEAT, wire.send(message)) => matches!(sent, Ok(Ok(()))),
         () = reset.cancelled() => false,
     }
 }
