@@ -401,11 +401,12 @@ enum Session {
     Socket(socket::Session),
     Mailbox(mail::Session),
 }
+type SharedSession = Arc<tokio::sync::Mutex<Option<Session>>>;
 struct Slot {
     handle: SecretHandleId,
     stop: tokio::sync::watch::Sender<bool>,
     touched: Timestamp,
-    session: Arc<tokio::sync::Mutex<Option<Session>>>,
+    session: SharedSession,
 }
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<SessionRegistry>);
@@ -420,10 +421,7 @@ impl Sessions {
         key: [u8; 32],
         handle: SecretHandleId,
         now: Timestamp,
-    ) -> Result<(
-        Arc<tokio::sync::Mutex<Option<Session>>>,
-        tokio::sync::watch::Receiver<bool>,
-    )> {
+    ) -> Result<(SharedSession, tokio::sync::watch::Receiver<bool>)> {
         let mut registry = self
             .0
             .lock()
