@@ -1,0 +1,127 @@
+//! Additive native broker frame binding for the gateway. Domain wire shapes stay in their
+//! owning service; this small adapter is interoperability-tested against rtk-broker.
+#[cfg(feature = "gateway")]
+use crate::SdkError;
+use crate::{Endpoint, OutboxId, Result};
+#[cfg(feature = "gateway")]
+use rtk_broker::wire::MembershipCommit;
+use rtk_proto::{Frame, SendMessage};
+#[cfg(feature = "gateway")]
+use rtk_types::Outcome;
+
+#[cfg(not(feature = "gateway"))]
+pub(crate) async fn outbox_frame(
+    _endpoint: &Endpoint,
+    _id: OutboxId,
+    message: SendMessage,
+    corr: u64,
+) -> Result<Frame> {
+    Ok(Frame::wrap(corr, &message)?)
+}
+#[cfg(feature = "gateway")]
+pub(crate) async fn outbox_frame(
+    endpoint: &Endpoint,
+    id: OutboxId,
+    message: SendMessage,
+    corr: u64,
+) -> Result<Frame> {
+    endpoint
+        .run(move |ctx| {
+            let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+            let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
+                return Ok(Frame::wrap(corr, &message)?);
+            };
+            let mut commit = MembershipCommit {
+                header: message.header,
+                mls: message.mls,
+                adds: Vec::new(),
+                removes: Vec::new(),
+                welcome: Vec::new(),
+            };
+            match *purpose {
+                crate::space::CommitPurpose::Add {
+                    consent,
+                    welcome,
+                    candidate,
+                    ..
+                } => {
+                    let facts =
+                        crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
+                    let certificate = facts
+                        .chain
+                        .iter()
+                        .find(|c| consent.verify(&c.certificate.statement.device_key).is_ok())
+                        .ok_or(Outcome::NotAdmitted)?
+                        .certificate
+                        .clone();
+                    crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        candidate,
+                        certificate.statement.device,
+                    )?;
+                    commit.adds.push(certificate);
+                    commit.welcome = welcome;
+                }
+                crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),
+                crate::space::CommitPurpose::Update => {}
+            }
+            Frame::wrap(corr, &commit).map_err(SdkError::from)
+        })
+        .await
+}
+
+#[cfg(feature = "gateway")]
+pub(crate) fn apply_notice(
+    ctx: &crate::endpoint::Ctx<'_>,
+    notice: rtk_broker::wire::NoticeDeliver,
+) -> Result<()> {
+    let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+    if notice
+        .notice
+        .digest()
+        .map_err(|_| SdkError::from(Outcome::Malformed))?
+        != annotation.header_digest
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    let key = crate::store::seq_key(annotation.space, annotation.seq);
+    if let Some(old) = ctx
+        .tx
+        .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+        && old != notice
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    match &notice.notice {
+        rtk_broker::wire::Notice::Policy(policy) => {
+            policy
+                .validate(annotation.space)
+                .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
+                "native-broker-policy",
+                annotation.space.as_bytes(),
+            )? && policy.generation < old.generation
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            ctx.tx
+                .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
+        }
+        rtk_broker::wire::Notice::Burn(burn) => {
+            if burn.space != annotation.space {
+                return Err(Outcome::Malformed.into());
+            }
+            // Hold further gateway disclosures immediately. Erasure itself still needs the
+            // independently validated tombstone/author proof supplied by apply_burn_feed.
+            ctx.tx.put(
+                "native-burn-pending",
+                &crate::store::seq_key(burn.space, burn.seq),
+                burn,
+            )?;
+        }
+        rtk_broker::wire::Notice::BudgetSettled { .. }
+        | rtk_broker::wire::Notice::JoinRequest { .. } => {}
+    }
+    ctx.tx.put("native-broker-notice", &key, &notice)
+}

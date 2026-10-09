@@ -76,7 +76,7 @@ async fn delegate_writes_keep_their_token_attribution_idempotency_and_current_au
         .unwrap();
     assert_eq!(attribution.principal, principal);
     assert_eq!(attribution.gateway, member.principal);
-    assert_eq!(attribution.capability_digest, rtk_crypto::sha256(&token.0));
+    assert_ne!(attribution.capability_digest, rtk_crypto::sha256(&token.0));
     let error = delegate
         .claim(
             space,

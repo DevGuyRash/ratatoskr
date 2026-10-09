@@ -303,6 +303,15 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::gateway_inventory::CONTROL => {
+                crate::gateway_inventory::apply(
+                    ctx,
+                    record.space,
+                    sender,
+                    annotation.statement.seq,
+                    bytes,
+                )?;
+            }
             crate::delegate::CONTROL => {
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
             }
@@ -1151,7 +1160,11 @@ impl Endpoint {
             if spec.deadline <= ctx.now {
                 return Err(SdkError::Outcome(Outcome::TimedOut));
             }
-            let request_id = RequestId::from_bytes(ctx.random());
+            let request_id = ctx
+                .delegate
+                .as_ref()
+                .and_then(|d| d.typed_request)
+                .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
             let parent = match spec.parent {
                 None => None,
                 Some(parent) => {
@@ -1216,9 +1229,6 @@ impl Endpoint {
                 .claim
                 .filter(|claim| claim.device == device)
                 .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-            if held.result.is_some() {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -1241,6 +1251,12 @@ impl Endpoint {
                 effect_key: None,
             });
             compose.state_change = Some((StateChange::Complete, claim.generation));
+            if let Some(id) = crate::delegate::before(ctx, &compose)? {
+                return Ok(id);
+            }
+            if held.result.is_some() {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
             outbox::queue(ctx, compose)
         })
         .await

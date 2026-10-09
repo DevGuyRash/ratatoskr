@@ -129,7 +129,7 @@ enum Command {
 pub struct BrokerClient {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<ClientStatus>,
-    endpoint: Endpoint,
+    pub(crate) endpoint: Endpoint,
     tasks: JoinSet<()>,
 }
 
@@ -167,7 +167,6 @@ impl BrokerClient {
         let body = self
             .endpoint
             .run(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
                 let signed = Signed::sign(request, ctx.inner.keys.signing())?;
                 let bytes = rtk_codec::to_vec(&signed)?;
                 if bytes.len() > 1024 * 1024 {
@@ -201,10 +200,31 @@ impl BrokerClient {
 
     /// Start the driver for `endpoint` over connections from `connector`.
     pub fn start<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
+        Self::start_with_binding(endpoint, connector, false)
+    }
+
+    /// Native broker binding used by the standalone gateway. Membership commits carry the
+    /// public additions/removals and Welcome required by the broker's space.commit operation.
+    #[cfg(feature = "gateway")]
+    pub fn start_gateway<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
+        Self::start_with_binding(endpoint, connector, true)
+    }
+
+    fn start_with_binding<C: Connector>(
+        endpoint: Endpoint,
+        connector: C,
+        native: bool,
+    ) -> BrokerClient {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(endpoint.clone(), connector, receiver, status_tx));
+        tasks.spawn(drive(
+            endpoint.clone(),
+            connector,
+            receiver,
+            status_tx,
+            native,
+        ));
         BrokerClient {
             commands,
             status,
@@ -305,6 +325,7 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: mpsc::Receiver<Command>,
     status: watch::Sender<ClientStatus>,
+    native: bool,
 ) {
     let mut backoff = Duration::from_millis(25);
     loop {
@@ -313,7 +334,15 @@ async fn drive<C: Connector>(
         }
         let end = match connector.connect().await {
             Ok((transport, exporter)) => {
-                let end = run_session(&endpoint, transport, exporter, &mut commands, &status).await;
+                let end = run_session(
+                    &endpoint,
+                    transport,
+                    exporter,
+                    &mut commands,
+                    &status,
+                    native,
+                )
+                .await;
                 match end {
                     Ok(end) => end,
                     Err(error) => SessionEnd::Lost(Some(error.outcome())),
@@ -488,6 +517,7 @@ async fn run_session<T: FrameTransport>(
     exporter: Option<[u8; 32]>,
     commands: &mut mpsc::Receiver<Command>,
     status: &watch::Sender<ClientStatus>,
+    native: bool,
 ) -> Result<SessionEnd> {
     let mut session = handshake(endpoint, transport, exporter).await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
@@ -498,13 +528,13 @@ async fn run_session<T: FrameTransport>(
     }
     let mut inflight = Inflight::default();
     // Resume every space from its cursor.
-    resume(endpoint, &mut session, &mut inflight).await?;
+    resume(endpoint, &mut session, &mut inflight, native).await?;
     let mut changes = endpoint.changes();
     let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
     loop {
         let held = endpoint.broker_regressed();
         if !held && inflight.catching_up.is_empty() {
-            flush(endpoint, &mut session, &mut inflight).await?;
+            flush(endpoint, &mut session, &mut inflight, native).await?;
         }
         flush_receipts(endpoint, &mut session).await?;
         tokio::select! {
@@ -563,7 +593,7 @@ async fn run_session<T: FrameTransport>(
             },
             _ = changes.changed() => {
                 // Spaces joined since the session started are resumed from their cursors.
-                resume(endpoint, &mut session, &mut inflight).await?;
+                resume(endpoint, &mut session, &mut inflight, native).await?;
             }
             _ = &mut retry_timer => {
                 retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
@@ -583,6 +613,7 @@ async fn resume<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
     inflight: &mut Inflight,
+    native: bool,
 ) -> Result<()> {
     let subscribed = inflight.subscribed.clone();
     let cursors = endpoint
@@ -607,9 +638,26 @@ async fn resume<T: FrameTransport>(
         inflight.subscribed.insert(cursor.space);
     }
     let corr = session.corr();
-    session
-        .send(vec![Frame::wrap(corr, &SessionResume { cursors })?])
-        .await
+    let mut frames = vec![Frame::wrap(
+        corr,
+        &SessionResume {
+            cursors: cursors.clone(),
+        },
+    )?];
+    if native {
+        for cursor in cursors {
+            let corr = session.corr();
+            frames.push(Frame::wrap(
+                corr,
+                &rtk_proto::CursorRead {
+                    space: cursor.space,
+                    after: cursor.after,
+                    max: 128,
+                },
+            )?);
+        }
+    }
+    session.send(frames).await
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
@@ -628,6 +676,7 @@ async fn flush<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
     inflight: &mut Inflight,
+    native: bool,
 ) -> Result<()> {
     if inflight.sends.len() >= SEND_WINDOW {
         return Ok(());
@@ -639,7 +688,11 @@ async fn flush<T: FrameTransport>(
             continue;
         }
         let corr = session.corr();
-        frames.push(Frame::wrap(corr, &message)?);
+        frames.push(if native {
+            crate::native_broker::outbox_frame(endpoint, id, message, corr).await?
+        } else {
+            Frame::wrap(corr, &message)?
+        });
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
     }
@@ -701,6 +754,17 @@ async fn handle_frame(
             Ok(frame)
         };
         let _ = reply.send(result);
+        return Ok(None);
+    }
+    #[cfg(feature = "gateway")]
+    if frame.is::<rtk_broker::wire::NoticeDeliver>() {
+        let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
+        endpoint
+            .run_changed(move |ctx| {
+                receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)))?;
+                Ok(())
+            })
+            .await?;
         return Ok(None);
     }
     if frame.is::<Deliver>() {

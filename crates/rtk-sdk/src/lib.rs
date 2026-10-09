@@ -49,6 +49,7 @@
 #[cfg(feature = "gateway")]
 pub mod services {
     pub use rtk_api as api;
+    pub use rtk_broker::gateway as gateway_protocol;
     pub use rtk_codec as codec;
     pub use rtk_crypto as crypto;
     pub use rtk_custodian as custodian;
@@ -62,8 +63,11 @@ pub mod services {
     pub use rtk_net as net;
     pub use rtk_policy as policy;
     pub use rtk_proto as proto;
+    pub use rtk_retention as retention;
+    pub use rtk_secrets::custody;
     pub use rtk_store as store;
     pub use rtk_types as types;
+    pub use rtk_webhooks::Ed25519VerifyingKey;
     pub use rtk_webhooks::http_signatures;
 }
 
@@ -90,11 +94,14 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+mod gateway_inventory;
+pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handoff;
 mod keys;
 mod mention;
+mod native_broker;
 mod ops;
 mod outbox;
 mod posture;
@@ -133,14 +140,15 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
-pub use delegate::{DelegateAttribution, DelegateContext, DelegatedEndpoint};
+pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
-    CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
-    EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+    CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
+    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
+    LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};

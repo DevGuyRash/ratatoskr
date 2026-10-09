@@ -31,6 +31,7 @@ pub struct DelegateContext {
     holder: VerifyingKey,
     bearer: bool,
     request: RequestId,
+    pub(crate) typed_request: Option<RequestId>,
 }
 impl DelegateContext {
     pub fn new(
@@ -46,6 +47,7 @@ impl DelegateContext {
             holder,
             bearer,
             request,
+            typed_request: None,
         }
     }
     pub fn principal(&self) -> PrincipalId {
@@ -85,6 +87,14 @@ impl Statement for DelegateAttribution {
 pub struct DelegatedEndpoint {
     pub(crate) endpoint: Endpoint,
 }
+/// Current metadata for a delegated request; no sealed arguments or result bytes.
+#[derive(Clone, Debug)]
+pub struct DelegateRequestInfo {
+    pub thread: ThreadId,
+    pub deadline: rtk_types::Timestamp,
+    pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
+}
 impl Endpoint {
     pub fn delegate(&self, context: DelegateContext) -> DelegatedEndpoint {
         let mut endpoint = self.clone();
@@ -95,7 +105,9 @@ impl Endpoint {
     /// affects queued work as well as new operations. A fresh qualification clears the hold.
     pub async fn set_delegate_revoked(&self, principal: PrincipalId, revoked: bool) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            if !revoked {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            }
             ctx.tx.put(REVOKED, principal.as_bytes(), &revoked)
         })
         .await
@@ -122,6 +134,49 @@ impl Endpoint {
     }
 }
 impl DelegatedEndpoint {
+    pub async fn request(
+        &self,
+        id: RequestId,
+        mut spec: crate::RequestSpec,
+    ) -> Result<(OutboxId, RequestId)> {
+        let mut context = (**self
+            .endpoint
+            .delegate
+            .as_ref()
+            .ok_or(Outcome::PolicyDenied)?)
+        .clone();
+        context.typed_request = Some(id);
+        spec.capability = context.capability();
+        let mut endpoint = self.endpoint.clone();
+        endpoint.delegate = Some(Arc::new(context));
+        endpoint.request(spec).await
+    }
+
+    pub async fn request_info(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<DelegateRequestInfo> {
+        self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                require(
+                    ctx,
+                    &OperationRequest {
+                        space: Some(space),
+                        thread: Some(held.header.statement.thread),
+                        ..OperationRequest::new("progress.send", Vec::new())
+                    },
+                )?;
+                Ok(DelegateRequestInfo {
+                    thread: held.header.statement.thread,
+                    deadline: held.deadline,
+                    claim: held.claim.map(|c| (c.generation, c.at)),
+                    result: held.result,
+                })
+            })
+            .await
+    }
     pub async fn send_text(
         &self,
         space: SpaceId,
@@ -190,8 +245,22 @@ impl DelegatedEndpoint {
     }
 }
 
+/// Gateway bearer ceilings cover the operations the remote boundary exposes. Native-only
+/// SDK exports (for example backup under `read`) must not turn ordinary R1 reads into an
+/// act right. The policy crate still owns both the core ceiling and the current operation.
+pub(crate) fn authority_registry(ctx: &Ctx<'_>, op: &str) -> Result<rtk_policy::OperationRegistry> {
+    let mut registry = rtk_policy::OperationRegistry::core();
+    if !registry.contains(op) && ctx.inner.registry.contains(op) {
+        registry.register(ctx.inner.registry.resolve(op))?;
+    }
+    Ok(registry)
+}
+
 pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     let delegate = ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?;
+    if delegate.bearer && delegate.holder != ctx.inner.keys.verifying_key() {
+        return Err(Outcome::PolicyDenied.into());
+    }
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     if ctx
@@ -206,15 +275,16 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
     }
     let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
     crate::space::require_sendable(&record)?;
+    let registry = authority_registry(ctx, &operation.op)?;
     if delegate.bearer
         && !rtk_policy::link_grants_allowed(
-            &ctx.inner.registry,
-            &ctx.inner.registry.resolve(&operation.op).required_rights,
+            &registry,
+            &registry.resolve(&operation.op).required_rights,
         )
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::receive::operation_authority(
+    let rights = crate::receive::operation_authority(
         ctx,
         &record,
         &ctx.identity()?.certificate.statement,
@@ -224,12 +294,17 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         Boundary::ToolCall,
         true,
     )
-    .map_err(SdkError::from)
+    .map_err(SdkError::from)?;
+    if delegate.bearer && !rtk_policy::link_grants_allowed(&registry, &rights) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 fn operation(compose: &Compose) -> Result<OperationRequest> {
     let op = match &compose.payload {
         Payload::Text(_) => "send",
+        Payload::Request(request) => &request.op,
         Payload::Progress(_)
             if compose
                 .state_change
@@ -245,7 +320,13 @@ fn operation(compose: &Compose) -> Result<OperationRequest> {
         space: Some(compose.space),
         thread: Some(compose.thread),
         wake_requested: compose.wake,
-        ..OperationRequest::new(op, rtk_codec::to_vec(&compose.payload)?)
+        ..OperationRequest::new(
+            op,
+            match &compose.payload {
+                Payload::Request(r) => r.args.clone(),
+                _ => Vec::new(),
+            },
+        )
     })
 }
 
@@ -254,8 +335,14 @@ struct Retry {
     digest: [u8; 32],
     outbox: OutboxId,
 }
-fn retry_key(context: &DelegateContext) -> Result<Vec<u8>> {
-    Ok(rtk_codec::to_vec(&(context.principal, context.request))?)
+fn retry_key(context: &DelegateContext, compose: &Compose) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(
+        context.principal,
+        compose.space,
+        compose.payload.kind(),
+        compose.state_change,
+        context.request,
+    ))?)
 }
 fn digest(compose: &Compose) -> Result<[u8; 32]> {
     Ok(rtk_proto::tagged_digest(
@@ -269,6 +356,8 @@ fn digest(compose: &Compose) -> Result<[u8; 32]> {
             &compose.audience,
             &compose.state_change,
             &compose.burn,
+            matches!(compose.payload, Payload::Request(_))
+                .then(|| compose.request.as_ref().map(|r| (r.request_id, r.parent))),
         ),
     )?)
 }
@@ -278,20 +367,73 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
         return Ok(None);
     };
     require(ctx, &operation(compose)?)?;
+    if matches!(compose.payload, Payload::Request(_))
+        && compose.request.as_ref().is_some_and(|r| r.parent.is_none())
+    {
+        require(
+            ctx,
+            &OperationRequest {
+                space: Some(compose.space),
+                thread: Some(compose.thread),
+                ..OperationRequest::new("request:root", Vec::new())
+            },
+        )?;
+    }
+    if compose
+        .state_change
+        .as_ref()
+        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+    {
+        let request = compose
+            .request
+            .as_ref()
+            .ok_or(Outcome::Malformed)?
+            .request_id;
+        let owner: Option<PrincipalId> = ctx.tx.get(
+            "delegate-claim",
+            &rtk_codec::to_vec(&(
+                compose.space,
+                request,
+                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
+            ))?,
+        )?;
+        if owner.is_some_and(|p| p != delegate.principal) {
+            return Err(Outcome::Fenced.into());
+        }
+    }
+
     if let Payload::Result(result) = &compose.payload {
         let owner: Option<PrincipalId> = ctx.tx.get(
             "delegate-claim",
-            &rtk_codec::to_vec(&(compose.space, result.request))?,
+            &rtk_codec::to_vec(&(
+                compose.space,
+                result.request,
+                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
+            ))?,
         )?;
         if owner != Some(delegate.principal) {
             return Err(Outcome::Fenced.into());
         }
     }
-    if let Some(previous) = ctx.tx.get::<Retry>(RETRY, &retry_key(delegate)?)? {
+    if let Some(previous) = ctx.tx.get::<Retry>(RETRY, &retry_key(delegate, compose)?)? {
         if previous.digest != digest(compose)? {
             return Err(Outcome::CasConflict.into());
         }
         return Ok(Some(previous.outbox));
+    }
+    if matches!(compose.payload, Payload::Request(_)) {
+        let request = compose
+            .request
+            .as_ref()
+            .ok_or(Outcome::Malformed)?
+            .request_id;
+        if ctx.tx.exists(
+            "delegate-request",
+            &rtk_codec::to_vec(&(compose.space, request))?,
+        )? || crate::request::load(ctx.tx, compose.space, request)?.is_some()
+        {
+            return Err(Outcome::CasConflict.into());
+        }
     }
     Ok(None)
 }
@@ -304,7 +446,33 @@ pub(crate) fn record(
     let Some(delegate) = ctx.delegate.clone() else {
         return Ok(None);
     };
-    let capability = delegate.capability();
+    let capability = if delegate.bearer {
+        // Public headers must never contain the HTTPS bearer credential. Biscuit sealing
+        // removes its private proof without changing authority. The sealed transport form
+        // has a different registry hash, so recipients cannot use it as HTTPS identity.
+        // Authority decisions here and at receipt remain owned by rtk-policy.
+        let bytes = zeroize::Zeroizing::new(delegate.token.to_bytes());
+        let root = crate::space::load(ctx.tx, compose.space)?
+            .policy
+            .capability_root;
+        let key = biscuit_auth::PublicKey::from_bytes(
+            root.as_bytes(),
+            biscuit_auth::builder::Algorithm::Ed25519,
+        )
+        .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
+        let biscuit = biscuit_auth::Biscuit::from(&bytes, key)
+            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
+        let sealed = biscuit
+            .seal()
+            .and_then(|b| b.to_vec())
+            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
+        if sealed.as_slice() == bytes.as_slice() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        CapabilityRef(sealed)
+    } else {
+        delegate.capability()
+    };
     if compose
         .state_change
         .as_ref()
@@ -313,12 +481,15 @@ pub(crate) fn record(
         let request = compose
             .request
             .as_ref()
-            .and_then(|r| r.parent.as_ref())
             .ok_or(Outcome::Malformed)?
-            .0;
+            .request_id;
         ctx.tx.put(
             "delegate-claim",
-            &rtk_codec::to_vec(&(compose.space, request))?,
+            &rtk_codec::to_vec(&(
+                compose.space,
+                request,
+                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
+            ))?,
             &delegate.principal,
         )?;
     }
@@ -333,6 +504,18 @@ pub(crate) fn record(
         capability_digest: rtk_crypto::sha256(&capability.0),
         operation: operation(compose)?.op,
     };
+    if matches!(compose.payload, Payload::Request(_)) {
+        let request = compose
+            .request
+            .as_ref()
+            .ok_or(Outcome::Malformed)?
+            .request_id;
+        ctx.tx.put(
+            "delegate-request",
+            &rtk_codec::to_vec(&(compose.space, request))?,
+            &delegate.principal,
+        )?;
+    }
     let signed = Signed::sign(attribution.clone(), ctx.inner.keys.signing())?;
     ctx.tx.put(
         ATTRIBUTION,
@@ -341,7 +524,7 @@ pub(crate) fn record(
     )?;
     ctx.tx.put(
         RETRY,
-        &retry_key(&delegate)?,
+        &retry_key(&delegate, compose)?,
         &Retry {
             digest: digest(compose)?,
             outbox: id,
@@ -428,6 +611,7 @@ pub(crate) fn check_received(
     }
     let op = match payload {
         Payload::Text(_) => "send",
+        Payload::Request(request) => &request.op,
         Payload::Progress(_)
             if header.claimed_state_change == Some(rtk_proto::StateChange::Claim) =>
         {
@@ -441,7 +625,7 @@ pub(crate) fn check_received(
     }
     if a.bearer
         && !rtk_policy::link_grants_allowed(
-            &ctx.inner.registry,
+            &authority_registry(ctx, op).map_err(|e| e.outcome())?,
             &ctx.inner.registry.resolve(op).required_rights,
         )
     {
@@ -450,8 +634,31 @@ pub(crate) fn check_received(
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
-        ..OperationRequest::new(op, rtk_codec::to_vec(payload).map_err(|e| e.outcome())?)
+        ..OperationRequest::new(
+            op,
+            match payload {
+                Payload::Request(r) => r.args.clone(),
+                _ => Vec::new(),
+            },
+        )
     };
+    if matches!(payload, Payload::Request(_)) && header.parent_request.is_none() {
+        let root = OperationRequest {
+            space: Some(record.space),
+            thread: Some(header.thread),
+            ..OperationRequest::new("request:root", Vec::new())
+        };
+        crate::receive::operation_authority(
+            ctx,
+            record,
+            sender,
+            &root,
+            token,
+            a.holder,
+            Boundary::Dispatch,
+            true,
+        )?;
+    }
     crate::receive::operation_authority(
         ctx,
         record,
@@ -462,6 +669,7 @@ pub(crate) fn check_received(
         Boundary::Dispatch,
         true,
     )
+    .map(|_| ())
 }
 pub(crate) fn recheck_queued(
     ctx: &Ctx<'_>,
@@ -504,5 +712,6 @@ pub(crate) fn recheck_queued(
         Boundary::ToolCall,
         true,
     )
+    .map(|_| ())
     .map_err(SdkError::from)
 }

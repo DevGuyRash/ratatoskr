@@ -54,9 +54,100 @@ pub struct GatewayDisclosure {
 pub struct PreparedGatewayRead {
     pub message: MessageRef,
     pub payload: Payload,
+    pub author: PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub at: Timestamp,
+    pub reply_to: Option<MessageRef>,
+    pub refs: Vec<rtk_proto::Locator>,
+    /// Display metadata only; attachment keys never leave the endpoint through this view.
+    pub attachments: Vec<rtk_api::dto::AttachmentInfo>,
     pub disclosure: GatewayDisclosure,
 }
 impl DelegatedEndpoint {
+    /// Current non-content inputs for GatewayStore. Final author, delegate and burn checks
+    /// still run inside prepare_l3_read after the store authenticates the header credential.
+    pub async fn link_facts(
+        &self,
+        declaration: Declaration,
+    ) -> Result<rtk_links::machine::ActionFacts> {
+        self.endpoint
+            .run(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                let marks = crate::facts::marks(ctx.tx)?;
+                let active = crate::facts::device_key(
+                    ctx.tx,
+                    ctx.now,
+                    declaration.creator,
+                    declaration.device,
+                )
+                .is_ok();
+                Ok(rtk_links::machine::ActionFacts {
+                    creator_authorized: active,
+                    revoked_capabilities: marks.revoked,
+                    visible: true,
+                    rate_allowed: true,
+                    burned: false,
+                    author_allows: true,
+                    delegate_authorized: true,
+                    burn_synchronized: true,
+                })
+            })
+            .await
+    }
+    /// Bounded reference page within an already authorized thread. Content still goes through
+    /// prepare_read, including a new durable disclosure at the moment it is released.
+    pub async fn read_page(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+        after: rtk_types::Seq,
+        limit: usize,
+    ) -> Result<(Vec<MessageRef>, rtk_types::Seq)> {
+        self.read_page_filtered(space, thread, after, limit, false, false)
+            .await
+    }
+    pub async fn read_page_filtered(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+        after: rtk_types::Seq,
+        limit: usize,
+        mentioned: bool,
+        replied_to: bool,
+    ) -> Result<(Vec<MessageRef>, rtk_types::Seq)> {
+        if limit == 0 || limit > 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.endpoint
+            .run(move |ctx| {
+                crate::delegate::require(
+                    ctx,
+                    &OperationRequest {
+                        space: Some(space),
+                        thread: Some(thread),
+                        ..OperationRequest::new(GATEWAY_READ, Vec::new())
+                    },
+                )?;
+                let mut references = Vec::new();
+                let mut cursor = after;
+                for (_, entry) in ctx.tx.scan_after::<crate::InboxEntry>(
+                    kind::INBOX,
+                    space.as_bytes(),
+                    Some(&crate::store::seq_key(space, after)),
+                    limit,
+                )? {
+                    cursor = cursor.max(entry.message.seq);
+                    if entry.thread == thread
+                        && (!mentioned || entry.mentioned)
+                        && (!replied_to || entry.replied_to)
+                    {
+                        references.push(entry.message);
+                    }
+                }
+                Ok((references, cursor))
+            })
+            .await
+    }
     pub async fn prepare_read(
         &self,
         message: MessageRef,
@@ -65,8 +156,8 @@ impl DelegatedEndpoint {
         self.endpoint
             .run_changed(move |ctx| {
                 recipients.validate()?;
-                let payload = match content(ctx, message, &recipients.gateway)? {
-                    Ok(payload) => payload,
+                let body = match content(ctx, message, &recipients.gateway)? {
+                    Ok(body) => body,
                     Err(outcome) => return Ok(Err(outcome)),
                 };
                 let disclosure = record(
@@ -77,9 +168,27 @@ impl DelegatedEndpoint {
                     recipients,
                 )?;
                 rtk_env::failpoint!("gateway.before_plaintext")?;
+                let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .ok_or(Outcome::NotFound)?;
                 Ok(Ok(PreparedGatewayRead {
                     message,
-                    payload,
+                    payload: body.payload,
+                    author: held.sender,
+                    thread: held.header.statement.thread,
+                    at: held.annotation.statement.delivered_at,
+                    reply_to: body.reply_to,
+                    refs: body.refs,
+                    attachments: body
+                        .attachments
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, a)| rtk_api::dto::AttachmentInfo {
+                            index: index as u32,
+                            name: a.name,
+                            media_type: a.media_type,
+                            size: a.size,
+                        })
+                        .collect(),
                     disclosure,
                 }))
             })
@@ -97,6 +206,22 @@ impl DelegatedEndpoint {
             .run_changed(move |ctx| {
                 recipients.validate()?;
                 let principal = ctx.principal()?;
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                let marks = crate::facts::marks(ctx.tx)?;
+                if declaration
+                    .creator_revocation_ids
+                    .iter()
+                    .any(|id| marks.revoked.contains(id))
+                    || crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        declaration.creator,
+                        declaration.device,
+                    )
+                    .is_err()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 if declaration.expiry <= ctx.now
                     || declaration.gateway.as_ref().is_none_or(|g| {
                         g.principal != principal || g.declaration != recipients.gateway
@@ -118,7 +243,7 @@ impl DelegatedEndpoint {
                         header_digest: *header_digest,
                     };
                     match content(ctx, message, &recipients.gateway)? {
-                        Ok(payload) => bodies.push(payload),
+                        Ok(body) => bodies.push(body.payload),
                         Err(outcome) => return Ok(Err(outcome)),
                     }
                 }
@@ -265,7 +390,7 @@ fn content(
     ctx: &Ctx<'_>,
     message: MessageRef,
     gateway: &GatewayDeclaration,
-) -> Result<std::result::Result<Payload, Outcome>> {
+) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
     let held =
         crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
     let operation = OperationRequest {
@@ -288,6 +413,12 @@ fn content(
     }
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
         return Ok(Err(outcome));
+    }
+    if ctx.tx.exists(
+        "native-burn-pending",
+        &crate::store::seq_key(message.space, message.seq),
+    )? {
+        return Err(Outcome::PolicyInputStale.into());
     }
     let feed = ctx
         .tx
@@ -314,5 +445,181 @@ fn content(
         &body,
         rtk_policy::DerivativeKind::Snapshot,
     )?;
-    Ok(Ok(body.payload))
+    Ok(Ok(body))
+}
+
+impl crate::BrokerClient {
+    /// L3 read authorization contains no delegate credential or plaintext.
+    pub async fn gateway_read(
+        &self,
+        request: rtk_links::gateway::ReadRequest,
+    ) -> Result<Signed<rtk_links::gateway::ReadPermit>> {
+        let response = self
+            .domain_request(
+                "link.l3"
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                "gateway.read".into(),
+                request,
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(&response.body)?)
+    }
+}
+
+impl crate::BrokerClient {
+    /// Persist this device's signed state at the gateway broker, before handing a completed
+    /// gateway write back to its caller. A restart compares against it without overwriting it.
+    pub async fn register_gateway_state(&self) -> Result<()> {
+        let state = self.endpoint.device_state().await?;
+        let frame = self
+            .domain_request(
+                "link.l3"
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                "gateway.register".into(),
+                state.statement,
+            )
+            .await?;
+        rtk_codec::from_slice(&frame.body).map_err(SdkError::from)
+    }
+    pub async fn synchronize_gateway(&self) -> Result<crate::StartupState> {
+        let challenge = self.endpoint.startup_challenge().await?;
+        let frame = self
+            .domain_request(
+                "link.l3"
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                "gateway.startup".into(),
+                challenge,
+            )
+            .await?;
+        self.endpoint
+            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .await
+    }
+}
+
+impl crate::BrokerClient {
+    /// Re-read each joined space's execution evidence after restart; no cached head can
+    /// satisfy the fresh challenge. Unknown journal domains fail closed in their owner.
+    pub async fn synchronize_gateway_evidence(&self) -> Result<()> {
+        let spaces = self
+            .endpoint
+            .run(|ctx| {
+                Ok(crate::space::all(ctx.tx)?
+                    .into_iter()
+                    .map(|s| s.space)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for space in spaces {
+            let nonce = self.endpoint.begin_evidence_replay(space).await?;
+            let mut after = 0;
+            loop {
+                let frame = self
+                    .domain_request(
+                        "link.l3"
+                            .parse()
+                            .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                        "gateway.evidence".into(),
+                        rtk_broker::gateway::SyncRequest {
+                            space,
+                            nonce,
+                            after,
+                        },
+                    )
+                    .await?;
+                let page: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&frame.body)?;
+                let proof: Signed<crate::EvidenceHead> =
+                    rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
+                proof.verify(&self.endpoint.inner.trust.broker)?;
+                if proof.statement.space != space || proof.statement.nonce != nonce {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                let head = self.endpoint.replay_evidence(space, page.entries).await?;
+                if head.position == proof.statement.head.position {
+                    self.endpoint.finish_evidence_replay(proof, None).await?;
+                    break;
+                }
+                if head.position <= after {
+                    return Err(Outcome::JournalUnavailable.into());
+                }
+                after = head.position;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::BrokerClient {
+    /// Import a creator-signed L3 declaration only after the normal broker confirms the
+    /// same declaration and generated credential. Replay here materializes an existing
+    /// creation proof; it does not assert a new independent journal acknowledgment.
+    pub async fn import_gateway_link(
+        &self,
+        creation: Signed<rtk_links::wire::CreateRequest>,
+        credential: Zeroizing<String>,
+    ) -> Result<rtk_links::machine::NewLink> {
+        let declaration = creation.statement.record.declaration();
+        let frame = self
+            .domain_request(
+                "link.l3"
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                rtk_broker::gateway::INSPECT.into(),
+                rtk_broker::gateway::LinkLookup {
+                    space: declaration.space,
+                    link: declaration.link,
+                },
+            )
+            .await?;
+        let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&frame.body)?;
+        self.endpoint
+            .run(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                let d = creation.statement.record.declaration();
+                if current.declaration() != d {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                current
+                    .authorize_header(Some(&credential), Some(ctx.principal()?))
+                    .map_err(|e| SdkError::from(e.outcome()))?;
+                creation
+                    .statement
+                    .record
+                    .authorize_header(Some(&credential), Some(ctx.principal()?))
+                    .map_err(|e| SdkError::from(e.outcome()))?;
+                let facts =
+                    crate::facts::load(ctx.tx, d.creator)?.ok_or(Outcome::PolicyInputStale)?;
+                let certificate = facts
+                    .chain
+                    .iter()
+                    .find(|c| c.certificate.statement.device == d.device)
+                    .ok_or(Outcome::NotAdmitted)?
+                    .certificate
+                    .statement
+                    .clone();
+                crate::facts::device_key(ctx.tx, ctx.now, d.creator, d.device)?;
+                let mut ledger = rtk_labels::DisclosureLedger::new(d.space);
+                ledger
+                    .replay(
+                        rtk_proto::EvidenceEvent::Attempt(Box::new(
+                            creation.statement.attempt.clone(),
+                        )),
+                        rtk_types::Seq(1),
+                        &mut rtk_labels::LabelHistory::new(),
+                    )
+                    .map_err(|e| SdkError::from(e.outcome()))?;
+                let (link, _) = rtk_links::wire::CreateRequest::verify(
+                    creation,
+                    &certificate,
+                    &ledger,
+                    ctx.now,
+                )
+                .map_err(|e| SdkError::from(e.outcome()))?;
+                Ok(link)
+            })
+            .await
+    }
 }

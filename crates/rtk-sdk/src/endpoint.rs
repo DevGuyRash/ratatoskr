@@ -217,6 +217,10 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
             ids.insert(def.capability_id());
         }
     }
+    #[cfg(feature = "gateway")]
+    if let Some(def) = rtk_types::capabilities::lookup("link.l3") {
+        ids.insert(def.capability_id());
+    }
     ids
 }
 
@@ -431,6 +435,12 @@ impl Endpoint {
     /// The decision time now.
     pub fn now(&self) -> Timestamp {
         self.inner.clock.now()
+    }
+
+    /// Share the endpoint's injected clock with public service drivers, without retaining
+    /// the endpoint's compute-pool owner inside one of that pool's jobs.
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.inner.clock.clone()
     }
 
     /// The state the startup check of safe rejoin left the endpoint in.

@@ -23,6 +23,32 @@ where
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "gateway test operator".into(),
+        kind: rtk_labels::inventory::DestinationKind::Gateway,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some("gateway test operator".parse().unwrap()),
+            infrastructure: Some("gateway test account".parse().unwrap()),
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let inventory = member
+        .endpoint
+        .publish_gateway_inventory(space, vec![destination.clone()], BTreeSet::new())
+        .await
+        .unwrap();
+    client.wait_accepted(inventory, WAIT).await.unwrap();
+    let inventories = member.endpoint.gateway_inventories(space).await.unwrap();
+    assert_eq!(inventories.len(), 1);
+    assert_eq!(
+        inventories[0].declaration.statement.destinations,
+        vec![destination]
+    );
+    inventories[0]
+        .declaration
+        .verify(&member.endpoint.device_key())
+        .unwrap();
     let id = member
         .endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
@@ -79,6 +105,9 @@ where
     assert!(
         matches!(prepared.payload, Payload::Text(ref text) if text.text == "the authorized source")
     );
+    assert_eq!(prepared.author, member.principal);
+    assert_eq!(prepared.thread, thread);
+    assert_eq!(prepared.reply_to, None);
     let ledger = member
         .endpoint
         .gateway_disclosures(space, 10)

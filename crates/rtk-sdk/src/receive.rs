@@ -482,6 +482,7 @@ pub(crate) fn authority(
         boundary,
         attribution.is_some(),
     )
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -494,7 +495,15 @@ pub(crate) fn operation_authority(
     holder: rtk_crypto::VerifyingKey,
     boundary: Boundary,
     intersect_member: bool,
-) -> std::result::Result<(), Outcome> {
+) -> std::result::Result<std::collections::BTreeSet<rtk_policy::Right>, Outcome> {
+    let gateway_registry;
+    let registry = if intersect_member {
+        gateway_registry =
+            crate::delegate::authority_registry(ctx, &operation.op).map_err(|e| e.outcome())?;
+        &gateway_registry
+    } else {
+        &ctx.inner.registry
+    };
     if record.policy.kind == crate::SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
@@ -512,7 +521,7 @@ pub(crate) fn operation_authority(
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
     let verification = verify_capability(
-        &ctx.inner.registry,
+        registry,
         &token,
         record.policy.capability_root,
         ctx.now,
@@ -548,9 +557,9 @@ pub(crate) fn operation_authority(
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
     let mut input = rtk_policy::AuthorityInput {
-        registry: &ctx.inner.registry,
+        registry,
         principal: sender.principal,
-        operation: &operation,
+        operation,
         role_rights: &role_rights,
         grants: &rules.grants,
         token: Some(&verification),
@@ -574,7 +583,22 @@ pub(crate) fn operation_authority(
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied));
     }
-    Ok(())
+    #[cfg(feature = "gateway")]
+    if let Some(policy) = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())
+        .map_err(|e| e.outcome())?
+    {
+        let broker_rights = policy.rights_of(sender.principal);
+        input.token = None;
+        input.role_rights = &broker_rights;
+        input.grants = &[];
+        let checked = rtk_policy::effective_authority(&input);
+        if !checked.allowed {
+            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied));
+        }
+    }
+    Ok(verification.rights)
 }
 
 /// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
@@ -624,6 +648,8 @@ const MAX_AHEAD: u64 = 1024;
 /// one of this device's own sends.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Sequenced {
+    #[cfg(feature = "gateway")]
+    BrokerNotice(Box<rtk_broker::wire::NoticeDeliver>),
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
@@ -639,6 +665,8 @@ pub(crate) enum Sequenced {
 impl Sequenced {
     fn annotation(&self) -> &SignedAnnotation {
         match self {
+            #[cfg(feature = "gateway")]
+            Sequenced::BrokerNotice(notice) => &notice.annotation,
             Sequenced::Delivery { deliver, .. } => &deliver.annotation,
             Sequenced::Accepted { annotation, .. } => annotation,
         }
@@ -806,6 +834,8 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let statement = item.annotation().statement.clone();
     let message = statement.message_ref();
     match item {
+        #[cfg(feature = "gateway")]
+        Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
         Sequenced::Delivery { deliver, freshness } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
