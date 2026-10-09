@@ -111,7 +111,7 @@ impl PlatformFake {
         unix_seconds: u64,
     ) -> PlatformEvent {
         let id = id.0;
-        let value = match self.platform {
+        let mut value = match self.platform {
             Platform::Slack => {
                 json!({"type":"event_callback", "event_id":format!("event-{id}"), "event_time":unix_seconds,
                 "event":{"type":"message", "user":account, "text":text, "channel":"test-channel", "ts":format!("{id}.000000")}})
@@ -121,6 +121,9 @@ impl PlatformFake {
                 "comment":{"id":id,"body":text,"user":{"login":account}}, "repository":{"full_name":"test/repo"}})
             }
         };
+        // Feature unification can enable serde_json/preserve_order. Keep the signed
+        // wire bytes reproducible in both per-crate and workspace builds.
+        value.sort_all_objects();
         self.signed(
             id,
             unix_seconds,
@@ -180,6 +183,7 @@ impl PlatformFake {
                 payload["comment"]["user"]["type"] = json!("Bot");
             }
         }
+        payload.sort_all_objects();
         event = self.signed(
             id.0,
             unix_seconds,
