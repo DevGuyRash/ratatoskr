@@ -182,6 +182,9 @@ pub struct Endpoint {
     last_now: Instant,
     encoder: Encoder,
     decoders: BTreeMap<DeviceId, (Decoder, Instant)>,
+    decode_clock: Instant,
+    decode_slot: u128,
+    decode_counts: BTreeMap<DeviceId, u8>,
     receive_cap: usize,
     audio: VecDeque<PcmFrame>,
     muted: bool,
@@ -235,6 +238,9 @@ impl Endpoint {
             last_now: now,
             encoder: Encoder::new()?,
             decoders: BTreeMap::new(),
+            decode_clock: now,
+            decode_slot: 0,
+            decode_counts: BTreeMap::new(),
             receive_cap: cap - 1,
             audio: VecDeque::new(),
             muted: false,
@@ -260,6 +266,7 @@ impl Endpoint {
         self.next_frame = None;
         self.audio.clear();
         self.decoders.clear();
+        self.decode_counts.clear();
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.session
@@ -273,6 +280,8 @@ impl Endpoint {
             .install_epoch(keys)?;
         let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
         self.decoders
+            .retain(|device, _| context.members.contains(device));
+        self.decode_counts
             .retain(|device, _| context.members.contains(device));
         Ok(())
     }
@@ -495,6 +504,21 @@ impl Endpoint {
                 .decrypt(&media.data)
             {
                 Ok((sender, plaintext)) => {
+                    let slot = now.duration_since(self.decode_clock).as_millis()
+                        / u128::from(FRAME_MILLIS);
+                    if slot != self.decode_slot {
+                        self.decode_slot = slot;
+                        self.decode_counts.clear();
+                    }
+                    // Only authenticated roster identities enter this map. Keep
+                    // budgets independent of decoder errors/eviction so cycling
+                    // identities or malformed Opus cannot reset a sender's budget.
+                    let count = self.decode_counts.entry(sender).or_default();
+                    if *count >= 2 {
+                        out.rejected_frames += 1;
+                        continue;
+                    }
+                    *count += 1;
                     if !self.decoders.contains_key(&sender) {
                         let decoder = Decoder::new()?;
                         if self.decoders.len() >= self.receive_cap {
