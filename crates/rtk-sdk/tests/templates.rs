@@ -202,6 +202,76 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
             .outcome(),
         Outcome::PolicyDenied
     );
+    // Even the policy issuer cannot bypass the template floor with a correctly signed raw
+    // control message instead of the publishing convenience API (PRD F1).
+    let mut posture = bob
+        .endpoint
+        .posture(bob.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    posture.generation = rtk_types::Generation(2);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for key in &mut posture.controllers {
+        key.separation = rtk_types::ControllerSeparation::Cc3;
+        key.on_agent_host = true;
+    }
+    let posture = Signed::sign(posture, &pki.root).unwrap();
+    alice
+        .endpoint
+        .record_posture(posture.clone())
+        .await
+        .unwrap();
+    bob.endpoint.record_posture(posture).await.unwrap();
+    let snapshot = Signed::sign(
+        rtk_sdk::AuthoritySnapshot {
+            space,
+            principal: bob.principal,
+            issuer: alice.device,
+            generation: rtk_types::Generation(4),
+            at: pki.now(),
+            rules: rtk_sdk::AuthorityRules {
+                rights: Some(
+                    [rtk_policy::Right::new("invite").unwrap()]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        },
+        &signer,
+    )
+    .unwrap();
+    let id = alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.authority".into(),
+                body: rtk_codec::to_vec(&snapshot).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::SeparationRequired
+    );
+    let seq = alice.endpoint.space_info(space).await.unwrap().cursor;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        rtk_types::Generation(3)
+    );
     a.close().await;
     b.close().await;
 }

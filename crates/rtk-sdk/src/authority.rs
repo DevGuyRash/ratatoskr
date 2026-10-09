@@ -85,9 +85,73 @@ pub(crate) fn verify(
     }
     Ok(())
 }
-pub(crate) fn apply(ctx: &Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) -> Result<()> {
+fn validate_rules(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    rules: &AuthorityRules,
+) -> Result<()> {
+    if !record.policy.rights.contains_key(&principal) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut granted = rules
+        .rights
+        .clone()
+        .unwrap_or_else(|| record.policy.rights_of(principal));
+    for grant in &rules.grants {
+        if grant.grantee != principal || grant.issued_at > ctx.now {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        ScopedGrant::new(
+            &ctx.inner.registry,
+            grant.grantee,
+            grant.right.clone(),
+            grant.target.clone(),
+            grant.issued_at,
+            grant.expiry,
+            grant.authority_generation,
+        )?;
+        granted.insert(grant.right.clone());
+    }
+    if !rules.revoked && record.policy.kind == crate::SpaceKind::Group {
+        let facts = crate::facts::load(ctx.tx, principal)?
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+        for device in facts.device_set(ctx.now)?.active_devices() {
+            crate::posture::floor(
+                ctx.tx,
+                ctx.now,
+                &record.policy.policy,
+                principal,
+                device,
+                &granted,
+            )?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn check_update(ctx: &Ctx<'_>, record: &SpaceRecord, bytes: &[u8]) -> Result<()> {
+    let signed: Signed<AuthoritySnapshot> = rtk_codec::from_slice(bytes)?;
+    verify(ctx, record.space, record.policy.creator, &signed)?;
+    validate_rules(
+        ctx,
+        record,
+        signed.statement.principal,
+        &signed.statement.rules,
+    )?;
+    if signed.statement.generation.0 != record.policy.generation.0.saturating_add(1) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+pub(crate) fn apply(ctx: &mut Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) -> Result<()> {
     let signed: Signed<AuthoritySnapshot> = rtk_codec::from_slice(body)?;
     verify(ctx, record.space, record.policy.creator, &signed)?;
+    validate_rules(
+        ctx,
+        record,
+        signed.statement.principal,
+        &signed.statement.rules,
+    )?;
     if signed.statement.generation.0 != record.policy.generation.0.saturating_add(1) {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
@@ -115,25 +179,7 @@ impl Endpoint {
             {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if record.policy.kind == crate::SpaceKind::Group {
-                let granted = rules
-                    .rights
-                    .clone()
-                    .unwrap_or_else(|| record.policy.rights_of(principal));
-                for member in crate::space::roster(ctx, space)?
-                    .iter()
-                    .filter(|m| m.principal == principal)
-                {
-                    crate::posture::floor(
-                        ctx.tx,
-                        ctx.now,
-                        &record.policy.policy,
-                        principal,
-                        member.device,
-                        &granted,
-                    )?;
-                }
-            }
+            validate_rules(ctx, &record, principal, &rules)?;
             let snapshot = Signed::sign(
                 AuthoritySnapshot {
                     space,

@@ -306,6 +306,9 @@ pub(crate) fn apply_sequenced(
                 crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
             }
             crate::authority::CONTROL if !history_only => {
+                if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
+                    return Ok(Some(error.outcome()));
+                }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,

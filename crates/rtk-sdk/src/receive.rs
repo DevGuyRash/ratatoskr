@@ -224,6 +224,12 @@ fn validate_steps(
     {
         return Err((4, Outcome::PolicyDenied));
     }
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+        &opened.body().payload
+        && name == crate::authority::CONTROL
+    {
+        crate::authority::check_update(ctx, record, body).map_err(|e| (4, e.outcome()))?;
+    }
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
@@ -446,6 +452,17 @@ pub(crate) fn authority(
     args: &[u8],
     boundary: Boundary,
 ) -> std::result::Result<(), Outcome> {
+    if record.policy.kind == crate::SpaceKind::Group {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &record.policy.policy,
+            sender.principal,
+            sender.device,
+            &ctx.inner.registry.resolve(op).required_rights,
+        )
+        .map_err(|e| e.outcome())?;
+    }
     let token_bytes = header
         .capability_ref
         .as_ref()
