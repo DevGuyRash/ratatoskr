@@ -205,7 +205,8 @@ impl Endpoint {
             .await?
             .map_err(SdkError::Outcome)?;
         if once {
-            self.dispatch(message).await?;
+            self.dispatch_part(message, (index as u64).saturating_add(1))
+                .await?;
         }
         let count = attachment.size.max(1).div_ceil(CHUNK_SIZE as u64);
         let mut opener =

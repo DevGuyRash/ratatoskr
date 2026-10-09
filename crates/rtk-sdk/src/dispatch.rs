@@ -31,6 +31,8 @@ use crate::receive::{self, MessageStatus};
 use crate::space::{self, SpaceRecord, SpaceState};
 use crate::store::{Tx, kind, seq_key};
 
+const VIEW_PARTS: &str = "view-parts";
+
 /// Where an inbox entry stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InboxState {
@@ -385,6 +387,7 @@ fn mention_flag(
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
+    ctx.tx.delete(VIEW_PARTS, &key)?;
     ctx.tx.delete(kind::REPLIED_TO, &key)?;
     if let Some(mut entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
         if !matches!(entry.state, InboxState::Dispatched(_)) {
@@ -563,7 +566,7 @@ enum Gate {
 
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
-fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
+fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Result<Gate> {
     let record = space::load(ctx.tx, entry.message.space)?;
     if record.state == SpaceState::Contradicted {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
@@ -732,7 +735,30 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
     }
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
-    let recorded = if validated.requires_dispatch_record() {
+    // Ask the retention machine to verify this device owns an unacknowledged attempt.
+    // The clone is discarded: reading a component does not actually acknowledge it.
+    let active = if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
+        let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+        matches!(entry.state, InboxState::Dispatched(_))
+            && claims
+                .acknowledge(&receipt, &roster(ctx.tx, ctx.now)?)
+                .is_ok()
+    } else {
+        false
+    };
+    let mut parts: std::collections::BTreeSet<u64> = if active {
+        ctx.tx.get(VIEW_PARTS, &key)?.unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    if validated.requires_dispatch_record() && parts.contains(&part) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let recorded = if validated.requires_dispatch_record() && active {
+        // Text and attachments are components of the same unacknowledged view. The
+        // durable claim belongs to this device; each component is handed out once.
+        Some(DispatchRecorded::attest(&validated))
+    } else if validated.requires_dispatch_record() {
         let grant = crate::read_claim::take(ctx, message)?;
         // Several devices share one counter. Only a broker's durably recorded grant can
         // produce this device's permit; missing coordination remains fail-closed.
@@ -797,6 +823,10 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool) -> Result<Gate> {
         None
     };
     ctx.tx.put(kind::COPY, &key, &copy)?;
+    if recorded.is_some() {
+        parts.insert(part);
+        ctx.tx.put(VIEW_PARTS, &key, &parts)?;
+    }
     let handle = match &validated.body().payload {
         Payload::Secret(secret) => Some(secret.handle.clone()),
         _ => None,
@@ -905,7 +935,7 @@ fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
                 after = Some(skip);
                 continue;
             }
-            match gate(ctx, &entry, false)? {
+            match gate(ctx, &entry, false, 0)? {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;
@@ -944,6 +974,10 @@ impl Endpoint {
     /// Clear one specific message for reading (a render is a dispatch for view-once purposes).
     /// A gate that settles the entry (burned, held) commits that state before refusing.
     pub async fn dispatch(&self, message: MessageRef) -> Result<Dispatched> {
+        self.dispatch_part(message, 0).await
+    }
+
+    pub(crate) async fn dispatch_part(&self, message: MessageRef, part: u64) -> Result<Dispatched> {
         self.run_changed(move |ctx| {
             crate::recovery_evidence::require_ready(ctx)?;
             let mut entry =
@@ -969,7 +1003,7 @@ impl Endpoint {
             if let Some(outcome) = refused {
                 return Ok(Err(outcome));
             }
-            match gate(ctx, &entry, true)? {
+            match gate(ctx, &entry, true, part)? {
                 Gate::Dispatch(dispatched) => {
                     entry.state = InboxState::Dispatched(dispatched.level);
                     store_entry(ctx.tx, &entry)?;
@@ -1108,6 +1142,7 @@ impl Endpoint {
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
                 let roster = roster(ctx.tx, ctx.now)?;
                 let exhausted = claims.acknowledge(&receipt, &roster)?;
+                ctx.tx.delete(VIEW_PARTS, &key)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;
                 if exhausted {
                     receive::burn_copy(ctx, message.space, message.seq)?;
@@ -1216,6 +1251,7 @@ impl SealedBodyView {
 /// At startup: an attempt recorded but never confirmed is `view-consumed-unconfirmed` and is
 /// never re-injected (§8.4).
 pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
+    tx.delete_prefix(VIEW_PARTS, &[])?;
     crate::read_claim::recover(tx)?;
     let claims: Vec<(Vec<u8>, ReadClaims)> = tx.scan(kind::CLAIM, &[])?;
     for (key, mut claim) in claims {

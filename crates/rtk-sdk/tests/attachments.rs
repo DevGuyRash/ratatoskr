@@ -145,6 +145,88 @@ where
         alice.endpoint.send(cross).await.is_err(),
         "an upload cannot be reused across spaces"
     );
+    // One human view includes both the body and its attachment, in either order.
+    for attachment_first in [false, true] {
+        let attachment = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"view-once file".to_vec()),
+                "one.txt".into(),
+                "text/plain".into(),
+                64,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "one view".into(),
+                supersedes: None,
+            }),
+        );
+        compose.attachments.push(attachment);
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
+            hide_until_floor: false,
+        });
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        if attachment_first {
+            assert_eq!(
+                bob.endpoint
+                    .read_attachment(message, 0, 64, &blobs)
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                b"view-once file"
+            );
+        }
+        let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+        assert!(
+            matches!(dispatched.message_value.payload(), rtk_proto::DispatchPayload::Content(Payload::Text(t)) if t.text == "one view")
+        );
+        if !attachment_first {
+            assert_eq!(
+                bob.endpoint
+                    .read_attachment(message, 0, 64, &blobs)
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                b"view-once file"
+            );
+        }
+        assert!(
+            bob.endpoint.dispatch(message).await.is_err(),
+            "a second body dispatch is not a second component"
+        );
+        assert!(
+            bob.endpoint
+                .read_attachment(message, 0, 64, &blobs)
+                .await
+                .is_err(),
+            "no repeated attachment disclosure"
+        );
+        bob.endpoint.acknowledge(message).await.unwrap();
+        assert!(bob.endpoint.dispatch(message).await.is_err());
+        use rtk_types::HasOutcome;
+        assert_eq!(
+            bob.endpoint
+                .read_attachment(message, 0, 64, &blobs)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::TargetBurned
+        );
+    }
     a.close().await;
     b.close().await;
 }
