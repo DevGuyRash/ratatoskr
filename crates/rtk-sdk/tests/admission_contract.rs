@@ -197,3 +197,156 @@ async fn admission_claims_for_other_packages_and_generations_cannot_replace_the_
     );
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_carriers_cannot_poison_another_space_or_committer() {
+    #[derive(serde::Serialize)]
+    struct Carrier {
+        consent: Signed<rtk_proto::JoinConsent>,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        committer: Signed<CommitterAdmission>,
+    }
+    for same_space in [false, true] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, 7561, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 7562, PrincipalKind::Human).await;
+        let carol = Member::enroll(&pki, 7563, PrincipalKind::Human).await;
+        let dave = Member::enroll(&pki, 7564, PrincipalKind::Human).await;
+        for (a, b) in [
+            (&alice, &bob),
+            (&alice, &carol),
+            (&alice, &dave),
+            (&bob, &dave),
+        ] {
+            introduce(a, b).await;
+        }
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        let d = BrokerClient::start(dave.endpoint.clone(), broker.connector());
+        for client in [&a, &b, &d] {
+            client.connected(WAIT).await.unwrap();
+        }
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &dave, space).await;
+        join(&pki, &alice, &a, &bob, space).await;
+        let attack_space = if same_space {
+            space
+        } else {
+            let other = dave
+                .endpoint
+                .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+                .await
+                .unwrap();
+            join(&pki, &dave, &d, &bob, other).await;
+            other
+        };
+        b.close().await;
+        let before = bob.endpoint.space_info(space).await.unwrap();
+        let attack_before = bob.endpoint.space_info(attack_space).await.unwrap().cursor;
+        let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+        let JoinDecision::Offer(offer) = carol
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        else {
+            panic!("offer")
+        };
+        let package = offer.consent.statement.key_package_ref;
+        let key = dave
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let forged = Carrier {
+            consent: Signed::sign(
+                rtk_proto::JoinConsent {
+                    space: attack_space,
+                    key_package_ref: package,
+                    inviter_principal: dave.principal,
+                    expiry: pki
+                        .now()
+                        .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                },
+                &key,
+            )
+            .unwrap(),
+            certificate: dave.facts.chain[0].certificate.clone(),
+            committer: Signed::sign(
+                CommitterAdmission {
+                    space: attack_space,
+                    candidate_principal: dave.principal,
+                    committer_principal: dave.principal,
+                    committer: dave.device,
+                    right: AdmissionRight::Invite,
+                    key_package_ref: package,
+                    policy_generation: 1,
+                },
+                &key,
+            )
+            .unwrap(),
+        };
+        let thread = dave
+            .endpoint
+            .space_info(attack_space)
+            .await
+            .unwrap()
+            .main_thread;
+        let attack = dave
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                attack_space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "rtk-sdk.admission".into(),
+                    body: rtk_codec::to_vec(&forged).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let attack_seq = d.wait_accepted(attack, WAIT).await.unwrap();
+        if same_space {
+            for delivery in broker.log(space).await.into_iter().filter(|d| {
+                d.annotation.statement.seq > before.cursor
+                    && d.annotation.statement.seq <= attack_seq
+            }) {
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+        let pending = alice.endpoint.admit(*offer).await.unwrap();
+        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        for delivery in broker.log(space).await.into_iter().filter(|d| {
+            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
+        }) {
+            bob.endpoint.process_delivery(delivery).await.unwrap();
+        }
+        assert_eq!(
+            bob.endpoint.space_info(space).await.unwrap().epoch,
+            before.epoch,
+            "Add waits for Carol's facts"
+        );
+        if !same_space {
+            for delivery in broker.log(attack_space).await.into_iter().filter(|d| {
+                d.annotation.statement.seq > attack_before
+                    && d.annotation.statement.seq <= attack_seq
+            }) {
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+        bob.endpoint
+            .record_principal(carol.facts.clone())
+            .await
+            .unwrap();
+        let after = bob.endpoint.space_info(space).await.unwrap();
+        assert_eq!(after.state, SpaceState::Active);
+        assert_eq!(after.epoch, before.epoch + 1);
+        assert!(after.members.contains(&carol.principal));
+        a.close().await;
+        d.close().await;
+    }
+}

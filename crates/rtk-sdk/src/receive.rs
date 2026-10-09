@@ -230,6 +230,13 @@ fn validate_steps(
     {
         crate::authority::check_update(ctx, record, body).map_err(|e| (4, e.outcome()))?;
     }
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+        &opened.body().payload
+        && name == space::ADMISSION_CONTROL
+    {
+        space::check_admission_data(ctx, record.space, sender.device, body)
+            .map_err(|e| (4, e.outcome()))?;
+    }
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
@@ -1278,8 +1285,11 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    let waiting_control = matches!(&opened.body().payload,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
+        Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),
         Err((4, Outcome::PolicyInputStale))
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()

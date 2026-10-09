@@ -2434,7 +2434,14 @@ pub(crate) fn process_commit(
     let mut consents = Vec::new();
     for added in &summary.adds {
         let data: AdmissionData = tx
-            .get(kind::ADMISSION_DATA, &added.key_package_ref.0)?
+            .get(
+                kind::ADMISSION_DATA,
+                &admission_data_key(
+                    record.space,
+                    added.key_package_ref,
+                    summary.committer.device,
+                ),
+            )?
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         if data.certificate.statement != added.certificate {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
@@ -2522,15 +2529,76 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
-/// Record admission data a committer sent before an Add.
-pub(crate) fn record_admission_data(ctx: &Ctx<'_>, body: &[u8]) -> Result<()> {
+fn admission_data_key(
+    space: SpaceId,
+    package: rtk_proto::KeyPackageRef,
+    committer: DeviceId,
+) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        &package.0,
+        committer.as_bytes(),
+    ]
+    .concat()
+}
+
+/// Authenticate the complete admission carrier, including its enclosing sender and space.
+/// A missing candidate chain is local readiness, so the receiver waits at this sequence.
+pub(crate) fn check_admission_data(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: DeviceId,
+    body: &[u8],
+) -> Result<AdmissionData> {
     let data: AdmissionData = rtk_codec::from_slice(body)?;
+    let claim = &data.committer.statement;
+    let consent = &data.consent.statement;
+    let certificate = &data.certificate.statement;
+    if claim.space != space
+        || consent.space != space
+        || claim.committer != sender
+        || claim.committer_principal != consent.inviter_principal
+        || claim.candidate_principal != certificate.principal
+        || claim.key_package_ref != consent.key_package_ref
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    data.committer.verify(&facts::device_key(
+        ctx.tx,
+        ctx.now,
+        claim.committer_principal,
+        sender,
+    )?)?;
+    data.consent.verify(&certificate.device_key)?;
+    let candidate = facts::load(ctx.tx, certificate.principal)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let entry = candidate
+        .entry(certificate.device)
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    data.certificate.verify(&entry.signer)?;
+    if data.certificate != entry.certificate {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(data)
+}
+
+/// Record admission data under the exact committer the subsequent MLS Add authenticates.
+pub(crate) fn record_admission_data(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: DeviceId,
+    body: &[u8],
+) -> Result<()> {
+    let data = check_admission_data(ctx, space, sender, body)?;
+    let key = admission_data_key(space, data.consent.statement.key_package_ref, sender);
+    if let Some(existing) = ctx.tx.get::<AdmissionData>(kind::ADMISSION_DATA, &key)? {
+        if existing != data {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(());
+    }
     facts::record_committer_admission(ctx, data.committer.clone())?;
-    ctx.tx.put(
-        kind::ADMISSION_DATA,
-        &data.consent.statement.key_package_ref.0,
-        &data,
-    )
+    ctx.tx.put(kind::ADMISSION_DATA, &key, &data)
 }
 
 /// Record a thread announcement.
