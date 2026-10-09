@@ -164,3 +164,91 @@ fn vet_requires_in_repo_records_and_propagates_missing_audits() {
             .contains("cargo-vet")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::create_dir_all(root.join("advisories/crates")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='audit-fixture'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nitoa='=1.0.18'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { let mut b = itoa::Buffer::new(); println!(\"{}\", b.format(42)); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".cargo/audit.toml"),
+        format!(
+            "[database]\npath = '{}'\nfetch = false\nstale = false\n",
+            root.join("advisories").display()
+        ),
+    )
+    .unwrap();
+    let cargo = supply::cargo_path();
+    supply::run(
+        std::process::Command::new(&cargo)
+            .current_dir(root)
+            .args(["generate-lockfile", "--offline"]),
+    )
+    .unwrap();
+    let target = root.join("target");
+    let binaries = supply::auditable(&cargo, root, &target).unwrap();
+    assert_eq!(binaries.len(), 1);
+    // A real cargo-audit may succeed via panic-string recovery; our gate must refuse it.
+    let ordinary = Path::new(env!("CARGO_BIN_EXE_xtask"));
+    let audit = supply::run(
+        std::process::Command::new(&cargo)
+            .current_dir(root)
+            .args(["audit", "--no-fetch", "--no-yanked", "bin"])
+            .arg(&ordinary),
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&audit.stderr).contains("not built with 'cargo auditable'"));
+    use std::os::unix::fs::PermissionsExt;
+    let bypass = root.join("cargo-without-auditable");
+    let artifact = serde_json::json!({"reason":"compiler-artifact", "profile":{"test":false}, "executable":ordinary});
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n'auditable build '*) printf '%s\\n' '{}' ;;\n*) exec '{}' \"$@\" ;;\nesac\n",
+        artifact.to_string().replace('\'', "'\\''"),
+        cargo.display().to_string().replace('\'', "'\\''")
+    );
+    std::fs::write(&bypass, script).unwrap();
+    std::fs::set_permissions(&bypass, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let incomplete = supply::auditable(&bypass, root, &target).unwrap_err();
+    assert!(
+        incomplete.contains("did not confirm an embedded dependency list"),
+        "{incomplete}"
+    );
+    let advisories = root.join("advisories/crates/itoa");
+    std::fs::create_dir(&advisories).unwrap();
+    std::fs::write(
+        advisories.join("RUSTSEC-2026-0001.md"),
+        r#"```toml
+[advisory]
+id = "RUSTSEC-2026-0001"
+package = "itoa"
+date = "2026-01-01"
+url = "https://example.invalid/advisory"
+[versions]
+patched = [">= 2.0.0"]
+```
+# Fixture advisory
+This advisory exists only in the isolated test database.
+"#,
+    )
+    .unwrap();
+    let failure = supply::auditable(&cargo, root, &target).unwrap_err();
+    assert!(
+        failure.contains("itoa")
+            && failure.contains("RUSTSEC-2026-0001")
+            && failure.contains("2.0.0"),
+        "{failure}"
+    );
+}
