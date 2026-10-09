@@ -2427,6 +2427,17 @@ where
             }
         };
         let executor = caller.device;
+        let approvals = match &event {
+            EvidenceEvent::Attempt(attempt) => attempt.approvals().clone(),
+            _ => BTreeSet::new(),
+        };
+        let consumption = match &event {
+            EvidenceEvent::Attempt(attempt) => {
+                let record = &attempt.record().statement;
+                encode(&(record.request_id, record.time, event.dedup_key()?))?
+            }
+            _ => Vec::new(),
+        };
         let outcome = shared
             .journals
             .commit_evidence(self.space, lease, &event, move |tx| {
@@ -2434,6 +2445,14 @@ where
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
+                    for approval in approvals {
+                        if rtk_store::ApplyTxn::get(tx, state_key("approval", &approval.0))
+                            .await?
+                            .is_some_and(|prior| prior != consumption)
+                        {
+                            return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
+                        }
+                    }
                     let record: Option<ClaimRecord> = rtk_store::ApplyTxn::get_sequenced(
                         tx,
                         StateTable::Registers,

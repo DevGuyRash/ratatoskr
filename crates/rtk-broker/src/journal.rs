@@ -1042,6 +1042,15 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
         match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
+                // These consumptions share the attempt's one durable append (§6.9). Replay
+                // must reconstruct them before another executor can claim the approval.
+                for approval in attempt.approvals() {
+                    tx.put(
+                        state_key("approval", &approval.0),
+                        store_encode(&(record.request_id, record.time, entry.dedup_key()))?,
+                    )
+                    .await?;
+                }
                 let summary = AttemptSummary {
                     request: record.request_id,
                     effect_id: record.effect_id,
