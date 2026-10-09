@@ -381,8 +381,9 @@ async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<
     Ok(())
 }
 
-/// Binaries accept only `--synthetic-test SOCKET EXPECTED_DAEMON_UID` in a build
-/// explicitly compiled with test-support. Normal invocation always preserves the gate.
+/// Binaries accept `--media-test SOCKET EXPECTED_DAEMON_UID` (legacy alias
+/// `--synthetic-test`) only in a build explicitly compiled with test-support.
+/// Normal invocation always preserves the gate.
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
         let mut args = std::env::args().skip(1);

@@ -181,7 +181,7 @@ pub struct Endpoint {
     media_ticks: u64,
     last_now: Instant,
     encoder: Encoder,
-    decoders: BTreeMap<DeviceId, Decoder>,
+    decoders: BTreeMap<DeviceId, (Decoder, Instant)>,
     receive_cap: usize,
     audio: VecDeque<PcmFrame>,
     muted: bool,
@@ -490,16 +490,23 @@ impl Endpoint {
                 Ok((sender, plaintext)) => {
                     if !self.decoders.contains_key(&sender) {
                         if self.decoders.len() >= self.receive_cap {
-                            out.rejected_frames += 1;
-                            continue;
+                            // Call membership may change without an MLS commit. A
+                            // departed sender must not reserve a decoder forever.
+                            if let Some(oldest) = self
+                                .decoders
+                                .iter()
+                                .min_by_key(|(_, (_, received))| *received)
+                                .map(|(device, _)| *device)
+                            {
+                                self.decoders.remove(&oldest);
+                            }
                         }
-                        self.decoders.insert(sender, Decoder::new()?);
+                        self.decoders.insert(sender, (Decoder::new()?, now));
                     }
-                    let decoded = self
-                        .decoders
-                        .get_mut(&sender)
-                        .ok_or(Error::Inactive)?
-                        .decode(&plaintext);
+                    let (decoder, received) =
+                        self.decoders.get_mut(&sender).ok_or(Error::Inactive)?;
+                    *received = now;
+                    let decoded = decoder.decode(&plaintext);
                     match decoded {
                         Ok(pcm) => out.media.push(ReceivedFrame {
                             sender,

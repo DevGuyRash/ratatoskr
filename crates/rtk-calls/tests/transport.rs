@@ -65,7 +65,48 @@ impl Harness {
         Self::with_mode(SpeakingMode::Hidden)
     }
     fn with_mode(mode: SpeakingMode) -> Self {
+        Self::with_cap(mode, 3)
+    }
+    fn with_cap(mode: SpeakingMode, cap: usize) -> Self {
         let mut fixture = CallFixture::with_mode(mode);
+        if cap != 3 {
+            let auth = |device| Authority {
+                device,
+                start: true,
+                join: true,
+                administer: false,
+            };
+            fixture.call = Call::start(
+                BuildGate::for_test(),
+                auth(fixture.devices[0].certificate.device),
+                StartCall {
+                    id: fixture.call.id(),
+                    space: fixture.call.space(),
+                    epoch: fixture.call.epoch(),
+                    roster: fixture
+                        .devices
+                        .iter()
+                        .map(|d| d.certificate.device)
+                        .collect(),
+                    mode,
+                    bandwidth: Bandwidth {
+                        downlink_bps: (cap as u64 - 1) * 80_000,
+                        stream_bps: 80_000,
+                    },
+                },
+            )
+            .unwrap();
+            for device in fixture.devices.iter().take(cap) {
+                fixture
+                    .call
+                    .join(
+                        BuildGate::for_test(),
+                        auth(device.certificate.device),
+                        SendProfile::HIDDEN_AUDIO,
+                    )
+                    .unwrap();
+            }
+        }
         let sockets: Vec<_> = (0..4)
             .map(|_| {
                 let s = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -79,11 +120,11 @@ impl Harness {
             Forwarder::new(BuildGate::for_test(), &fixture.call, local, now).unwrap();
         let mut endpoints = Vec::new();
         let mut queue = VecDeque::new();
-        for (i, socket) in sockets.iter().take(3).enumerate() {
+        for (i, socket) in sockets.iter().take(cap).enumerate() {
             let (mut endpoint, offer, out) = Endpoint::new(
                 BuildGate::for_test(),
                 fixture.keys(i),
-                3,
+                cap,
                 mode,
                 socket.local_addr().unwrap(),
                 local,
@@ -92,7 +133,7 @@ impl Harness {
             .unwrap();
             queue.extend(out.datagrams);
             assert!(
-                validate_offer(&offer, 3, mode).is_ok(),
+                validate_offer(&offer, cap, mode).is_ok(),
                 "profile {:?}",
                 offer
                     .lines()
@@ -139,7 +180,7 @@ impl Harness {
     }
     fn step(&mut self, voice: Voice, udp: bool) {
         self.now += Duration::from_millis(1);
-        for i in 0..3 {
+        for i in 0..self.endpoints.len() {
             let out = self.endpoints[i]
                 .tick(self.now, if i == 0 { voice } else { Voice::Silent })
                 .unwrap();
@@ -367,6 +408,69 @@ fn hidden_speaking_and_silence_have_identical_forwarder_traces() {
     let speaking = trace(Voice::Speaking, false);
     assert_eq!(speaking, trace(Voice::Silent, false));
     assert_eq!(speaking, trace(Voice::Speaking, true));
+}
+
+#[test]
+fn audio_continues_when_a_call_slot_is_reused_without_an_mls_commit() {
+    let mut h = Harness::with_cap(SpeakingMode::Hidden, 2);
+    for _ in 0..1500 {
+        h.step(Voice::Speaking, false);
+    }
+    let old_sender = h.fixture.devices[1].certificate.device;
+    assert!(h.media[0].iter().filter(|f| f.sender == old_sender).count() > 25);
+    let epoch = h.fixture.call.epoch();
+    h.fixture.call.leave(old_sender).unwrap();
+    assert_eq!(
+        h.forwarder.sync_call(&h.fixture.call).unwrap(),
+        vec![old_sender]
+    );
+    h.endpoints[1].close();
+    let replacement = h.fixture.devices[2].certificate.device;
+    h.fixture
+        .call
+        .join(
+            BuildGate::for_test(),
+            Authority {
+                device: replacement,
+                start: true,
+                join: true,
+                administer: false,
+            },
+            SendProfile::HIDDEN_AUDIO,
+        )
+        .unwrap();
+    let (mut endpoint, offer, out) = Endpoint::new(
+        BuildGate::for_test(),
+        h.fixture.keys(2),
+        2,
+        SpeakingMode::Hidden,
+        h.sockets[1].local_addr().unwrap(),
+        h.sockets[3].local_addr().unwrap(),
+        h.now,
+    )
+    .unwrap();
+    h.queue.extend(out.datagrams);
+    let (answer, out) = h
+        .forwarder
+        .join(&h.fixture.call, replacement, &offer, h.now)
+        .unwrap();
+    h.forwarder_output(out);
+    h.queue
+        .extend(endpoint.accept_answer(&answer, h.now).unwrap().datagrams);
+    h.endpoints[1] = endpoint;
+    h.media[0].clear();
+    for _ in 0..1500 {
+        h.step(Voice::Speaking, false);
+    }
+    assert_eq!(h.fixture.call.epoch(), epoch);
+    assert!(
+        h.media[0]
+            .iter()
+            .filter(|f| f.sender == replacement)
+            .count()
+            > 25
+    );
+    assert!(h.media[0].iter().all(|f| f.sender != old_sender));
 }
 
 #[test]
