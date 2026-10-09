@@ -18,6 +18,7 @@
 
 pub mod deps;
 pub mod forbid_unsafe;
+pub mod inventory;
 pub mod license;
 pub mod minimal;
 pub mod results;

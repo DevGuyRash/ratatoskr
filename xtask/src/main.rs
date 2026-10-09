@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::{
-    deps, forbid_unsafe, license, minimal, results, sans_io, secrets, supply, tiers, workspace,
+    deps, forbid_unsafe, inventory, license, minimal, results, sans_io, secrets, supply, tiers,
+    workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  inventory  generate INV-1..INV-8 with a PostgreSQL 18 configuration probe
   auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         (Some("sans-io"), None) => check_sans_io(),
         (Some("auditable"), None) => check_auditable(),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
+        (Some("inventory"), None) => check_inventory(),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -83,6 +86,7 @@ fn ci() -> Step {
     check_sans_io()?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
     supply::vendor(&workspace::root())?;
+    check_inventory()?;
     cargo(&[
         "deny",
         "--locked",
@@ -181,6 +185,19 @@ fn check_auditable() -> Step {
         &workspace::root().join("target/xtask-auditable"),
     )?;
     println!("xtask auditable: audited {} binaries", binaries.len());
+    Ok(())
+}
+
+fn check_inventory() -> Step {
+    let inventory = inventory::collect(&workspace::root())?;
+    let dir = workspace::root().join("target/xtask-supply");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join("inventory.json"),
+        serde_json::to_vec_pretty(&inventory).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("xtask inventory: {}", dir.join("inventory.json").display());
     Ok(())
 }
 
