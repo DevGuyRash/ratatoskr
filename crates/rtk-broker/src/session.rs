@@ -153,6 +153,7 @@ type NonceWindow = (BTreeSet<(Timestamp, [u8; 16])>, HashSet<[u8; 16]>);
 /// An established session.
 pub(crate) struct Session {
     pub(crate) cluster_managed: bool,
+    pub(crate) ownership_until: AtomicU64,
     /// Admission lasts for every reference to the session, including an outstanding request.
     _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) id: SessionId,
@@ -406,6 +407,7 @@ impl Sessions {
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
             cluster_managed: true,
+            ownership_until: AtomicU64::new(0),
             _permit: self.reserve(shared)?,
             id: verified.session,
             caller: caller.clone(),
@@ -541,6 +543,7 @@ impl Sessions {
         });
         let session = Arc::new(Session {
             cluster_managed: false,
+            ownership_until: AtomicU64::new(0),
             _permit: self.reserve(shared)?,
             id: SessionId::from_bytes(random()),
             caller: caller.clone(),

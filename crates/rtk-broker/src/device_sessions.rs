@@ -2,9 +2,8 @@
 //! row is only an owner to probe, never evidence of a clone. Its broker must positively test
 //! the existing session before recording a duplicate. Expired owners cannot authorize work.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 
-use futures::StreamExt;
 use rtk_proto::{BrokerId, Scope, SessionId};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
@@ -56,7 +55,7 @@ where
             .primary
             .begin_apply(
                 JournalKind::Authority,
-                Scope::Principal(session.caller.principal),
+                Scope::Deployment,
                 None,
             )
             .await?;
@@ -99,20 +98,19 @@ where
                 {
                     old.closer.close(Outcome::TimedOut);
                 }
+                let until = shared.now().saturating_add(lease(shared)).min(session.expires);
                 tx.put(
                     key(session.caller.device),
                     encode(&Ownership::Active {
                         broker: shared.broker_id(),
                         session: session.id,
-                        until: shared
-                            .now()
-                            .saturating_add(lease(shared))
-                            .min(session.expires),
+                        until,
                         probe: false,
                     })?,
                 )
                 .await?;
                 tx.commit().await?;
+                session.ownership_until.store(until.as_millis(), Ordering::Release);
                 return Ok(());
             }
         }
@@ -137,7 +135,7 @@ where
         .primary
         .state(
             JournalKind::Authority,
-            Scope::Principal(session.caller.principal),
+            Scope::Deployment,
             key(session.caller.device),
         )
         .await?
@@ -161,7 +159,7 @@ where
             // A clock jump or a suspended owner may renew only while the primary still
             // names it and no contender is probing it. The transaction rechecks ownership;
             // an owner that lost the row never comes back by renewing an old lease.
-            renew(shared, session).await?;
+            renew(shared, &[session]).await?;
             if let Some(reason) = session.ended(shared.now()) {
                 return Err(BrokerError::refused(reason));
             }
@@ -176,7 +174,7 @@ where
 
 pub(crate) async fn release<P, J>(
     shared: &Shared<P, J>,
-    principal: rtk_types::PrincipalId,
+    _principal: rtk_types::PrincipalId,
     device: DeviceId,
     session_id: SessionId,
 ) -> BrokerResult<()>
@@ -187,7 +185,7 @@ where
     let mut tx = shared
         .journals
         .primary
-        .begin_apply(JournalKind::Authority, Scope::Principal(principal), None)
+        .begin_apply(JournalKind::Authority, Scope::Deployment, None)
         .await?;
     let state = tx
         .get(key(device))
@@ -202,111 +200,68 @@ where
     Ok(())
 }
 
-async fn renew<P, J>(shared: &Shared<P, J>, session: &Session) -> BrokerResult<()>
+/// Probe outside the transaction, then renew every due owner in one primary commit.
+async fn renew<P, J>(shared: &Shared<P, J>, sessions: &[&Session]) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if session.ended(shared.now()).is_some() {
-        return release(
-            shared,
-            session.caller.principal,
-            session.caller.device,
-            session.id,
-        )
-        .await;
+    if sessions.is_empty() { return Ok(()); }
+    let mut probes = Vec::new();
+    for &session in sessions {
+        let state = shared.journals.primary.state(JournalKind::Authority, Scope::Deployment,
+            key(session.caller.device)).await?.map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
+        let alive = match state {
+            Some(Ownership::Active { broker, session: owner, until, probe: true })
+                if broker == shared.broker_id() && owner == session.id && until > shared.now()
+                    && session.ended(shared.now()).is_none() => Some(session.liveness.alive().await),
+            _ => None,
+        };
+        probes.push((session, alive));
     }
-    let state = shared
-        .journals
-        .primary
-        .state(
-            JournalKind::Authority,
-            Scope::Principal(session.caller.principal),
-            key(session.caller.device),
-        )
-        .await?
-        .map(|bytes| decode::<Ownership>(&bytes))
-        .transpose()?;
-    let probed = if let Some(Ownership::Active {
-        broker,
-        session: owner,
-        until,
-        probe,
-    }) = state
-    {
+    rtk_env::failpoint!("broker.before_session_renew").map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+    let mut tx = shared.journals.primary.begin_apply(JournalKind::Authority, Scope::Deployment, None).await?;
+    let mut renewed = Vec::new();
+    let mut ended = Vec::new();
+    let mut dirty = false;
+    for (session, alive) in probes {
+        let state = tx.get(key(session.caller.device)).await?
+            .map(|bytes| decode::<Ownership>(&bytes)).transpose()?;
+        let Some(Ownership::Active { broker, session: owner, until, probe }) = state else {
+            session.closer.close(if state == Some(Ownership::Duplicate) {
+                Outcome::DeviceDuplicate
+            } else { Outcome::TimedOut });
+            continue;
+        };
         if broker != shared.broker_id() || owner != session.id || (until <= shared.now() && probe) {
             session.closer.close(Outcome::TimedOut);
-            return Ok(());
+            continue;
         }
-        probe.then_some(session.liveness.clone())
-    } else {
-        if state == Some(Ownership::Duplicate) {
-            session.closer.close(Outcome::DeviceDuplicate);
-        } else {
-            session.closer.close(Outcome::TimedOut);
-        }
-        return Ok(());
-    };
-    // Do not hold a storage transaction while waiting on the device's liveness response.
-    let alive = match probed {
-        Some(liveness) => Some(liveness.alive().await),
-        None => None,
-    };
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(
-            JournalKind::Authority,
-            Scope::Principal(session.caller.principal),
-            None,
-        )
-        .await?;
-    let state = tx
-        .get(key(session.caller.device))
-        .await?
-        .map(|bytes| decode::<Ownership>(&bytes))
-        .transpose()?;
-    let Some(Ownership::Active {
-        broker,
-        session: owner,
-        until,
-        probe,
-    }) = state
-    else {
-        return Ok(());
-    };
-    if broker != shared.broker_id() || owner != session.id || (until <= shared.now() && probe) {
-        session.closer.close(Outcome::TimedOut);
-        return Ok(());
-    }
-    match alive {
-        Some(true) if probe => {
-            tx.put(key(session.caller.device), encode(&Ownership::Duplicate)?)
-                .await?;
-            tx.commit().await?;
-            session.closer.close(Outcome::DeviceDuplicate);
-        }
-        Some(false) if probe => {
+        if session.ended(shared.now()).is_some() || (probe && alive == Some(false)) {
             tx.delete(key(session.caller.device)).await?;
-            tx.commit().await?;
-            session.closer.close(Outcome::TimedOut);
+            ended.push((session, Outcome::TimedOut));
+        } else if probe && alive == Some(true) {
+            tx.put(key(session.caller.device), encode(&Ownership::Duplicate)?).await?;
+            ended.push((session, Outcome::DeviceDuplicate));
+        } else {
+            let half = DurationMs::from_millis(lease(shared).as_millis() / 2);
+            if until > shared.now().saturating_add(half) || until == session.expires {
+                continue;
+            }
+            let until = shared.now().saturating_add(lease(shared)).min(session.expires);
+            tx.put(key(session.caller.device), encode(&Ownership::Active {
+                broker, session: owner, until, probe,
+            })?).await?;
+            renewed.push((session, until));
         }
-        _ => {
-            tx.put(
-                key(session.caller.device),
-                encode(&Ownership::Active {
-                    broker,
-                    session: owner,
-                    until: shared
-                        .now()
-                        .saturating_add(lease(shared))
-                        .min(session.expires),
-                    probe,
-                })?,
-            )
-            .await?;
-            tx.commit().await?;
+        dirty = true;
+    }
+    if dirty {
+        tx.commit().await?;
+        for (session, until) in renewed {
+            session.ownership_until.store(until.as_millis(), Ordering::Release);
         }
+        for (session, reason) in ended { session.closer.close(reason); }
     }
     Ok(())
 }
@@ -318,17 +273,17 @@ where
 {
     loop {
         let local = sessions.cluster_sessions();
-        let refresh = futures::stream::iter(local)
-            .map(|session| {
-                let shared = &shared;
-                async move {
-                    if renew(shared, &session).await.is_err() {
+        let refs: Vec<_> = local.iter().map(AsRef::as_ref).collect();
+        let refresh = async {
+            if renew(&shared, &refs).await.is_err() {
+                // A transient failure cannot revoke an otherwise valid ownership lease.
+                for session in &local {
+                    if session.ownership_until.load(Ordering::Acquire) <= shared.now().as_millis() {
                         session.closer.close(Outcome::JournalUnavailable);
                     }
                 }
-            })
-            .buffer_unordered(16)
-            .collect::<()>();
+            }
+        };
         tokio::select! { () = shared.cancel.cancelled() => return, () = refresh => {} }
         tokio::select! { () = shared.cancel.cancelled() => return, () = tokio::time::sleep(TICK) => {} }
     }
