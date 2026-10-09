@@ -18,6 +18,8 @@ use rtk_types::{Seq, SpaceId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use zeroize::Zeroizing;
 
 use crate::error::Result;
@@ -139,11 +141,15 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
 #[derive(Clone)]
 pub(crate) struct Db {
     store: EndpointStore,
+    gate: Arc<Mutex<()>>,
 }
 
 impl Db {
-    pub(crate) fn new(store: EndpointStore) -> Result<Self> {
-        let db = Db { store };
+    pub(crate) fn new(store: EndpointStore, device_key: [u8; 32]) -> Result<Self> {
+        let db = Db {
+            store,
+            gate: device_gate(device_key),
+        };
         db.txn(|tx| {
             tx.raw().execute_batch(SCHEMA)?;
             Ok(())
@@ -154,6 +160,9 @@ impl Db {
     /// Run `apply` in one immediate transaction. Any error rolls everything back, MLS state
     /// included, and is returned unchanged.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        // EndpointStore truncates the WAL after committing. SQLite serializes writes but
+        // not that post-commit checkpoint against another independently opened handle.
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
         let result = self.store.with_txn(|tx| match apply(&Tx { tx }) {
             Ok(value) => Ok(value),
@@ -399,4 +408,20 @@ impl MlsKv for Tx<'_> {
             .map(|_| ())
             .map_err(|_| KvError::Unavailable)
     }
+}
+
+fn device_gate(key: [u8; 32]) -> Arc<Mutex<()>> {
+    type Gates = BTreeMap<[u8; 32], Weak<Mutex<()>>>;
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
 }

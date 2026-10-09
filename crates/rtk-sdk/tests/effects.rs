@@ -676,7 +676,8 @@ where
         .unwrap()
         .unwrap();
     assert!(matches!(first_result.unwrap(), EffectOutcome::Done { .. }));
-    assert_eq!(stale.unwrap_err().outcome(), Outcome::CasConflict);
+    let stale = stale.unwrap_err();
+    assert_eq!(stale.outcome(), Outcome::CasConflict, "{stale:?}");
     assert!(matches!(
         first.run(&p.b, space, request, &winning).await.unwrap(),
         EffectOutcome::Done { .. }

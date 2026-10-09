@@ -225,7 +225,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
 impl Endpoint {
     /// Create a new device in an empty endpoint database: generate its device key on this
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
-    /// wrap key. Refused when the database already holds a device.
+    /// wrap key. Refused when the database or keystore already holds a device.
     pub async fn create(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
         install_operations(&mut config.operations)?;
         let EndpointConfig {
@@ -241,17 +241,28 @@ impl Endpoint {
         let worker_keystore = keystore.clone();
         let (db, keys, device, rng) = pool
             .submit(move || -> Result<_> {
-                let db = Db::new(store)?;
+                // Serialize initial publication of a keystore's one device key. Ordinary
+                // transactions use a per-device gate, never this initialization lock.
+                static CREATE: Mutex<()> = Mutex::new(());
+                let _creation = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut rng = rng;
                 let keystore = worker_keystore;
-                let (keys, device) = db.txn(|tx| {
+                if keystore.signing_key(crate::keys::DEVICE_KEY)?.is_some() {
+                    return Err(Outcome::CasConflict.into());
+                }
+                let mut id = [0u8; 16];
+                rng.fill_bytes(&mut id);
+                let device = DeviceId::from_bytes(id);
+                let (keys, seed) = DeviceKeys::generate(&mut *rng)?;
+                let public = keys.verifying_key().to_bytes();
+                let had_wrap = keystore.agreement_key(crate::keys::WRAP_KEY)?.is_some();
+                let db = Db::new(store, public)?;
+                let created = db.txn(|tx| {
                     if tx.exists(kind::SINGLETON, LOCAL)? {
                         return Err(SdkError::Outcome(Outcome::CasConflict));
                     }
-                    let mut id = [0u8; 16];
-                    rng.fill_bytes(&mut id);
-                    let device = DeviceId::from_bytes(id);
-                    let (keys, seed) = DeviceKeys::generate(keystore.as_ref(), &mut *rng)?;
+                    let seed = keys.persist(keystore.as_ref(), &mut *rng, &seed)?;
+                    rtk_env::failpoint!("endpoint.created_keys")?;
                     tx.put(
                         kind::SINGLETON,
                         LOCAL,
@@ -262,7 +273,31 @@ impl Endpoint {
                         },
                     )?;
                     Ok((keys, device))
-                })?;
+                });
+                let (keys, device) = match created {
+                    Ok(value) => value,
+                    Err(error) => {
+                        // Keystore publication is outside SQLite. Remove only this attempt's
+                        // keys, and only after observing that no local device committed. A
+                        // post-commit failure leaves the durable device available to open().
+                        let mut recorded = None;
+                        let _ = db.txn(|tx| {
+                            recorded = Some(tx.exists(kind::SINGLETON, LOCAL)?);
+                            Ok(())
+                        });
+                        if recorded == Some(false)
+                            && keystore
+                                .signing_key(crate::keys::DEVICE_KEY)?
+                                .is_some_and(|k| k.verifying_key().to_bytes() == public)
+                        {
+                            keystore.remove(crate::keys::DEVICE_KEY)?;
+                            if !had_wrap {
+                                keystore.remove(crate::keys::WRAP_KEY)?;
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 tracing::info!(target: "rtk_sdk", "created a new endpoint device");
                 Ok((db, keys, device, rng))
             })?
@@ -295,7 +330,10 @@ impl Endpoint {
         let trust = config.trust.clone();
         let (db, keys, device, startup) = pool
             .submit(move || -> Result<_> {
-                let db = Db::new(store)?;
+                let device_key = keystore
+                    .signing_key(crate::keys::DEVICE_KEY)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let db = Db::new(store, device_key.verifying_key().to_bytes())?;
                 let now = clock.now();
                 let (keys, device, startup) = db.txn(|tx| {
                     let local: LocalDevice = tx

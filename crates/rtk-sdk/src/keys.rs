@@ -78,24 +78,29 @@ pub struct DeviceKeys {
 }
 
 impl DeviceKeys {
-    /// Generate a fresh device key on this device, store it in `keystore`, and return the seal
-    /// that lets the endpoint rebuild the MLS signer after a restart.
-    pub(crate) fn generate(
-        keystore: &dyn KeyStore,
-        rng: &mut dyn Rng,
-    ) -> Result<(Self, SealedLocal)> {
+    /// Generate key material before opening the store, so every handle can select the same
+    /// transaction gate before its first database transaction. No key is persisted here.
+    pub(crate) fn generate(rng: &mut dyn Rng) -> Result<(Self, Zeroizing<[u8; 32]>)> {
         let mut seed = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(seed.as_mut());
-        let keys = Self::from_seed(&seed)?;
+        Ok((Self::from_seed(&seed)?, seed))
+    }
+
+    pub(crate) fn persist(
+        &self,
+        keystore: &dyn KeyStore,
+        rng: &mut dyn Rng,
+        seed: &Zeroizing<[u8; 32]>,
+    ) -> Result<SealedLocal> {
         let sealed = seal_local(
             keystore,
             rng,
             DEVICE_SEED_INFO,
-            &keys.signing.verifying_key().to_bytes(),
+            &self.signing.verifying_key().to_bytes(),
             seed.as_ref(),
         )?;
-        keystore.put_signing_key(DEVICE_KEY, &keys.signing)?;
-        Ok((keys, sealed))
+        keystore.put_signing_key(DEVICE_KEY, &self.signing)?;
+        Ok(sealed)
     }
 
     /// Load the device key from `keystore` and rebuild its MLS signer from `sealed`. Fails closed
