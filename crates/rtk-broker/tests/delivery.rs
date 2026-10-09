@@ -14,6 +14,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    send_commit_ambiguity_is_typed_and_retries_preserve_the_result => send_commit_ambiguity;
     acknowledged_queues_remain_bounded_across_batches_and_restart => acknowledged_queues;
     two_clients_send_and_receive_in_order_with_dedup => send_receive_in_order;
     a_reconnecting_client_resumes_from_its_cursor => reconnect_resumes_from_cursor;
@@ -1198,4 +1199,41 @@ async fn acknowledged_queues(env: Env) {
     );
     bob.close().await;
     broker.stop().await;
+}
+
+async fn send_commit_ambiguity(env: Env) {
+    let config = write_config(&env, &env.path("broker"), "");
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    client.close().await;
+    process.stop().await;
+    for (boundary, expected, landed) in [
+        ("broker.before_send_commit=error", Outcome::Failed, false),
+        (
+            "broker.after_send_commit=error",
+            Outcome::OutcomeUnknown { reason: None },
+            true,
+        ),
+    ] {
+        let sent = message(&id, space, 0, &Spec::text(), b"durable result");
+        let process = Process::spawn(&config, Some(boundary), false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        assert_eq!(refused(&client.call(&sent).await), expected);
+        client.close().await;
+        process.stop().await;
+        let process = Process::spawn(&config, None, false).await;
+        let mut client = Client::connect(process.addr, &env.ca, &id).await;
+        let result = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+        assert_eq!(result.deduplicated, landed);
+        let retry = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(
+            retry.annotation.statement.seq,
+            result.annotation.statement.seq
+        );
+        client.close().await;
+        process.stop().await;
+    }
 }

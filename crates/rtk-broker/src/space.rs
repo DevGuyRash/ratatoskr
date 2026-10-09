@@ -1249,10 +1249,10 @@ where
             .await?;
         machine.commit(request, &decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
-            .map_err(|_| BrokerError::refused(Outcome::Unknown))?;
+            .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         txn.commit().await?;
         rtk_env::failpoint!("broker.after_send_commit")
-            .map_err(|_| BrokerError::refused(Outcome::Unknown))?;
+            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         self.state = next;
         self.backlog.push_back(StoredAcceptance {
             key,
