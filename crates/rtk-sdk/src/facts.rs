@@ -71,8 +71,25 @@ pub struct RecoveryChange {
     pub after_certificates: usize,
     /// Active device signing key.
     pub signer: VerifyingKey,
-    /// Device-signed recovery-key binding.
+    /// Recovery-key rotation signed by the previous recovery key.
     pub rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+    /// Independent approval by the active device, under DEVICE_SET_RECOVERY_KEY_ROTATION.
+    pub device_signature: rtk_crypto::Signature,
+}
+
+/// Initial recovery verifier, bound by the first device before replaying the device-set chain.
+/// Later replacements require both the previous recovery key and an active device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBinding {
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+    pub bound_at: Timestamp,
+}
+
+impl Statement for RecoveryBinding {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
+    }
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its
@@ -90,7 +107,7 @@ pub struct PrincipalFacts {
     pub recovery_key: Option<VerifyingKey>,
     /// Initial recovery key binding, signed by the first device. A bare public key is never
     /// sufficient to authorize recovery admissions.
-    pub recovery_binding: Option<Signed<rtk_identity::RecoveryKeyRotation>>,
+    pub recovery_binding: Option<Signed<RecoveryBinding>>,
     /// Subsequent authenticated rotations, retained in order.
     pub recovery_changes: Vec<RecoveryChange>,
     /// KT inclusion evidence per device, from the KT client.
@@ -122,16 +139,20 @@ impl PrincipalFacts {
             .chain
             .split_first()
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        let mut set = DeviceSet::from_initial(first.certificate.clone(), &first.signer, None)?;
         match (&self.recovery_key, &self.recovery_binding) {
             (None, None) => {}
             (Some(key), Some(binding))
-                if binding.statement.new_key == *key && binding.statement.rotated_at <= now =>
+                if binding.statement.key == *key
+                    && binding.statement.principal == self.principal()
+                    && binding.statement.bound_at >= first.certificate.statement.issued_at
+                    && binding.statement.bound_at <= now =>
             {
-                set.rotate_recovery_key(binding.clone(), &first.signer)?;
+                binding.verify(&first.certificate.statement.device_key)?;
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
+        let mut set =
+            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
         let mut changes: Vec<_> = self
             .removals
             .iter()
@@ -171,7 +192,16 @@ impl PrincipalFacts {
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?;
                 if recovery {
                     let rotation = &self.recovery_changes[index];
-                    set.rotate_recovery_key(rotation.rotation.clone(), &rotation.signer)?;
+                    if self.recovery_binding.as_ref().is_some_and(|binding| {
+                        rotation.rotation.statement.rotated_at <= binding.statement.bound_at
+                    }) {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    set.rotate_recovery_key(
+                        rotation.rotation.clone(),
+                        rotation.device_signature,
+                        &rotation.signer,
+                    )?;
                 } else {
                     let removal = &self.removals[index];
                     set.remove(removal.removal.clone(), &removal.signer)?;

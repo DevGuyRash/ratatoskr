@@ -120,7 +120,7 @@ pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
-    RecoveryChange,
+    RecoveryBinding, RecoveryChange,
 };
 pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};

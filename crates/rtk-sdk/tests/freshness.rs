@@ -12,10 +12,10 @@ use rtk_types::{HasOutcome, Outcome};
 #[tokio::test]
 async fn recovery_authority_needs_an_active_devices_signed_binding() {
     use rtk_crypto::KeyStore;
-    let pki = common::system_pki();
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
     let alice = Member::enroll(&pki, 3504, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 3505, PrincipalKind::Human).await;
-    common::introduce(&alice, &bob).await;
     let recovery = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(3506),
         rtk_crypto::KeyClass::RecoverySigner,
@@ -31,17 +31,74 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
         .signing_key(rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
+    let binding_at = alice.facts.chain[0].certificate.statement.issued_at;
+    let mut enrolled = alice.facts.clone();
+    enrolled.recovery_key = Some(recovery.verifying_key());
+    enrolled.recovery_binding = Some(
+        rtk_proto::Signed::sign(
+            rtk_sdk::RecoveryBinding {
+                principal: alice.principal,
+                key: recovery.verifying_key(),
+                bound_at: binding_at,
+            },
+            &signer,
+        )
+        .unwrap(),
+    );
+    bob.endpoint.record_principal(enrolled).await.unwrap();
+    clock.advance(DurationMs::from_millis(1));
+    let replacement = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(3507),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
     let rotation = rtk_proto::Signed::sign(
         rtk_identity::RecoveryKeyRotation {
             principal: alice.principal,
-            new_key: recovery.verifying_key(),
+            new_key: replacement.verifying_key(),
             rotated_at: pki.now(),
         },
-        &signer,
+        &recovery,
     )
     .unwrap();
+    let device_signature = signer
+        .sign(
+            rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            &rotation.statement,
+        )
+        .unwrap();
+    let forged_rotation =
+        rtk_proto::Signed::sign(rotation.statement.clone(), &replacement).unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_recovery_change(forged_rotation, device_signature, signer.verifying_key())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid,
+        "an active device cannot rotate without the previous recovery key"
+    );
+    let foreign_device = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let foreign_signature = foreign_device
+        .sign(
+            rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            &rotation.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_recovery_change(rotation.clone(), foreign_signature, signer.verifying_key())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid,
+        "the old recovery key cannot rotate without the active device"
+    );
     bob.endpoint
-        .record_recovery_change(rotation, signer.verifying_key())
+        .record_recovery_change(rotation, device_signature, signer.verifying_key())
         .await
         .unwrap();
     assert_eq!(

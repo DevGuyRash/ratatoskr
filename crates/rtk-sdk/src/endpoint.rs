@@ -574,11 +574,12 @@ impl Endpoint {
         .await
     }
 
-    /// Add an active device's signed recovery-verifier change. Recovery authority is never
-    /// learned from an unauthenticated public-key field in a peer snapshot.
+    /// Add a recovery-verifier change authorized by the previous recovery key and an active
+    /// device. A device approval alone cannot replace an enrolled recovery verifier.
     pub async fn record_recovery_change(
         &self,
         rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+        device_signature: rtk_crypto::Signature,
         signer: VerifyingKey,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
@@ -587,6 +588,7 @@ impl Endpoint {
             facts.recovery_changes.push(crate::facts::RecoveryChange {
                 after_certificates: facts.chain.len(),
                 rotation,
+                device_signature,
                 signer,
             });
             facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
