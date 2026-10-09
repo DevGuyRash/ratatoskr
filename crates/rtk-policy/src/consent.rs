@@ -156,6 +156,7 @@ pub struct BrokerConsentFilter {
     root: CapabilityRoot,
     holder: [u8; 32],
     audience: String,
+    expires: Timestamp,
     rate_limit: Option<(u64, rtk_types::DurationMs)>,
 }
 
@@ -287,6 +288,7 @@ impl BrokerConsentFilter {
             root,
             holder,
             audience,
+            expires: claims.expires,
             rate_limit,
         })
     }
@@ -369,6 +371,7 @@ impl BrokerConsentFilter {
             root,
             holder,
             audience: audience.into(),
+            expires: claims.expires,
             rate_limit: rate_limits.first().copied(),
         })
     }
@@ -383,6 +386,11 @@ impl BrokerConsentFilter {
         self.actions.contains(&action)
     }
 
+    /// A lapsed opt-in leaves the decision to the endpoint (spec 10 invariant 92).
+    pub fn applies_at(&self, now: Timestamp, action: ConsentAction) -> bool {
+        now <= self.expires && self.applies(action)
+    }
+
     /// Evaluate an opted-in coarse action at the broker boundary. Unselected actions remain
     /// endpoint-only and are therefore accepted for delivery to the endpoint.
     #[allow(clippy::too_many_arguments)]
@@ -395,7 +403,7 @@ impl BrokerConsentFilter {
         revoked: &[Vec<u8>],
         revocation_as_of: Timestamp,
     ) -> Result<bool, PolicyError> {
-        if !self.applies(action) {
+        if !self.applies_at(now, action) {
             return Ok(true);
         }
         let mut operation = OperationRequest::new(action_operation(action)?, Vec::new());

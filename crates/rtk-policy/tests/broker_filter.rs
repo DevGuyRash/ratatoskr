@@ -393,7 +393,7 @@ fn transported_filter_binds_projection_and_authenticated_context() {
                 &[],
                 Timestamp::from_millis(3_600_001)
             )
-            .is_ok_and(|allowed| !allowed)
+            .is_ok_and(|allowed| allowed)
     );
 }
 
@@ -403,5 +403,21 @@ proptest::proptest! {
         let mut wire = issue(Vec::new(), BTreeSet::new(), None).unwrap().to_wire();
         wire.token = bytes;
         let _ = BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder);
+    }
+}
+
+#[test]
+fn expired_filters_leave_dispatch_to_the_endpoint() {
+    let allow = ConsentRule::new(ConsentSubject::Anyone, ConsentAction::Dispatch,
+        ConsentDecision::Allow, None, ConsentScope::Global,
+        Some(Timestamp::from_millis(10_000_000_000)), false, None, None).unwrap();
+    let issued = issue(vec![allow.clone()], [RuleRef::from_rule(&allow)].into(), None).unwrap();
+    let wire = issued.to_wire();
+    let filter = BrokerConsentFilter::from_wire(&wire, wire.manifest.principal, "broker", wire.holder).unwrap();
+    for minutes in [1, 61] {
+        let now = Timestamp::from_millis(minutes * 60_000);
+        assert_eq!(filter.applies_at(now, ConsentAction::Dispatch), minutes == 1);
+        assert!(filter.permits(now, ConsentAction::Dispatch, WakeLevel::None,
+            &ConsentWorld::default(), &[], now).unwrap());
     }
 }

@@ -1762,7 +1762,7 @@ where
         action: rtk_proto::ConsentAction,
         mut world: rtk_policy::ConsentWorld,
     ) -> BrokerResult<Option<WakeLevel>> {
-        if !filter.applies(action) {
+        if !filter.applies_at(now, action) {
             return Ok(Some(WakeLevel::Interrupt));
         }
         if let Some((maximum, window)) = filter.rate_limit() {
