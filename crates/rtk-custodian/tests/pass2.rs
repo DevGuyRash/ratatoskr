@@ -2787,7 +2787,7 @@ async fn authenticated_preparation_and_token_refusals_are_durable_over_ipc() {
         env.now(),
     );
     let mut request = bad_params.passport.statement;
-    request.parameters = vec![0xff].into();
+    request.parameters = vec![0xff];
     bad_params.passport = Signed::sign(request, &cell.key).unwrap();
     calls.push(bad_params);
     let mut bad_token = cell.call(

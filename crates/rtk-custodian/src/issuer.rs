@@ -64,3 +64,19 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Token<'_>> {
     }
     Ok(token)
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn hostile_replies_never_panic_or_create_an_owned_token(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+            if let Ok(token) = super::decode(&bytes) {
+                let start = bytes.as_ptr() as usize;
+                let end = start + bytes.len();
+                let token_start = token.value.as_ptr() as usize;
+                prop_assert!(token_start >= start && token_start + token.value.len() <= end);
+            }
+        }
+    }
+}
