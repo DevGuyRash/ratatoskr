@@ -104,7 +104,6 @@ impl Endpoint {
             })
             .await?;
         let (mut file, attachment, chunks) = self
-            .inner
             .pool
             .submit(move || -> Result<_> {
                 let mut sealer = sealer;
@@ -152,7 +151,6 @@ impl Endpoint {
             .await??;
         for index in 0..chunks {
             let (returned, bytes) = self
-                .inner
                 .pool
                 .submit(move || -> Result<_> {
                     let mut bytes = vec![0; SEALED_CHUNK_SIZE];
@@ -226,7 +224,6 @@ impl Endpoint {
             }
             if index + 1 == count {
                 let last = self
-                    .inner
                     .pool
                     .submit(move || opener.open_final(&bytes).map(Zeroizing::new))?
                     .await??;
@@ -234,7 +231,6 @@ impl Endpoint {
                 break;
             }
             let (returned, bytes) = self
-                .inner
                 .pool
                 .submit(move || -> Result<_> {
                     let plain = opener.open_chunk(&bytes)?;

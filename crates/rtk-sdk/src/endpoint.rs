@@ -101,7 +101,6 @@ pub(crate) struct Inner {
     pub device: DeviceId,
     pub clock: Arc<dyn Clock>,
     rng: Mutex<Box<dyn Rng + Send>>,
-    pub pool: Arc<ComputePool>,
     pub crypto: RustCrypto,
     pub profiles: ApprovedProfiles,
     pub supported: BTreeSet<CapabilityId>,
@@ -121,6 +120,9 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
+    // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
+    // make a worker drop and join the ComputePool thread it is currently running on.
+    pub(crate) pool: Arc<ComputePool>,
 }
 
 /// One live endpoint transaction with everything a decision needs.
@@ -225,61 +227,86 @@ impl Endpoint {
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
     /// wrap key. Refused when the database already holds a device.
     pub async fn create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
-        let pool = config.pool.clone();
-        pool.submit(move || {
-            let db = Db::new(store)?;
-            let mut rng = config.rng;
-            let keystore = config.keystore.clone();
-            let (keys, device) = db.txn(|tx| {
-                if tx.exists(kind::SINGLETON, LOCAL)? {
-                    return Err(SdkError::Outcome(Outcome::CasConflict));
-                }
-                let mut id = [0u8; 16];
-                rng.fill_bytes(&mut id);
-                let device = DeviceId::from_bytes(id);
-                let (keys, seed) = DeviceKeys::generate(keystore.as_ref(), &mut *rng)?;
-                tx.put(
-                    kind::SINGLETON,
-                    LOCAL,
-                    &LocalDevice {
-                        device,
-                        seed,
-                        generation: keystore.state_counter(),
-                    },
-                )?;
-                Ok((keys, device))
-            })?;
-            tracing::info!(target: "rtk_sdk", "created a new endpoint device");
-            Ok(Endpoint::assemble(
-                db,
-                keys,
-                device,
-                EndpointConfig { rng, ..config },
-                StartupState::NotEnrolled,
-            ))
-        })?
-        .await?
+        let EndpointConfig {
+            pool,
+            keystore,
+            clock,
+            rng,
+            profiles,
+            trust,
+            operations,
+            wake,
+        } = config;
+        let worker_keystore = keystore.clone();
+        let (db, keys, device, rng) = pool
+            .submit(move || -> Result<_> {
+                let db = Db::new(store)?;
+                let mut rng = rng;
+                let keystore = worker_keystore;
+                let (keys, device) = db.txn(|tx| {
+                    if tx.exists(kind::SINGLETON, LOCAL)? {
+                        return Err(SdkError::Outcome(Outcome::CasConflict));
+                    }
+                    let mut id = [0u8; 16];
+                    rng.fill_bytes(&mut id);
+                    let device = DeviceId::from_bytes(id);
+                    let (keys, seed) = DeviceKeys::generate(keystore.as_ref(), &mut *rng)?;
+                    tx.put(
+                        kind::SINGLETON,
+                        LOCAL,
+                        &LocalDevice {
+                            device,
+                            seed,
+                            generation: keystore.state_counter(),
+                        },
+                    )?;
+                    Ok((keys, device))
+                })?;
+                tracing::info!(target: "rtk_sdk", "created a new endpoint device");
+                Ok((db, keys, device, rng))
+            })?
+            .await??;
+        Ok(Endpoint::assemble(
+            db,
+            keys,
+            device,
+            EndpointConfig {
+                pool,
+                keystore,
+                clock,
+                rng,
+                profiles,
+                trust,
+                operations,
+                wake,
+            },
+            StartupState::NotEnrolled,
+        ))
     }
 
     /// Open an existing endpoint: reload the device key from the key store, rebuild the MLS
     /// signer from its sealed seed, and run the startup check of safe rejoin (§4.6).
     pub async fn open(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
         let pool = config.pool.clone();
-        pool.submit(move || {
-            let db = Db::new(store)?;
-            let keystore = config.keystore.clone();
-            let now = config.clock.now();
-            let (keys, device, startup) = db.txn(|tx| {
-                let local: LocalDevice = tx
-                    .get(kind::SINGLETON, LOCAL)?
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
-                let startup = rejoin::startup(tx, keystore.as_ref(), &config.trust, now)?;
-                Ok((keys, local.device, startup))
-            })?;
-            Ok(Endpoint::assemble(db, keys, device, config, startup))
-        })?
-        .await?
+        let keystore = config.keystore.clone();
+        let clock = config.clock.clone();
+        let trust = config.trust.clone();
+        let (db, keys, device, startup) = pool
+            .submit(move || -> Result<_> {
+                let db = Db::new(store)?;
+                let now = clock.now();
+                let (keys, device, startup) = db.txn(|tx| {
+                    let local: LocalDevice = tx
+                        .get(kind::SINGLETON, LOCAL)?
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
+                    let startup = rejoin::startup(tx, keystore.as_ref(), &trust, now)?;
+                    Ok((keys, local.device, startup))
+                })?;
+                Ok((db, keys, device, startup))
+            })?
+            .await??;
+        Ok(Endpoint::assemble(db, keys, device, config, startup))
     }
 
     fn assemble(
@@ -291,6 +318,7 @@ impl Endpoint {
     ) -> Endpoint {
         let (changes, _) = watch::channel(0);
         Endpoint {
+            pool: config.pool,
             inner: Arc::new(Inner {
                 db,
                 keystore: config.keystore,
@@ -298,7 +326,6 @@ impl Endpoint {
                 device,
                 clock: config.clock,
                 rng: Mutex::new(config.rng),
-                pool: config.pool,
                 crypto: RustCrypto::default(),
                 profiles: config.profiles,
                 supported: supported(),
@@ -321,10 +348,7 @@ impl Endpoint {
         T: Send + 'static,
     {
         let inner = self.inner.clone();
-        self.inner
-            .pool
-            .submit(move || inner.transact(apply))?
-            .await?
+        self.pool.submit(move || inner.transact(apply))?.await?
     }
 
     /// Like [`run`](Self::run), and wakes anyone watching [`changes`](Self::changes) afterwards.
