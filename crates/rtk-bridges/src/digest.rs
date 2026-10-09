@@ -86,11 +86,22 @@ impl Registration {
         else {
             return Err(Outcome::PolicyDenied.into());
         };
+        let k = key("digest", &self.config.id)?;
+        let eligible = eligible.clone();
         let p: Pending = self
             .store
-            .get(key("digest", &self.config.id)?)
-            .await?
-            .unwrap_or_default();
+            .transaction(move |tx| {
+                let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
+                pending
+                    .items
+                    .retain(|item| eligible.contains(&item.message));
+                if pending.items.is_empty() {
+                    pending.since = None;
+                }
+                put(tx, &k, &pending)?;
+                Ok(pending)
+            })
+            .await?;
         let Some(since) = p.since else {
             return Ok(None);
         };
@@ -100,11 +111,7 @@ impl Registration {
         {
             return Ok(None);
         }
-        let items: Vec<_> = p
-            .items
-            .iter()
-            .filter(|v| eligible.contains(&v.message))
-            .collect();
+        let items: Vec<_> = p.items.iter().collect();
         let Some(last) = items.last() else {
             return Ok(None);
         };

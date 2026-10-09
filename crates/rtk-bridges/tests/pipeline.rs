@@ -649,6 +649,55 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             .unwrap()
             .is_none()
     );
+    for seq in 10..1034 {
+        notify
+            .accumulate(
+                rtk_bridges::digest::Activity {
+                    message: MessageRef {
+                        seq: Seq(seq),
+                        ..message
+                    },
+                    event: Event::NewMessage,
+                    locator: locator(),
+                    sender: None,
+                    per_principal_burn: false,
+                },
+                &notify_auth(),
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        notify
+            .digest(&aliases, &BTreeSet::new(), now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reopened_digest = Registration::open(store.clone(), notify.config().id)
+        .await
+        .unwrap();
+    reopened_digest
+        .accumulate(
+            rtk_bridges::digest::Activity {
+                message,
+                event: Event::NewMessage,
+                locator: locator(),
+                sender: None,
+                per_principal_burn: false,
+            },
+            &notify_auth(),
+            now,
+        )
+        .await
+        .unwrap();
+    let surviving = reopened_digest
+        .digest(&aliases, &[message].into(), due)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(surviving.source, message);
     journal.fail.store(true, Ordering::SeqCst);
     assert_eq!(
         mirror.remove(&journal).await.unwrap_err().outcome(),
