@@ -486,7 +486,11 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
             HashMap::new(),
         )
         .unwrap()
-        .build(&pair)
+        .build_with_rng(
+            &pair,
+            biscuit_auth::datalog::SymbolTable::default(),
+            &mut SeededRng::from_u64(11),
+        )
         .unwrap()
         .to_vec()
         .unwrap();
