@@ -19,6 +19,64 @@ fn repo(s: &str) -> Result<String> {
     }
     Ok(format!("{}/{}", fields[0], fields[1]))
 }
+/// E1 permits only provider file reads. The caller cannot choose an API method by URL.
+fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
+    let path = url.path();
+    // Reject ambiguous routing/decoding and API query methods, including encoded separators.
+    if url.fragment().is_some()
+        || path.contains('%')
+        || path.contains('\\')
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+        || (url.query().is_some() && platform != "discord")
+    {
+        return Err(outside());
+    }
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|tail| !tail.is_empty())
+    };
+    let allowed = match platform {
+        "slack" => ["/files-pri/", "/files-tmb/", "/files/"]
+            .iter()
+            .any(|p| under(p)),
+        "github" => {
+            under(&format!("/repos/{}/contents/", repo(account)?))
+                || under("/user-attachments/assets/")
+                || (url.host_str() == Some("raw.githubusercontent.com")
+                    && under(&format!("/{}/", repo(account)?)))
+        }
+        "discord" => {
+            under("/attachments/")
+                && url
+                    .query_pairs()
+                    .all(|(k, _)| matches!(k.as_ref(), "ex" | "is" | "hm"))
+        }
+        "teams" => under("/v3/attachments/") && path.contains("/views/"),
+        "matrix" => [
+            "/_matrix/client/v1/media/download/",
+            "/_matrix/media/v3/download/",
+            "/_matrix/media/r0/download/",
+        ]
+        .iter()
+        .any(|p| under(p)),
+        "sms" => path
+            .strip_prefix("/v2/media/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+        "twilio" => {
+            let prefix = format!("/2010-04-01/Accounts/{}/Messages/", segment(account));
+            path.strip_prefix(&prefix).is_some_and(|tail| {
+                let fields: Vec<_> = tail.split('/').collect();
+                fields.len() == 3
+                    && !fields[0].is_empty()
+                    && fields[1] == "Media"
+                    && !fields[2].is_empty()
+            })
+        }
+        // Telegram uses the dedicated getFile + /file/bot… grammar only.
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(outside()) }
+}
 fn json_bytes(v: &Value) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|_| outside())
 }
@@ -141,8 +199,16 @@ impl Custodian {
         };
         let mut header = http::HeaderValue::from_str(&auth).map_err(|_| outside())?;
         header.set_sensitive(true);
-        if plan.platform != "telegram" {
+        if plan.platform != "telegram"
+            && !(plan.platform == "discord" && matches!(plan.request, Request::Download { .. }))
+        {
             request.headers.insert(http::header::AUTHORIZATION, header);
+        }
+        if plan.platform == "github" && matches!(plan.request, Request::Download { .. }) {
+            request.headers.insert(
+                http::header::ACCEPT,
+                http::HeaderValue::from_static("application/vnd.github.raw+json"),
+            );
         }
         let network = self
             .network(Some(*identity_pin))
@@ -328,16 +394,31 @@ impl Custodian {
                     return Err(outside());
                 };
                 let destination = rtk_net::Destination::parse(url)?;
-                if destination.origin() != rtk_net::Destination::parse(origin)?.origin() {
+                let parsed = url::Url::parse(url).map_err(|_| outside())?;
+                download_path(&plan.platform, &plan.account, &parsed)?;
+                let download_dest = if destination.origin()
+                    == rtk_net::Destination::parse(origin)?.origin()
+                {
+                    dest.clone()
+                } else if matches!(plan.platform.as_str(), "slack" | "github" | "discord")
+                    && destination.origin() == rtk_net::Destination::parse(&plan.gateway)?.origin()
+                    && rtk_net::Destination::parse(&plan.gateway)?.protocol()
+                        == rtk_net::Protocol::Https
+                {
+                    Destination::Origin {
+                        origin: destination.origin().as_str().into(),
+                        identity_pin: plan.gateway_pin,
+                    }
+                } else {
                     return Err(outside());
-                }
+                };
                 let path = destination
                     .url()
                     .strip_prefix(destination.origin().as_str())
                     .ok_or_else(outside)?;
                 self.platform_http(
                     plan,
-                    dest,
+                    &download_dest,
                     value,
                     "GET",
                     path,

@@ -895,3 +895,141 @@ async fn twilio_mms_sends_hosted_media_urls_with_custodian_basic_auth() {
         "an unavailable raw upload must not reach the provider"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_posts() {
+    for (platform, safe, forbidden) in [
+        (
+            "slack",
+            "/files-pri/team/file/note.txt",
+            "/api/chat.postMessage?channel=C&text=attack",
+        ),
+        (
+            "github",
+            "/repos/owner/repo/contents/note.txt",
+            "/repos/owner/other/contents/note.txt",
+        ),
+        (
+            "discord",
+            "/attachments/channel/file/note.txt",
+            "/api/v10/channels/channel/messages",
+        ),
+        (
+            "teams",
+            "/v3/attachments/file/views/original",
+            "/v3/conversations/channel/activities",
+        ),
+        (
+            "matrix",
+            "/_matrix/client/v1/media/download/server/file",
+            "/_matrix/client/v3/rooms/room/send/m.room.message/1",
+        ),
+        ("sms", "/v2/media/file", "/v2/messages"),
+        (
+            "twilio",
+            "/2010-04-01/Accounts/owner%2Frepo/Messages/message/Media/file",
+            "/2010-04-01/Accounts/account/Messages.json",
+        ),
+        (
+            "telegram",
+            "/file/anything",
+            "/sendMessage?chat_id=1&text=attack",
+        ),
+    ] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |seen| {
+            assert_eq!(seen.method, "GET");
+            assert_eq!(seen.path, safe);
+            assert_eq!(seen.authorization.is_some(), platform != "discord");
+            Reply::Raw(200, vec![], b"downloaded file".to_vec())
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: "owner/repo".into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let request = Request::Download {
+            url: format!("{}{forbidden}", fake.origin),
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &request,
+            b"test-download-credential",
+        )
+        .await;
+        for path in [
+            forbidden,
+            "/api/chat.delete",
+            "/bot/sendMessage",
+            "/files/../api/chat.postMessage",
+            "/files/%252e%252e/api/chat.postMessage",
+        ] {
+            let request = Request::Download {
+                url: format!("{}{path}", fake.origin),
+            };
+            let answer = custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert!(
+                matches!(answer.result, UseResult::Refused(_)),
+                "{platform}: {path}"
+            );
+        }
+        let mutation = Request::Post {
+            target: "channel".into(),
+            text: "not authorized".into(),
+            files: vec![],
+        };
+        for effect in [UseEffect::Internal, effect()] {
+            let answer = custodian
+                .use_secret(call(
+                    &creator, &cell, &policy, &profile, &mutation, effect, &env,
+                ))
+                .await;
+            assert!(
+                matches!(answer.result, UseResult::Refused(_)),
+                "download grant must not authorize send"
+            );
+        }
+        assert!(fake.seen().is_empty());
+        if !matches!(platform, "telegram" | "twilio") {
+            let request = Request::Download {
+                url: format!("{}{safe}", fake.origin),
+            };
+            let answer = custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert_eq!(
+                output(&answer, b"test-download-credential").1.as_slice(),
+                b"downloaded file"
+            );
+            assert_eq!(fake.seen().len(), 1);
+        }
+    }
+}
