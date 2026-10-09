@@ -1,5 +1,21 @@
 # Dependency manifest
 
+### `syn`
+
+- **Version · license:** 2.0.119 · MIT OR Apache-2.0 (existing lockfile version).
+- **Why:** xtask parses Rust source for the tier-1 sans-I/O gate, resolving import aliases and excluding test-only items without matching comments or strings.
+- **Alternatives considered:** text matching misses aliases and matches documentation; compiler-private APIs require nightly and do not cover inactive platform code.
+- **Attack surface:** privileged position — build-time source parsing only; unsafe/native — no native code; reachable code — syntax parser over repository files, property tested; publisher count — the existing dtolnay macro ecosystem; maintenance health — actively maintained; ownership — dtolnay.
+- **Features:** default features disabled; full, parsing, visit. Tooling only, not a shipped dependency.
+
+### `proc-macro2`
+
+- **Version · license:** 1.0.107 · MIT OR Apache-2.0 (existing lockfile version).
+- **Why:** xtask inspects macro token trees so ambient I/O hidden in declarative macros is also checked by the sans-I/O gate.
+- **Alternatives considered:** scanning macro text confuses string literals with calls; declining to inspect macros misses executable code.
+- **Attack surface:** privileged position — build-time token parsing only; unsafe/native — compiler bridge code, no native library; reachable code — repository tokens; publisher count — the existing dtolnay macro ecosystem; maintenance health — actively maintained; ownership — dtolnay.
+- **Features:** default features disabled; span-locations reports source lines in gate findings. Tooling only.
+
 ### `bech32`
 
 - **Version · license:** 0.9 · MIT.

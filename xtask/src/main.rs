@@ -1,4 +1,4 @@
-//! `cargo xtask <ci|tiers|unsafe|deps|secrets|minimal>`: workspace checks (see the library docs).
+//! `cargo xtask <command>`: workspace, supply-chain and evidence gates (see the library docs).
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
@@ -6,12 +6,27 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, minimal, results, secrets, tiers, workspace};
+use xtask::{
+    deps, evidence, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io,
+    secrets, supply, tiers, workspace,
+};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
-  ci       every check below, plus fmt --check, clippy -D warnings, tests, and
+  vet        frozen cargo-vet using only the committed xtask/supply-chain store
+  release-archive <staging-dir> <output.tar>
+           package artifacts with verified first-party texts and checked dependency notices
+  evidence <binary> <configuration> <results-dir> <output.json>
+           derive and sign the complete capability manifest from actual .rce results
+  src        all 31 security component decisions and adopted provider boundaries
+  inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
+  auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
+  vendor     offline cargo vendor and complete file/package checksum verification
+  sans-io  tier-1 dependencies/source and service machines have no ambient effects
+  license  exact Apache-2.0 OR MIT license and both release license files
+  dco <baseline>  check author Signed-off-by trailers after an explicit baseline
+  ci       workspace gates (DCO policy pending), fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
@@ -50,6 +65,29 @@ fn main() -> ExitCode {
         (Some("deps"), None) => check_deps(),
         (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
+        (Some("license"), None) => check_license(),
+        (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
+        (Some("sans-io"), None) => check_sans_io(),
+        (Some("auditable"), None) => check_auditable().map(|_| ()),
+        (Some("vendor"), None) => supply::vendor(&workspace::root()),
+        (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
+        (Some("inventory"), None) => check_inventory(),
+        (Some("src"), None) => check_src(),
+        (Some("release-archive"), Some(staging)) => match (args.next(), args.next()) {
+            (Some(output), None) => release_archive(&staging, &output),
+            _ => Err(USAGE.to_owned()),
+        },
+        (Some("evidence"), Some(binary)) => {
+            match (args.next(), args.next(), args.next(), args.next()) {
+                (Some(configuration), Some(results), Some(output), None) => evidence::publish(
+                    std::path::Path::new(&binary),
+                    &configuration,
+                    std::path::Path::new(&results),
+                    std::path::Path::new(&output),
+                ),
+                _ => Err(USAGE.to_owned()),
+            }
+        }
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -67,6 +105,15 @@ fn ci() -> Step {
     check_unsafe()?;
     check_deps()?;
     check_secrets()?;
+    check_license()?;
+    // DCO enforcement in CI awaits the owner's decision on agent sign-offs.
+    // No history baseline is selected until that decision is made.
+    check_sans_io()?;
+    check_src()?;
+    supply::tools(&supply::cargo_path(), &workspace::root())?;
+    supply::vet(&supply::cargo_path(), &workspace::root())?;
+    supply::vendor(&workspace::root())?;
+    check_inventory()?;
     cargo(&[
         "deny",
         "--locked",
@@ -99,17 +146,24 @@ fn ci() -> Step {
         ])?;
     }
     check_minimal()?;
+    let binaries = check_auditable()?;
     let results = fresh_results_dir()?;
-    cargo_with(
-        &["test", "--locked", "--workspace"],
-        &[(results::RESULTS_ENV, results.as_os_str())],
-    )?;
+    let configuration = format!(
+        "release;all-features;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    let env = [(results::RESULTS_ENV, results.as_os_str())];
+    let mut test_result = cargo_with(&["test", "--locked", "--workspace"], &env);
     for package in ALL_FEATURES_PACKAGES {
-        cargo_with(
-            &["test", "--locked", "-p", package, "--all-features"],
-            &[(results::RESULTS_ENV, results.as_os_str())],
-        )?;
+        if test_result.is_err() {
+            break;
+        }
+        test_result = cargo_with(&["test", "--locked", "-p", package, "--all-features"], &env);
     }
+    // The suite has no capability-bound collector yet; manifests remain unproven.
+    // Publish backend gaps even after failed tests, preserving the primary test error.
+    evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
@@ -124,10 +178,7 @@ fn ci() -> Step {
 
 /// An empty `xtask-results` directory in the Cargo target directory, for this run's tests.
 fn fresh_results_dir() -> Result<PathBuf, String> {
-    let target = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => workspace::root().join(dir),
-        None => workspace::root().join("target"),
-    };
+    let target = workspace::target_dir(&workspace::root());
     let dir = target.join("xtask-results");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
@@ -140,6 +191,68 @@ fn fresh_results_dir() -> Result<PathBuf, String> {
 
 fn check_tiers() -> Step {
     report("tiers", tiers::check(&workspace::packages()?))
+}
+
+fn check_license() -> Step {
+    report(
+        "license",
+        license::check(&workspace::root(), &workspace::packages()?)?,
+    )
+}
+
+fn release_archive(staging: &str, output: &str) -> Step {
+    supply::vendor_into(
+        &workspace::root(),
+        &std::path::Path::new(staging).join("vendor"),
+    )?;
+    license::archive(
+        &workspace::root(),
+        &workspace::packages()?,
+        std::path::Path::new(staging),
+        std::path::Path::new(output),
+    )
+}
+
+fn check_dco(baseline: &str) -> Step {
+    report("dco", license::dco(&workspace::root(), baseline)?)
+}
+
+fn check_sans_io() -> Step {
+    report("sans-io", sans_io::check(&workspace::packages()?)?)
+}
+
+fn check_auditable() -> Result<Vec<PathBuf>, String> {
+    let binaries = supply::auditable(
+        &supply::cargo_path(),
+        &workspace::root(),
+        &workspace::target_dir(&workspace::root()).join("xtask-auditable"),
+    )?;
+    println!("xtask auditable: audited {} binaries", binaries.len());
+    Ok(binaries)
+}
+
+fn check_inventory() -> Step {
+    let inventory = inventory::collect(&workspace::root())?;
+    if let Some(reason) = inventory.absent.get("INV-8") {
+        println!("xtask inventory: {reason}");
+    }
+    let dir = workspace::target_dir(&workspace::root()).join("xtask-supply");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join("inventory.json"),
+        serde_json::to_vec_pretty(&inventory).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("xtask inventory: {}", dir.join("inventory.json").display());
+    Ok(())
+}
+
+fn check_src() -> Step {
+    let root = workspace::root();
+    report(
+        "src",
+        provenance::workspace(&root, &inventory::metadata(&root)?)?,
+    )
 }
 
 fn check_unsafe() -> Step {

@@ -11,13 +11,10 @@ fn xtask(args: &[&str]) -> Output {
 
 #[test]
 fn passing_checks_exit_zero() {
-    for check in ["tiers", "unsafe", "deps"] {
+    for check in ["tiers", "unsafe", "deps", "license", "sans-io", "src"] {
         let output = xtask(&[check]);
         assert!(output.status.success(), "{check}: {output:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("xtask {check}: ok\n")
-        );
+        assert!(String::from_utf8_lossy(&output.stdout).ends_with(&format!("xtask {check}: ok\n")));
     }
 }
 
@@ -28,4 +25,111 @@ fn unknown_or_missing_commands_print_usage_and_fail() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(String::from_utf8_lossy(&output.stderr).starts_with("usage: cargo xtask"));
     }
+}
+
+#[test]
+fn dco_requires_an_explicit_baseline_and_checks_it() {
+    let missing = xtask(&["dco"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("dco <baseline>"));
+    let empty_range = xtask(&["dco", "HEAD"]);
+    assert!(empty_range.status.success(), "{empty_range:?}");
+    assert_eq!(empty_range.stdout, b"xtask dco: ok\n");
+    let unknown = xtask(&["dco", "refs/heads/does-not-exist"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("not an ancestor"));
+}
+
+#[cfg(unix)]
+#[test]
+fn supply_commands_are_wired_and_ci_reaches_vet_without_dco_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo");
+    std::fs::write(
+        &cargo,
+        r#"#!/bin/sh
+case "$*" in
+  'fmt --all -- --check'|'auditable --version'|'audit bin --help'|'vet --version') exit 0 ;;
+  metadata*) exec "$REAL_CARGO" "$@" ;;
+  vet*) echo 'vet command reached'; exit 23 ;;
+  vendor*) echo 'vendor command reached'; exit 23 ;;
+  'auditable build'*) echo 'auditable command reached'; exit 23 ;;
+  *) echo 'unexpected invocation' >&2; exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (command, expected) in [
+        ("vet", "vet"),
+        ("vendor", "vendor"),
+        ("auditable", "auditable"),
+        ("ci", "vet"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg(command)
+            .env("CARGO", &cargo)
+            .env("CARGO_TARGET_DIR", dir.path().join("outputs"))
+            .env(
+                "REAL_CARGO",
+                std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        if matches!(command, "vendor" | "auditable") {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&dir.path().join("outputs").display().to_string())
+            );
+        }
+        if command == "vendor" {
+            assert_eq!(
+                std::fs::read_dir(dir.path().join("outputs"))
+                    .unwrap()
+                    .count(),
+                0,
+                "temporary vendor tree must be cleaned on failure"
+            );
+        }
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{expected} command reached")),
+            "{command}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn inventory_honors_configured_pg_tools_skip_policy_and_target_directory() {
+    let target = tempfile::tempdir().unwrap();
+    let run = |skip| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("inventory")
+            .env("RTK_PG_BIN", target.path().join("missing-pg"))
+            .env("RTK_ALLOW_SKIP_PG", skip)
+            .env("CARGO_TARGET_DIR", target.path())
+            .output()
+            .unwrap()
+    };
+    let required = run("0");
+    assert!(!required.status.success());
+    assert!(
+        String::from_utf8_lossy(&required.stderr).contains("INV-8 missing required tool initdb")
+    );
+    let skipped = run("1");
+    assert!(skipped.status.success(), "{skipped:?}");
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("unproven in this build"));
+    let inventory: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(target.path().join("xtask-supply/inventory.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(inventory["postgres"].is_null());
+    assert!(
+        inventory["absent"]["INV-8"]
+            .as_str()
+            .unwrap()
+            .contains("unproven in this build")
+    );
 }

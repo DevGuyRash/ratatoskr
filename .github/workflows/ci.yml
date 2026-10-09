@@ -1,0 +1,77 @@
+# Private repository: ONLY manual dispatch and pull requests; push runs spend the owner's Actions minutes.
+# Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, the pinned Rust toolchain,
+# network access to locked Cargo dependencies, cargo-deny, cargo-auditable, cargo-audit (binary-scanning), cargo-vet, and a current advisory DB.
+# No system tools are installed by this workflow. Missing prerequisites fail closed.
+# JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.
+# Same-repository contributions only; the runner must remain ephemeral and unprivileged.
+# Action pins: actions/checkout v4.2.2; actions/upload-artifact v4.6.2.
+{
+  "name": "Ratatoskr CI",
+  "on": {
+    "workflow_dispatch": {},
+    "pull_request": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "ci-${{ github.event.pull_request.number || github.ref }}",
+    "cancel-in-progress": true
+  },
+  "jobs": {
+    "ci": {
+      "runs-on": [
+        "self-hosted",
+        "linux",
+        "x64",
+        "ratatoskr-ci-postgres18"
+      ],
+      "timeout-minutes": 90,
+      "defaults": {
+        "run": {
+          "shell": "bash"
+        }
+      },
+      "env": {
+        "RTK_ALLOW_SKIP_PG": "0",
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_AUTO_INSTALL": "0"
+      },
+      "steps": [
+        {
+          "name": "Check out contribution with complete history",
+          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false,
+            "ref": "${{ github.event.pull_request.head.sha || github.sha }}"
+          }
+        },
+        {
+          "name": "Verify prepared tools and PostgreSQL 18",
+          "run": "set -euo pipefail\n[[ \"$(id -u)\" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }\npg_dir=\"$(pg_config --bindir)\"\nexport PATH=\"${pg_dir}:$PATH\"\nfor tool in postgres initdb pg_ctl pg_basebackup psql; do\n  version=\"$(\"${pg_dir}/${tool}\" --version)\"\n  [[ \"$version\" == *\"(PostgreSQL) 18.\"* ]] || { echo \"PostgreSQL 18 required: $tool\" >&2; exit 1; }\ndone\nprintf '%s\n' \"$pg_dir\" >> \"$GITHUB_PATH\"\nprintf 'RTK_PG_BIN=%s\n' \"$pg_dir\" >> \"$GITHUB_ENV\"\nrustc --version\ncargo deny --version\ncargo auditable --version\ncargo audit bin --help\ncargo vet --version\n"
+        },
+        {
+          "name": "Fetch locked dependencies and refresh advisory databases",
+          "run": "set -euo pipefail\ncargo fetch --locked\ncargo deny fetch db\nadvisory_dir=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\nif [[ -d \"$advisory_dir/.git\" ]]; then\n  git -C \"$advisory_dir\" pull --ff-only\nelse\n  git clone --depth=1 https://github.com/RustSec/advisory-db.git \"$advisory_dir\"\nfi\n"
+        },
+        {
+          "name": "Run all workspace gates",
+          "run": "cargo xtask ci"
+        },
+        {
+          "name": "Retain inventory and evidence, including failed runs",
+          "if": "always()",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "ci-evidence",
+            "path": "${{ env.CARGO_TARGET_DIR }}/xtask-results/**\n${{ env.CARGO_TARGET_DIR }}/xtask-supply/**",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ],
+      "if": "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    }
+  }
+}
