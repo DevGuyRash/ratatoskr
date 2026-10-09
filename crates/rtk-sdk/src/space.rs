@@ -1708,7 +1708,13 @@ fn admission_consent(
         identity.credential.statement.kind,
         policy.as_ref(),
     );
-    let introduction = direct && !shares_a_space;
+    // Safe rejoin (§4.6) deliberately discarded the local MLS roster. Returning to that
+    // same authenticated pair is not a new contact (§6.11), but still needs current consent.
+    let rejoining_pair = find(ctx.tx, invitation.space)?.is_some_and(|record| {
+        record.state == SpaceState::Rejoining
+            && record.group.membership == invitation.group.membership
+    });
+    let introduction = direct && !shares_a_space && !rejoining_pair;
     Ok((
         match result {
             rtk_policy::ConsentResult::Deny { .. } => rtk_proto::ConsentDecision::Deny,

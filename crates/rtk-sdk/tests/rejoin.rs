@@ -223,18 +223,34 @@ async fn a_reopened_database_needs_fresh_signed_evidence_before_mls_can_run() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 121, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(&pki, 122, PrincipalKind::Human).await;
+async fn restored_rejoin_case<P, J>(
+    pki: &common::Pki,
+    broker: &common::TestBroker<P, J>,
+    deny_contact: bool,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+
+    let alice = Member::enroll(pki, 121, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(pki, 122, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let space = direct_space(pki, &alice, &a, &bob).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let snapshot = bob.snapshot();
 
@@ -249,7 +265,7 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     b.close().await;
 
     // The disk comes back from the snapshot.
-    bob.restore(&pki, &snapshot).await;
+    bob.restore(pki, &snapshot).await;
     assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.state, SpaceState::Rejoining);
@@ -263,7 +279,7 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
             .is_ok()
     );
 
-    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
     b.connected(WAIT).await.unwrap();
     let request = bob
         .endpoint
@@ -275,6 +291,39 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     let pending = alice.endpoint.readmit_add(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    if deny_contact {
+        bob.narrow_consent(
+            pki,
+            vec![
+                rtk_proto::ConsentRule::new(
+                    rtk_proto::ConsentSubject::Anyone,
+                    rtk_proto::ConsentAction::Contact,
+                    rtk_proto::ConsentDecision::Deny,
+                    None,
+                    rtk_proto::ConsentScope::Global,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ],
+            &[
+                rtk_proto::ConsentAction::Contact,
+                rtk_proto::ConsentAction::Admission,
+                rtk_proto::ConsentAction::Dispatch,
+                rtk_proto::ConsentAction::Wake,
+            ],
+        )
+        .await;
+        assert!(
+            bob.endpoint.accept_welcome(welcome).await.is_err(),
+            "rejoin never overrides a current contact denial"
+        );
+        a.close().await;
+        b.close().await;
+        return;
+    }
     bob.endpoint.accept_welcome(welcome).await.unwrap();
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.state, SpaceState::Active);
@@ -314,6 +363,26 @@ async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
     assert!(!bob.endpoint.resync_pending().await.unwrap());
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
+    let pki = common::system_pki();
+    for deny in [false, true] {
+        let broker = pki.sqlite_broker();
+        restored_rejoin_case(&pki, &broker, deny).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_direct_space_rejoins_with_current_consent_on_postgresql() {
+    let pki = common::system_pki();
+    for deny in [false, true] {
+        let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+            return;
+        };
+        restored_rejoin_case(&pki, &broker, deny).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
