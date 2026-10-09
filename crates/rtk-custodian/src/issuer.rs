@@ -97,7 +97,9 @@ fn integer(raw: &RawValue) -> Option<u64> {
     if text.starts_with('"') {
         return string(text).ok()?.parse().ok();
     }
-    if let Ok(n) = text.parse() { return Some(n); }
+    if let Ok(n) = text.parse() {
+        return Some(n);
+    }
     let n: f64 = text.parse().ok()?;
     (n.is_finite() && n >= 0.0 && n < u64::MAX as f64 && n.fract() == 0.0).then_some(n as u64)
 }

@@ -32,6 +32,7 @@ struct Acme {
     orders: u64,
     twin_scope: Option<String>,
     omit_subject: bool,
+    omit_scope: bool,
 }
 
 fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
@@ -52,7 +53,7 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             s.keys.push(token.clone());
             return Reply::Json(
                 200,
-                json!({"access_token": token, "token_type": "bearer", "expires_in": 3600, "sub":if s.omit_subject { None } else { Some("account-1") }, "scope":if index == 1 { s.twin_scope.as_deref().unwrap_or("orders:read") } else { "orders:read" }}),
+                json!({"access_token": token, "token_type": "bearer", "expires_in": 3600, "sub":if s.omit_subject { None } else { Some("account-1") }, "scope":if s.omit_scope { None } else { Some(if index == 1 { s.twin_scope.as_deref().unwrap_or("orders:read") } else { "orders:read" }) }}),
             );
         }
         let key = seen
@@ -2031,12 +2032,13 @@ async fn twin_revocation_and_expiry_are_checked_before_either_credential_is_sent
 
 #[tokio::test]
 async fn twin_scope_requires_authenticated_subject_and_scope_equality() {
-    for missing_subject in [false, true] {
+    for evidence in ["scope-mismatch", "no-subject", "no-scope"] {
         let world = World::start(true).await;
         {
             let mut state = world.acme.lock().unwrap();
-            state.omit_subject = missing_subject;
-            if !missing_subject {
+            state.omit_subject = evidence == "no-subject";
+            state.omit_scope = evidence == "no-scope";
+            if evidence == "scope-mismatch" {
                 state.twin_scope = Some("orders:write".into());
             }
         }
@@ -2117,12 +2119,16 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
             .to_vec();
     for (index, (body, expected_success)) in [(valid, true), (escaped, true)]
         .into_iter()
-        .chain([
-            json!({"access_token":value,"token_type":"bot","expires_in":"3599","scope":null}),
-            json!({"access_token":value,"expires_in":3600.0,"sub":null}),
-            json!({"access_token":value,"expires_in":null,"ext_expires_in":null}),
-            json!({"access_token":value,"expires_in":value,"scope":[]}),
-        ].into_iter().map(|body| (serde_json::to_vec(&body).unwrap(), true)))
+        .chain(
+            [
+                json!({"access_token":value,"token_type":"bot","expires_in":"3599","scope":null}),
+                json!({"access_token":value,"expires_in":3600.0,"sub":null}),
+                json!({"access_token":value,"expires_in":null,"ext_expires_in":null}),
+                json!({"access_token":value,"expires_in":value,"scope":[]}),
+            ]
+            .into_iter()
+            .map(|body| (serde_json::to_vec(&body).unwrap(), true)),
+        )
         .chain(invalid.into_iter().map(|b| (b, false)))
         .enumerate()
     {
