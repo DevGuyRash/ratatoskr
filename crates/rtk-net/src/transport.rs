@@ -439,15 +439,19 @@ pub struct Connection {
 impl Connection {
     /// The selected local interface address, for operator egress diagnostics.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        self.stream
-            .get_ref()
-            .0
-            .local_addr()
+        let tcp = match &self.stream {
+            Transport::Tls(stream) => stream.get_ref().0,
+            Transport::Ssh(stream) => stream,
+        };
+        tcp.local_addr()
             .map_err(|_| Error::new(ErrorKind::Transport).with_progress(self.first_byte_written()))
     }
 
     pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
-        self.stream.get_ref().1.alpn_protocol()
+        match &self.stream {
+            Transport::Tls(stream) => stream.get_ref().1.alpn_protocol(),
+            Transport::Ssh(_) => None,
+        }
     }
 
     pub fn peer_addr(&self) -> SocketAddr {

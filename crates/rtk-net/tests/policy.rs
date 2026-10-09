@@ -156,7 +156,7 @@ fn exceptions_name_the_origin_and_every_internal_ip_and_deny_wins() {
 proptest! {
     #[test]
     fn structured_urls_round_trip_and_host_mutations_are_refused(
-        scheme in prop::sample::select(vec!["https", "wss", "smtps", "imaps", "smtp", "imap"]),
+        scheme in prop::sample::select(vec!["https", "wss", "smtps", "imaps", "smtp", "imap", "ssh", "postgresql"]),
         host in "[a-z][a-z0-9]{0,20}\\.test",
         port in 1u16..=u16::MAX,
         segment in "[a-zA-Z0-9_-]{0,40}",

@@ -9,41 +9,64 @@ use tokio_rustls::TlsAcceptor;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn selected_source_is_observed_by_https_and_mail_peers() {
+async fn selected_source_is_observed_by_https_mail_ssh_and_postgres_peers() {
     let ca = Ca::new();
     let source = "127.0.0.2".parse().unwrap();
-    for scheme in ["https", "smtps", "imaps"] {
+    for scheme in ["https", "smtps", "imaps", "ssh", "postgresql"] {
         let listener = listener().await;
         let target = destination(&listener, scheme, "/");
         let net = network(&ca, &[target.origin().clone()], FakeDns::loopback())
             .with_source_address(source)
             .unwrap();
         let server = async {
-            let (tcp, peer) = listener.accept().await.unwrap();
+            let (mut tcp, peer) = listener.accept().await.unwrap();
             assert_eq!(peer.ip(), source);
+            if scheme == "ssh" {
+                assert_eq!(tcp.read_u8().await.unwrap(), b'x');
+                tcp.write_all(b"y").await.unwrap();
+                tcp.shutdown().await.unwrap();
+                return;
+            }
+            if scheme == "postgresql" {
+                // PostgreSQL's SSLRequest: eight bytes, protocol request code 80877103.
+                assert_eq!(tcp.read_u32().await.unwrap(), 8);
+                assert_eq!(tcp.read_u32().await.unwrap(), 80_877_103);
+                tcp.write_all(b"S").await.unwrap();
+            }
             let mut tls = TlsAcceptor::from(ca.server()).accept(tcp).await.unwrap();
             assert_eq!(tls.read_u8().await.unwrap(), b'x');
             tls.write_all(b"y").await.unwrap();
             tls.shutdown().await.unwrap();
         };
         let client = async {
+            let progress = SendProgress::default();
             let mut stream = match scheme {
                 "https" => {
-                    net.connect_https(target, Limits::default(), SendProgress::default())
+                    net.connect_https(target, Limits::default(), progress.clone())
                         .await
                 }
                 "smtps" => {
-                    net.connect_smtp(target, Limits::default(), SendProgress::default())
+                    net.connect_smtp(target, Limits::default(), progress.clone())
+                        .await
+                }
+                "ssh" => {
+                    net.connect_ssh(target, Limits::default(), progress.clone())
+                        .await
+                }
+                "postgresql" => {
+                    net.connect_postgres(target, Limits::default(), progress.clone())
                         .await
                 }
                 _ => {
-                    net.connect_imap(target, Limits::default(), SendProgress::default())
+                    net.connect_imap(target, Limits::default(), progress.clone())
                         .await
                 }
             }
             .unwrap();
             assert_eq!(stream.local_addr().unwrap().ip(), source);
+            assert!(!progress.first_byte_written());
             stream.write_all(b"x").await.unwrap();
+            assert!(progress.first_byte_written());
             assert_eq!(stream.read_u8().await.unwrap(), b'y');
         };
         tokio::time::timeout(Duration::from_secs(10), async {
