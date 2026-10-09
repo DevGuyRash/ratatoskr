@@ -552,15 +552,8 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         if status != 200 || result.get("valid") != Some(&serde_json::Value::Bool(true)) {
             return Err(Outcome::SignatureInvalid.into());
         }
-        let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let url = format!(
-            "{}/2010-04-01/Accounts/{}/Messages/{}.json",
-            self.origin.as_str(),
-            enc(&self.profile.account),
-            enc(&sid)
-        );
         let (status, bytes) = self
-            .use_bound(handle, Request::Download { url }, None)
+            .use_bound(handle, Request::TwilioMessage { sid: sid.clone() }, None)
             .await?;
         if status != 200 {
             return Err(Outcome::SignatureInvalid.into());

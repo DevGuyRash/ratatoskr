@@ -151,6 +151,10 @@ pub enum Request {
         form: String,
         signature: String,
     },
+    /// Read one Twilio message for authenticated inbound creation-time checks.
+    TwilioMessage {
+        sid: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +253,9 @@ impl Request {
                     return Err(outside());
                 }
             }
+            Self::TwilioMessage { sid } => {
+                atom(sid, 128)?;
+            }
             Self::TelegramFile { file_id } => {
                 atom(file_id, 256)?;
             }
@@ -273,7 +280,9 @@ impl Request {
             | Self::Delete { .. } => "send",
             Self::Mailbox { .. } | Self::Socket { .. } | Self::Poll { .. } => "receive",
             Self::Upload { .. } => "upload",
-            Self::Download { .. } | Self::TelegramFile { .. } => "download",
+            Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
+                "download"
+            }
             Self::VerifyTwilio { .. } => "verify",
         }
     }
@@ -346,7 +355,7 @@ impl BoundAdapter for Adapter {
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
-            Request::VerifyTwilio { .. } => platform == "twilio",
+            Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
             _ => platform != "email",
         };

@@ -42,6 +42,8 @@ fn download_path(platform: &str, account: &str, url: &url::Url) -> Result<()> {
         "github" => {
             under(&format!("/repos/{}/contents/", repo(account)?))
                 || under("/user-attachments/assets/")
+                || under("/user-attachments/files/")
+                || under("/files/")
                 || (url.host_str() == Some("raw.githubusercontent.com")
                     && under(&format!("/{}/", repo(account)?)))
         }
@@ -394,6 +396,22 @@ impl Custodian {
                 };
                 self.platform_http(plan, dest, value, method, &path, "application/json", body)
                     .await
+            }
+            Request::TwilioMessage { sid } => {
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    "GET",
+                    &format!(
+                        "/2010-04-01/Accounts/{}/Messages/{}.json",
+                        segment(&plan.account),
+                        segment(sid)
+                    ),
+                    "application/json",
+                    vec![],
+                )
+                .await
             }
             Request::Download { url } => {
                 let Destination::Origin { origin, .. } = dest else {

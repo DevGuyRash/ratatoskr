@@ -1036,7 +1036,7 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
         ("sms", "/v2/media/file", "/v2/messages"),
         (
             "twilio",
-            "/2010-04-01/Accounts/owner%2Frepo/Messages/message/Media/file",
+            "/2010-04-01/Accounts/account/Messages/message/Media/file",
             "/2010-04-01/Accounts/account/Messages.json",
         ),
         (
@@ -1060,7 +1060,12 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
         let custodian = Custodian::open(config).await.unwrap();
         let profile = Profile {
             platform: platform.into(),
-            account: "owner/repo".into(),
+            account: if platform == "github" {
+                "owner/repo"
+            } else {
+                "account"
+            }
+            .into(),
             gateway: fake.origin.clone(),
             gateway_pin: fake.pin,
         };
@@ -1119,7 +1124,7 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
             );
         }
         assert!(fake.seen().is_empty());
-        if !matches!(platform, "telegram" | "twilio") {
+        if platform != "telegram" {
             let request = Request::Download {
                 url: format!("{}{safe}", fake.origin),
             };
@@ -1141,4 +1146,128 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
             assert_eq!(fake.seen().len(), 1);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_attachments_use_the_creator_pinned_file_origin() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let api = Fake::start(&ca, |_| {
+        panic!("file downloads do not go to the API origin")
+    })
+    .await;
+    let files = Fake::start(&ca, |seen| {
+        assert_eq!(seen.method, "GET");
+        assert!(seen.path.starts_with("/user-attachments/"));
+        Reply::Raw(200, vec![], b"github file".to_vec())
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[&api.origin, &files.origin],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "github".into(),
+        account: "owner/repo".into(),
+        gateway: files.origin.clone(),
+        gateway_pin: files.pin,
+    };
+    let request = Request::Download {
+        url: format!("{}/user-attachments/assets/attachment", files.origin),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        api.destination(),
+        &request,
+        b"test-file-credential",
+    )
+    .await;
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(
+        output(&answer, b"test-file-credential").1.as_slice(),
+        b"github file"
+    );
+    let request = Request::Download {
+        url: format!("{}/repos/owner/repo/issues/1", files.origin),
+    };
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert!(matches!(answer.result, UseResult::Refused(_)));
+    assert_eq!(files.seen().len(), 1);
+    assert!(api.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twilio_message_lookup_uses_a_fixed_read_only_resource() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |seen| {
+        assert_eq!(seen.method, "GET");
+        assert_eq!(
+            seen.path,
+            "/2010-04-01/Accounts/account/Messages/message-17.json"
+        );
+        Reply::Json(200, json!({"sid":"message-17","direction":"inbound"}))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "twilio".into(),
+        account: "account".into(),
+        gateway: String::new(),
+        gateway_pin: [0; 32],
+    };
+    let request = Request::TwilioMessage {
+        sid: "message-17".into(),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &request,
+        b"test-read-credential",
+    )
+    .await;
+    let answer = custodian
+        .use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &request,
+            UseEffect::Internal,
+            &env,
+        ))
+        .await;
+    assert_eq!(output(&answer, b"test-read-credential").0, 200);
+    assert_eq!(fake.seen().len(), 1);
 }

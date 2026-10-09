@@ -298,7 +298,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         locked: false,
         private_repository: true,
     };
-    let _mail_registration = Registration::create(
+    let mail_registration = Registration::create(
         config,
         checks,
         &milestones,
@@ -375,7 +375,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         },
     );
     let server = async {
-        for uid in [1, 2] {
+        for uid in 1..=5 {
             let mut stream = listener
                 .accept()
                 .await
@@ -414,7 +414,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     let receive = async {
         let blobs = sdk::blobs::Blobs::start(&pki).await;
         let mut receipt = None;
-        for uid in [1, 2] {
+        for uid in 1..=5 {
             let event = transport
                 .receive_mail(
                     SecretHandleId::from_bytes([9; 16]),
@@ -427,6 +427,34 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                 .unwrap()
                 .unwrap();
             assert_eq!(event.uid, uid);
+            if uid >= 3 {
+                if uid == 5 {
+                    mail_registration
+                        .apply_authority(&rtk_proto::AuthorityEvent::RegistrationRemoved {
+                            space,
+                            registration,
+                            kind: rtk_proto::RegistrationKind::Bridge,
+                        })
+                        .await
+                        .unwrap();
+                }
+                let now = if uid == 4 {
+                    mail_registration.config().expires
+                } else {
+                    pki.now()
+                };
+                let result = ingest
+                    .accept_mail(&member.endpoint, event, space, now, &blobs)
+                    .await;
+                if uid == 3 {
+                    let id = result.unwrap();
+                    assert_ne!(Some(id), receipt);
+                    client.wait_accepted(id, sdk::WAIT).await.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+                }
+                continue;
+            }
             let bound = BoundEmailSigner::parse(
                 &public.to_armored_string(Default::default()).unwrap(),
                 public.primary_key.fingerprint().as_bytes().to_vec(),
@@ -486,5 +514,180 @@ impl rtk_webhooks::registration::RegistrationJournal for MailJournal<'_> {
             Outcome::CapabilityAbsent,
             "no removal journal in mailbox fixture",
         ))
+    }
+}
+
+async fn bound_fixture(
+    platform: &str,
+    replies: Vec<(rtk_custodian::adapter::platform::Request, serde_json::Value)>,
+) -> (
+    tempfile::TempDir,
+    rtk_bridges::transport::CustodianPlatform<Gate>,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("custodian.sock");
+    let mut rng = SeededRng::from_u64(401);
+    let registry = rtk_ipc::TokenRegistry::new();
+    let token = Arc::new(registry.mint(&mut rng).unwrap());
+    let listener = rtk_ipc::UnixIpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(registry),
+    )
+    .await
+    .unwrap();
+    let transport = rtk_bridges::transport::CustodianPlatform::new(
+        socket,
+        token,
+        rtk_net::Origin::parse("https://api.example.test").unwrap(),
+        rtk_custodian::adapter::platform::Profile {
+            platform: platform.into(),
+            account: "account".into(),
+            gateway: "https://github.com".into(),
+            gateway_pin: [0; 32],
+        },
+        Gate {
+            key: SigningKey::generate(&mut rng, KeyClass::Session),
+        },
+    );
+    let task = tokio::spawn(async move {
+        for (expected, body) in replies {
+            let mut stream = listener
+                .accept()
+                .await
+                .unwrap()
+                .authenticate()
+                .await
+                .unwrap();
+            let GateCall::Use(call) = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap()
+            else {
+                panic!("use");
+            };
+            assert_eq!(
+                call.content.as_ref().unwrap().as_slice(),
+                expected.encode().unwrap()
+            );
+            assert_eq!(
+                call.passport.statement.effect,
+                rtk_proto::UseEffect::Internal
+            );
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let output = serde_json::to_vec(
+                &serde_json::json!({"status":200,"body":data_encoding::BASE64.encode(&bytes)}),
+            )
+            .unwrap();
+            stream
+                .send(
+                    &rtk_codec::to_vec(&GateAnswer::Use(UseAnswer {
+                        result: UseResult::Done {
+                            output,
+                            echo_detected: false,
+                            ledger_ordinal: 1,
+                        },
+                        ledger: None,
+                        reserve: None,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    (dir, transport, task)
+}
+
+#[cfg(feature = "sms")]
+#[tokio::test]
+async fn twilio_bridge_cross_checks_created_time_sender_body_sid_and_direction() {
+    use rtk_custodian::adapter::platform::Request;
+    let url = "https://callback.example.test/inbound";
+    let form = "MessageSid=message-17&From=%2B15551234567&Body=hello";
+    let good = serde_json::json!({"sid":"message-17","from":"+15551234567","body":"hello","direction":"inbound","date_created":"Thu, 25 Feb 2021 15:02:10 +0000"});
+    let cases = [
+        ("", ""),
+        ("sid", "another"),
+        ("from", "another"),
+        ("body", "changed"),
+        ("direction", "outbound-api"),
+        ("date_created", "Thu, 25 Feb 2010 15:02:10 +0000"),
+    ];
+    let mut replies = vec![];
+    for (field, value) in cases {
+        replies.push((
+            Request::VerifyTwilio {
+                url: url.into(),
+                form: form.into(),
+                signature: "test-proof".into(),
+            },
+            serde_json::json!({"valid":true}),
+        ));
+        let mut body = good.clone();
+        if !field.is_empty() {
+            body[field] = value.into();
+        }
+        replies.push((
+            Request::TwilioMessage {
+                sid: "message-17".into(),
+            },
+            body,
+        ));
+    }
+    let (_dir, transport, server) = bound_fixture("twilio", replies).await;
+    for (field, _) in cases {
+        let event = transport
+            .verify_twilio(
+                SecretHandleId::from_bytes([1; 16]),
+                "twilio/account",
+                url.into(),
+                form.into(),
+                "test-proof".into(),
+                Timestamp::from_millis(1_614_265_330_000),
+            )
+            .await;
+        if field.is_empty() {
+            let event = event.unwrap();
+            assert_eq!(event.event_id(), "message-17");
+            assert_eq!(event.message().unwrap().text, "hello");
+        } else {
+            assert_eq!(event.err().unwrap().outcome(), Outcome::SignatureInvalid);
+        }
+    }
+    server.await.unwrap();
+}
+
+#[cfg(all(feature = "github", feature = "telegram"))]
+#[tokio::test]
+async fn authenticated_files_bind_github_attachment_urls_and_telegram_file_ids() {
+    use rtk_bridges::ingest::AttachmentSource;
+    use rtk_custodian::adapter::platform::Request;
+    for platform in ["github", "telegram"] {
+        let url = if platform == "github" {
+            "https://github.com/user-attachments/assets/attachment"
+        } else {
+            "https://telegram.invalid/file/id%2Bwith%20space"
+        };
+        let request = if platform == "github" {
+            Request::Download { url: url.into() }
+        } else {
+            Request::TelegramFile {
+                file_id: "id+with space".into(),
+            }
+        };
+        let (_dir, transport, server) =
+            bound_fixture(platform, vec![(request, serde_json::json!("file content"))]).await;
+        let source = rtk_bridges::transport::AuthenticatedFiles {
+            transport: &transport,
+            credential: SecretHandleId::from_bytes([1; 16]),
+        };
+        let bytes = source
+            .fetch(&rtk_bridges::ingest::IncomingFile {
+                url: url.into(),
+                name: "attachment".into(),
+                media_type: "application/octet-stream".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_slice(), br#""file content""#);
+        server.await.unwrap();
     }
 }
