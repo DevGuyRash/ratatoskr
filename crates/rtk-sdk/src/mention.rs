@@ -334,7 +334,7 @@ impl Endpoint {
 }
 
 pub(crate) fn scoped(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     readable_threads: &BTreeSet<ThreadId>,
     target: PrincipalId,
