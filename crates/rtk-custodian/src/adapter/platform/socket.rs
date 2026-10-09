@@ -6,6 +6,7 @@ pub(super) struct Session {
     events: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
     acknowledgments: tokio::sync::mpsc::Sender<String>,
     pending: Option<(String, Vec<u8>)>,
+    delivered: Option<(Cursor, Vec<u8>)>,
     tasks: tokio::task::JoinSet<()>,
 }
 impl Drop for Session {
@@ -61,10 +62,31 @@ impl Custodian {
         else {
             return Err(outside());
         };
+        let session = match session {
+            Some(super::Session::Socket(s))
+                if plan.platform == "discord"
+                    && s.delivered.as_ref().is_some_and(|(last, _)| {
+                        resume.as_ref().is_some_and(|cursor| {
+                            cursor.session != last.session || cursor.sequence < last.sequence
+                        })
+                    }) =>
+            {
+                drop(s);
+                None
+            }
+            other => other,
+        };
         let mut session = match session {
             Some(super::Session::Socket(s)) => s,
             _ => self.socket_open(plan, dest, value, resume.as_ref()).await?,
         };
+        if plan.platform == "discord"
+            && resume.is_none()
+            && let Some((_, body)) = &session.delivered
+        {
+            let body = body.clone();
+            return Ok((super::Session::Socket(session), body));
+        }
         if let Some((id, body)) = &session.pending {
             if acknowledge.as_ref() != Some(id) {
                 let body = body.clone();
@@ -84,6 +106,12 @@ impl Custodian {
                 .and_then(Value::as_str)
                 .ok_or_else(fixed_error)?;
             session.pending = Some((id.into(), body.clone()));
+        } else {
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
+            let cursor =
+                serde_json::from_value(json.get("cursor").cloned().ok_or_else(fixed_error)?)
+                    .map_err(|_| fixed_error())?;
+            session.delivered = Some((cursor, body.clone()));
         }
         Ok((super::Session::Socket(session), body))
     }
@@ -189,6 +217,7 @@ impl Custodian {
             events,
             acknowledgments,
             pending: None,
+            delivered: None,
             tasks,
         })
     }

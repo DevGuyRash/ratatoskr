@@ -663,6 +663,30 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 .await
                 .unwrap();
                 heartbeat_observed.notify_one();
+                // The original connection is still alive when the bridge asks to rewind.
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()))
+                    .accept(tcp)
+                    .await
+                    .unwrap();
+                let mut resumed = tokio_tungstenite::accept_async(tls).await.unwrap();
+                resumed
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        json!({"op":10,"d":{"heartbeat_interval":120000}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let resume: serde_json::Value =
+                    serde_json::from_slice(&resumed.next().await.unwrap().unwrap().into_data())
+                        .unwrap();
+                assert_eq!(resume["op"], 6);
+                assert_eq!(resume["d"]["session_id"], "session-1");
+                assert_eq!(resume["d"]["seq"], 1);
+                for sequence in [2, 3] {
+                    resumed.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE","d":{"id":format!("message-{sequence}"),"content":"replayed"}}).to_string().into())).await.unwrap();
+                }
             }
         };
         let client = async {
@@ -721,6 +745,29 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 assert_eq!(event["cursor"]["sequence"], 2);
                 delivered.notify_one();
                 heartbeat_observed.notified().await;
+                for (committed, expected) in [(1, 2), (2, 3)] {
+                    let rewind = Request::Socket {
+                        acknowledge: None,
+                        resume: Some(rtk_custodian::adapter::platform::Cursor {
+                            session: "session-1".into(),
+                            sequence: committed,
+                        }),
+                    };
+                    let answer = gate
+                        .call(call(
+                            &creator,
+                            &cell,
+                            &p,
+                            &profile,
+                            &rewind,
+                            UseEffect::Internal,
+                            &env,
+                        ))
+                        .await;
+                    let replay: serde_json::Value =
+                        serde_json::from_slice(&output(&answer, token.as_bytes()).1).unwrap();
+                    assert_eq!(replay["cursor"]["sequence"], expected);
+                }
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(25), async {
