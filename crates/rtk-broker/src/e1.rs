@@ -16,6 +16,7 @@ pub(crate) struct Record {
     pub(crate) state_key: DedupKey,
     pub(crate) state: Vec<u8>,
     pub(crate) ledger: Vec<u8>,
+    pub(crate) settled: Option<(DedupKey, Vec<u8>)>,
     pub(crate) approvals: BTreeSet<ApprovalDigest>,
     pub(crate) at: Timestamp,
 }
@@ -54,6 +55,9 @@ pub(crate) async fn apply<T: ApplyTxn>(tx: &mut T, record: Record) -> StoreResul
         record.ledger,
     )
     .await?;
+    if let Some((key, value)) = record.settled {
+        tx.put_sequenced(StateTable::LedgerSlices, key, value).await?;
+    }
     let consumption = rtk_codec::to_vec(&(
         record.operation.request,
         record.at,

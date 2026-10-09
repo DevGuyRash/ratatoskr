@@ -49,6 +49,18 @@ struct Row {
     disputed: u64,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Snapshot {
+    settled: u64,
+    rows: Vec<Row>,
+}
+
+pub(crate) fn settled_key(name: &str, request: RequestId) -> DedupKey {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.extend_from_slice(request.as_bytes());
+    state_key("settled-budget-request", &bytes)
+}
+
 fn maximum(amount: u64) -> BrokerResult<rtk_delivery::DefensibleCost> {
     // The proxy already priced the operation. Treat the claimed maximum as a fixed side
     // effect cost in ledger units, without inventing a broker-side token price table.
@@ -69,8 +81,8 @@ fn maximum(amount: u64) -> BrokerResult<rtk_delivery::DefensibleCost> {
     .ok_or_else(|| BrokerError::refused(Outcome::BudgetUnboundable))
 }
 
-fn ledger(slice: &BudgetSlice, rows: &[Row]) -> BrokerResult<BudgetLedger> {
-    let reservations = rows
+fn ledger(slice: &BudgetSlice, snapshot: &Snapshot) -> BrokerResult<BudgetLedger> {
+    let reservations = snapshot.rows
         .iter()
         .map(|row| {
             Ok(Reservation {
@@ -96,6 +108,7 @@ fn ledger(slice: &BudgetSlice, rows: &[Row]) -> BrokerResult<BudgetLedger> {
         slice.ceiling,
         slice.concurrency,
     )
+    .restore_compacted_settled(snapshot.settled)?
     .restore_reservations(reservations)?)
 }
 
@@ -108,7 +121,7 @@ pub(crate) async fn validate_slices<T: rtk_store::ApplyTxn>(
     slices: &std::collections::BTreeMap<String, BudgetSlice>,
 ) -> rtk_store::StoreResult<()> {
     for (name, slice) in slices {
-        let rows: Vec<Row> = tx
+        let rows: Snapshot = tx
             .get_sequenced(StateTable::LedgerSlices, key(name))
             .await?
             .map(|bytes| rtk_codec::from_slice(&bytes))
@@ -122,7 +135,7 @@ pub(crate) async fn validate_slices<T: rtk_store::ApplyTxn>(
     Ok(())
 }
 
-async fn rows<T: SequencedTxn>(tx: &mut T, name: &str) -> BrokerResult<Vec<Row>> {
+async fn rows<T: SequencedTxn>(tx: &mut T, name: &str) -> BrokerResult<Snapshot> {
     tx.get(StateTable::LedgerSlices, key(name))
         .await?
         .map(|bytes| decode(&bytes))
@@ -142,19 +155,24 @@ pub(crate) async fn reserve<T: SequencedTxn>(
     };
     let mut rows = rows(tx, &claim.ledger).await?;
     let id = AttemptId::from_bytes(*header.request_id.as_bytes());
-    if rows.len() >= 4096 && !rows.iter().any(|row| row.id == id) {
-        return Err(BrokerError::refused(Outcome::Overloaded));
+    if rows.rows.len() >= 4096 && !rows.rows.iter().any(|row| row.id == id) {
+        return Err(BrokerError::refused(Outcome::BudgetDenied));
     }
     let operation = EffectId::from_bytes(rtk_proto::tagged_digest(
         "ratatoskr.broker.budget-request",
         header,
     )?);
+    if let Some(bytes) = tx.get(StateTable::LedgerSlices, settled_key(&claim.ledger, header.request_id)).await? {
+        let old: Row = decode(&bytes)?;
+        return if old.operation == operation && old.maximum == claim.amount { Ok(()) }
+            else { Err(BrokerError::refused(Outcome::CasConflict)) };
+    }
     let mut ledger = ledger(slice, &rows)?;
     let reservation = ledger.reserve(id, operation, maximum(claim.amount)?, Ok(()), now)?;
-    if rows.iter().any(|row| row.id == id) {
+    if rows.rows.iter().any(|row| row.id == id) {
         return Ok(());
     }
-    rows.push(Row {
+    rows.rows.push(Row {
         id,
         owner,
         operation,
@@ -179,7 +197,11 @@ pub(crate) async fn settle<T: SequencedTxn>(
 ) -> BrokerResult<(u64, u64, u64)> {
     let mut rows = rows(tx, name).await?;
     let id = AttemptId::from_bytes(*request.as_bytes());
-    let index = rows
+    if let Some(bytes) = tx.get(StateTable::LedgerSlices, settled_key(name, request)).await? {
+        let old: Row = decode(&bytes)?;
+        return Err(if old.owner == owner { BrokerError::refused(Outcome::CasConflict) } else { BrokerError::not_found() });
+    }
+    let index = rows.rows
         .iter()
         .position(|row| row.id == id && row.owner == owner)
         .ok_or_else(BrokerError::not_found)?;
@@ -189,7 +211,7 @@ pub(crate) async fn settle<T: SequencedTxn>(
         Settlement::Ambiguous => ledger.settle_ambiguous(id)?,
         Settlement::Reconcile { actual } => ledger.reconcile(id, *actual)?,
     };
-    let row = &mut rows[index];
+    let row = &mut rows.rows[index];
     row.status = match reservation.state {
         ReservationState::Reserved => Status::Reserved,
         ReservationState::Settled => Status::Settled,
@@ -197,6 +219,12 @@ pub(crate) async fn settle<T: SequencedTxn>(
     };
     row.settled = reservation.settled;
     row.disputed = reservation.disputed;
+    if row.status == Status::Settled {
+        tx.put(StateTable::LedgerSlices, settled_key(name, request), encode(row)?).await?;
+        rows.settled = rows.settled.checked_add(row.settled)
+            .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
+        rows.rows.remove(index);
+    }
     let (reserved, settled, disputed) = ledger.totals();
     tx.put(StateTable::LedgerSlices, key(name), encode(&rows)?)
         .await?;

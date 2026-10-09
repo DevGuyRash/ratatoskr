@@ -1432,6 +1432,8 @@ where
                 recipients.push(*device);
             }
         }
+        let settled_key = crate::budget::settled_key(&settle.ledger, settle.request);
+        let settled = tx.get(StateTable::LedgerSlices, settled_key).await?.map(|value| (settled_key, value));
         // Preparation is rolled back. Re-read its inputs under the journal apply fence before
         // appending; only that append commits the operation and its approval consumptions.
         drop(tx);
@@ -1447,6 +1449,7 @@ where
                     state_key: space_state_key(),
                     state: encode(&state)?,
                     ledger,
+                    settled,
                     approvals: approvals.unwrap_or_default(),
                     at: now,
                 },
