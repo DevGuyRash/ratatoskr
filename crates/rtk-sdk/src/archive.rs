@@ -166,6 +166,12 @@ fn source_bytes(
     let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
         .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
     let body = SealedBody::from_plaintext(&bytes)?;
+    rtk_crypto::verify_opening(
+        &h.content_commitment,
+        &body.franking_key,
+        &h.commitment_input()?,
+        &body.encode()?,
+    )?;
     crate::derivation::author_consent(
         ctx,
         reference,
@@ -314,6 +320,30 @@ impl Endpoint {
             }
             for entry in &package.entries {
                 let source = entry.annotation.statement.message_ref();
+                if entry.expires
+                    != entry
+                        .annotation
+                        .statement
+                        .delivered_at
+                        .saturating_add(package.plan.retention)
+                    || entry
+                        .header
+                        .statement
+                        .retention_class
+                        .ceiling()
+                        .is_some_and(|c| c < package.plan.retention)
+                    || entry.header.statement.kind == rtk_types::Kind::Secret
+                    || !entry
+                        .header
+                        .statement
+                        .burn_class
+                        .triggers
+                        .triggers()
+                        .is_empty()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+
                 let at = entry_key(package.plan.archive, source);
                 if !package.plan.sources.contains(&source) || source.space != package.plan.space {
                     return Err(Outcome::TargetMismatch.into());

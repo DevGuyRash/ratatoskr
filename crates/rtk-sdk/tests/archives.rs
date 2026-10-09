@@ -1,5 +1,6 @@
 mod common;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_crypto::KeyStore;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
     ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, DerivativeValue, Payload,
@@ -194,6 +195,23 @@ where
     assert_ne!(
         original.statement.entries[0].wrapped_key,
         original.statement.entries[1].wrapped_key
+    );
+    // An authenticated exporter cannot extend the declared archive lifetime in its package.
+    let mut extended = original.statement.clone();
+    extended.entries[0].expires = extended.entries[0].expires.saturating_add(retention);
+    let signer = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .import_archive(Signed::sign(extended, &signer).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
     );
     alice
         .endpoint
