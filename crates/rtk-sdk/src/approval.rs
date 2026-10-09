@@ -143,8 +143,7 @@ pub(crate) fn plan(
     evaluate(ctx, record, held, op, args, None)
 }
 
-/// Recheck the actual selected approvals at the journal and external-call boundaries. A
-/// consumed approval counts here only for the request which consumed it.
+/// Recheck the actual selected approvals before the attempt-journal commit point (§6.9).
 pub(crate) fn recheck(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
@@ -154,6 +153,24 @@ pub(crate) fn recheck(
 ) -> Result<()> {
     if evaluate(ctx, record, held, &held.op, args, Some(selected))? != *selected {
         return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// After the commit point, revocation or expiry cannot withdraw this operation's approval.
+/// Verify its durable consumption binding instead of evaluating its current validity.
+pub(crate) fn committed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    selected: &BTreeSet<ApprovalDigest>,
+) -> Result<()> {
+    for digest in selected {
+        if tx.get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
+            != Some((space, request))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
     }
     Ok(())
 }

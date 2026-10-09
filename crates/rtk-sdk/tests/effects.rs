@@ -2100,3 +2100,62 @@ async fn invented_attempt_copies_cannot_contradict_the_space_or_block_a_call() {
     t.b.close().await;
     t.c.close().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_expiring_after_the_journal_commit_does_not_cancel_the_call() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4022, PrincipalKind::Human).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e2_target(&fake),
+    );
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, DEPLOY_E2, 4).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let ask = t
+        .carol
+        .endpoint
+        .approval_request(t.space, request)
+        .await
+        .unwrap();
+    let approval = t
+        .carol
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            t.pki.now().saturating_add(DurationMs::from_mins(1)),
+        )
+        .await
+        .unwrap();
+    let seq = t.c.wait_accepted(approval, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    t.broker
+        .advance_after_next_attempt(t.clock.clone(), DurationMs::from_mins(2));
+    assert!(matches!(
+        runner.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(
+        fake.counts().requests,
+        1,
+        "the journal commit consumed the approval while it was valid"
+    );
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}

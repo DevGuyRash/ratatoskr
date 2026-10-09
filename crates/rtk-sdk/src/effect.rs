@@ -488,7 +488,7 @@ pub(crate) fn verify_local_permit(
     {
         crate::space::host_export_gate(ctx, &space)?;
     }
-    crate::approval::recheck(ctx, &space, &request, args, &log.approvals)?;
+    crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
         || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.engaged()
     {
@@ -1680,7 +1680,10 @@ impl<S: ExternalSystem> Run<'_, S> {
 
     /// PB3: take the one-call permit, then call.
     async fn call(&mut self, mut log: AttemptLog, mut machine: EffectMachine) -> Result<RunStep> {
-        self.recheck_approvals(&log).await?;
+        let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
+        self.endpoint()
+            .run(move |ctx| crate::approval::committed(ctx.tx, space, request, &approvals))
+            .await?;
         if self.system.disclosure().is_some_and(|d| d.host_operated) {
             let space = log.space;
             self.endpoint()

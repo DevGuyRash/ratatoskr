@@ -93,6 +93,7 @@ struct Inner<P, J> {
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
+    after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
@@ -141,6 +142,7 @@ where
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
+                after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
@@ -183,6 +185,11 @@ where
 
     pub fn key(&self) -> VerifyingKey {
         self.inner.key.verifying_key()
+    }
+
+    /// Advance decision time at the journal commit, before returning its acknowledgment.
+    pub fn advance_after_next_attempt(&self, clock: rtk_env::ManualClock, by: DurationMs) {
+        *self.inner.after_attempt.lock().unwrap() = Some((clock, by));
     }
 
     fn lease(&self) -> SequencerLease {
@@ -766,6 +773,12 @@ where
             &apply_nothing::<P::ApplyTxn>,
         )
         .await;
+        if result.is_ok()
+            && matches!(append.event, EvidenceEvent::Attempt(_))
+            && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()
+        {
+            clock.advance(by);
+        }
         match result {
             Ok(AppendOutcome::Committed(head)) => Frame::wrap(
                 corr,
