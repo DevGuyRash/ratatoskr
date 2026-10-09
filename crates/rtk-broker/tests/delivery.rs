@@ -386,6 +386,13 @@ async fn burn_after_queueing(env: Env) {
     }
     let last = send_text(&mut alice, space, 1, b"burned last").await;
     items_through(&mut alice, last.annotation.statement.seq.0, WAIT).await;
+    let register_rows = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id = $1",
+            &[SqlParam::Bytes(space.as_bytes().to_vec())],
+        )
+        .await;
     // Every burn is acknowledged before Bob fetches anything.
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &early)).await).unwrap();
     for accepted in &later {
@@ -393,6 +400,16 @@ async fn burn_after_queueing(env: Env) {
             .unwrap();
     }
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &last)).await).unwrap();
+    assert_eq!(
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM registers WHERE space_id = $1",
+            &[SqlParam::Bytes(space.as_bytes().to_vec())]
+        )
+        .await,
+        register_rows - 72,
+        "each burn replaces its candidate list and delivered-recipient row with one durable history"
+    );
 
     let mut bodies = Vec::new();
     let mut notices = 0;

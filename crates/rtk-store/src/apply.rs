@@ -41,6 +41,13 @@ pub trait ApplyTxn: Send {
         key: DedupKey,
         value: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Removes obsolete domain metadata in the same fenced transaction as its journaled
+    /// replacement. An absent key is inert, including during replay.
+    fn delete_sequenced(
+        &mut self,
+        table: crate::StateTable,
+        key: DedupKey,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     fn put_claim(&mut self, claim: crate::SeqClaim)
     -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.

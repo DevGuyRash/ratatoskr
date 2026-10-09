@@ -1098,6 +1098,27 @@ fn apply_authority<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> A
                 store_encode(&delivery)?,
             )
             .await?;
+            if delivery.burned {
+                // The journaled history now owns these decisions, including on restore.
+                // Reclaim the per-recipient rows and candidate list atomically with it.
+                let candidates_key = crate::delivery_outcome::candidates_key(delivery.target.seq);
+                let mut devices = tx
+                    .get_sequenced(StateTable::Registers, candidates_key)
+                    .await?
+                    .map(|bytes| decode::<BTreeSet<DeviceId>>(&bytes).map_err(store_invalid))
+                    .transpose()?
+                    .unwrap_or_default();
+                devices.extend(delivery.delivered);
+                for device in devices {
+                    tx.delete_sequenced(
+                        StateTable::Registers,
+                        crate::delivery_outcome::recipient_key(delivery.target.seq, device),
+                    )
+                    .await?;
+                }
+                tx.delete_sequenced(StateTable::Registers, candidates_key)
+                    .await?;
+            }
         }
         match &event {
             AuthorityEvent::Revocation { target, at, .. } => {

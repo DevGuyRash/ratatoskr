@@ -1159,6 +1159,24 @@ impl ApplyTxn for PgApplyTxn {
                 .await;
         client.finish(&mut self.client, result)
     }
+    async fn delete_sequenced(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let space = space_scope(self.head.scope)?;
+            client
+                .execute(
+                    &format!("DELETE FROM {} WHERE space_id=$1 AND key=$2", table.name()),
+                    &[&space_bytes(space), &key.0.as_slice()],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),

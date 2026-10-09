@@ -599,6 +599,19 @@ impl ApplyTxn for SqliteApplyTxn {
             .call(move |db| write_state(db, space_scope(scope)?, table, key, &value))
             .await
     }
+    async fn delete_sequenced(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    &format!("DELETE FROM {} WHERE space_id=?1 AND key=?2", table.name()),
+                    params![space_scope(scope)?.as_bytes(), key.0],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn put_claim(&mut self, claim: SeqClaim) -> StoreResult<()> {
         let scope = self.head.scope;
         self.session
