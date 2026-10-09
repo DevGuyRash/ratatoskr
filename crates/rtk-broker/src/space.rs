@@ -1943,6 +1943,7 @@ where
             if crate::wire::classify(record, seq, recipient) == crate::wire::ViewClass::Skip {
                 continue;
             }
+            if txn.get_cursor(recipient.device).await?.is_some_and(|cursor| cursor >= seq) { continue; }
             let pending = self.pending.entry(recipient.device).or_insert(0);
             if *pending >= limit {
                 continue;
