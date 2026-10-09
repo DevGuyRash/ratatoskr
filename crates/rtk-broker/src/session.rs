@@ -1190,7 +1190,7 @@ impl Outbox {
         if shared.journals.mode() == crate::journal::ServingMode::FailClosed {
             // Like CursorRead, recovery reads return the surviving stored log without
             // recording a delivery decision or requiring a writable sequencer lease (§19).
-            return Ok(false);
+            return Ok(shared.journals.journaled_burns(space).await?.contains(&seq));
         }
         Ok(!delivery_allowed(shared, space, seq, sub.recipient).await?)
     }
@@ -2150,6 +2150,15 @@ where
         .primary
         .read_space_from(read.space, from, max)
         .await?;
+    let recovery_burns = if shared.journals.mode() == crate::journal::ServingMode::FailClosed
+        || shared
+            .journals
+            .needs_repair(rtk_proto::Scope::Space(read.space))
+    {
+        Some(shared.journals.journaled_burns(read.space).await?)
+    } else {
+        None
+    };
     // One read answers at most a response body's worth of records (always at least one); the
     // reader continues from `through`, so a read never amplifies into an unbounded response.
     let budget = shared.limits.max_body_bytes;
@@ -2165,12 +2174,11 @@ where
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
-            if shared.journals.mode() != crate::journal::ServingMode::FailClosed
-                && !shared
-                    .journals
-                    .needs_repair(rtk_proto::Scope::Space(read.space))
-                && !delivery_allowed(shared, read.space, item.seq, recipient).await?
-            {
+            let allowed = match &recovery_burns {
+                Some(burns) => !burns.contains(&item.seq),
+                None => delivery_allowed(shared, read.space, item.seq, recipient).await?,
+            };
+            if !allowed {
                 continue;
             }
             wanted.push((item.seq, item.generation, record, class));

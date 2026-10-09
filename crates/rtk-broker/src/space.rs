@@ -2460,6 +2460,11 @@ where
 
     async fn deliver_batch(&mut self, requests: &[(Recipient, Seq)]) -> BrokerResult<Vec<bool>> {
         self.shared.journals.require_not_fail_closed()?;
+        // This branch bypasses `handle`: settle committed authority work before any release
+        // decision and publish its notices, just as other state-dependent commands do.
+        if self.shared.journals.needs_repair(Scope::Space(self.space)) {
+            self.refresh().await?;
+        }
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let mut tx = self.begin(lease).await?;

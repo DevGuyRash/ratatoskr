@@ -429,6 +429,34 @@ where
             .contains(&scope)
     }
 
+    /// Recovery reads must honor burns at their durable commit point even when the primary
+    /// cannot apply them. Read the journal itself; unavailable evidence never permits release.
+    pub(crate) async fn journaled_burns(
+        &self,
+        space: SpaceId,
+    ) -> BrokerResult<BTreeSet<rtk_types::Seq>> {
+        let mut burns = BTreeSet::new();
+        let mut from = 1;
+        loop {
+            let entries = self
+                .authority
+                .read_from(Scope::Space(space), from, 128)
+                .await
+                .map_err(journal_error)?;
+            let Some(last) = entries.last() else { break };
+            from = last
+                .position()
+                .checked_add(1)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+            for entry in entries {
+                if let AuthorityEvent::Burn(notice) = authority_record(entry.body())?.0 {
+                    burns.insert(notice.seq);
+                }
+            }
+        }
+        Ok(burns)
+    }
+
     /// Repair `scope` if it needs it; `journal-unavailable` while it cannot be.
     pub(crate) async fn settle(&self, scope: Scope) -> BrokerResult<()> {
         if self.needs_repair(scope) {

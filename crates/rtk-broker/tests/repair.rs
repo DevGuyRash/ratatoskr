@@ -613,6 +613,7 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
+        unapplied_burn(Env::new(backend).await.unwrap()).await;
         cancelled_send(Env::new(backend).await.unwrap()).await;
         unavailable_poll(Env::new(backend).await.unwrap()).await;
         if let Some(env) = Env::new(backend).await {
@@ -715,6 +716,102 @@ async fn cancelled_send(env: Env) {
     );
     assert_eq!(next.annotation.statement.seq.0, seq + 1);
     online.close().await;
+    broker.stop().await;
+}
+
+/// SEC-8.5-SEQUENCER-BURN and §19: both the initial apply and automatic repair fail after
+/// the journal append. Cursor recovery and an already subscribed HTTPS recipient must never
+/// release that ciphertext, and the next delivery batch must repair and publish the notice.
+async fn unapplied_burn(env: Env) {
+    use rtk_proto::{BurnRequest, Cursor, Frame, SessionResume, Signed};
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let reader_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let (space, added) = space_with(&mut owner, &mut [&mut reader]).await;
+    reader.close().await;
+    let mut https = Https::new(broker.addr, &env.ca);
+    https.establish(&reader_id).await.unwrap();
+    https
+        .frames(vec![
+            Frame::wrap(
+                1,
+                &SessionResume {
+                    cursors: vec![Cursor {
+                        space,
+                        after: Seq(added),
+                    }],
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    assert!(https.poll(50).await.is_empty());
+    let burned = send_text(&mut owner, space, 1, b"must never escape").await;
+    let kept = send_text(&mut owner, space, 1, b"surviving ciphertext").await;
+    items_through(&mut owner, kept.annotation.statement.seq.0, WAIT).await;
+    let target = burned.annotation.statement.message_ref();
+    failpoints::set("journal.after_domain_write", Action::Error);
+    let reply = owner
+        .call(&rtk_broker::wire::BurnSubmit {
+            request: Signed::sign(
+                BurnRequest {
+                    target,
+                    requester: owner_id.device,
+                    requested_at: now(),
+                },
+                &owner_id.key,
+            )
+            .unwrap(),
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+    // Application remains broken: recovery reads consult the committed journal itself.
+    let frames = https
+        .frames(vec![
+            Frame::wrap(
+                2,
+                &CursorRead {
+                    space,
+                    after: Seq(added),
+                    max: 16,
+                },
+            )
+            .unwrap(),
+        ])
+        .await;
+    assert!(frames.iter().any(|f| f.open::<CursorEnd>().is_ok()));
+    let bodies: Vec<_> = frames
+        .iter()
+        .filter_map(Item::from_frame)
+        .filter_map(|i| i.body())
+        .collect();
+    assert_eq!(bodies, vec![b"surviving ciphertext".to_vec()]);
+    failpoints::remove("journal.after_domain_write");
+    // No intervening command repairs the actor: the Deliver batch itself must do so.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut bodies = Vec::new();
+    let mut noticed = false;
+    while !noticed || bodies.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "burn notice and surviving item arrive"
+        );
+        for item in https.poll(100).await.iter().filter_map(Item::from_frame) {
+            noticed |= matches!(item, Item::Notice(_));
+            bodies.extend(item.body());
+        }
+    }
+    assert_eq!(bodies, vec![b"surviving ciphertext".to_vec()]);
+    assert_eq!(
+        broker
+            .running
+            .delivery_outcome(target, reader_id.device)
+            .await,
+        Some(rtk_retention::copy::CopyState::BurnedBeforeDelivery)
+    );
+    owner.close().await;
     broker.stop().await;
 }
 
