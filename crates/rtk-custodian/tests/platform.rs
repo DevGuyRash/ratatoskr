@@ -414,7 +414,7 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
             password.as_bytes(),
         )
         .await;
-        let gate = Gate::start(&env, c).await;
+        let gate = Gate::start(&env, c.clone()).await;
         let server = async {
             let (mut tcp, _) = listener.accept().await.unwrap();
             if smtp {
@@ -504,6 +504,11 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 tls.write_all(b"* 1 FETCH (UID 7 BODY[] {5}\r\nhello)\r\nfetch OK done\r\n")
                     .await
                     .unwrap();
+                let mut byte = [0];
+                assert!(
+                    matches!(tls.read(&mut byte).await, Ok(0) | Err(_)),
+                    "retiring the mailbox credential closes TLS"
+                );
             }
         };
         let client = async {
@@ -529,6 +534,19 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                         .unwrap(),
                     b"hello"
                 );
+                c.burn(p.handle).await.unwrap();
+                let answer = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &request,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                assert!(matches!(answer.result, UseResult::Refused(_)));
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(25), async {
@@ -600,7 +618,7 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
             token.as_bytes(),
         )
         .await;
-        let gate = Gate::start(&env, c).await;
+        let gate = Gate::start(&env, c.clone()).await;
         let delivered = tokio::sync::Notify::new();
         let heartbeat_observed = tokio::sync::Notify::new();
         let server = async {
@@ -621,6 +639,14 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 let ack: serde_json::Value = serde_json::from_slice(&ack.into_data()).unwrap();
                 assert_eq!(ack, json!({"envelope_id":"env-1"}));
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"events_api","envelope_id":"env-2","payload":{"event_id":"event-2"}}).to_string().into())).await.unwrap();
+                assert!(
+                    matches!(
+                        ws.next().await,
+                        None | Some(Err(_))
+                            | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                    ),
+                    "revoking the socket credential closes it"
+                );
             } else {
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(
                     json!({"op":10,"d":{"heartbeat_interval":100}})
@@ -686,6 +712,25 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 assert_eq!(resume["d"]["seq"], 1);
                 for sequence in [2, 3] {
                     resumed.send(tokio_tungstenite::tungstenite::Message::Text(json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE","d":{"id":format!("message-{sequence}"),"content":"replayed"}}).to_string().into())).await.unwrap();
+                }
+                loop {
+                    match resumed.next().await {
+                        None
+                        | Some(Err(_))
+                        | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => break,
+                        Some(Ok(message)) => {
+                            assert_eq!(
+                                serde_json::from_slice::<serde_json::Value>(&message.into_data())
+                                    .unwrap()["op"],
+                                1
+                            );
+                            let _ = resumed
+                                .send(tokio_tungstenite::tungstenite::Message::Text(
+                                    json!({"op":11,"d":null}).to_string().into(),
+                                ))
+                                .await;
+                        }
+                    }
                 }
             }
         };
@@ -769,6 +814,23 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                     assert_eq!(replay["cursor"]["sequence"], expected);
                 }
             }
+            if platform == "slack" {
+                c.revoke(p.handle).await.unwrap();
+            } else {
+                c.burn(p.handle).await.unwrap();
+            }
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &request,
+                    UseEffect::Internal,
+                    &env,
+                ))
+                .await;
+            assert!(matches!(answer.result, UseResult::Refused(_)));
         };
         tokio::time::timeout(std::time::Duration::from_secs(25), async {
             tokio::join!(server, client);

@@ -9,6 +9,11 @@ pub(super) struct Session {
     delivered: Option<(Cursor, Vec<u8>)>,
     tasks: tokio::task::JoinSet<()>,
 }
+impl Session {
+    pub(super) async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+    }
+}
 impl Drop for Session {
     fn drop(&mut self) {
         self.tasks.abort_all();

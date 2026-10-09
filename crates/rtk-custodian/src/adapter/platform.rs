@@ -392,41 +392,89 @@ enum Session {
     Mailbox(mail::Session),
 }
 struct Slot {
+    handle: SecretHandleId,
+    stop: tokio::sync::watch::Sender<bool>,
     touched: Timestamp,
     session: Arc<tokio::sync::Mutex<Option<Session>>>,
 }
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Slot>>);
+pub(crate) struct Sessions(Mutex<SessionRegistry>);
+#[derive(Default)]
+struct SessionRegistry {
+    slots: BTreeMap<[u8; 32], Slot>,
+    retired: std::collections::BTreeSet<SecretHandleId>,
+}
 impl Sessions {
     fn slot(
         &self,
         key: [u8; 32],
+        handle: SecretHandleId,
         now: Timestamp,
-    ) -> Result<Arc<tokio::sync::Mutex<Option<Session>>>> {
-        let mut slots = self
+    ) -> Result<(
+        Arc<tokio::sync::Mutex<Option<Session>>>,
+        tokio::sync::watch::Receiver<bool>,
+    )> {
+        let mut registry = self
             .0
             .lock()
             .map_err(|_| Error::failed("session registry"))?;
+        if registry.retired.contains(&handle) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let slots = &mut registry.slots;
         slots.retain(|_, s| {
             Arc::strong_count(&s.session) > 1
                 || now.saturating_since(s.touched) < rtk_types::DurationMs::from_mins(5)
         });
         if let Some(slot) = slots.get_mut(&key) {
             slot.touched = now;
-            return Ok(slot.session.clone());
+            return Ok((slot.session.clone(), slot.stop.subscribe()));
         }
         if slots.len() >= 64 {
             return Err(Outcome::Overloaded.into());
         }
         let session = Arc::new(tokio::sync::Mutex::new(None));
+        let (stop, stopped) = tokio::sync::watch::channel(false);
         slots.insert(
             key,
             Slot {
+                handle,
+                stop,
                 touched: now,
                 session: session.clone(),
             },
         );
-        Ok(session)
+        Ok((session, stopped))
+    }
+    pub(crate) async fn retire(&self, handle: SecretHandleId) -> Result<()> {
+        let sessions = {
+            let mut registry = self
+                .0
+                .lock()
+                .map_err(|_| Error::failed("session registry"))?;
+            registry.retired.insert(handle);
+            let keys: Vec<_> = registry
+                .slots
+                .iter()
+                .filter(|(_, s)| s.handle == handle)
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| registry.slots.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for slot in &sessions {
+            slot.stop.send_replace(true);
+        }
+        for slot in sessions {
+            if let Some(session) = slot.session.lock().await.take() {
+                match session {
+                    Session::Socket(mut socket) => socket.shutdown().await,
+                    Session::Mailbox(mailbox) => drop(mailbox),
+                }
+            }
+        }
+        Ok(())
     }
 }
 impl Custodian {
@@ -478,21 +526,29 @@ impl Custodian {
                     &plan.gateway,
                     plan.gateway_pin,
                 ))?);
-                let slot = self.inner.platform_sessions.slot(key, self.now())?;
+                let (slot, mut stopped) =
+                    self.inner.platform_sessions.slot(key, handle, self.now())?;
                 let mut held = slot
                     .try_lock()
                     .map_err(|_| Error::from(Outcome::Overloaded))?;
                 // On cancellation/error, the removed session drops, including its TLS socket.
                 let session = held.take();
-                let (session, body) = match &plan.request {
-                    Request::Mailbox { .. } => {
-                        self.platform_mailbox(plan, destination, value, session)
-                            .await?
-                    }
-                    _ => {
-                        self.platform_socket(plan, destination, value, session)
-                            .await?
-                    }
+                let operation = async {
+                    Ok::<_, Error>(match &plan.request {
+                        Request::Mailbox { .. } => {
+                            self.platform_mailbox(plan, destination, value, session)
+                                .await?
+                        }
+                        _ => {
+                            self.platform_socket(plan, destination, value, session)
+                                .await?
+                        }
+                    })
+                };
+                let (session, body) = tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stop| *stop) => return Err(Outcome::PolicyDenied.into()),
+                    result = operation => result?,
                 };
                 *held = Some(session);
                 (200, Zeroizing::new(body))

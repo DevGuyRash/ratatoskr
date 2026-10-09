@@ -99,7 +99,10 @@ impl Custodian {
             )?;
             Ok(())
         })
-        .await
+        .await?;
+        #[cfg(feature = "adapter-platform")]
+        self.inner.platform_sessions.retire(handle).await?;
+        Ok(())
     }
 
     /// The handle as this custodian shows it now.
