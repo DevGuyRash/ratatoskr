@@ -1114,6 +1114,24 @@ async fn registry_install_is_authenticated_and_never_grants_publish() {
         import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
         let cell = Cell::register(&custodian, env.now()).await;
         let gate = Gate::start(&env, custodian.clone(), &creator).await;
+        for version in [".", ".."] {
+            let answer = gate
+                .call(cell.call(
+                    &creator,
+                    &p,
+                    &clause.name,
+                    &params(&[("package", text(package)), ("version", text(version))]),
+                    UseEffect::Internal,
+                    None,
+                    env.now(),
+                ))
+                .await;
+            assert_eq!(
+                refusal(&answer),
+                rtk_custodian::adapter::schema::outside().outcome
+            );
+        }
+        assert!(fake.seen().is_empty());
         let args = params(&[("package", text(package)), ("version", text("1.2.3"))]);
         let answer = gate
             .call(cell.call(

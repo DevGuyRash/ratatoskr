@@ -1805,3 +1805,49 @@ fn reflection_harness_checks_volatile_fields_released_by_twinless_reads() {
     .unwrap();
     assert_eq!(report.broken, vec!["request_id"]);
 }
+
+#[tokio::test]
+async fn dot_segments_cannot_leave_the_reviewed_http_template() {
+    let world = World::start(true).await;
+    let (policy, _) = world
+        .secret(
+            vec![get_order(world.fake.destination(), MraClass::Mra3, None)],
+            None,
+        )
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    for order in [".", ".."] {
+        let answer = world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &policy,
+                "bound:acme-http:get_order",
+                &params(&[("order", text(order))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            ))
+            .await;
+        assert_eq!(
+            refusal(&answer),
+            rtk_custodian::adapter::schema::outside().outcome
+        );
+    }
+    assert!(world.fake.seen().is_empty());
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &policy,
+                "bound:acme-http:get_order",
+                &params(&[("order", text("order.1"))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            ))
+            .await,
+    );
+    assert_eq!(world.fake.seen()[0].path, "/v1/orders/order.1");
+}

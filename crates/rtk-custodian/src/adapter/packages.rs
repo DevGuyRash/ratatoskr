@@ -80,6 +80,7 @@ fn fields<'a>(input: &'a PlanInput<'_>) -> Result<(&'a str, &'a str)> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'.' | b'_' | b'-'))
         || version.is_empty()
+        || matches!(version.as_str(), "." | "..")
         || version.len() > 128
         || !version
             .bytes()

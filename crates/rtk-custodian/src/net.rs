@@ -84,6 +84,9 @@ impl Custodian {
         if target.origin().as_str() != rtk_net::Destination::parse(origin)?.origin().as_str() {
             return Err(Error::denied("request left the pinned origin"));
         }
+        if target.url().strip_prefix(target.origin().as_str()) != Some(plan.path.as_str()) {
+            return Err(crate::adapter::schema::outside());
+        }
         let mut request = HttpRequest::new(
             plan.method.clone(),
             target,

@@ -666,6 +666,15 @@ fn generate(s: &Schema) -> String {
             o,
             "            if params.len() != {expected} {{ return Err(outside()); }}"
         );
+        if let Some(template) = &op.path {
+            for name in path_params(template) {
+                let _ = writeln!(
+                    o,
+                    "            if matches!(params.get({}), Some(rtk_secrets::policy::Parameter::Text(s)) if s == \".\" || s == \"..\") {{ return Err(outside()); }}",
+                    lit(&name)
+                );
+            }
+        }
         let _ = writeln!(o, "            Ok(Self {{");
         for (i, p) in op.params.iter().enumerate() {
             let spec = format!(
