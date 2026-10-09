@@ -144,6 +144,10 @@ vrf-rfc9381 = { version = "=0.0.7", default-features = false, features = ["edwar
 qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
+time = { version = "0.3", default-features = false, features = ["std"] }
+russh = { version = "=0.64.1", default-features = false, features = ["aws-lc-rs"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+stringprep = { version = "0.1", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

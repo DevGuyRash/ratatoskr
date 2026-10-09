@@ -667,3 +667,39 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** a local confusables table (rejected: it would drift from UTS #39); Unicode normalization alone (does not detect cross-script confusables).
 - **Attack surface:** consumes untrusted Unicode but is a `no_std`, `unsafe_code`-free table lookup with no I/O; namespace code limits the input through PRECIS and stores only the normalized form/skeleton.
 - **Features:** `default-features = false`; skeleton and security-profile modules only.
+
+### `time`
+
+- **Version · license:** 0.3.55 · `MIT OR Apache-2.0`
+- **Why:** UTC calendar formatting of the injected timestamp for the custodian's AWS SigV4 signing scope; no wall-clock access is used by the adapter.
+- **Alternatives considered:** a local Gregorian calendar implementation (unnecessary protocol risk); enabling a second date library for one formatter.
+- **Attack surface:** bounded conversion of a supplied Unix timestamp; no network, credential storage, or parsing of secret values. This version is already in the workspace's TLS certificate dependency tree.
+- **Features:** `default-features = false`; `std`. It is optional in `rtk-custodian`, enabled only by `adapter-aws`.
+
+### Custodian git object helper (runtime programs)
+
+The `adapter-git` feature uses the installed `/usr/bin/git` to decode and validate Git pack objects, including deltas, in a fresh temporary bare object database. `/usr/bin/prlimit` bounds its address space to 256 MiB, CPU to 5 seconds, and file size to 16 MiB; the parent enforces a 10-second deadline and bounded pipes. Hooks, credential helpers, network protocols, inherited configuration and inherited environment are disabled. Neither program receives a credential, and no shell is used. Missing helpers return `capability-absent`; this construction is currently available on Linux. The alternatives were a new Git pack implementation or adding the complete `gix` pack/object stack solely for canonical comparison. The attack surface is the installed Git parser handling untrusted, size-capped pack data; deployments must keep that executable patched. Temporary object databases are deleted when the operation ends.
+
+### `russh`
+
+- **Version · license:** 0.64.1 · `Apache-2.0`.
+- **Why:** adopted SSH transport, host-key verification and channel framing for the custodian's proxying MRA-1 client (DEC-E1-SSH), with no agent socket or forwarding interface.
+- **Alternatives considered:** launching OpenSSH with a credential file or agent socket would expand the credential boundary; a local SSH protocol implementation would be less reviewable.
+- **Attack surface:** remote SSH packets and unencrypted Ed25519 private-key parsing. The custodian pins the host key before authentication, caps channel buffers and bytes, owns the transport bridge, and signs the user-authentication transcript on ComputePool. Russh's own protocol task terminates when that bridge closes. Maintained by the russh project; adopted native crypto is aws-lc-rs, already used by rtk-net.
+- **Features:** `default-features = false`; `aws-lc-rs`. Optional under `adapter-ssh`; no RSA, DSA or legacy cipher feature. Russh 0.64 requires ssh-key 0.7 and its RustCrypto generation; exact unavoidable older-version exceptions are recorded in `deny.toml`.
+
+### `pbkdf2`
+
+- **Version · license:** 0.13 · `MIT OR Apache-2.0`.
+- **Why:** PostgreSQL SCRAM-SHA-256 salted password derivation, using the same SHA-256/HMAC generation as rtk-crypto.
+- **Alternatives considered:** reimplementing PBKDF2 or using the general PostgreSQL client (which accepts weaker password methods) would enlarge the reviewed authentication boundary.
+- **Attack surface:** a server-supplied salt and iteration count, bounded to 8–64 bytes and 4,096–100,000 iterations before ComputePool. RustCrypto implementation with no I/O; derived values remain zeroizing.
+- **Features:** `default-features = false`; `hmac`. Optional under `adapter-postgres`.
+
+### `stringprep`
+
+- **Version · license:** 0.1 · `MIT OR Apache-2.0`.
+- **Why:** PostgreSQL's SASLprep password normalization, including its specified original-byte fallback when normalization fails.
+- **Alternatives considered:** handwritten Unicode tables or omitting normalization would break real PostgreSQL credentials.
+- **Attack surface:** bounded in-custodian password text; no I/O, logging or serialization. The normalized result is immediately held in a zeroizing buffer. Maintained within the rust-postgres ecosystem, already transitive through postgres-protocol.
+- **Features:** `default-features = false`. Optional under `adapter-postgres`.
