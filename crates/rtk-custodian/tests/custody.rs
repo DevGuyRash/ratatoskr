@@ -958,6 +958,7 @@ async fn recognizable_import_patterns_have_no_leakage_budget() {
     let creator = Creator::new(1);
     for value in [
         "Aa".repeat(16),
+        format!("unrecognized-prefix_{}", "Aa".repeat(16)),
         "Password123Password123Password123!".into(),
         "Abcdefghijklmnopqrstuvwxyz0123456789".into(),
     ] {

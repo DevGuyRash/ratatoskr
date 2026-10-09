@@ -115,7 +115,19 @@ fn patterned(value: &[u8]) -> bool {
         return true;
     }
     let lower = zeroize::Zeroizing::new(value.to_ascii_lowercase());
-    if (1..=lower.len() / 2).any(|period| {
+    // Check short repeated runs even after an unrecognized public prefix. Keep
+    // candidate periods bounded so a near-repetition cannot cause quadratic work.
+    if lower.windows(16).any(|window| {
+        (1..=8).any(|period| {
+            window[period..]
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == window[i % period])
+        })
+    }) {
+        return true;
+    }
+    if (1..=(lower.len() / 2).min(64)).any(|period| {
         lower[period..]
             .iter()
             .enumerate()

@@ -71,7 +71,7 @@ async fn a_veiled_run_releases_one_charged_symbol_and_nothing_else() {
     let custodian = custodian_with_cells(&env, seen.clone(), 2).await;
     let creator = Creator::new(1);
     let policy = veiled_policy(&creator, &custodian, &env);
-    let value = b"acme_0123456789abcdef0123456789abcdef".to_vec();
+    let value = format!("acme_{}", data_encoding::HEXLOWER.encode(&random32())).into_bytes();
     import(&custodian, &creator, &policy, &value, env.now()).await;
     let cell = Cell::register(&custodian, env.now()).await;
     let run = || {
