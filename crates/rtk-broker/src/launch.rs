@@ -381,10 +381,20 @@ where
         }
         None => None,
     };
-    let push = Arc::new(ProviderPush::new(
-        config.push.apns_credentials.is_some(),
-        fcm,
-    ));
+    let apns = match &config.push.apns_credentials {
+        Some(path) => Some(crate::push::Apns::new(
+            config.state_path(path),
+            config
+                .push
+                .apns_topic
+                .as_deref()
+                .ok_or_else(|| BrokerError::Config("APNs: apns_topic is required".into()))?,
+            Fcm::network(clock.clone())?,
+            crate::push::APNS_ENDPOINT,
+        )?),
+        None => None,
+    };
+    let push = Arc::new(ProviderPush::new(apns, fcm));
     let broker = BrokerBuilder::new(
         primary,
         authority,

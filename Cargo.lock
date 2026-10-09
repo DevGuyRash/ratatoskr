@@ -5408,6 +5408,7 @@ dependencies = [
  "data-encoding",
  "deadpool-postgres",
  "futures",
+ "h2",
  "http",
  "http-body-util",
  "hyper",

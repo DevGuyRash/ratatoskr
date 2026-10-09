@@ -4,6 +4,7 @@
 //! MLS framing.
 #![allow(dead_code)]
 
+pub mod apns;
 pub mod fcm;
 pub mod peers;
 
@@ -739,7 +740,7 @@ impl Env {
         let leases = Leases::single(keys.broker_id());
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
-            None => Arc::new(rtk_broker::ProviderPush::new(false, None)),
+            None => Arc::new(rtk_broker::ProviderPush::new(None, None)),
         };
         let broker = BrokerBuilder::new(
             primary,

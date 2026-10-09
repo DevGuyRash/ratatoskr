@@ -9,9 +9,9 @@
 //! The provider transports need operator credentials: without them, registration answers
 //! `capability-absent` and nothing is substituted. FCM runs over its HTTP v1 API as a service
 //! account ([`Fcm`]), through `rtk-net` like all egress, and is exercised against a conforming
-//! fake (architecture §10). APNs's provider API is HTTP/2-only (negotiated by ALPN `h2`), which
-//! `rtk-net`'s egress client does not speak, so APNs registrations answer `capability-absent`
-//! even with credentials configured. [`RecordingPush`] records pings for tests.
+//! fake (architecture §10). APNs uses `Network::send_http2` with ALPN `h2` and the same TLS 1.3
+//! profile. Its provider token is read from the configured file handle at dispatch time, so
+//! rotation needs no restart. [`RecordingPush`] records pings for tests.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -305,21 +305,133 @@ impl Fcm {
     }
 }
 
-/// APNs and FCM as configured. Without credentials every registration is `capability-absent`.
-/// FCM pings go through [`Fcm`]; APNs registrations answer `capability-absent` even with
-/// credentials configured (this build's egress client has no HTTP/2), rather than being
-/// accepted and silently dropped.
+/// The production APNs provider API.
+pub const APNS_ENDPOINT: &str = "https://api.push.apple.com";
+
+/// Content-free background APNs notifications over the checked HTTP/2 network profile.
+/// Configuration retains only the provider-token file handle and the public application topic.
+pub struct Apns {
+    provider_token_file: std::path::PathBuf,
+    topic: HeaderValue,
+    network: rtk_net::Network,
+    endpoint: String,
+}
+impl Apns {
+    pub fn new(
+        provider_token_file: std::path::PathBuf,
+        topic: &str,
+        network: rtk_net::Network,
+        endpoint: &str,
+    ) -> BrokerResult<Self> {
+        let invalid =
+            || BrokerError::Config("APNs: unusable token handle, topic or endpoint".into());
+        if !provider_token_file.is_file() || topic.is_empty() || topic.len() > 255 {
+            return Err(invalid());
+        }
+        let topic = HeaderValue::from_str(topic).map_err(|_| invalid())?;
+        rtk_net::Destination::parse(endpoint).map_err(|_| invalid())?;
+        Ok(Self {
+            provider_token_file,
+            topic,
+            network,
+            endpoint: endpoint.trim_end_matches('/').into(),
+        })
+    }
+
+    async fn send(&self, registration: &[u8], broker: BrokerId) -> Result<(), Outcome> {
+        use tokio::io::AsyncReadExt;
+        let device_token = std::str::from_utf8(registration).map_err(|_| Outcome::Malformed)?;
+        if !apns_registration(registration) {
+            return Err(Outcome::Malformed);
+        }
+        let file = tokio::fs::File::open(&self.provider_token_file)
+            .await
+            .map_err(|_| Outcome::CapabilityAbsent)?;
+        let mut token = Zeroizing::new(Vec::new());
+        file.take(8193)
+            .read_to_end(&mut token)
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        if token.len() > 8192 {
+            return Err(Outcome::Malformed);
+        }
+        let token = std::str::from_utf8(&token)
+            .map_err(|_| Outcome::Malformed)?
+            .trim();
+        if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(Outcome::Malformed);
+        }
+        let value = Zeroizing::new(format!("bearer {token}"));
+        let mut authorization = HeaderValue::from_str(&value).map_err(|_| Outcome::Malformed)?;
+        authorization.set_sensitive(true);
+        let url = format!("{}/3/device/{device_token}", self.endpoint);
+        let destination = rtk_net::Destination::parse(&url).map_err(|_| Outcome::Malformed)?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(AUTHORIZATION, authorization);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert("apns-topic", self.topic.clone());
+        headers.insert("apns-push-type", HeaderValue::from_static("background"));
+        headers.insert("apns-priority", HeaderValue::from_static("5"));
+        headers.insert("apns-expiration", HeaderValue::from_static("0"));
+        let body = json!({ "aps": { "content-available": 1 }, "broker": data_encoding::HEXLOWER.encode(broker.as_bytes()) });
+        let response = self
+            .network
+            .send_http2(
+                rtk_net::HttpRequest {
+                    method: Method::POST,
+                    destination,
+                    headers,
+                    body: Zeroizing::new(body.to_string().into_bytes()),
+                },
+                rtk_net::Limits {
+                    request_bytes: 4096,
+                    response_bytes: 4096,
+                    ..rtk_net::Limits::default()
+                },
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        match response.status.as_u16() {
+            200 => Ok(()),
+            410 => Err(Outcome::NotFound),
+            400 if serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                })
+                .is_some_and(|reason| {
+                    matches!(reason.as_str(), "BadDeviceToken" | "DeviceTokenNotForTopic")
+                }) =>
+            {
+                Err(Outcome::NotFound)
+            }
+            _ => Err(Outcome::TargetUnavailable),
+        }
+    }
+}
+fn apns_registration(token: &[u8]) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_REGISTRATION
+        && token.len().is_multiple_of(2)
+        && token.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// APNs and FCM as configured. Missing credentials yield `capability-absent`.
 pub struct ProviderPush {
-    apns: bool,
+    apns: Option<Apns>,
     fcm: Option<Fcm>,
-    registrations: Mutex<BTreeMap<DeviceId, Zeroizing<Vec<u8>>>>,
+    registrations: Mutex<BTreeMap<(DeviceId, PushPlatform), Zeroizing<Vec<u8>>>>,
 }
 
 impl ProviderPush {
-    /// From the configured credentials: whether APNs's are configured, and FCM's transport.
-    pub fn new(apns_configured: bool, fcm: Option<Fcm>) -> Self {
+    /// From the providers constructed with configured credential handles.
+    pub fn new(apns: Option<Apns>, fcm: Option<Fcm>) -> Self {
         Self {
-            apns: apns_configured,
+            apns,
             fcm,
             registrations: Mutex::new(BTreeMap::new()),
         }
@@ -341,14 +453,18 @@ impl PushDispatcher for ProviderPush {
                 self.registrations
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(device, Zeroizing::new(token.to_vec()));
+                    .insert((device, platform), Zeroizing::new(token.to_vec()));
                 Ok(())
             }
-            PushPlatform::Apns if self.apns => {
-                tracing::warn!(
-                    "APNs credentials configured, but APNs needs HTTP/2, which this build's egress client does not speak"
-                );
-                Err(Outcome::CapabilityAbsent)
+            PushPlatform::Apns if self.apns.is_some() => {
+                if !apns_registration(token) {
+                    return Err(Outcome::Malformed);
+                }
+                self.registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((device, platform), Zeroizing::new(token.to_vec()));
+                Ok(())
             }
             PushPlatform::Apns | PushPlatform::Fcm => Err(Outcome::CapabilityAbsent),
         }
@@ -359,27 +475,37 @@ impl PushDispatcher for ProviderPush {
         ping: PushPing,
     ) -> Pin<Box<dyn Future<Output = Result<(), Outcome>> + Send + '_>> {
         Box::pin(async move {
-            let Some(fcm) = self
-                .fcm
-                .as_ref()
-                .filter(|_| ping.platform == PushPlatform::Fcm)
-            else {
-                return Err(Outcome::CapabilityAbsent);
-            };
             let registration = self
                 .registrations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ping.device)
+                .get(&(ping.device, ping.platform))
                 .cloned()
                 .ok_or(Outcome::CapabilityAbsent)?;
-            let sent = fcm.send(&registration, ping.broker).await;
+            let sent = match ping.platform {
+                PushPlatform::Apns => {
+                    self.apns
+                        .as_ref()
+                        .ok_or(Outcome::CapabilityAbsent)?
+                        .send(&registration, ping.broker)
+                        .await
+                }
+                PushPlatform::Fcm => {
+                    self.fcm
+                        .as_ref()
+                        .ok_or(Outcome::CapabilityAbsent)?
+                        .send(&registration, ping.broker)
+                        .await
+                }
+            };
             if sent == Err(Outcome::NotFound) {
-                // FCM dropped the registration (the app was uninstalled): so does the broker.
-                self.registrations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&ping.device);
+                // The provider dropped the registration: so does the broker.
+                let mut registrations =
+                    self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (ping.device, ping.platform);
+                if registrations.get(&key) == Some(&registration) {
+                    registrations.remove(&key);
+                }
             }
             sent
         })

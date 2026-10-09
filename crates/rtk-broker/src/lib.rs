@@ -91,7 +91,9 @@ pub use lease::Leases;
 pub use peer_trust::PeerKt;
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
-pub use push::{FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush};
+pub use push::{
+    APNS_ENDPOINT, Apns, FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush,
+};
 pub use router::{
     Authority, AuthorityChange, CommittedAuthority, FrameService, FrameSink, LinkRequest,
     LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,

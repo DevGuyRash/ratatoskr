@@ -503,8 +503,10 @@ pub struct PeerConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushConfig {
-    /// APNs provider credential file, if configured.
+    /// Handle to the APNs provider-token file; the value is read only at dispatch.
     pub apns_credentials: Option<PathBuf>,
+    /// Public application bundle ID authorized by the APNs provider token.
+    pub apns_topic: Option<String>,
     /// FCM service credential file, if configured.
     pub fcm_credentials: Option<PathBuf>,
 }

@@ -27,6 +27,7 @@ use rtk_types::{
 };
 
 on_both! {
+    apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
@@ -718,8 +719,7 @@ async fn push_pings(env: Env) {
 /// is pinged with a data message naming only the broker, nothing about the message, its space
 /// or its sender; the service account's signed assertion is accepted and its access token
 /// reused across pings; a registration FCM reports unregistered is dropped, so later wakes ping
-/// nothing; APNs, whose provider API needs HTTP/2, answers `capability-absent` even with
-/// credentials configured.
+/// nothing; the unconfigured APNs provider remains `capability-absent`.
 async fn push_fcm(env: Env) {
     let fake = common::fcm::FcmFake::start(&env.cert).await;
     let fcm = rtk_broker::Fcm::new(
@@ -730,7 +730,7 @@ async fn push_fcm(env: Env) {
     )
     .unwrap();
     let push: Arc<dyn rtk_broker::PushDispatcher> =
-        Arc::new(rtk_broker::ProviderPush::new(true, Some(fcm)));
+        Arc::new(rtk_broker::ProviderPush::new(None, Some(fcm)));
     let broker = env
         .start(Start {
             push: Some(push),
@@ -833,16 +833,15 @@ async fn push_fcm(env: Env) {
     broker.stop().await;
 }
 
-/// A broker process configured with an FCM service account key and APNs credentials accepts
-/// FCM registrations and answers APNs ones `capability-absent`; one given a damaged service
-/// account key refuses to start.
+/// Provider configuration carries file handles. Both configured providers accept registration;
+/// a damaged FCM credential file refuses startup.
 async fn push_configured(env: Env) {
     let fake = common::fcm::FcmFake::start(&env.cert).await;
     let state = env.path("state");
     std::fs::create_dir_all(&state).unwrap();
     private_file(&state.join("fcm.json"), &fake.service_account());
-    private_file(&state.join("apns.p8"), b"not read by this build");
-    let push = "[push]\nfcm_credentials = \"fcm.json\"\napns_credentials = \"apns.p8\"\n";
+    private_file(&state.join("apns.token"), &random16());
+    let push = "[push]\nfcm_credentials = \"fcm.json\"\napns_credentials = \"apns.token\"\napns_topic = \"test.app\"\n";
     let config = write_config(&env, &state, push);
     let process = Process::spawn(&config, None, false).await;
     let mut client = Client::connect(process.addr, &env.ca, &env.org.identity()).await;
@@ -851,10 +850,15 @@ async fn push_configured(env: Env) {
         token: b"token".to_vec(),
     };
     open_or_refusal::<Accepted>(&client.call(&register(PushPlatform::Fcm)).await).unwrap();
-    assert_eq!(
-        refused(&client.call(&register(PushPlatform::Apns)).await),
-        Outcome::CapabilityAbsent
-    );
+    open_or_refusal::<Accepted>(
+        &client
+            .call(&PushRegister {
+                platform: PushPlatform::Apns,
+                token: vec![b'a'; 64],
+            })
+            .await,
+    )
+    .unwrap();
     client.close().await;
     process.stop().await;
 
@@ -1059,4 +1063,102 @@ fn rtk_proto_membership() -> Spec {
         op_class: rtk_types::OpClass::Membership,
         ..Spec::text()
     }
+}
+
+async fn push_apns(env: Env) {
+    use rtk_broker::PushDispatcher;
+    let token = data_encoding::HEXLOWER.encode(&random16());
+    let path = env.path("apns.token");
+    private_file(&path, token.as_bytes());
+    let mut fake = common::apns::ApnsFake::start(&env.cert, token).await;
+    let apns = rtk_broker::Apns::new(
+        path.clone(),
+        "test.app",
+        fake.network(env.ca.cert_der()),
+        &fake.origin(),
+    )
+    .unwrap();
+    let push = Arc::new(rtk_broker::ProviderPush::new(Some(apns), None));
+    let broker = env
+        .start(Start {
+            push: Some(push.clone()),
+            limits: Limits {
+                wake_window_ms: 1,
+                ..Limits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    assert_eq!(
+        refused(
+            &member
+                .call(&PushRegister {
+                    platform: PushPlatform::Apns,
+                    token: b"../not-a-token".to_vec()
+                })
+                .await
+        ),
+        Outcome::Malformed
+    );
+    let device_token = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&random16()));
+    open_or_refusal::<Accepted>(
+        &member
+            .call(&PushRegister {
+                platform: PushPlatform::Apns,
+                token: device_token.as_bytes().to_vec(),
+            })
+            .await,
+    )
+    .unwrap();
+    member.close().await;
+    tokio::time::sleep(QUIET).await;
+    let wake = Spec::text().wake(WakeLevel::Normal, [member_id.principal]);
+    open_or_refusal::<SendAccepted>(
+        &send(&mut owner, space, &wake, b"private message never in push").await,
+    )
+    .unwrap();
+    let observed = fake.next().await;
+    assert_eq!(observed.status, 200);
+    assert_eq!(observed.path, format!("/3/device/{device_token}"));
+    assert_eq!(
+        observed.body,
+        serde_json::json!({"aps":{"content-available":1},"broker":data_encoding::HEXLOWER.encode(broker.id.as_bytes())})
+    );
+    let ping = rtk_broker::PushPing {
+        device: member_id.device,
+        platform: PushPlatform::Apns,
+        broker: broker.id,
+        at: now(),
+    };
+    let rotated = data_encoding::HEXLOWER.encode(&random16());
+    fake.rotate(rotated.clone());
+    private_file(&path, rotated.as_bytes());
+    assert_eq!(
+        push.ping(ping).await,
+        Ok(()),
+        "credential rotation is read through its handle"
+    );
+    assert_eq!(fake.next().await.status, 200);
+    private_file(&path, b"wrong provider token");
+    assert_eq!(push.ping(ping).await, Err(Outcome::Malformed));
+    private_file(&path, b"wrong-provider-token");
+    assert_eq!(push.ping(ping).await, Err(Outcome::TargetUnavailable));
+    assert_eq!(fake.next().await.status, 403);
+    private_file(&path, rotated.as_bytes());
+    fake.forget();
+    assert_eq!(push.ping(ping).await, Err(Outcome::NotFound));
+    assert_eq!(fake.next().await.status, 410);
+    assert_eq!(
+        push.ping(ping).await,
+        Err(Outcome::CapabilityAbsent),
+        "unregistered tokens are removed"
+    );
+    owner.close().await;
+    broker.stop().await;
+    fake.stop().await;
 }

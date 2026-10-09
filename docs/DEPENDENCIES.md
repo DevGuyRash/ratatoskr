@@ -355,7 +355,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `h2`
 
 - **Version · license:** 0.4.20 · `MIT`
-- **Why:** HTTP/2 for APNs through `rtk-net`'s pinned TLS 1.3 connections, with an explicitly owned connection future and bounded headers, bodies and deadlines; already used transitively by hyper.
+- **Why:** HTTP/2 for APNs through `rtk-net`'s pinned TLS 1.3 connections, with an explicitly owned connection future and bounded headers, bodies and deadlines; already used transitively by hyper. `rtk-broker` also uses it in tests for a local APNs sink that checks ALPN, authentication and content-free payloads.
 - **Alternatives considered:** hyper's HTTP/2 executor interface (requires ownership of internally spawned tasks); a first-party HTTP/2 parser (rejected by P16).
 - **Attack surface:** parses untrusted HTTP/2 frames and HPACK headers from policy-approved servers; bounds are enforced by the client builder and bounded response reads. Maintained by hyperium.
 - **Features:** `default-features = false`; none. Server support is used by local protocol tests.
