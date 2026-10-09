@@ -25,7 +25,7 @@ impl ChildProcess {
             .unwrap();
         let uid = std::fs::metadata(directory.path()).unwrap().uid();
         let child = Process::new(binary)
-            .args(["--synthetic-test", path.to_str().unwrap(), &uid.to_string()])
+            .args(["--media-test", path.to_str().unwrap(), &uid.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -83,6 +83,144 @@ impl Drop for ChildProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// B4 audio evidence through the production PCM protocol, two actual media processes
+/// and the keyless forwarder. The reference signal is calculated independently here.
+#[tokio::test(flavor = "current_thread")]
+async fn known_waveform_crosses_two_media_processes_as_opus() {
+    use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
+    let mut fixture = CallFixture::new();
+    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 390).await;
+    let address = match forwarder
+        .control(Control::StartForwarder {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            call: fixture.call.clone(),
+        })
+        .await
+    {
+        Response::Ready { local, .. } => local,
+        _ => panic!("forwarder ready"),
+    };
+    let mut media = Vec::new();
+    for i in 0..2 {
+        let mut child =
+            ChildProcess::start(env!("CARGO_BIN_EXE_rtk-calls-media"), 391 + i as u64).await;
+        assert!(matches!(
+            child.request(Command::InstallEpoch(fixture.keys(i))).await,
+            Response::Ack
+        ));
+        let offer = match child
+            .control(Control::StartMedia {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                forwarder: address,
+                cap: 3,
+                mode: SpeakingMode::Hidden,
+            })
+            .await
+        {
+            Response::Ready {
+                offer: Some(offer), ..
+            } => offer,
+            _ => panic!("media ready"),
+        };
+        let answer = match forwarder
+            .control(Control::Join {
+                call: fixture.call.clone(),
+                device: fixture.devices[i].certificate.device,
+                offer,
+            })
+            .await
+        {
+            Response::Answer(answer) => answer,
+            _ => panic!("SDP answer"),
+        };
+        assert!(matches!(
+            child.control(Control::AcceptAnswer { sdp: answer }).await,
+            Response::Ack
+        ));
+        media.push(child);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if media[0].stats().await.connected && media[1].stats().await.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sender = fixture.devices[0].certificate.device;
+    let signal: Vec<i16> = (0..SAMPLES_PER_FRAME)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * i as f64 / 240.0;
+            (10_000.0 * phase.sin() + 4_000.0 * (3.0 * phase).sin()) as i16
+        })
+        .collect();
+    media[1].control(Control::ReadAudio).await;
+    for _ in 0..40 {
+        assert!(matches!(
+            media[0]
+                .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
+                .await,
+            Response::Ack
+        ));
+    }
+    let mut decoded = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Response::Audio(frames) = media[1].control(Control::ReadAudio).await else {
+                panic!("decoded audio");
+            };
+            for frame in frames {
+                assert_eq!(frame.sender, sender);
+                assert_eq!(frame.pcm.samples().len(), 960);
+                let energy: f64 = frame
+                    .pcm
+                    .samples()
+                    .iter()
+                    .map(|s| f64::from(*s).powi(2))
+                    .sum();
+                if energy / 960.0 > 1_000_000.0 {
+                    decoded.extend_from_slice(frame.pcm.samples());
+                }
+            }
+            if decoded.len() >= 25 * 960 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Ignore startup filter convergence and allow Opus algorithmic delay (a phase
+    // shift within this 200 Hz signal's 240-sample period). Silence/noise cannot pass.
+    let decoded = &decoded[5 * 960..];
+    let best = (0..240)
+        .map(|delay| {
+            let (mut cross, mut expected_energy, mut actual_energy) = (0.0, 0.0, 0.0);
+            for (i, &actual) in decoded.iter().enumerate() {
+                let expected = f64::from(signal[(i + delay) % signal.len()]);
+                let actual = f64::from(actual);
+                cross += expected * actual;
+                expected_energy += expected * expected;
+                actual_energy += actual * actual;
+            }
+            cross / (expected_energy * actual_energy).sqrt()
+        })
+        .fold(-1.0_f64, f64::max);
+    assert!(best > 0.95, "decoded waveform correlation {best}");
+    assert!(forwarder.stats().await.forwarded >= 25);
+    // Muting is a production operation, and the peer still gets clocked silence.
+    assert!(matches!(
+        media[0].control(Control::SetMuted(true)).await,
+        Response::Ack
+    ));
+    for child in &mut media {
+        child.stop().await;
+    }
+    forwarder.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

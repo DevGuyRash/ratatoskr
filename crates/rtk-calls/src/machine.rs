@@ -18,7 +18,7 @@ pub enum SpeakingMode {
 }
 
 /// Measured usable downlink and per-stream wire cost, including UDP/IP and RTCP.
-/// The fixed synthetic profile reserves at least 80 kbit/s per stream (IPv6 included).
+/// The fixed Opus profile reserves at least 80 kbit/s per stream (IPv6 included).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bandwidth {
     pub downlink_bps: u64,

@@ -25,6 +25,41 @@ struct Harness {
     relayed: u64,
     trace: Vec<(u64, usize)>,
 }
+
+#[test]
+fn capture_backpressure_and_mute_clear_pending_speech() {
+    use rtk_calls::audio::{MAX_QUEUED_AUDIO, PcmFrame};
+    use rtk_types::{HasOutcome, Outcome};
+    let mut h = Harness::new();
+    for _ in 0..MAX_QUEUED_AUDIO {
+        h.endpoints[0]
+            .queue_audio(PcmFrame::new(vec![12_000; 960]).unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        h.endpoints[0]
+            .queue_audio(PcmFrame::silence())
+            .unwrap_err()
+            .outcome(),
+        Outcome::Overloaded
+    );
+    h.endpoints[0].set_muted(true);
+    for _ in 0..MAX_QUEUED_AUDIO + 1 {
+        h.endpoints[0]
+            .queue_audio(PcmFrame::new(vec![12_000; 960]).unwrap())
+            .unwrap();
+    }
+    h.endpoints[0].set_muted(false);
+    for _ in 0..1500 {
+        h.step(Voice::Silent, false);
+    }
+    assert!(h.media[1].len() > 50);
+    assert!(
+        h.media[1]
+            .iter()
+            .all(|f| f.audio.pcm.samples().iter().all(|s| s.abs() < 32))
+    );
+}
 impl Harness {
     fn new() -> Self {
         Self::with_mode(SpeakingMode::Hidden)
@@ -180,6 +215,7 @@ fn sframe_payload_stays_encrypted_after_srtp_decryption() {
     };
 
     for voice in [Voice::Speaking, Voice::Silent] {
+        let mut decoder = rtk_calls::audio::Decoder::new().unwrap();
         let mut fixture = CallFixture::new();
         let keys = fixture.keys(1);
         let mut guessed = keys.encode_handoff().unwrap();
@@ -205,14 +241,18 @@ fn sframe_payload_stays_encrypted_after_srtp_decryption() {
                         // str0m has removed SRTP here: these are the payload bytes
                         // an SFU sees, before any endpoint SFrame decryption.
                         assert_eq!(media.data.len(), ENCRYPTED_FRAME_BYTES);
-                        assert!(!media.data.windows(FRAME_BYTES).any(|b| b == voice.frame()));
                         assert!(matches!(
                             without_epoch_key.decrypt(&media.data),
                             Err(Error::DecryptFailed)
                         ));
                         let (device, plaintext) = recipient.decrypt(&media.data).unwrap();
                         assert_eq!(device, sender);
-                        assert_eq!(plaintext.as_slice(), voice.frame());
+                        let pcm = decoder.decode(&plaintext).unwrap();
+                        if observed > 5 && voice == Voice::Speaking {
+                            assert!(pcm.samples().iter().any(|s| s.abs() > 500));
+                        } else if voice == Voice::Silent {
+                            assert!(pcm.samples().iter().all(|s| s.abs() < 32));
+                        }
                         observed += 1;
                     }
                     _ => {}
@@ -303,12 +343,11 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
         let senders: std::collections::BTreeSet<_> = frames.iter().map(|f| f.sender).collect();
         assert_eq!(senders.len(), 2);
         for frame in frames {
-            let expected = if frame.sender == h.fixture.devices[0].certificate.device {
-                [0x55; FRAME_BYTES]
-            } else {
-                [0; FRAME_BYTES]
-            };
-            assert_eq!(&*frame.plaintext, &expected);
+            assert_eq!(frame.plaintext.len(), FRAME_BYTES);
+            assert_eq!(frame.audio.pcm.samples().len(), 960);
+            if frame.sender != h.fixture.devices[0].certificate.device {
+                assert!(frame.audio.pcm.samples().iter().all(|s| s.abs() < 32));
+            }
             assert_ne!(frame.sender, h.fixture.devices[i].certificate.device);
         }
     }
@@ -316,16 +355,18 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
 
 #[test]
 fn hidden_speaking_and_silence_have_identical_forwarder_traces() {
-    let trace = |voice| {
+    let trace = |voice, muted| {
         let mut h = Harness::new();
+        h.endpoints[0].set_muted(muted);
         for _ in 0..12_000 {
             h.step(voice, false);
         }
         assert!(h.trace.len() > 600);
         h.trace
     };
-    let speaking = trace(Voice::Speaking);
-    assert_eq!(speaking, trace(Voice::Silent));
+    let speaking = trace(Voice::Speaking, false);
+    assert_eq!(speaking, trace(Voice::Silent, false));
+    assert_eq!(speaking, trace(Voice::Speaking, true));
 }
 
 #[test]
@@ -444,9 +485,12 @@ fn visible_mode_exposes_activity_only_after_explicit_policy_selection() {
     }
     assert!(speaking.relayed > 50);
     assert!(
-        speaking.media[1]
+        speaking.media[1].iter().skip(5).all(|f| f
+            .audio
+            .pcm
+            .samples()
             .iter()
-            .all(|f| f.plaintext.as_slice() == [0x55; FRAME_BYTES])
+            .any(|s| s.abs() > 500))
     );
 }
 

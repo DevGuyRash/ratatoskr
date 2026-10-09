@@ -3,6 +3,7 @@
 //! is pinned across UDP and timer events, so partial key frames cannot be cancelled.
 use crate::{
     BuildGate, Error,
+    audio::{MAX_QUEUED_AUDIO, ReceivedAudio},
     ipc::{Bootstrap, Command, Control, Response, Stats},
     keys::EpochKeys,
     media::{Datagram, Endpoint, EndpointOutput, Forwarder, ForwarderOutput, Voice},
@@ -11,6 +12,7 @@ use rtk_crypto::ComputePool;
 use rtk_env::{Clock, SystemClock};
 use rtk_types::HasOutcome;
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     num::NonZeroUsize,
     time::{Duration, Instant},
@@ -31,7 +33,8 @@ enum Engine {
 struct State {
     engine: Engine,
     keys: Option<EpochKeys>,
-    voice: Voice,
+    voice: Option<Voice>,
+    audio: VecDeque<ReceivedAudio>,
     stats: Stats,
     role: Role,
     gate: BuildGate,
@@ -41,6 +44,11 @@ impl State {
         for frame in out.media {
             let n = self.stats.received.entry(frame.sender).or_default();
             *n = n.saturating_add(1);
+            // Live playback favors fresh audio when its consumer stalls.
+            if self.audio.len() == MAX_QUEUED_AUDIO {
+                self.audio.pop_front();
+            }
+            self.audio.push_back(frame.audio);
         }
         self.stats.rejected = self.stats.rejected.saturating_add(out.rejected_frames);
         out.datagrams
@@ -53,7 +61,10 @@ impl State {
         match &mut self.engine {
             Engine::Empty => Ok(Vec::new()),
             Engine::Media(endpoint) => {
-                let out = endpoint.tick(now, self.voice)?;
+                let out = match self.voice {
+                    Some(voice) => endpoint.tick(now, voice)?,
+                    None => endpoint.tick_audio(now)?,
+                };
                 Ok(self.collect_media(out))
             }
             Engine::Forwarder(forwarder) => {
@@ -88,6 +99,14 @@ impl State {
     ) -> Result<(Response, Vec<Datagram>), Error> {
         let mut packets = Vec::new();
         let response = match command {
+            Command::Audio(frame) => {
+                let Engine::Media(endpoint) = &mut self.engine else {
+                    return Err(Error::PolicyDenied);
+                };
+                endpoint.queue_audio(frame)?;
+                self.voice = None;
+                Response::Ack
+            }
             Command::InstallEpoch(keys) => {
                 if self.role != Role::Media {
                     return Err(Error::PolicyDenied);
@@ -146,8 +165,21 @@ impl State {
                     if self.role != Role::Media {
                         return Err(Error::PolicyDenied);
                     }
-                    self.voice = voice;
+                    self.voice = Some(voice);
                     Response::Ack
+                }
+                Control::SetMuted(muted) => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    endpoint.set_muted(muted);
+                    Response::Ack
+                }
+                Control::ReadAudio => {
+                    if !matches!(self.engine, Engine::Media(_)) {
+                        return Err(Error::PolicyDenied);
+                    }
+                    Response::Audio(self.audio.drain(..).collect())
                 }
                 Control::Join {
                     call,
@@ -179,6 +211,7 @@ impl State {
                 Control::Stop => {
                     self.engine = Engine::Empty;
                     self.keys = None;
+                    self.audio.clear();
                     Response::Ack
                 }
             },
@@ -208,7 +241,8 @@ pub async fn run(
     let mut state = State {
         engine: Engine::Empty,
         keys: None,
-        voice: Voice::Silent,
+        voice: None,
+        audio: VecDeque::new(),
         stats: Stats::default(),
         role,
         gate,
@@ -273,7 +307,7 @@ pub async fn run(
         };
         // The SFU rejects the key opcode before interpreting any secret-bearing
         // payload. It never constructs EpochKeys even for a hostile controller.
-        if role == Role::Forwarder && bytes.first() == Some(&1) {
+        if role == Role::Forwarder && matches!(bytes.first(), Some(1 | 2)) {
             return Err(Error::PolicyDenied);
         }
         let command = Command::decode(&bytes)?;
@@ -313,7 +347,8 @@ pub async fn run(
         };
         // A stuck controller cannot keep keys alive indefinitely while responses queue.
         // Cancelling a partial send here is safe because run ends and drops the socket.
-        tokio::time::timeout(Duration::from_secs(1), control.send(&response.encode()?))
+        let encoded = Zeroizing::new(response.encode()?);
+        tokio::time::timeout(Duration::from_secs(1), control.send(&encoded))
             .await
             .map_err(|_| Error::Transport)??;
         if stop {
@@ -351,7 +386,10 @@ async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
         let mut args = std::env::args().skip(1);
-        let test = args.next().as_deref() == Some("--synthetic-test");
+        let test = matches!(
+            args.next().as_deref(),
+            Some("--media-test" | "--synthetic-test")
+        );
         let gate = match test {
             #[cfg(feature = "test-support")]
             true => BuildGate::for_test(),

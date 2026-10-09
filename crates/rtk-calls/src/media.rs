@@ -3,6 +3,7 @@
 //! No endpoint ever accepts a remote address other than its configured forwarder.
 use crate::{
     BuildGate, Error,
+    audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_BYTES, FRAME_MILLIS, MediaCrypto},
     machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
 };
@@ -10,7 +11,7 @@ use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     time::{Duration, Instant},
@@ -35,7 +36,7 @@ pub struct Datagram {
     pub contents: Vec<u8>,
 }
 
-/// Synthetic 32 kbit/s, 20 ms Opus-sized input; not an Opus encoder or audible audio.
+/// Compatibility test source. Real callers queue PCM and call `Endpoint::tick_audio`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "test-support", derive(Serialize, Deserialize))]
 pub enum Voice {
@@ -47,12 +48,23 @@ impl Voice {
     pub fn frame(self) -> [u8; FRAME_BYTES] {
         [if self == Self::Speaking { 0x55 } else { 0 }; FRAME_BYTES]
     }
+    fn pcm(self) -> PcmFrame {
+        let mut frame = vec![0; SAMPLES_PER_FRAME];
+        if self == Self::Speaking {
+            // A 400 Hz tone with an integral number of cycles per 20 ms slot.
+            for (i, sample) in frame.iter_mut().enumerate() {
+                *sample = (12_000.0 * (std::f64::consts::TAU * i as f64 / 120.0).sin()) as i16;
+            }
+        }
+        PcmFrame::new(frame).expect("fixed frame size")
+    }
 }
 
 /// Plaintext stays at the endpoint and is zeroized when the consumer releases it.
 pub struct ReceivedFrame {
     pub sender: DeviceId,
     pub plaintext: Zeroizing<Vec<u8>>,
+    pub audio: ReceivedAudio,
 }
 
 #[derive(Default)]
@@ -168,6 +180,11 @@ pub struct Endpoint {
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
+    encoder: Encoder,
+    decoders: BTreeMap<DeviceId, Decoder>,
+    receive_cap: usize,
+    audio: VecDeque<PcmFrame>,
+    muted: bool,
 }
 impl Endpoint {
     pub fn new(
@@ -216,6 +233,11 @@ impl Endpoint {
             next_frame: None,
             media_ticks: 0,
             last_now: now,
+            encoder: Encoder::new()?,
+            decoders: BTreeMap::new(),
+            receive_cap: cap - 1,
+            audio: VecDeque::new(),
+            muted: false,
         };
         let out = endpoint.output(batch, now)?;
         Ok((endpoint, offer, out))
@@ -231,6 +253,8 @@ impl Endpoint {
         self.crypto = None;
         self.pending = None;
         self.next_frame = None;
+        self.audio.clear();
+        self.decoders.clear();
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.session
@@ -241,7 +265,32 @@ impl Endpoint {
         self.crypto
             .as_mut()
             .ok_or(Error::Inactive)?
-            .install_epoch(keys)
+            .install_epoch(keys)?;
+        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
+        self.decoders
+            .retain(|device, _| context.members.contains(device));
+        Ok(())
+    }
+    /// Enqueue a 20 ms capture frame. Backpressure is `overloaded`, never unbounded.
+    pub fn queue_audio(&mut self, frame: PcmFrame) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::Inactive);
+        }
+        if self.muted {
+            return Ok(());
+        }
+        if self.audio.len() == MAX_QUEUED_AUDIO {
+            return Err(Error::AudioQueueFull);
+        }
+        self.audio.push_back(frame);
+        Ok(())
+    }
+    /// Muting erases pending capture; hidden-mode packets continue on the call clock.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            self.audio.clear();
+        }
     }
     pub fn accept_answer(&mut self, answer: &str, now: Instant) -> Result<EndpointOutput, Error> {
         let result = (|| {
@@ -294,13 +343,24 @@ impl Endpoint {
     /// Run on the call clock. Missed slots are skipped, never emitted as a burst.
     /// Network scheduling can affect timing, voice never affects hidden-mode timing.
     pub fn tick(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+        self.tick_with_source(now, Some(voice))
+    }
+    /// Production clock driver: queued PCM, or encoded silence on capture underflow.
+    pub fn tick_audio(&mut self, now: Instant) -> Result<EndpointOutput, Error> {
+        self.tick_with_source(now, None)
+    }
+    fn tick_with_source(
+        &mut self,
+        now: Instant,
+        voice: Option<Voice>,
+    ) -> Result<EndpointOutput, Error> {
         let result = self.tick_inner(now, voice);
         if result.is_err() {
             self.close();
         }
         result
     }
-    fn tick_inner(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
+    fn tick_inner(&mut self, now: Instant, voice: Option<Voice>) -> Result<EndpointOutput, Error> {
         self.check_time(now)?;
         let session = self.session.as_mut().ok_or(Error::Inactive)?;
         let batch = if now >= session.timeout {
@@ -327,12 +387,24 @@ impl Endpoint {
                 .media_ticks
                 .checked_add(slots)
                 .ok_or(Error::CounterExhausted)?;
-            if self.mode == SpeakingMode::Hidden || voice == Voice::Speaking {
+            // Drop capture corresponding to missed slots instead of replaying stale speech.
+            for _ in 1..slots.min(MAX_QUEUED_AUDIO as u64 + 1) {
+                self.audio.pop_front();
+            }
+            let pcm = if self.muted {
+                PcmFrame::silence()
+            } else {
+                self.audio
+                    .pop_front()
+                    .unwrap_or_else(|| voice.map_or_else(PcmFrame::silence, Voice::pcm))
+            };
+            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
+                let encoded = self.encoder.encode(&pcm)?;
                 let data = self
                     .crypto
                     .as_mut()
                     .ok_or(Error::Inactive)?
-                    .encrypt(&voice.frame())?;
+                    .encrypt(&encoded)?;
                 let session = self.session.as_mut().ok_or(Error::Inactive)?;
                 guarded(|| {
                     let writer = session.rtc.writer(self.send_mid).ok_or(Error::Transport)?;
@@ -394,7 +466,35 @@ impl Endpoint {
                 .ok_or(Error::Inactive)?
                 .decrypt(&media.data)
             {
-                Ok((sender, plaintext)) => out.media.push(ReceivedFrame { sender, plaintext }),
+                Ok((sender, plaintext)) => {
+                    if !self.decoders.contains_key(&sender) {
+                        if self.decoders.len() >= self.receive_cap {
+                            out.rejected_frames += 1;
+                            continue;
+                        }
+                        self.decoders.insert(sender, Decoder::new()?);
+                    }
+                    let decoded = self
+                        .decoders
+                        .get_mut(&sender)
+                        .ok_or(Error::Inactive)?
+                        .decode(&plaintext);
+                    match decoded {
+                        Ok(pcm) => out.media.push(ReceivedFrame {
+                            sender,
+                            plaintext,
+                            audio: ReceivedAudio {
+                                sender,
+                                timestamp: media.time.numer(),
+                                pcm,
+                            },
+                        }),
+                        Err(_) => {
+                            self.decoders.remove(&sender);
+                            out.rejected_frames += 1;
+                        }
+                    }
+                }
                 Err(_) => out.rejected_frames += 1, // expected during staggered epoch delivery
             }
         }

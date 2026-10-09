@@ -19,6 +19,7 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+opus-pure = { version = "=0.2.2", default-features = false }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }

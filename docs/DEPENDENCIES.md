@@ -513,6 +513,14 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** parses bounded encrypted media at endpoints, never at the forwarder; uses RustCrypto AEAD/HKDF and zeroizing key storage. Its RFC vectors and API were exercised in `docs/notes/calls-media.md`; this is not an independent §22.4 record. The composition remains unreviewed.
 - **Features:** `default-features = false`; `rust-crypto` only; the default `ring` backend and optional OpenMLS integration are off. MLS state stays in the daemon.
 
+### `opus-pure`
+
+- **Version · license:** 0.2.2 (exact pin) · `BSD-3-Clause`.
+- **Why:** B4's real Opus encoder and decoder in `rtk-calls-media`: 48 kHz mono PCM16, 20 ms, 32 kbit/s CBR, DTX and in-band FEC disabled. No C compiler, FFI, system libopus or runtime dependencies.
+- **Alternatives considered:** `opus` 0.4 (permissive safe bindings, but adds native libopus); `opus-rs` 0.1.37 and `rusty-opus` 1.0.1 (also permissive pure Rust codecs). This API provides explicit CBR/DTX controls, packet-duration validation and PCM16 encode/decode without an extra conversion layer. The selection is not a §22.4 review record; the call release gate remains closed.
+- **Attack surface:** authenticated group members can supply hostile compressed audio; only the media process decodes it, after SFrame authentication, with fixed packet/sample bounds and panic containment. Upstream uses unsafe SIMD kernels internally; no first-party unsafe or device/MLS keys enter codec code. Maintained by Stephen Berry; the package has no runtime dependencies. Packet parsing has public-interface property coverage in `rtk-calls`.
+- **Features:** `default-features = false`; no optional features. Ogg helpers are unused. Tests exercise real-process PCM round trips, CBR silence/mute traces, malformed packets and the unchanged production refusal.
+
 ### `mdns-sd`
 
 - **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
