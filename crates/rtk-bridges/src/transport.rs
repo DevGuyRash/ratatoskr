@@ -258,7 +258,10 @@ impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFil
             .transport
             .use_bound(self.credential, request, None)
             .await?;
-        if status != 200 || bytes.len() > rtk_custodian::adapter::platform::MAX_FILE {
+        if bytes.len() > rtk_custodian::adapter::platform::MAX_FILE {
+            return Err(Outcome::Overloaded.into());
+        }
+        if status != 200 {
             return Err(Outcome::TargetUnavailable.into());
         }
         Ok(bytes)

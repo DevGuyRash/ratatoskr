@@ -475,13 +475,18 @@ impl Ingest {
                     continue;
                 }
             };
-            let bytes = files.fetch(&file).await?;
-            total = total
-                .checked_add(bytes.len())
-                .ok_or(Error(Outcome::Overloaded))?;
-            if total > 512 * 1024 {
-                return Err(Outcome::Overloaded.into());
-            }
+            let bytes = match files.fetch(&file).await {
+                Ok(bytes) if bytes.len() <= (512 * 1024usize).saturating_sub(total) => bytes,
+                Ok(_) | Err(Error(Outcome::Overloaded)) => {
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: Outcome::Overloaded,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            total += bytes.len();
             prepared.push(
                 endpoint
                     .prepare_attachment(

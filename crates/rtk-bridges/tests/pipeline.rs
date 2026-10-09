@@ -1273,7 +1273,7 @@ where
         assert!(headers.starts_with(b"GET /file "));
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nattachment plaintext").await.unwrap();
     });
-    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"quoted <@U123> <@U999> <!channel>","files":[{"file_access":"check_file_info"},{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")}]}})).unwrap();
+    let bytes=serde_json::to_vec(&serde_json::json!({"event_id":"incoming-file","team_id":"team","event":{"user":"human","channel":"channel","ts":"file-post","text":"quoted <@U123> <@U999> <!channel>","files":[{"file_access":"check_file_info"},{"name":"plan.txt","mimetype":"text/plain","url_private_download":format!("https://127.0.0.1:{port}/file")},{"name":"oversized.bin","url_private_download":"https://files.example.test/oversized"}]}})).unwrap();
     let mut receipt = None;
     for _ in 0..2 {
         let event = verifier
@@ -1340,14 +1340,14 @@ where
         &external.content[sealed.mentions[0].start as usize..sealed.mentions[0].end as usize],
         b"<@U123>"
     );
-    assert_eq!(content.attachment_refusals.len(), 1);
+    assert_eq!(content.attachment_refusals.len(), 2);
     assert_eq!(content.attachment_refusals[0].index, 0);
     assert_eq!(
         content.attachment_refusals[0].reason,
         Outcome::CapabilityAbsent
     );
     assert!(!blobs.has_plaintext(b"attachment plaintext"));
-    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
     tasks.join_next().await.unwrap().unwrap();
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier
@@ -1514,6 +1514,9 @@ impl rtk_bridges::ingest::AttachmentSource for FileSource {
         file: &rtk_bridges::ingest::IncomingFile,
     ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if file.name == "oversized.bin" {
+            return Ok(zeroize::Zeroizing::new(vec![b'x'; 512 * 1024 + 1]));
+        }
         assert_eq!(file.name, "plan.txt");
         let request = rtk_net::HttpRequest::new(
             http::Method::GET,

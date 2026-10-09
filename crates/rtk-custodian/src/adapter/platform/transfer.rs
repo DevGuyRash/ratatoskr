@@ -222,7 +222,13 @@ impl Custodian {
             .send(request, limits, SendProgress::default())
             .await
             .map_err(|e| {
-                if e.is_pre_send() {
+                if matches!(
+                    plan.request,
+                    Request::Download { .. } | Request::TelegramFile { .. }
+                ) && e.kind == rtk_net::ErrorKind::ResponseTooLarge
+                {
+                    Error::from(Outcome::Overloaded)
+                } else if e.is_pre_send() {
                     Error::new(rtk_types::HasOutcome::outcome(&e), crate::net::NOT_SENT)
                 } else {
                     Error::unknown("platform request may have arrived")
