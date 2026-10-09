@@ -20,7 +20,7 @@ commands:
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
   src        all 31 security component decisions and adopted provider boundaries
-  inventory  generate INV-1..INV-8 with a PostgreSQL 18 configuration probe
+  inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
   auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
@@ -260,6 +260,9 @@ fn check_auditable() -> Result<Vec<PathBuf>, String> {
 
 fn check_inventory() -> Step {
     let inventory = inventory::collect(&workspace::root())?;
+    if let Some(reason) = inventory.absent.get("INV-8") {
+        println!("xtask inventory: {reason}");
+    }
     let dir = workspace::root().join("target/xtask-supply");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(

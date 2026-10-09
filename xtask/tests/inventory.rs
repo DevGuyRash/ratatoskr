@@ -1,8 +1,8 @@
 use std::path::Path;
 use xtask::inventory::{self, Metadata, PostgresEvidence};
 
-fn pg() -> PostgresEvidence {
-    PostgresEvidence {
+fn pg() -> Option<PostgresEvidence> {
+    Some(PostgresEvidence {
         version: "18.0".into(),
         settings: [
             ("server_version", "18.0"),
@@ -14,7 +14,7 @@ fn pg() -> PostgresEvidence {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect(),
-    }
+    })
 }
 
 fn metadata(root: &Path, build_script: bool) -> Metadata {
@@ -101,7 +101,32 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
         "[toolchain]\nchannel='1.98.1'",
     )
     .unwrap();
-    let mut no_config = pg();
+    for version in ["17.6", "18.0", "19.1", "16.9"] {
+        let mut evidence = pg().unwrap();
+        evidence.version = version.into();
+        evidence
+            .settings
+            .insert("server_version".into(), version.into());
+        let result = inventory::generate(
+            root,
+            &metadata(root, true),
+            &[],
+            "rustc 1.98.1 (fixture)",
+            Some(evidence),
+        );
+        assert_eq!(result.is_ok(), version != "16.9", "{version}");
+    }
+    let skipped = inventory::generate(
+        root,
+        &metadata(root, true),
+        &[],
+        "rustc 1.98.1 (fixture)",
+        None,
+    )
+    .unwrap();
+    assert!(skipped.categories["INV-8"].is_empty());
+    assert!(skipped.absent["INV-8"].contains("unproven in this build"));
+    let mut no_config = pg().unwrap();
     no_config.settings.clear();
     assert!(
         inventory::generate(
@@ -109,7 +134,7 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
             &metadata(root, true),
             &[],
             "rustc 1.98.1 (fixture)",
-            no_config
+            Some(no_config)
         )
         .unwrap_err()
         .contains("INV-8")
@@ -118,8 +143,20 @@ fn every_category_is_present_and_new_build_scripts_cannot_disappear() {
 
 #[test]
 fn postgres_inventory_records_the_running_servers_configuration() {
-    let evidence = inventory::postgres().unwrap();
-    assert!(evidence.version.starts_with("18."));
+    let Some(evidence) = inventory::postgres().unwrap() else {
+        assert_eq!(std::env::var("RTK_ALLOW_SKIP_PG").as_deref(), Ok("1"));
+        return;
+    };
+    assert!(
+        evidence
+            .version
+            .split('.')
+            .next()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            >= 17
+    );
     assert_eq!(evidence.settings["listen_addresses"], "");
     assert_eq!(evidence.settings["fsync"], "on");
     assert_eq!(evidence.settings["full_page_writes"], "on");

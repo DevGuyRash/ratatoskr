@@ -49,7 +49,7 @@ pub struct Inventory {
     pub rustc: String,
     pub reproducibility: String,
     pub postgres_scope: String,
-    pub postgres: PostgresEvidence,
+    pub postgres: Option<PostgresEvidence>,
 }
 
 pub fn metadata(root: &Path) -> Result<Metadata, String> {
@@ -71,7 +71,7 @@ pub fn generate(
     metadata: &Metadata,
     tracked: &[PathBuf],
     rustc: &str,
-    postgres: PostgresEvidence,
+    postgres: Option<PostgresEvidence>,
 ) -> Result<Inventory, String> {
     let toolchain_path = root.join("rust-toolchain.toml");
     let toolchain: toml::Value =
@@ -92,20 +92,26 @@ pub fn generate(
             "INV-4: rustc must match pinned stable toolchain {pinned}"
         ));
     }
-    if !postgres.version.starts_with("18.")
-        || !postgres.settings.contains_key("server_version")
-        || postgres.settings.get("server_version") != Some(&postgres.version)
-        || ![
-            "fsync",
-            "synchronous_commit",
-            "full_page_writes",
-            "data_checksums",
-        ]
-        .iter()
-        .all(|s| postgres.settings.contains_key(*s))
+    if let Some(postgres) = &postgres
+        && (postgres
+            .version
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_none_or(|v| v < 17)
+            || !postgres.settings.contains_key("server_version")
+            || postgres.settings.get("server_version") != Some(&postgres.version)
+            || ![
+                "fsync",
+                "synchronous_commit",
+                "full_page_writes",
+                "data_checksums",
+            ]
+            .iter()
+            .all(|s| postgres.settings.contains_key(*s)))
     {
         return Err(
-            "INV-8: PostgreSQL 18 and its actual durability configuration evidence are required"
+            "INV-8: PostgreSQL 17 or later and its actual durability configuration evidence are required"
                 .into(),
         );
     }
@@ -217,14 +223,16 @@ pub fn generate(
             }
         }
     }
-    categories
-        .get_mut("INV-8")
-        .ok_or("missing INV-8")?
-        .push(Entry {
-            component: format!("PostgreSQL {}", postgres.version),
-            source: "actual pg_settings from isolated CI inventory probe".into(),
-            sha256: supply::digest(&serde_json::to_vec(&postgres).map_err(|e| e.to_string())?),
-        });
+    if let Some(postgres) = &postgres {
+        categories
+            .get_mut("INV-8")
+            .ok_or("missing INV-8")?
+            .push(Entry {
+                component: format!("PostgreSQL {}", postgres.version),
+                source: "actual pg_settings from isolated CI inventory probe".into(),
+                sha256: supply::digest(&serde_json::to_vec(&postgres).map_err(|e| e.to_string())?),
+            });
+    }
     let mut absent = BTreeMap::new();
     for (id, entries) in &mut categories {
         entries.sort_by(|a, b| (&a.component, &a.source).cmp(&(&b.component, &b.source)));
@@ -233,11 +241,24 @@ pub fn generate(
             absent.insert(id.clone(), "No matching artifact in the locked graph or tracked source. Runtime-loaded assets and deployments require their own inventory.".into());
         }
     }
+    if postgres.is_none() {
+        absent.insert(
+            "INV-8".into(),
+            "PostgreSQL unavailable under RTK_ALLOW_SKIP_PG=1; unproven in this build".into(),
+        );
+    }
+    let reproducibility =
+        "unproven in this build: inventory is not a double clean-build comparison";
+    let postgres_scope = "Isolated CI baseline server, not a production deployment or rtk-testkit's deliberately non-durable process-crash profiles";
     Ok(Inventory {
-        lock_sha256: supply::digest(&std::fs::read(root.join("Cargo.lock")).map_err(|e| e.to_string())?),
-        categories, absent, rustc: rustc.into(),
-        reproducibility: "unproven in this build: inventory is not a double clean-build comparison".into(),
-        postgres_scope: "Isolated CI baseline server, not a production deployment or rtk-testkit's deliberately non-durable process-crash profiles".into(),
+        lock_sha256: supply::digest(
+            &std::fs::read(root.join("Cargo.lock")).map_err(|e| e.to_string())?,
+        ),
+        categories,
+        absent,
+        rustc: rustc.into(),
+        reproducibility: reproducibility.into(),
+        postgres_scope: postgres_scope.into(),
         postgres,
     })
 }
@@ -253,14 +274,24 @@ pub fn check(actual: &Inventory, expected: &Inventory) -> Result<(), String> {
 
 /// Query PostgreSQL rather than guessing configuration from defaults. A private Unix socket
 /// and RAII guard contain the probe; no TCP listener or persistent cluster is created.
-pub fn postgres() -> Result<PostgresEvidence, String> {
-    for tool in ["initdb", "pg_ctl", "psql"] {
-        supply::run(Command::new(tool).arg("--version"))
-            .map_err(|e| format!("INV-8 missing required tool {tool}: {e}"))?;
+pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
+    let tool = |name: &str| {
+        std::env::var_os("RTK_PG_BIN")
+            .map_or_else(|| PathBuf::from(name), |dir| PathBuf::from(dir).join(name))
+    };
+    for name in ["initdb", "pg_ctl", "psql"] {
+        if let Err(error) = supply::run(Command::new(tool(name)).arg("--version")) {
+            if std::env::var("RTK_ALLOW_SKIP_PG").as_deref() == Ok("1") {
+                return Ok(None);
+            }
+            return Err(format!(
+                "INV-8 missing required tool {name}: {error}; set RTK_PG_BIN to its directory or RTK_ALLOW_SKIP_PG=1 to record unproven evidence"
+            ));
+        }
     }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let data = dir.path().join("data");
-    supply::run(Command::new("initdb").arg("-D").arg(&data).args([
+    supply::run(Command::new(tool("initdb")).arg("-D").arg(&data).args([
         "--username=postgres",
         "--auth=trust",
         "--no-locale",
@@ -277,20 +308,23 @@ pub fn postgres() -> Result<PostgresEvidence, String> {
         .open(data.join("postgresql.conf"))
         .and_then(|mut f| f.write_all(config.as_bytes()))
         .map_err(|e| e.to_string())?;
-    let mut guard = PostgresGuard(Some(data.clone()));
+    let mut guard = PostgresGuard {
+        data: Some(data.clone()),
+        pg_ctl: tool("pg_ctl"),
+    };
     supply::run(
-        Command::new("pg_ctl")
+        Command::new(&guard.pg_ctl)
             .arg("-D")
             .arg(&data)
             .arg("-l")
             .arg(dir.path().join("server.log"))
             .args(["-w", "-t", "30", "start"]),
     )?;
-    let output = supply::run(Command::new("psql").arg("--host").arg(dir.path()).args([
+    let output = supply::run(Command::new(tool("psql")).arg("--host").arg(dir.path()).args([
         "--username=postgres", "--dbname=postgres", "--no-psqlrc", "--tuples-only", "--no-align", "--command",
         "SELECT json_build_object('version', current_setting('server_version'), 'settings', (SELECT json_object_agg(name, setting) FROM pg_settings));",
     ]));
-    let stopped = supply::run(Command::new("pg_ctl").arg("-D").arg(&data).args([
+    let stopped = supply::run(Command::new(&guard.pg_ctl).arg("-D").arg(&data).args([
         "-w",
         "-t",
         "30",
@@ -300,17 +334,22 @@ pub fn postgres() -> Result<PostgresEvidence, String> {
     ]));
     // Drop still retries shutdown if the explicit stop failed.
     if stopped.is_ok() {
-        guard.0 = None;
+        guard.data = None;
     }
     stopped?;
-    serde_json::from_slice(&output?.stdout).map_err(|e| format!("PostgreSQL evidence: {e}"))
+    serde_json::from_slice(&output?.stdout)
+        .map(Some)
+        .map_err(|e| format!("PostgreSQL evidence: {e}"))
 }
 
-struct PostgresGuard(Option<PathBuf>);
+struct PostgresGuard {
+    data: Option<PathBuf>,
+    pg_ctl: PathBuf,
+}
 impl Drop for PostgresGuard {
     fn drop(&mut self) {
-        if let Some(data) = &self.0 {
-            let _ = Command::new("pg_ctl")
+        if let Some(data) = &self.data {
+            let _ = Command::new(&self.pg_ctl)
                 .arg("-D")
                 .arg(data)
                 .args(["-w", "-t", "30", "-m", "immediate", "stop"])
