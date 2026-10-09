@@ -3,13 +3,37 @@
 //! with the facts the endpoint holds about both. Consent only narrows: it never adds a right.
 
 use rtk_policy::ConsentResult;
-use rtk_proto::ConsentAction;
+use rtk_proto::{ConsentAction, ConsentManifest, Signed};
 use rtk_types::{PrincipalId, ThreadId};
 
 use crate::endpoint::Ctx;
-use crate::error::Result;
+use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::space::SpaceRecord;
+use crate::store::kind;
+
+impl crate::Endpoint {
+    /// Return this endpoint's published consent manifest as a device-signed public artifact.
+    /// Private local policy is never returned for another principal.
+    pub async fn consent_manifest(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<Signed<ConsentManifest>>> {
+        self.run(move |ctx| {
+            if principal != ctx.principal()? {
+                return Err(SdkError::Outcome(rtk_types::Outcome::NotVisible));
+            }
+            let Some(manifest) = ctx
+                .tx
+                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Signed::sign(manifest, ctx.inner.keys.signing())?))
+        })
+        .await
+    }
+}
 
 /// The world a consent rule is matched against for `sender` acting in `record`'s space.
 pub(crate) fn world(

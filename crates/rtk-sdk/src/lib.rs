@@ -95,7 +95,7 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, ExportGrant};
+pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
