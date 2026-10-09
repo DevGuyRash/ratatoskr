@@ -20,6 +20,10 @@ use std::{
 use tokio::net::UdpSocket;
 use zeroize::Zeroizing;
 
+// Cover the measured worst-case Opus encode time (~0.4 ms), including jobs
+// that release a previously queued packet after network feedback or a timeout.
+const MEDIA_SEND_OFFSET: Duration = Duration::from_millis(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Media,
@@ -274,6 +278,7 @@ pub async fn run(
                     received = receive_udp(&socket, &mut buffer) => {
                         let (size, source) = received?;
                         let current = now(&mut last);
+                        let started = Instant::now();
                         let (next, result) = pool
                             .submit(move || {
                                 let result = state.receive(current, source, &buffer[..size]);
@@ -284,13 +289,15 @@ pub async fn run(
                             .map_err(|_| Error::Transport)?;
                         state = next;
                         match result {
-                            Ok(packets) => transmit(&socket, packets).await?,
+                            Ok(packets) if !packets.is_empty() => transmit(&socket, packets, role, started).await?,
+                            Ok(_) => {},
                             Err(Error::Malformed | Error::PolicyDenied) => {},
                             Err(error) => return Err(error),
                         }
                     }
                     () = tokio::time::sleep(wait) => {
                         let current = now(&mut last);
+                        let started = Instant::now();
                         let (next, result) = pool
                             .submit(move || {
                                 let result = state.tick(current);
@@ -300,7 +307,10 @@ pub async fn run(
                             .await
                             .map_err(|_| Error::Transport)?;
                         state = next;
-                        transmit(&socket, result?).await?;
+                        // str0m may queue encoded media for the next timer job.
+                        // Pad this job even when it returns no datagrams, so that
+                        // next wake cannot inherit the encoding cost either.
+                        transmit(&socket, result?, role, started).await?;
                     }
                 }
             }
@@ -326,6 +336,7 @@ pub async fn run(
         }
         let local = socket.as_ref().map(UdpSocket::local_addr).transpose()?;
         let current = now(&mut last);
+        let started = Instant::now();
         let (next, result) = pool
             .submit(move || {
                 let result = state.command(command, local, current);
@@ -337,7 +348,9 @@ pub async fn run(
         state = next;
         let response = match result {
             Ok((response, packets)) => {
-                transmit(&socket, packets).await?;
+                if !packets.is_empty() {
+                    transmit(&socket, packets, role, started).await?;
+                }
                 response
             }
             Err(error) => Response::Refused {
@@ -365,7 +378,17 @@ async fn receive_udp(
         None => std::future::pending().await,
     }
 }
-async fn transmit(socket: &Option<UdpSocket>, packets: Vec<Datagram>) -> Result<(), Error> {
+async fn transmit(
+    socket: &Option<UdpSocket>,
+    packets: Vec<Datagram>,
+    role: Role,
+    started: Instant,
+) -> Result<(), Error> {
+    if role == Role::Media {
+        // Anchor to the job's wake, never its content-dependent completion time.
+        // An overloaded job already past the offset sends without another delay.
+        tokio::time::sleep_until((started + MEDIA_SEND_OFFSET).into()).await;
+    }
     for packet in packets {
         let socket = socket.as_ref().ok_or(Error::Inactive)?;
         if socket.local_addr()? != packet.source {

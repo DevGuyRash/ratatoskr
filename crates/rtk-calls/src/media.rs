@@ -362,7 +362,9 @@ impl Endpoint {
         result
     }
     /// Run on the call clock. Missed slots are skipped, never emitted as a burst.
-    /// Network scheduling can affect timing, voice never affects hidden-mode timing.
+    /// Slot selection is voice-independent; encoding has content-dependent cost.
+    /// I/O drivers must hold packets until a fixed offset from the job's wake
+    /// (see `process::run`) instead of transmitting on encode completion.
     pub fn tick(&mut self, now: Instant, voice: Voice) -> Result<EndpointOutput, Error> {
         self.tick_with_source(now, Some(voice))
     }

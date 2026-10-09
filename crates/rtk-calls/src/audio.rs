@@ -87,6 +87,11 @@ impl Encoder {
         Ok(Self(codec))
     }
     pub fn encode(&mut self, frame: &PcmFrame) -> Result<Zeroizing<Vec<u8>>, Error> {
+        // Real-process timing regression: amplify only active audio's encode cost.
+        #[cfg(feature = "test-support")]
+        if !frame.is_silent() {
+            rtk_env::failpoint!("calls.encode_active").map_err(|_| Error::Transport)?;
+        }
         let mut packet = Zeroizing::new(vec![0; FRAME_BYTES]);
         let n = catch_unwind(AssertUnwindSafe(|| {
             self.0

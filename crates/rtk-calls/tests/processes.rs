@@ -16,6 +16,9 @@ struct ChildProcess {
 }
 impl ChildProcess {
     async fn start(binary: &str, seed: u64) -> Self {
+        Self::start_with_failpoints(binary, seed, "").await
+    }
+    async fn start_with_failpoints(binary: &str, seed: u64, failpoints: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sock");
         let bootstrap = Bootstrap::generate(&mut rtk_crypto::SeededRng::from_u64(seed)).unwrap();
@@ -25,6 +28,7 @@ impl ChildProcess {
             .unwrap();
         let uid = std::fs::metadata(directory.path()).unwrap().uid();
         let child = Process::new(binary)
+            .env("RTK_FAILPOINTS", failpoints)
             .args(["--media-test", path.to_str().unwrap(), &uid.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -507,4 +511,144 @@ proptest::proptest! {
     fn ipc_parsers_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..8192)) {
         let _=Command::decode(&bytes);let _=Response::decode(&bytes);
     }
+}
+
+/// B4-5 wall-clock evidence: an observer at the forwarder must not see the
+/// amplified cost of active audio in the sender's departure phase on the call grid.
+#[tokio::test(flavor = "current_thread")]
+async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
+    use rtk_calls::{BuildGate, media::Forwarder};
+    use std::time::Instant;
+    use tokio::{
+        net::UdpSocket,
+        sync::{mpsc, oneshot},
+    };
+
+    let mut fixture = CallFixture::new();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut child = ChildProcess::start_with_failpoints(
+        env!("CARGO_BIN_EXE_rtk-calls-media"),
+        610,
+        "calls.encode_active=sleep(1)",
+    )
+    .await;
+    assert!(matches!(
+        child.request(Command::InstallEpoch(fixture.keys(0))).await,
+        Response::Ack
+    ));
+    let Response::Ready {
+        offer: Some(offer), ..
+    } = child
+        .control(Control::StartMedia {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            forwarder: address,
+            cap: fixture.call.cap(),
+            mode: SpeakingMode::Hidden,
+        })
+        .await
+    else {
+        panic!("media ready");
+    };
+    let origin = Instant::now();
+    let mut forwarder =
+        Forwarder::new(BuildGate::for_test(), &fixture.call, address, origin).unwrap();
+    let (answer, out) = forwarder
+        .join(
+            &fixture.call,
+            fixture.devices[0].certificate.device,
+            &offer,
+            origin,
+        )
+        .unwrap();
+    for packet in out.datagrams {
+        socket
+            .send_to(&packet.contents, packet.destination)
+            .await
+            .unwrap();
+    }
+    let (samples, mut arrivals) = mpsc::channel(512);
+    let (stop, mut stopped) = oneshot::channel();
+    let observer = async {
+        let mut buffer = [0; 2048];
+        loop {
+            let wait = forwarder.deadline().map_or(Duration::from_secs(1), |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            let out = tokio::select! {
+                _ = &mut stopped => break,
+                received = socket.recv_from(&mut buffer) => {
+                    let (n, source) = received.unwrap();
+                    let arrived = Instant::now();
+                    // SRTP leaves the RTP timestamp visible. Exclude RTCP/control.
+                    if n >= 12 && buffer[0] >> 6 == 2 && !(64..=95).contains(&(buffer[1] & 0x7f)) {
+                        let timestamp = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
+                        samples.try_send((arrived, timestamp)).unwrap();
+                    }
+                    forwarder.receive(arrived, source, &buffer[..n]).unwrap()
+                }
+                () = tokio::time::sleep(wait) => forwarder.tick(Instant::now()).unwrap(),
+            };
+            for packet in out.datagrams {
+                socket
+                    .send_to(&packet.contents, packet.destination)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let controller = async {
+        assert!(matches!(
+            child.control(Control::AcceptAnswer { sdp: answer }).await,
+            Response::Ack
+        ));
+        let (base_time, base_stamp) = arrivals.recv().await.unwrap();
+        let mut residuals = [Vec::new(), Vec::new()];
+        // Balanced interleaved phases cancel slow clock/load drift. Discard frames
+        // already in flight when the authenticated voice-change command completes.
+        for active in [false, true, true, false].repeat(3) {
+            assert!(matches!(
+                child
+                    .control(Control::SetVoice(if active {
+                        Voice::Speaking
+                    } else {
+                        Voice::Silent
+                    }))
+                    .await,
+                Response::Ack
+            ));
+            while arrivals.try_recv().is_ok() {}
+            for i in 0..36 {
+                let (arrival, stamp) = arrivals.recv().await.unwrap();
+                if i >= 4 {
+                    residuals[usize::from(active)].push(
+                        arrival.duration_since(base_time).as_secs_f64()
+                            - f64::from(stamp.wrapping_sub(base_stamp)) / 48_000.0,
+                    );
+                }
+            }
+        }
+        for class in &mut residuals {
+            class.sort_by(f64::total_cmp);
+        }
+        let silence = residuals[0][residuals[0].len() / 2];
+        let active = residuals[1][residuals[1].len() / 2];
+        child.stop().await;
+        stop.send(()).unwrap();
+        let difference = (active - silence).abs();
+        eprintln!(
+            "active-minus-silent arrival phase: {} us",
+            (active - silence) * 1_000_000.0
+        );
+        assert!(
+            difference < 0.00075,
+            "active-minus-silent arrival phase: {} us (1 ms timer quantum)",
+            (active - silence) * 1_000_000.0
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(observer, controller);
+    })
+    .await
+    .unwrap();
 }
