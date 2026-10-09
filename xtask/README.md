@@ -10,7 +10,7 @@
 
 ## Decision source
 
-`cargo xtask sans-io` parses tier-1 Rust source, including inactive platform branches and macro bodies, and rejects direct ambient clocks, entropy sources, filesystem/network/process access, and output macros. Explicit imports and aliases are resolved; injected RNG calls and pure time values are allowed. Comments, string literals, and inline `#[cfg(test)]` modules are not executable production code. This is a source lint, not whole-program effect analysis: dependencies and procedural macro implementations still need review. The stricter dependency-graph obligation remains depends-on-rtk-crypto (its unconditional OS RNG and rtk-env connection must be feature-separated by their owners).
+`cargo xtask sans-io` checks direct tier-1 manifest dependencies and parses tier-1 Rust source plus service `machine` modules, including inactive platform branches and macro bodies, and rejects direct ambient clocks, entropy sources, filesystem/network/process access, and output macros. Explicit imports and aliases are resolved; injected RNG calls and pure time values are allowed. Findings include source lines. Comments, string literals, and test-only items (including `cfg(all(test, ...))` and test functions) are excluded; `cfg(any(test, production_condition))` remains production. This lint conservatively treats methods named `now`/`elapsed` as clocks; out-of-line test modules and transitive effects still require review. This is a source lint, not whole-program effect analysis: dependencies and procedural macro implementations still need review. The stricter dependency-graph obligation remains depends-on-rtk-crypto (its unconditional OS RNG and rtk-env connection must be feature-separated by their owners).
 
 ## Offline supply tools
 

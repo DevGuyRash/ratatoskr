@@ -11,13 +11,10 @@ fn xtask(args: &[&str]) -> Output {
 
 #[test]
 fn passing_checks_exit_zero() {
-    for check in ["tiers", "unsafe", "deps"] {
+    for check in ["tiers", "unsafe", "deps", "license", "sans-io", "src"] {
         let output = xtask(&[check]);
         assert!(output.status.success(), "{check}: {output:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("xtask {check}: ok\n")
-        );
+        assert!(String::from_utf8_lossy(&output.stdout).ends_with(&format!("xtask {check}: ok\n")));
     }
 }
 
@@ -41,4 +38,49 @@ fn dco_requires_an_explicit_baseline_and_checks_it() {
     let unknown = xtask(&["dco", "refs/heads/does-not-exist"]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("not an ancestor"));
+}
+
+#[cfg(unix)]
+#[test]
+fn supply_commands_are_wired_and_ci_reaches_vet_without_dco_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo");
+    std::fs::write(
+        &cargo,
+        r#"#!/bin/sh
+case "$*" in
+  'fmt --all -- --check'|'auditable --version'|'audit bin --help'|'vet --version') exit 0 ;;
+  metadata*) exec "$REAL_CARGO" "$@" ;;
+  vet*) echo 'vet command reached'; exit 23 ;;
+  vendor*) echo 'vendor command reached'; exit 23 ;;
+  'auditable build'*) echo 'auditable command reached'; exit 23 ;;
+  *) echo 'unexpected invocation' >&2; exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (command, expected) in [
+        ("vet", "vet"),
+        ("vendor", "vendor"),
+        ("auditable", "auditable"),
+        ("ci", "vet"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg(command)
+            .env("CARGO", &cargo)
+            .env(
+                "REAL_CARGO",
+                std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{expected} command reached")),
+            "{command}: {output:?}"
+        );
+    }
 }

@@ -8,6 +8,13 @@ fn clocks_entropy_io_aliases_macros_and_inactive_platforms_fail() {
         "use std::time::Instant as Wall; fn f() { Wall::now(); }",
         "type Wall = std::time::Instant; fn f() { Wall::now(); }",
         "fn f(clock: &impl Clock) { clock.now(); }",
+        "fn f(c: &Clock) { assert!(c.now() > 0); }",
+        "fn f(c: &Clock) { format!(\"{}\", c.elapsed()); }",
+        "fn f() { assert!(true, \"{}\", { println!(\"x\"); 1 }); }",
+        "pub use std::fs::read as slurp;",
+        "fn f() { disk::read(\"x\"); use std::fs as disk; }",
+        "fn f() { std::os::unix::net::UnixStream::connect(\"x\"); }",
+        "#[cfg(any(test, windows))] fn f() { std::fs::read(\"x\"); }",
         "fn f() { rand::random::<u64>(); }",
         "use rtk_crypto::OsRng; fn f() { let _ = OsRng; }",
         "fn f() { StdRng::from_entropy(); }",
@@ -48,6 +55,15 @@ fn explicit_inputs_pure_time_values_and_test_only_code_pass() {
             let _doc = "std::time::Instant::now()";
             let _: Option<std::time::SystemTime> = None;
         }
+        use std::io::{Error, ErrorKind, Result};
+        #[cfg(test)] impl Example { fn f() { std::fs::read("x"); } }
+        impl Example { #[cfg(test)] fn f() { std::fs::read("x"); } }
+        trait Example { #[cfg(test)] fn f() { std::fs::read("x"); } }
+        #[cfg(test)] const X: () = { std::fs::read("x"); };
+        #[cfg(test)] struct X(std::fs::File);
+        #[cfg(test)] static X: () = { std::fs::read("x"); };
+        #[cfg(all(test, unix))] fn g() { std::fs::read("x"); }
+        #[tokio::test] async fn test_async() { tokio::spawn(async {}); }
         #[cfg(test)] mod tests {
             #[test] fn test_clock() { std::time::Instant::now(); }
         }
@@ -69,4 +85,83 @@ proptest! {
     fn arbitrary_source_never_panics(source in ".{0,4096}") {
         let _ = sans_io::check_source(&source);
     }
+}
+
+#[test]
+fn scans_nested_tier_one_sources_and_service_machines_with_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/a")).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname='fixture'\n").unwrap();
+    std::fs::write(
+        dir.path().join("src/a/b.rs"),
+        "fn f() {\n    std::fs::read(\"x\");\n}\n",
+    )
+    .unwrap();
+    let mut package = workspace::Package {
+        name: "rtk-policy".into(),
+        manifest_path: dir.path().join("Cargo.toml"),
+        deps: vec![],
+        roots: vec![],
+    };
+    let violations = sans_io::check(&[package.clone()]).unwrap();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("src/a/b.rs:2:") && v.contains("std::fs::read")),
+        "{violations:?}"
+    );
+    package.name = "rtk-net".into();
+    assert!(sans_io::check(&[package.clone()]).unwrap().is_empty());
+    package.name = "rtk-links".into();
+    assert!(sans_io::check(&[package.clone()]).unwrap().is_empty());
+    std::fs::write(
+        dir.path().join("src/machine.rs"),
+        "fn f() { std::time::Instant::now(); }",
+    )
+    .unwrap();
+    assert!(
+        sans_io::check(&[package])
+            .unwrap()
+            .iter()
+            .any(|v| v.contains("src/machine.rs:1:"))
+    );
+}
+
+#[test]
+fn decision_dependencies_reject_ambient_providers_but_allow_injected_rngs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let package = workspace::Package {
+        name: "rtk-policy".into(),
+        manifest_path: dir.path().join("Cargo.toml"),
+        deps: vec![],
+        roots: vec![],
+    };
+    for dep in [
+        "tokio",
+        "getrandom",
+        "uuid",
+        "chrono",
+        "reqwest",
+        "hyper",
+        "fastrand",
+        "rand",
+    ] {
+        std::fs::write(
+            &package.manifest_path,
+            format!("[dependencies]\nrenamed = {{ package = '{dep}', version = '1' }}\n"),
+        )
+        .unwrap();
+        let violations = sans_io::check(&[package.clone()]).unwrap();
+        assert!(
+            violations.iter().any(|v| v.contains(dep)),
+            "{dep}: {violations:?}"
+        );
+    }
+    for table in ["dependencies", "target.'cfg(windows)'.dependencies"] {
+        std::fs::write(&package.manifest_path, format!("[workspace.dependencies]\nrand = {{ version = '0.9', default-features = false, features = ['os_rng'] }}\n[{table}]\nrand.workspace = true\n")).unwrap();
+        assert!(!sans_io::check(&[package.clone()]).unwrap().is_empty());
+    }
+    std::fs::write(&package.manifest_path, "[dependencies]\nrand = { version='0.9', default-features=false }\n[dev-dependencies]\ntokio='1'\n").unwrap();
+    assert!(sans_io::check(&[package]).unwrap().is_empty());
 }

@@ -91,6 +91,11 @@ fn source_scans_refuse_symlink_escape() {
     );
     std::fs::create_dir(root.path().join("src")).unwrap();
     std::os::unix::fs::symlink(outside.path(), root.path().join("src/escape")).unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = 'fixture'\n",
+    )
+    .unwrap();
     let package = workspace::Package {
         name: "rtk-policy".into(),
         manifest_path: root.path().join("Cargo.toml"),

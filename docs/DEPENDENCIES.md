@@ -14,7 +14,7 @@
 - **Why:** xtask inspects macro token trees so ambient I/O hidden in declarative macros is also checked by the sans-I/O gate.
 - **Alternatives considered:** scanning macro text confuses string literals with calls; declining to inspect macros misses executable code.
 - **Attack surface:** privileged position — build-time token parsing only; unsafe/native — compiler bridge code, no native library; reachable code — repository tokens; publisher count — the existing dtolnay macro ecosystem; maintenance health — actively maintained; ownership — dtolnay.
-- **Features:** default features disabled. Tooling only.
+- **Features:** default features disabled; span-locations reports source lines in gate findings. Tooling only.
 
 ### `bech32`
 
