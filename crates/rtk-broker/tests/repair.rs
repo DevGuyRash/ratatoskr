@@ -257,6 +257,114 @@ async fn cancelled_authority(env: Env) {
     broker.stop().await;
 }
 
+async fn revoked_session_after_interrupted_close(env: Env) {
+    use rtk_proto::Frame;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Service(AtomicUsize);
+    impl rtk_broker::FrameService for Service {
+        fn handle(
+            &self,
+            request: rtk_broker::ServiceRequest,
+        ) -> rtk_broker::Pending<'_, Vec<Frame>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { vec![request.frame] })
+        }
+    }
+    let service = Arc::new(Service(AtomicUsize::new(0)));
+    let cap: rtk_types::CapabilityId = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+    let broker = env
+        .start(Start {
+            services: vec![(cap.clone(), "service.effect", service.clone())],
+            ..Start::default()
+        })
+        .await;
+    for delivery in [false, true] {
+        let id = env.org.identity();
+        let mut https = Https::new(broker.addr, &env.ca);
+        https.establish(&id).await.unwrap();
+        let operation = Frame {
+            cap: cap.clone(),
+            op: "service.effect".into(),
+            corr: 8,
+            body: Vec::new(),
+        };
+        let mut owner = None;
+        if delivery {
+            let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+            let space = create_space(&mut sender).await;
+            let joined = add_members(&mut sender, space, 0, &[&id]).await;
+            https
+                .frames(vec![
+                    Frame::wrap(
+                        1,
+                        &rtk_proto::SessionResume {
+                            cursors: vec![rtk_proto::Cursor {
+                                space,
+                                after: Seq(joined),
+                            }],
+                        },
+                    )
+                    .unwrap(),
+                ])
+                .await;
+            assert!(https.poll(50).await.is_empty());
+            send_text(&mut sender, space, 1, b"queued before revocation").await;
+            owner = Some(sender);
+        } else {
+            https.frames(vec![operation.clone()]).await;
+            assert_eq!(service.0.load(Ordering::SeqCst), 1);
+        }
+        failpoints::set("broker.after_authority_commit", Action::Error);
+        let reply = https
+            .frames(vec![
+                Frame::wrap(
+                    2,
+                    &RevokeSubmit {
+                        id: RevocationId::from_bytes(random16()),
+                        target: RevocationTarget::Device {
+                            principal: id.principal,
+                            device: id.device,
+                        },
+                        compromised_since: None,
+                        requested_at: now(),
+                    },
+                )
+                .unwrap(),
+            ])
+            .await;
+        failpoints::remove("broker.after_authority_commit");
+        assert_eq!(refused(&reply[0]), Outcome::JournalUnavailable);
+        let replies = if delivery {
+            https.poll(1).await
+        } else {
+            https.frames(vec![operation]).await
+        };
+        assert!(
+            replies
+                .iter()
+                .all(|frame| frame.open::<rtk_proto::Deliver>().is_err())
+        );
+        assert!(replies.iter().any(|frame| {
+            frame
+                .open::<rtk_proto::Refused>()
+                .is_ok_and(|reply| reply.outcome == Outcome::PolicyDenied)
+                || frame.open::<rtk_proto::SessionClose>().is_ok()
+        }));
+        assert_eq!(
+            service.0.load(Ordering::SeqCst),
+            1,
+            "revoked authority never reaches the service"
+        );
+        if let Some(owner) = owner {
+            owner.close().await;
+        }
+    }
+    broker.stop().await;
+}
+
 /// A revocation committed through an apply failure still reaches a peer after restoring an
 /// older primary (§18.6, §19). The credential required for federation comes from the journal.
 async fn revocation_through_a_failed_apply(env: Env) {
@@ -425,6 +533,9 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
     for backend in [Backend::Sqlite, Backend::Postgres] {
+        if let Some(env) = Env::new(backend).await {
+            revoked_session_after_interrupted_close(env).await;
+        }
         if let Some(env) = Env::new(backend).await {
             cancelled_authority(env).await;
         }

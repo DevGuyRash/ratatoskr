@@ -777,6 +777,32 @@ where
 }
 
 impl Session {
+    /// Revalidate durable authority at the action boundary, even if a post-commit close was
+    /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
+    /// but a known revocation always ends the session.
+    async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        if let Some(reason) = self.ended(shared.now()) {
+            return Err(BrokerError::refused(reason));
+        }
+        crate::device_sessions::check(shared, self).await?;
+        match shared
+            .is_revoked(self.caller.principal, self.caller.device)
+            .await
+        {
+            Ok(true) => {
+                self.closer.close(Outcome::PolicyDenied);
+                Err(BrokerError::refused(Outcome::PolicyDenied))
+            }
+            Ok(false) => Ok(()),
+            Err(_) if recovery_read => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Why the session can no longer act, if it cannot: it was closed (ended by the client,
     /// revoked, taken for a clone, ...) or it expired. Checked before every request is
     /// dispatched, so nothing runs on a session after it ends.
@@ -798,7 +824,14 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        crate::device_sessions::check(shared, self).await?;
+        if let Err(error) = self.current(shared, false).await {
+            if error.outcome() == Outcome::JournalUnavailable {
+                // Keep the authenticated connection available for recovery reads/retries,
+                // but release no queued content while standing cannot be established.
+                return Ok(Vec::new());
+            }
+            return Err(error);
+        }
         let mut live = self.live.lock().await;
         let mut outbox = self.outbox.lock().await;
         outbox.fill(shared, &mut live, max).await
@@ -1301,7 +1334,10 @@ where
             .collect();
     }
     let started = tokio::time::Instant::now();
-    let result = if let Err(error) = crate::device_sessions::check(shared, session).await {
+    let result = if let Err(error) = session
+        .current(shared, is_read(frame.cap.as_str(), &frame.op))
+        .await
+    {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed
         && !is_read(frame.cap.as_str(), &frame.op)
