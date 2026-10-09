@@ -108,6 +108,52 @@ struct Pieces<'a> {
 }
 
 #[test]
+fn directory_scans_include_nested_storage_and_wal_without_joining_files() {
+    let scanner = CanaryScanner::new([Canary::new(b"planted-canary".to_vec()).unwrap()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("base");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(dir.path().join("db.sqlite"), b"planted-").unwrap();
+    std::fs::write(dir.path().join("db.sqlite-wal"), b"canary").unwrap();
+    assert!(scanner.scan_dir(dir.path()).unwrap().is_empty());
+    let wal = nested.join("db.sqlite-wal");
+    std::fs::write(&wal, b"prefix:planted-canary").unwrap();
+    let found = scanner.scan_dir(dir.path()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, wal);
+    assert_eq!(found[0].1.offset, 7);
+    assert_eq!(found[0].1.encoding, Encoding::Raw);
+    assert!(scanner.scan_dir(dir.path().join("missing")).is_err());
+    assert!(scanner.scan_dir(&found[0].0).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_scans_fail_closed_on_unreadable_entries_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let scanner = CanaryScanner::new([Canary::new(b"planted-canary".to_vec()).unwrap()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("unreadable");
+    std::fs::write(&file, b"planted-canary").unwrap();
+    for path in [&file, dir.path()] {
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        let result = scanner.scan_dir(dir.path());
+        std::fs::set_permissions(path, permissions).unwrap();
+        assert_eq!(
+            result.unwrap_err().outcome().to_string(),
+            "target-unavailable"
+        );
+    }
+    symlink(dir.path().join("missing"), dir.path().join("dangling")).unwrap();
+    assert!(scanner.scan_dir(dir.path()).is_err());
+    std::fs::remove_file(dir.path().join("dangling")).unwrap();
+    symlink(dir.path(), dir.path().join("cycle")).unwrap();
+    assert!(scanner.scan_dir(dir.path()).is_err());
+}
+
+#[test]
 fn url_encodings_can_mix_literal_percent_and_form_bytes_across_reads() {
     let scanner = CanaryScanner::new([Canary::new(b"A*~ Z+".to_vec()).unwrap()]).unwrap();
     for encoded in [

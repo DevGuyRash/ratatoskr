@@ -4,7 +4,11 @@
 //! detect arbitrary transformations, encryption, compression or partial-value exfiltration.
 //! Flush captures before scanning; callers own the list of sinks and the crash/restore run.
 
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER};
 use rand_core::CryptoRngCore;
@@ -195,9 +199,55 @@ impl CanaryScanner {
         self.scan_reader(File::open(path).map_err(|_| ScanError::Read)?)
     }
 
+    /// Recursively scan a quiescent capture directory, including database WAL files.
+    /// Returns each match with its file path and file-relative offset. Unreadable entries,
+    /// symlinks and special files fail the whole scan instead of being silently skipped.
+    pub fn scan_dir(&self, path: impl AsRef<Path>) -> Result<Vec<(PathBuf, Leak)>, ScanError> {
+        let path = path.as_ref();
+        if !fs::symlink_metadata(path)
+            .map_err(|_| ScanError::Read)?
+            .is_dir()
+        {
+            return Err(ScanError::Read);
+        }
+        let mut pending = vec![path.to_path_buf()];
+        let mut leaks = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).map_err(|_| ScanError::Read)? {
+                let entry = entry.map_err(|_| ScanError::Read)?;
+                let kind = entry.file_type().map_err(|_| ScanError::Read)?;
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file() {
+                    let path = entry.path();
+                    leaks.extend(
+                        self.scan_file(&path)?
+                            .into_iter()
+                            .map(|leak| (path.clone(), leak)),
+                    );
+                } else {
+                    return Err(ScanError::Read);
+                }
+            }
+        }
+        leaks.sort_by(|(a, x), (b, y)| (a, x.offset, x.canary.0).cmp(&(b, y.offset, y.canary.0)));
+        Ok(leaks)
+    }
+
     fn scan_window(&self, bytes: &[u8], start: u64, reported_through: u64, leaks: &mut Vec<Leak>) {
         for pattern in &self.patterns {
-            for index in 0..bytes.len() {
+            let first = pattern.bytes[0]; // Empty canaries are rejected on construction.
+            for (index, &byte) in bytes.iter().enumerate() {
+                let possible = match pattern.encoding {
+                    Encoding::Hex => first.eq_ignore_ascii_case(&byte),
+                    Encoding::Url => {
+                        byte == first || byte == b'%' || (first == b' ' && byte == b'+')
+                    }
+                    _ => byte == first,
+                };
+                if !possible {
+                    continue;
+                }
                 let candidate = &bytes[index..];
                 let length = if pattern.encoding == Encoding::Url {
                     url_match(&pattern.bytes, candidate, false)
