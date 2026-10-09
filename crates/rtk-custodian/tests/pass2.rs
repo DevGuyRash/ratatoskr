@@ -3153,7 +3153,27 @@ async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     database.execute_batch("ROLLBACK").unwrap();
-    // A distinct call on the same cell waits for its predecessor to finish.
+    let UseEffect::Journaled { attempt_id, .. } = eff else {
+        unreachable!()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if custodian
+                .ledger(p.handle, 0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry.statement.attempt == Some(attempt_id) && entry.statement.outcome.is_none()
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut next = make();
     next.passport = cell.passport(p.handle, &clause.name, &args, effect());
     release.notify_one();

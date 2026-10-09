@@ -255,26 +255,6 @@ impl Custodian {
         } else {
             None
         };
-        // One cell has one ordered release channel. Queue its local uses before
-        // admission so a live release barrier is never reported as a policy refusal.
-        let cell_lock = {
-            let mut cells = self
-                .inner
-                .cell_uses
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cells.retain(|_, value| value.strong_count() != 0);
-            let key = request.cell_key.to_bytes();
-            match cells.get(&key).and_then(std::sync::Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    cells.insert(key, Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
-        let _cell_use = cell_lock.lock().await;
         let now = self.now();
         let content = call.content.as_ref().map(|c| c.as_slice());
         let (record, cell_id) = self
@@ -296,6 +276,40 @@ impl Custodian {
         let prepared = self
             .prepare_use(&record, &request, content, &call.facts, now)
             .await?;
+        // One cell has one ordered release channel. Queue its charged uses before
+        // admission so a live release barrier is never reported as a policy refusal.
+        let needs_release = record.bundle.policy.require_charged
+            || prepared.clause.charged
+            || matches!(prepared.clause.form, UseForm::Veiled { .. })
+            || prepared.operation.is_some_and(|op| op.predicate.is_some())
+            || prepared
+                .adapter
+                .as_ref()
+                .is_some_and(|adapter| adapter.manifest().id == "assertion-exchange");
+        let cell_lock = if needs_release {
+            let mut cells = self
+                .inner
+                .cell_uses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cells.retain(|_, value| value.strong_count() != 0);
+            let key = request.cell_key.to_bytes();
+            Some(match cells.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    cells.insert(key, Arc::downgrade(&lock));
+                    lock
+                }
+            })
+        } else {
+            None
+        };
+        let _cell_use = match &cell_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let now = self.now();
         let register = match &call.register {
             Some(win) => Some(self.verify_register(&record, win)?),
             None => None,
