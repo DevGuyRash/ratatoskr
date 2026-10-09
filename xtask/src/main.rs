@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::{
-    deps, forbid_unsafe, inventory, license, minimal, results, sans_io, secrets, supply, tiers,
-    workspace,
+    deps, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io, secrets,
+    supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 18 configuration probe
   auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         (Some("auditable"), None) => check_auditable(),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
         (Some("inventory"), None) => check_inventory(),
+        (Some("src"), None) => check_src(),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -84,6 +86,7 @@ fn ci() -> Step {
     check_license()?;
     check_dco()?;
     check_sans_io()?;
+    check_src()?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
     supply::vendor(&workspace::root())?;
     check_inventory()?;
@@ -199,6 +202,14 @@ fn check_inventory() -> Step {
     .map_err(|e| e.to_string())?;
     println!("xtask inventory: {}", dir.join("inventory.json").display());
     Ok(())
+}
+
+fn check_src() -> Step {
+    let root = workspace::root();
+    report(
+        "src",
+        provenance::workspace(&root, &inventory::metadata(&root)?)?,
+    )
 }
 
 fn check_unsafe() -> Step {
