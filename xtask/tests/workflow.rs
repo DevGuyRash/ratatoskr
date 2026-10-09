@@ -1,0 +1,67 @@
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn workflow() -> Value {
+    let text =
+        std::fs::read_to_string(xtask::workspace::root().join(".github/workflows/ci.yml")).unwrap();
+    let json = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&json).unwrap()
+}
+
+fn restricted_events(workflow: &Value) -> bool {
+    workflow["on"].as_object().is_some_and(|events| {
+        events.keys().map(String::as_str).collect::<BTreeSet<_>>()
+            == BTreeSet::from(["workflow_dispatch", "pull_request"])
+    })
+}
+
+#[test]
+fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
+    let workflow = workflow();
+    assert!(restricted_events(&workflow));
+    assert_eq!(workflow["permissions"]["contents"], "read");
+    let job = &workflow["jobs"]["ci"];
+    assert!(
+        job["runs-on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label == "ratatoskr-ci-postgres18")
+    );
+    assert_eq!(job["env"]["RTK_ALLOW_SKIP_PG"], "0");
+    let steps = job["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s["run"] == "cargo xtask ci"));
+    assert_eq!(steps[0]["with"]["fetch-depth"], 0);
+    assert!(
+        steps[0]["with"]["ref"]
+            .as_str()
+            .unwrap()
+            .contains("pull_request.head.sha")
+    );
+    for script in steps.iter().filter_map(|s| s["run"].as_str()) {
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    let mut push = workflow;
+    push["on"]["push"] = serde_json::json!({});
+    assert!(
+        !restricted_events(&push),
+        "a push-trigger fixture violates the cost constraint"
+    );
+}
