@@ -8,10 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["openpgp"]
+openpgp = ["rtk-crypto/openpgp"]
+
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
-rtk-crypto = { workspace = true, features = ["sshsig", "openpgp"] }
+rtk-crypto = { workspace = true, features = ["sshsig"] }
 rtk-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true

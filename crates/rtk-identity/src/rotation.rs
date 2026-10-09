@@ -218,24 +218,32 @@ pub fn require_role(material: MaterialKind, role: KeyRole) -> Result<(), Identit
 /// the named signing key, primary-key binding and subkey back-signature; no caller booleans are
 /// accepted as evidence.
 pub fn verify_openpgp_binding_evidence(
-    cert: &rtk_crypto::OpenPgpCert,
+    cert: &crate::OpenPgpCert,
     fingerprint: &[u8],
     class: StatementClass,
     value: &impl Serialize,
     armored_signature: &str,
 ) -> Result<(), IdentityError> {
-    if fingerprint.is_empty()
-        || (fingerprint != cert.fingerprint().as_slice()
-            && !cert
-                .subkey_fingerprints()
-                .iter()
-                .any(|subkey| subkey.as_slice() == fingerprint))
+    #[cfg(not(feature = "openpgp"))]
     {
-        return Err(IdentityError::PolicyDenied);
+        let _ = (cert, fingerprint, class, value, armored_signature);
+        Err(IdentityError::OpenPgpUnavailable)
     }
-    rtk_crypto::verify_openpgp_detached(cert, fingerprint, class, value, armored_signature)
-        .map_err(|_| IdentityError::SignatureInvalid)?;
-    Ok(())
+    #[cfg(feature = "openpgp")]
+    {
+        if fingerprint.is_empty()
+            || (fingerprint != cert.fingerprint().as_slice()
+                && !cert
+                    .subkey_fingerprints()
+                    .iter()
+                    .any(|subkey| subkey.as_slice() == fingerprint))
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        rtk_crypto::verify_openpgp_detached(cert, fingerprint, class, value, armored_signature)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        Ok(())
+    }
 }
 
 /// Journal-first revocation record.

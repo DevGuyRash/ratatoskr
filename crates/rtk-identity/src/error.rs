@@ -66,6 +66,9 @@ pub enum IdentityError {
     /// A role or key material is not valid for the requested role.
     #[error("policy-denied")]
     PolicyDenied,
+    /// OpenPGP verification was excluded from this build.
+    #[error("capability-absent: openpgp")]
+    OpenPgpUnavailable,
     /// Pairing is deliberately unavailable until the review gate has a §22.4 record.
     #[error("capability-absent: pairing.cpace (no §22.4 record)")]
     PairingUnavailable,
@@ -90,7 +93,9 @@ impl HasOutcome for IdentityError {
             IdentityError::HandleUnavailable => Outcome::HandleUnavailable,
             IdentityError::HandleRetired => Outcome::HandleRetired,
             IdentityError::PolicyDenied => Outcome::PolicyDenied,
-            IdentityError::PairingUnavailable => Outcome::CapabilityAbsent,
+            IdentityError::PairingUnavailable | IdentityError::OpenPgpUnavailable => {
+                Outcome::CapabilityAbsent
+            }
         }
     }
 }

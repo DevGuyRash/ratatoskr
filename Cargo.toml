@@ -25,7 +25,7 @@ rtk-codec = { path = "crates/rtk-codec" }
 rtk-env = { path = "crates/rtk-env" }
 rtk-crypto = { path = "crates/rtk-crypto" }
 rtk-proto = { path = "crates/rtk-proto" }
-rtk-identity = { path = "crates/rtk-identity" }
+rtk-identity = { path = "crates/rtk-identity", default-features = false }
 rtk-policy = { path = "crates/rtk-policy" }
 rtk-secrets = { path = "crates/rtk-secrets" }
 rtk-retention = { path = "crates/rtk-retention" }
