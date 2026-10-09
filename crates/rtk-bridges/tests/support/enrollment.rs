@@ -1,0 +1,146 @@
+// Enrollment uses the SDK public APIs with bridge operations installed from the outset.
+use super::{Platform, operation_descriptors, sdk};
+use rtk_crypto::{MemoryKeyStore, SeededRng};
+use rtk_identity::{EnrollmentMode, EnrollmentTicket, TicketIssuer};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    PrincipalCredential, PrincipalKind, Signed,
+};
+use rtk_sdk::{ChainEntry, Endpoint, Identity, PrincipalFacts};
+use rtk_store::EndpointStore;
+use rtk_types::{ClientClass, DurationMs, KeyCustody, PrincipalId, Timestamp};
+use sdk::{Member, Pki};
+use std::sync::Arc;
+pub async fn enroll(pki: &Pki, seed: u64, kind: PrincipalKind) -> Member {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(MemoryKeyStore::new());
+    let db = dir.path().join("endpoint.db");
+    let store = EndpointStore::open(&db).unwrap();
+    let mut config = pki.config(keystore.clone(), seed);
+    for descriptor in operation_descriptors(Platform::Slack).unwrap() {
+        config.operations.register(descriptor).unwrap();
+    }
+    let endpoint = Endpoint::create(store, config).await.unwrap();
+    let now = pki.now();
+    let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
+    let (mut ticket, token) = EnrollmentTicket::issue_default(
+        TicketIssuer::Org(pki.org),
+        pki.org,
+        None,
+        EnrollmentMode::AgentTicket,
+        now,
+        &mut rng,
+    )
+    .unwrap();
+    let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
+    let claim = ticket.redeem(&token, &proof, now).unwrap();
+    let principal = PrincipalId::from_bytes({
+        let mut bytes = [0; 16];
+        rtk_crypto::rand_core::RngCore::fill_bytes(&mut rng, &mut bytes);
+        bytes
+    });
+    let template = ticket
+        .certificate_template(
+            &claim,
+            principal,
+            ClientClass::Native,
+            KeyCustody::PrincipalHeld,
+            now,
+            Some(claim.device),
+        )
+        .unwrap();
+    let certificate = endpoint.certify_device(template).await.unwrap();
+    let credential = Signed::sign(
+        PrincipalCredential {
+            principal_id: principal,
+            kind,
+            org: pki.org,
+            handle: None,
+            controller_set: Some(sdk::controllers(principal)),
+            issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
+            expiry: now.saturating_add(DurationMs::from_days(30)),
+        },
+        &pki.authority,
+    )
+    .unwrap();
+    endpoint
+        .install_identity(Identity {
+            certificate: certificate.clone(),
+            certificate_signer: endpoint.device_key(),
+            credential: credential.clone(),
+            authority: pki.authority_cert.clone(),
+        })
+        .await
+        .unwrap();
+    let facts = PrincipalFacts {
+        credential,
+        authority: pki.authority_cert.clone(),
+        chain: vec![ChainEntry {
+            certificate,
+            signer: endpoint.device_key(),
+        }],
+        recovery_key: None,
+        recovery_binding: None,
+        recovery_changes: Vec::new(),
+        kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
+        removals: Vec::new(),
+    };
+    endpoint.record_principal(facts.clone()).await.unwrap();
+    pki.install_posture(&endpoint).await;
+    configure_default_consent(pki, &endpoint, principal).await;
+    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    let device = endpoint.device();
+    Member {
+        endpoint,
+        principal,
+        device,
+        facts,
+        keystore,
+        dir,
+        db,
+        seed,
+    }
+}
+async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+    let now = pki.now();
+    let rule = |action| {
+        ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(now.saturating_add(DurationMs::from_days(30))),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    endpoint
+        .configure_consent(
+            Some(ConsentManifest {
+                principal,
+                version: 1,
+                base_version: None,
+                rules: vec![
+                    rule(ConsentAction::Contact),
+                    rule(ConsentAction::Admission),
+                    rule(ConsentAction::Dispatch),
+                    rule(ConsentAction::Wake),
+                    rule(ConsentAction::Secrets),
+                    rule(ConsentAction::Mention),
+                    rule(ConsentAction::ReplyNotification),
+                    rule(ConsentAction::SpacePosture),
+                    rule(ConsentAction::Derivatives),
+                ],
+                issued_at: now,
+            }),
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(pki.org),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+}

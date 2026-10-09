@@ -204,6 +204,13 @@ pub struct Operation {
 impl Operation {
     pub fn validate(&self) -> Result<()> {
         check_id(&self.name)?;
+        if self
+            .name
+            .bytes()
+            .any(|b| !b.is_ascii_alphanumeric() && !b"._:-/".contains(&b))
+        {
+            return Err(Outcome::Malformed.into());
+        }
         if serde_json::to_vec(&self.args).map_err(malformed)?.len() > 32 * 1024 {
             return Err(Outcome::Malformed.into());
         }

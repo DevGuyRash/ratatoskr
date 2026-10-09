@@ -10,6 +10,98 @@ pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
 pub const OUTER_SUBJECT: &str = "Encrypted message";
 pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
 
+/// DKIM authenticates the domain, never the sender's Ratatoskr principal.
+pub fn domain_authenticated_provenance() -> crate::ingest::Trust {
+    crate::ingest::Trust::BridgeAsserted
+}
+
+#[cfg(feature = "openpgp")]
+pub struct BoundEmailSigner {
+    certificate: pgp::composed::SignedPublicKey,
+    fingerprint: Vec<u8>,
+    principal: rtk_types::PrincipalId,
+    expires: rtk_types::Timestamp,
+}
+#[cfg(feature = "openpgp")]
+impl BoundEmailSigner {
+    /// The fingerprint and principal must come from the current §4.11 binding. Reuse the
+    /// crypto crate's signing-key eligibility, revocation and subkey back-signature checks.
+    pub fn parse(
+        armored: &str,
+        fingerprint: Vec<u8>,
+        principal: rtk_types::PrincipalId,
+        binding_expiry: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        use pgp::composed::Deserializable;
+        let checked =
+            rtk_crypto::OpenPgpCert::from_armored(armored).map_err(crate::error::mapped)?;
+        let expiry = checked
+            .signing_key_expiry(&fingerprint)
+            .map_err(crate::error::mapped)?;
+        let expires = match expiry {
+            Some(t) => {
+                let millis = t
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(malformed)?
+                    .as_millis();
+                binding_expiry.min(rtk_types::Timestamp::from_millis(
+                    u64::try_from(millis).map_err(malformed)?,
+                ))
+            }
+            None => binding_expiry,
+        };
+        let (certificate, _) =
+            pgp::composed::SignedPublicKey::from_string(armored).map_err(malformed)?;
+        Ok(Self {
+            certificate,
+            fingerprint,
+            principal,
+            expires,
+        })
+    }
+    /// Verify the exact signed MIME entity, on the caller's ComputePool. The enclosing mail's
+    /// unsigned From/Subject headers cannot supply identity or upgrade this trust result.
+    pub fn verify_mime(
+        &self,
+        mime: &[u8],
+        signature: &str,
+        now: rtk_types::Timestamp,
+    ) -> Result<crate::ingest::Trust> {
+        use pgp::{
+            composed::{Deserializable, DetachedSignature},
+            types::KeyDetails,
+        };
+        if now >= self.expires {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if mime.len() > 256 * 1024 || signature.len() > 64 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let (sig, _) = DetachedSignature::from_string(signature).map_err(malformed)?;
+        if !matches!(
+            sig.signature.typ(),
+            Some(pgp::packet::SignatureType::Binary | pgp::packet::SignatureType::Text)
+        ) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let result = if self.certificate.primary_key.fingerprint().as_bytes() == self.fingerprint {
+            sig.verify(&self.certificate.primary_key, mime)
+        } else {
+            let sub = self
+                .certificate
+                .public_subkeys
+                .iter()
+                .find(|k| k.key.fingerprint().as_bytes() == self.fingerprint)
+                .ok_or(Error(Outcome::SignatureInvalid))?;
+            sig.verify(&sub.key, mime)
+        };
+        result.map_err(|_| Error(Outcome::SignatureInvalid))?;
+        Ok(crate::ingest::Trust::MemberVerified {
+            principal: self.principal,
+        })
+    }
+}
+
 fn address(s: &str) -> Result<()> {
     if s.is_empty()
         || s.len() > 254
@@ -230,6 +322,9 @@ impl MailThread {
 }
 #[cfg(feature = "openpgp")]
 impl ProtectedMail {
+    pub(crate) fn into_parts(self) -> (Vec<u8>, MailThread) {
+        (self.bytes, self.thread)
+    }
     pub fn thread(&self) -> &MailThread {
         &self.thread
     }

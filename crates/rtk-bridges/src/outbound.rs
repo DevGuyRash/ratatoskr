@@ -25,6 +25,30 @@ use std::{future::Future, sync::Arc};
 
 pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
+/// Install before endpoint creation/opening so each platform has its declared E3 stance.
+pub fn operation_descriptors(platform: Platform) -> Result<Vec<rtk_policy::OperationDescriptor>> {
+    [
+        ("notify", OutboundKind::NotifyNotice),
+        ("post", platform.outbound_kind()),
+        ("delete", OutboundKind::BurnDeletion),
+    ]
+    .into_iter()
+    .map(|(verb, kind)| {
+        let op = format!("rtk.bridges.{}.{verb}", platform.name());
+        rtk_policy::OperationDescriptor::new(
+            &op,
+            "rtk.bridges.delivery/1",
+            [rtk_policy::Right::new(&op).map_err(mapped)?],
+            rtk_types::OpClass::Act,
+            EffectClass::E3,
+            kind.default_stance(),
+            false,
+            false,
+        )
+        .map_err(mapped)
+    })
+    .collect()
+}
 /// Attachments are ordinary disclosed content, never secret envelopes or attachment keys.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct File {
@@ -89,8 +113,14 @@ pub trait BoundaryChecks: Send + Sync {
 #[derive(Clone, Serialize)]
 enum Body {
     Notice(Vec<u8>),
-    Post { text: String, files: Vec<File> },
-    Delete { post: String },
+    Post {
+        text: String,
+        files: Vec<File>,
+    },
+    Delete {
+        post: String,
+    },
+    #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
     Mail(Vec<u8>),
 }
 #[derive(Clone, Serialize)]
@@ -181,7 +211,7 @@ impl Delivery {
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
                     validate_content(&text, &files)?;
-                    if !files.is_empty() && !matches!(registration.config.mode,Mode::RelaySealed) {
+                    if !files.is_empty() && !matches!(registration.config.mode, Mode::RelaySealed) {
                         return Err(Outcome::CapabilityAbsent.into());
                     }
                     Body::Post { text, files }
@@ -200,6 +230,7 @@ impl Delivery {
     /// Only an already filtered mirror body may be wrapped in protected mail. The email
     /// module encrypts the complete MIME, including the true subject and attachment names.
     #[cfg(feature = "openpgp")]
+    #[allow(clippy::too_many_arguments)]
     pub fn protect_email(
         mut self,
         registration: &Registration,
@@ -209,7 +240,8 @@ impl Delivery {
         key: &crate::email::BoundEncryptionKey,
         now: Timestamp,
         rng: &mut dyn rtk_crypto::Rng,
-    ) -> Result<Self> {
+        parent: Option<&crate::email::MailThread>,
+    ) -> Result<(Self, crate::email::MailThread)> {
         if registration.config.id != self.registration
             || !matches!(registration.config.mode, Mode::RelaySealed)
             || registration.config.platform != Platform::Email
@@ -233,10 +265,11 @@ impl Delivery {
             key,
             now,
             rng,
-            None,
+            parent,
         )?;
-        self.body = Body::Mail(protected.bytes().to_vec());
-        Ok(self)
+        let (bytes, thread) = protected.into_parts();
+        self.body = Body::Mail(bytes);
+        Ok((self, thread))
     }
     fn new(
         registration: &Registration,
@@ -615,30 +648,30 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         };
         let result = self.transport.send(credential, request, permit).await;
         worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
-        if let CallResult::Done(response) = &result {
-            if !matches!(self.delivery.body, Body::Delete { .. }) {
-                match post_id(self.registration.config.platform, &response.body) {
-                    Ok(Some(id)) => {
-                        if self
-                            .registration
-                            .store
-                            .remember_post(
-                                self.registration.config.platform,
-                                self.registration.config.namespace.clone(),
-                                id,
-                                self.registration.config.id,
-                                self.delivery.message,
-                                self.clock.now(),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            return CallResult::Ambiguous(response.clone());
-                        }
+        if let CallResult::Done(response) = &result
+            && !matches!(self.delivery.body, Body::Delete { .. })
+        {
+            match post_id(self.registration.config.platform, &response.body) {
+                Ok(Some(id)) => {
+                    if self
+                        .registration
+                        .store
+                        .remember_post(
+                            self.registration.config.platform,
+                            self.registration.config.namespace.clone(),
+                            id,
+                            self.registration.config.id,
+                            self.delivery.message,
+                            self.clock.now(),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return CallResult::Ambiguous(response.clone());
                     }
-                    Err(_) => return CallResult::Ambiguous(response.clone()),
-                    _ => {}
                 }
+                Err(_) => return CallResult::Ambiguous(response.clone()),
+                _ => {}
             }
         }
         result

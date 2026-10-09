@@ -1,0 +1,959 @@
+#![cfg(all(feature = "email", feature = "slack", feature = "github"))]
+// Reuse the existing PKI/real-store fixture; its callers use only public service APIs.
+#[path = "support/enrollment.rs"]
+mod enrollment;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+use rtk_bridges::{
+    Platform, notice::*, outbound::*, platform::*, registration::*, store::BridgeStore,
+};
+use rtk_proto::PrincipalKind;
+use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner};
+use rtk_store::JournalStore;
+use rtk_types::*;
+use rtk_webhooks::registration::RegistrationJournal;
+use rtk_webhooks::workers::{WorkerLimits, Workers};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+struct Journal {
+    store: rtk_store::SqliteJournalStore,
+    space: SpaceId,
+    fail: AtomicBool,
+}
+impl Journal {
+    async fn new(dir: &std::path::Path, space: SpaceId) -> Self {
+        let store = rtk_store::SqliteJournalStore::open(dir.join("authority.db")).unwrap();
+        store
+            .advance_generation(
+                rtk_proto::Scope::Space(space),
+                Generation(1),
+                rtk_proto::BrokerId([3; 32]),
+            )
+            .await
+            .unwrap();
+        Self {
+            store,
+            space,
+            fail: AtomicBool::new(false),
+        }
+    }
+    async fn append(&self, bytes: Vec<u8>) -> rtk_webhooks::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::JournalUnavailable,
+                "test journal unavailable",
+            ));
+        }
+        let scope = rtk_proto::Scope::Space(self.space);
+        let head = self.store.head(scope).await.unwrap();
+        self.store
+            .append_cas(
+                scope,
+                head.position + 1,
+                rtk_store::SequencerLease {
+                    generation: Generation(1),
+                    holder: rtk_proto::BrokerId([3; 32]),
+                },
+                head.hash,
+                rtk_proto::DedupKey(rtk_crypto::sha256(&bytes)),
+                bytes,
+            )
+            .await
+            .unwrap();
+        Ok(())
+    }
+}
+impl RegistrationJournal for Journal {
+    async fn declare(&self, payload: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
+        self.append(rtk_codec::to_vec(payload).unwrap()).await
+    }
+    async fn remove(&self, event: &rtk_proto::AuthorityEvent) -> rtk_webhooks::Result<()> {
+        self.append(rtk_codec::to_vec(event).unwrap()).await
+    }
+}
+fn milestones() -> Milestones {
+    let mut m = Milestones::default();
+    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
+        for platform in Platform::ORDER {
+            m.record(Milestone {
+                platform,
+                stage,
+                test_record: "test fixture: public-interface conformance".into(),
+                at: Timestamp::from_millis(0),
+            })
+            .unwrap();
+        }
+    }
+    m
+}
+fn config(
+    id: u8,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+    mode: Mode,
+    now: Timestamp,
+) -> Config {
+    Config {
+        id: RegistrationId::from_bytes([id; 16]),
+        generation: Generation(1),
+        space,
+        registrant: principal,
+        device,
+        platform: Platform::Slack,
+        mode,
+        credential: Some(SecretHandleId::from_bytes([8; 16])),
+        namespace: "team".into(),
+        target: "channel".into(),
+        placement: rtk_labels::inventory::Placement::EndpointLocal,
+        expires: now.saturating_add(DurationMs::from_hours(2)),
+    }
+}
+fn checks(principal: PrincipalId, locked: bool) -> RegistrationChecks {
+    RegistrationChecks {
+        caller: principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some("slack: this platform keeps what it receives.".into()),
+        locked,
+        private_repository: true,
+    }
+}
+fn notify_mode() -> Mode {
+    Mode::Notify {
+        opt_ins: OptIns::default(),
+        cadence: Cadence::Hourly,
+        choice: DigestChoice::Summary,
+    }
+}
+fn notify_auth() -> rtk_delivery::NotifyAuthorization {
+    rtk_delivery::NotifyAuthorization {
+        registration: Ok(()),
+        space_policy: Ok(()),
+        event_opted_in: true,
+        burn: Ok(()),
+    }
+}
+fn bridge_auth() -> rtk_delivery::BridgeAuthorization {
+    rtk_delivery::BridgeAuthorization {
+        attachment: Ok(()),
+        approval: Ok(()),
+        operator_declared: true,
+        direct_space: false,
+        secret: false,
+        per_principal_burn: false,
+        consent: Ok(()),
+        burn: Ok(()),
+        authority: Ok(()),
+        network: Ok(()),
+        relay_header_protection: true,
+    }
+}
+fn locator() -> Locator {
+    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
+}
+fn workers() -> Workers {
+    Workers::new(WorkerLimits {
+        total: 8,
+        per_sink: 1,
+        per_registrant: 2,
+        max_sinks: 8,
+        requests_per_minute: 100,
+        breaker_failures: 2,
+        breaker_cooldown: DurationMs::from_secs(10),
+    })
+    .unwrap()
+}
+struct Fresh;
+static EFFECT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct ProviderMac;
+impl rtk_webhooks::signing::MacAdapter for ProviderMac {
+    async fn sign_webhook(
+        &self,
+        _: SecretHandleId,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: rtk_delivery::CallPermit,
+    ) -> rtk_webhooks::Result<[u8; 32]> {
+        Err(rtk_webhooks::Error::new(
+            Outcome::CapabilityAbsent,
+            "verification only",
+        ))
+    }
+    async fn verify(
+        &self,
+        _: SecretHandleId,
+        input: rtk_webhooks::signing::MacInput<'_>,
+        tag: &[u8],
+    ) -> rtk_webhooks::Result<bool> {
+        Ok(rtk_crypto::verify_hmac_sha256(&[9; 32], &input.signed_bytes()?, tag).is_ok())
+    }
+}
+fn slack_headers(body: &[u8], now: Timestamp) -> http::HeaderMap {
+    let ts = (now.as_millis() / 1000).to_string();
+    let bytes = [format!("v0:{ts}:").as_bytes(), body].concat();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-slack-request-timestamp", ts.parse().unwrap());
+    headers.insert(
+        "x-slack-signature",
+        format!(
+            "v0={}",
+            data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &bytes))
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers
+}
+async fn slack_fake(
+    ca: &rtk_testkit::TestCa,
+) -> (
+    tokio::task::JoinHandle<()>,
+    u16,
+    tokio::sync::oneshot::Receiver<Vec<u8>>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls = Arc::new(ca.issue_localhost().server_config());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(tls)
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut stream = tokio::io::BufReader::new(tls);
+        let mut first = String::new();
+        stream.read_line(&mut first).await.unwrap();
+        assert!(first.starts_with("POST /api/chat.postMessage "));
+        let mut length = 0;
+        for _ in 0..64 {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        assert!((1..=4096).contains(&length));
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["channel"], "channel");
+        tx.send(body).unwrap();
+        let response = br#"{"ok":true,"ts":"post-1"}"#;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        );
+        stream
+            .get_mut()
+            .write_all(headers.as_bytes())
+            .await
+            .unwrap();
+        stream.get_mut().write_all(response).await.unwrap();
+        stream.get_mut().shutdown().await.unwrap();
+    });
+    (server, port, rx)
+}
+impl BoundaryChecks for Fresh {
+    async fn check(&self, _: &Registration, _: MessageRef) -> rtk_bridges::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn registrations_digests_withholding_and_removal_survive_reopen() {
+    let pki = sdk::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let principal = PrincipalId::from_bytes([2; 16]);
+    let device = DeviceId::from_bytes([3; 16]);
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let journal = Journal::new(dir.path(), space).await;
+    let now = pki.now();
+    let c = config(1, space, principal, device, Mode::Mirror, now);
+    assert_eq!(
+        Registration::create(
+            c.clone(),
+            checks(principal, true),
+            &milestones(),
+            store.clone(),
+            &journal,
+            now
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mirror = Registration::create(
+        c,
+        checks(principal, false),
+        &milestones(),
+        store.clone(),
+        &journal,
+        now,
+    )
+    .await
+    .unwrap();
+    let message = MessageRef {
+        space,
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([0; 32]),
+    };
+    let mut policy = rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        ..Default::default()
+    };
+    policy.bridge_platforms.insert("slack".into());
+    let mut projections = rtk_policy::ProjectionStore::default();
+    let input = |content| MirrorInput {
+        message,
+        author: principal,
+        policy: policy.clone(),
+        per_principal_burn: false,
+        origin: MessageOrigin::Native,
+        content,
+        locator: locator(),
+    };
+    let canary = "only an opted-in author can disclose this text";
+    let hidden = Delivery::mirror(
+        &mirror,
+        input(Content::Text {
+            text: canary.into(),
+            files: vec![],
+        }),
+        bridge_auth(),
+        &projections,
+        now,
+    )
+    .unwrap();
+    let rendered = String::from_utf8(hidden.platform_request(&mirror).unwrap().body).unwrap();
+    assert!(!rendered.contains(canary));
+    assert!(rendered.contains(WITHHELD_PLACEHOLDER));
+    projections
+        .accept(rtk_policy::ConsentProjection {
+            principal,
+            space,
+            cg: 1,
+            value: rtk_proto::DerivativeValue::Allow,
+            bridge_attachments: BTreeSet::from([mirror.config().id]),
+            published_at: now,
+        })
+        .unwrap();
+    let visible = Delivery::mirror(
+        &mirror,
+        input(Content::Text {
+            text: canary.into(),
+            files: vec![],
+        }),
+        bridge_auth(),
+        &projections,
+        now,
+    )
+    .unwrap();
+    store
+        .remember_post(
+            Platform::Slack,
+            "team".into(),
+            "original-post".into(),
+            mirror.config().id,
+            message,
+            now,
+        )
+        .await
+        .unwrap();
+    let deletion = Delivery::burn_delete(&mirror, message, now).await.unwrap();
+    let delete_request = deletion.platform_request(&mirror).unwrap();
+    assert_eq!(delete_request.path, "/api/chat.delete");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&delete_request.body).unwrap()["ts"],
+        "original-post"
+    );
+    assert!(
+        Delivery::deletion_notice(Platform::Slack, now)
+            .ends_with("deletion requested, not guaranteed.")
+    );
+    assert!(
+        String::from_utf8(visible.platform_request(&mirror).unwrap().body)
+            .unwrap()
+            .contains(canary)
+    );
+    let secret = Delivery::mirror(
+        &mirror,
+        input(Content::Secret),
+        bridge_auth(),
+        &projections,
+        now,
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8(secret.platform_request(&mirror).unwrap().body)
+            .unwrap()
+            .contains(SECRET_PLACEHOLDER)
+    );
+    let stale = Delivery::mirror(
+        &mirror,
+        input(Content::Text {
+            text: canary.into(),
+            files: vec![],
+        }),
+        bridge_auth(),
+        &projections,
+        now.saturating_add(DurationMs::from_hours(2)),
+    )
+    .unwrap();
+    assert!(
+        !String::from_utf8(stale.platform_request(&mirror).unwrap().body)
+            .unwrap()
+            .contains(canary)
+    );
+    let mut wrong = checks(principal, true);
+    wrong.caller = PrincipalId::from_bytes([99; 16]);
+    assert!(
+        Registration::create(
+            config(2, space, principal, device, notify_mode(), now),
+            wrong,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now
+        )
+        .await
+        .is_err()
+    );
+    let notify = Registration::create(
+        config(2, space, principal, device, notify_mode(), now),
+        checks(principal, true),
+        &milestones(),
+        store.clone(),
+        &journal,
+        now,
+    )
+    .await
+    .unwrap();
+    let mut aliases = LocalAliases::default();
+    aliases.set_space(space, "my space".into()).unwrap();
+    let mut eligible = BTreeSet::new();
+    for seq in 1..=3 {
+        let message = MessageRef {
+            space,
+            seq: Seq(seq),
+            header_digest: HeaderDigest::from_bytes([0; 32]),
+        };
+        eligible.insert(message);
+        notify
+            .accumulate(
+                rtk_bridges::digest::Activity {
+                    message,
+                    event: Event::NewMessage,
+                    locator: locator(),
+                    sender: None,
+                    per_principal_burn: false,
+                },
+                &notify_auth(),
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        notify
+            .digest(&aliases, &eligible, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reopened = Registration::open(store.clone(), notify.config().id)
+        .await
+        .unwrap();
+    let later = now.saturating_add(DurationMs::from_mins(59));
+    assert!(
+        reopened
+            .digest(&aliases, &eligible, later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let due = now.saturating_add(DurationMs::from_hours(1));
+    let batch = reopened
+        .digest(&aliases, &eligible, due)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&batch.notice.bytes().unwrap()).unwrap()["count"],
+        "2–5"
+    );
+    reopened.acknowledge_digest(batch, due).await.unwrap();
+    assert!(
+        reopened
+            .digest(&aliases, &eligible, due)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    journal.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        mirror.remove(&journal).await.unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+    journal.fail.store(false, Ordering::SeqCst);
+    mirror.remove(&journal).await.unwrap();
+    notify.remove(&journal).await.unwrap();
+    let reopened = Registration::open(store, notify.config().id).await.unwrap();
+    assert!(
+        reopened
+            .accumulate(
+                rtk_bridges::digest::Activity {
+                    message,
+                    event: Event::NewMessage,
+                    locator: locator(),
+                    sender: None,
+                    per_principal_burn: false
+                },
+                &notify_auth(),
+                now
+            )
+            .await
+            .is_err()
+    );
+}
+
+/// Provider-facing HTTP uses real TLS and records the ledger before it sees each request.
+struct FakeTransport {
+    network: rtk_net::Network,
+    origin: String,
+    endpoint: rtk_sdk::Endpoint,
+    seen: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
+}
+impl PlatformTransport for FakeTransport {
+    fn origin(&self) -> &str {
+        &self.origin
+    }
+    async fn send(
+        &self,
+        _: SecretHandleId,
+        request: PlatformRequest,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> rtk_sdk::CallResult {
+        assert!(
+            self.endpoint
+                .disclosures(permit.space, None, 128)
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| Some(d.intent.statement.ledger_id) == permit.disclosure)
+        );
+        self.seen.lock().await.push(request.body.clone());
+        let request = rtk_net::HttpRequest::new(
+            request.method.parse().unwrap(),
+            rtk_net::Destination::parse(&format!("{}{}", self.origin, request.path)).unwrap(),
+            zeroize::Zeroizing::new(request.body),
+        );
+        let response = self
+            .network
+            .send(
+                request,
+                rtk_net::Limits::default(),
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .unwrap();
+        let observed = rtk_sdk::ExternalResponse {
+            status: Some(response.status.as_u16()),
+            body: response.body.to_vec(),
+        };
+        if response.status.is_success() {
+            rtk_sdk::CallResult::Done(observed)
+        } else {
+            rtk_sdk::CallResult::Ambiguous(observed)
+        }
+    }
+}
+async fn pipeline<P, J>(pki: &sdk::Pki, broker: &sdk::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let _serial = EFFECT_TESTS.lock().await;
+    let alice = enrollment::enroll(pki, 7801, PrincipalKind::Human).await;
+    let bob = enrollment::enroll(pki, 7802, PrincipalKind::Human).await;
+    let dummy_dir = tempfile::tempdir().unwrap();
+    let now = pki.now();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dummy_dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    sdk::introduce(&alice, &bob).await;
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            sdk::loopback_network(&ca, pki.clock.clone(), &[port]),
+            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(sdk::WAIT).await.unwrap();
+    b.connected(sdk::WAIT).await.unwrap();
+    let space = sdk::direct_space(pki, &alice, &a, &bob).await;
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::new(dir.path(), space).await;
+    let registration = Registration::create(
+        config(11, space, bob.principal, bob.device, notify_mode(), now),
+        checks(bob.principal, true),
+        &milestones(),
+        store.clone(),
+        &j,
+        now,
+    )
+    .await
+    .unwrap();
+    let (source, _) = alice
+        .endpoint
+        .send_text(
+            space,
+            alice.endpoint.space_info(space).await.unwrap().main_thread,
+            "peer-supplied name must stay sealed".into(),
+        )
+        .await
+        .map(|id| (id, ()))
+        .unwrap();
+    a.wait_accepted(source, sdk::WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(source).await.unwrap();
+    let mut aliases = LocalAliases::default();
+    aliases.set_space(space, "local alias".into()).unwrap();
+    let plan = Delivery::notice(
+        &registration,
+        Notice::build(
+            &aliases,
+            space,
+            Event::NewMessage,
+            1,
+            locator(),
+            None,
+            OptIns::default(),
+        )
+        .unwrap(),
+        message,
+        &notify_auth(),
+        now,
+    )
+    .unwrap();
+    let op = plan.operation(Platform::Slack);
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([rtk_policy::Right::new(&op).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+            op,
+            args: plan.arguments().unwrap(),
+            capability,
+            deadline: now.saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+    sdk::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.message.seq == seq)
+    })
+    .await;
+    let runner = EffectRunner::new(bob.endpoint.clone());
+    runner
+        .claim(&b, space, request, Generation(1))
+        .await
+        .unwrap();
+    let (server, port, received) = slack_fake(&ca).await;
+    let url = url::Url::parse(&format!("https://127.0.0.1:{port}/hook")).unwrap();
+    let origin = url.origin().ascii_serialization();
+    let seen = Arc::new(tokio::sync::Mutex::new(vec![]));
+    let transport = FakeTransport {
+        network: sdk::loopback_network(&ca, pki.clock.clone(), &[url.port().unwrap()]),
+        origin,
+        endpoint: bob.endpoint.clone(),
+        seen: seen.clone(),
+    };
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = plan
+        .run(
+            &registration,
+            &runner,
+            &b,
+            request,
+            &transport,
+            &Fresh,
+            &workers(),
+            pki.clock.clone(),
+        )
+        .await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(interrupted.is_err());
+    assert!(seen.lock().await.is_empty());
+    assert!(
+        !bob.endpoint
+            .disclosures(space, None, 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let outcome = plan
+        .run(
+            &registration,
+            &runner,
+            &b,
+            request,
+            &transport,
+            &Fresh,
+            &workers(),
+            pki.clock.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, EffectOutcome::Done { .. }));
+    assert_eq!(seen.lock().await.len(), 1);
+    let traffic = received.await.unwrap();
+    server.await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&traffic).unwrap();
+    let notice: serde_json::Value = serde_json::from_str(body["text"].as_str().unwrap()).unwrap();
+    assert_eq!(notice["space_alias"], "local alias");
+    assert!(!String::from_utf8_lossy(&traffic).contains("peer-supplied"));
+    assert!(
+        broker
+            .evidence_entries(space)
+            .await
+            .iter()
+            .any(|entry| rtk_codec::from_slice::<rtk_proto::EvidenceEvent>(entry.body()).is_ok())
+    );
+    registration.remove(&j).await.unwrap();
+    let replay = plan
+        .run(
+            &registration,
+            &runner,
+            &b,
+            request,
+            &transport,
+            &Fresh,
+            &workers(),
+            pki.clock.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay,
+        EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }
+    ));
+    assert_eq!(seen.lock().await.len(), 1);
+    let group = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    sdk::join(pki, &alice, &a, &bob, group).await;
+    let signer = Arc::new(rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(8901),
+        rtk_crypto::KeyClass::Device,
+    ));
+    let route = RegistrationId::from_bytes([20; 16]);
+    alice
+        .endpoint
+        .register_ingest_route(rtk_sdk::IngestRoute {
+            registration: route,
+            space: group,
+            thread: alice.endpoint.space_info(group).await.unwrap().main_thread,
+            verifier: signer.verifying_key(),
+            source: "slack/team".into(),
+            host_operated: false,
+        })
+        .await
+        .unwrap();
+    let identities = rtk_bridges::identity::Identities::new(store.clone());
+    let ingest = rtk_bridges::ingest::Ingest {
+        store: store.clone(),
+        identities,
+        registration: route,
+        signer,
+    };
+    let verifier = rtk_bridges::ingest::Verifier::Slack {
+        signing_secret: SecretHandleId::from_bytes([21; 16]),
+    };
+    let body=br#"{"event_id":"incoming","team_id":"team","event":{"user":"human","channel":"channel","ts":"human-post","text":"hello from platform"}}"#;
+    let headers = slack_headers(body, pki.now());
+    let event = verifier
+        .verify(
+            "slack/team",
+            &headers,
+            zeroize::Zeroizing::new(body.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let parsed = event.message().unwrap();
+    assert!(matches!(
+        parsed.trust,
+        rtk_bridges::ingest::Trust::BridgeAsserted
+    ));
+    assert!(!parsed.can_approve());
+    let first = ingest
+        .accept(&alice.endpoint, event, "team", pki.now())
+        .await
+        .unwrap();
+    a.wait_accepted(first, sdk::WAIT).await.unwrap();
+    let event = verifier
+        .verify(
+            "slack/team",
+            &headers,
+            zeroize::Zeroizing::new(body.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ingest
+            .accept(&alice.endpoint, event, "team", pki.now())
+            .await
+            .unwrap(),
+        first
+    );
+    let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(own, pki.now()),
+            zeroize::Zeroizing::new(own.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ingest
+            .accept(&alice.endpoint, event, "team", pki.now())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let command = b"team_id=team&user_id=human&channel_id=channel&command=%2Fburn&text=message-42";
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(command, pki.now()),
+            zeroize::Zeroizing::new(command.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let parsed = event.message().unwrap();
+    assert_eq!(parsed.operation.unwrap().name, "burn");
+    let account = rtk_bridges::identity::Account {
+        platform: Platform::Slack,
+        workspace: "team".into(),
+        user: "human".into(),
+    };
+    assert!(matches!(
+        rtk_bridges::identity::start_offer(None, false),
+        rtk_bridges::identity::StartOffer::BridgedOnly
+    ));
+    let (bridged, invitation) = rtk_bridges::identity::start_bridged(
+        &alice.endpoint,
+        &account,
+        None,
+        bob.principal,
+        pki.template(rtk_policy::SpaceTemplate::Team),
+    )
+    .await
+    .unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(o) => *o,
+        rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&bob, bridged).await,
+        rtk_sdk::JoinDecision::Declined => panic!("fixture permits via-bridge contact"),
+    };
+    // Upstream blocker: rtk-identity::MembershipLock::BridgedPair currently requires
+    // parties.len()==3, although a platform-only user holds no principal/MLS leaf (§6.11).
+    assert_eq!(
+        alice.endpoint.admit(offer).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    let info = alice.endpoint.space_info(bridged).await.unwrap();
+    assert!(matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }));
+    assert_eq!(info.label, ConfidentialityLabel::Sealed);
+    assert!(
+        info.label_text
+            .contains("bridge operator and slack read everything here")
+    );
+    assert!(!info.label_text.contains("direct"));
+    assert_eq!(
+        alice
+            .endpoint
+            .invite(bridged, PrincipalId::from_bytes([99; 16]))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    a.close().await;
+    b.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notify_through_effect_runner_tls_and_sqlite() {
+    let pki = sdk::system_pki();
+    pipeline(&pki, &pki.sqlite_broker()).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notify_through_effect_runner_tls_and_postgres() {
+    let pki = sdk::system_pki();
+    let Some((broker, _cluster)) = sdk::pg::broker(&pki).await else {
+        return;
+    };
+    pipeline(&pki, &broker).await;
+}

@@ -1,0 +1,374 @@
+use rtk_bridges::{Platform, identity::*, notice::*, platform::*, store::BridgeStore};
+use rtk_crypto::{ComputePool, KeyClass, SeededRng, SigningKey};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
+use std::{collections::BTreeSet, sync::Arc};
+
+fn pool() -> Arc<ComputePool> {
+    Arc::new(ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap()).unwrap())
+}
+fn store() -> (tempfile::TempDir, BridgeStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pool(),
+    );
+    (dir, store)
+}
+fn locator() -> Locator {
+    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
+}
+
+#[test]
+fn fixed_schema_uses_only_local_names_and_four_count_buckets() {
+    let space = SpaceId::from_bytes([1; 16]);
+    let principal = PrincipalId::from_bytes([2; 16]);
+    let mut aliases = LocalAliases::default();
+    aliases.set_space(space, "own alias".into()).unwrap();
+    aliases
+        .set_contact(principal, "own contact".into())
+        .unwrap();
+    for (n, bucket) in [(1, "1"), (3, "2–5"), (10, "6–20"), (50, "more")] {
+        let notice = Notice::build(
+            &aliases,
+            space,
+            Event::NewMessage,
+            n,
+            locator(),
+            Some(principal),
+            OptIns::default(),
+        )
+        .unwrap();
+        let bytes = notice.bytes().unwrap();
+        assert!(bytes.len() <= 512);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"event":"new-message","space_alias":"own alias","count":bucket,"locator":"ratatoskr:loc/key.sealed"})
+        );
+    }
+    assert_eq!(
+        Notice::build(
+            &aliases,
+            space,
+            Event::Mention,
+            1,
+            locator(),
+            None,
+            OptIns::default()
+        )
+        .unwrap_err()
+        .outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert!(aliases.set_space(space, "x".repeat(33)).is_err());
+    let mut opt = OptIns {
+        sender_alias: true,
+        ..OptIns::default()
+    };
+    opt.mention = true;
+    let notice = Notice::build(
+        &aliases,
+        space,
+        Event::Mention,
+        1,
+        locator(),
+        Some(principal),
+        opt,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&notice.bytes().unwrap()).unwrap()["sender_alias"],
+        "own contact"
+    );
+    // Unicode aliases fit the character cap but cannot bypass the total encoded byte cap.
+    aliases.set_space(space, "🦀".repeat(32)).unwrap();
+    aliases.set_contact(principal, "🦀".repeat(32)).unwrap();
+    let long = Locator::parse(format!("ratatoskr:loc/key.{}", "s".repeat(300))).unwrap();
+    assert!(
+        Notice::build(
+            &aliases,
+            space,
+            Event::NewMessage,
+            1,
+            long,
+            Some(principal),
+            opt
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
+    for p in Platform::ORDER {
+        assert_eq!(
+            p.require(None).unwrap_err().outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
+    for p in [Platform::Matrix, Platform::Telegram, Platform::Voice] {
+        assert_eq!(
+            p.require(Some(rtk_types::SecretHandleId::from_bytes([7; 16])))
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+    }
+    assert_eq!(
+        approve_on_platform().unwrap_err().outcome(),
+        Outcome::CeremonyRequired
+    );
+}
+#[test]
+fn every_platform_declares_the_prd_e3_stance() {
+    for platform in Platform::ORDER {
+        let descriptors = rtk_bridges::outbound::operation_descriptors(platform).unwrap();
+        for d in descriptors {
+            assert_eq!(d.effect_class, rtk_types::EffectClass::E3);
+            let once = d.op_name.ends_with(".post")
+                && matches!(platform, Platform::Email | Platform::Sms | Platform::Voice);
+            assert_eq!(
+                d.e3_stance,
+                if once {
+                    rtk_types::E3Stance::AtMostOnce
+                } else {
+                    rtk_types::E3Stance::AtLeastOnce
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
+    let now = Timestamp::from_millis(1000);
+    let mut m = Milestones::default();
+    let record = |platform, stage| Milestone {
+        platform,
+        stage,
+        test_record: "conformance-record".into(),
+        at: now,
+    };
+    assert!(
+        m.record(record(Platform::Slack, Stage::NotifyEgress))
+            .is_err()
+    );
+    for p in Platform::ORDER {
+        m.record(record(p, Stage::NotifyEgress)).unwrap();
+    }
+    assert!(!m.has(Platform::Email, Stage::IngestMirror));
+    assert!(
+        m.record(record(Platform::Slack, Stage::IngestMirror))
+            .is_err()
+    );
+    for p in Platform::ORDER {
+        m.record(record(p, Stage::IngestMirror)).unwrap();
+    }
+    assert_eq!(m.records().len(), 18);
+}
+
+fn confirmation(
+    p: &rtk_proto::Proposal,
+    key: &SigningKey,
+    device: DeviceId,
+    now: Timestamp,
+) -> rtk_proto::Signed<rtk_proto::CeremonyConfirmation> {
+    rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: p.id,
+            class: p.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(p, &render(p).unwrap()).unwrap(),
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device,
+            confirmed_at: now,
+        },
+        key,
+    )
+    .unwrap()
+}
+#[tokio::test]
+async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
+    let (_dir, store) = store();
+    let ids = Identities::new(store.clone());
+    let mut rng = SeededRng::from_u64(5);
+    let now = Timestamp::from_millis(10000);
+    let principal = PrincipalId::from_bytes([1; 16]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = EnrolledDevice {
+        principal,
+        device: DeviceId::from_bytes([2; 16]),
+        key: key.verifying_key(),
+        valid_until: now.saturating_add(DurationMs::from_hours(1)),
+    };
+    let account = Account {
+        platform: Platform::Slack,
+        workspace: "team".into(),
+        user: "human".into(),
+    };
+    assert!(matches!(start_offer(None, false), StartOffer::BridgedOnly));
+    let (p, code) = ids
+        .challenge(account.clone(), principal, now, &mut rng)
+        .await
+        .unwrap();
+    let c = confirmation(&p, &key, device.device, now);
+    assert_eq!(
+        ids.confirm_link(p.id, code.as_str(), None, &device, now)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    assert!(
+        ids.confirm_link(p.id, "incorrect", Some(&c), &device, now)
+            .await
+            .is_err()
+    );
+    let link = ids
+        .confirm_link(p.id, code.as_str(), Some(&c), &device, now)
+        .await
+        .unwrap();
+    assert!(
+        ids.confirm_link(p.id, code.as_str(), Some(&c), &device, now)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        Identities::new(store).linked(&account).await.unwrap(),
+        Some(link.clone())
+    );
+    assert!(
+        matches!(start_offer(Some(&link),true),StartOffer::NativeOrBridged{principal:p}if p==principal)
+    );
+    let p = ids
+        .propose_operation(
+            Some(principal),
+            Operation {
+                name: "message.burn".into(),
+                args: serde_json::json!({"message":42}),
+            },
+            now,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids.confirm_operation(p.id, None, &device, now)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    let c = confirmation(&p, &key, device.device, now);
+    let op = ids
+        .confirm_operation(p.id, Some(&c), &device, now)
+        .await
+        .unwrap();
+    assert_eq!(op.principal(), principal);
+    assert_eq!(op.operation().name, "message.burn");
+    assert!(
+        ids.confirm_operation(p.id, Some(&c), &device, now)
+            .await
+            .is_err()
+    );
+    let (p, code) = ids
+        .challenge(account, principal, now, &mut rng)
+        .await
+        .unwrap();
+    let c = confirmation(&p, &key, device.device, now);
+    assert!(
+        ids.confirm_link(
+            p.id,
+            code.as_str(),
+            Some(&c),
+            &device,
+            now.saturating_add(DurationMs::from_mins(6))
+        )
+        .await
+        .is_err()
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn untrusted_locators_are_bounded_and_round_trip(value in ".{0,600}"){
+        if let Ok(locator)=Locator::parse(value){let encoded=serde_json::to_vec(&locator).unwrap();let decoded:Locator=serde_json::from_slice(&encoded).unwrap();proptest::prop_assert_eq!(locator,decoded);}
+    }
+    #[test]
+    fn provider_response_parsers_are_total(body in proptest::collection::vec(proptest::num::u8::ANY,0..8192)){
+        for p in Platform::ORDER{let _=rtk_bridges::outbound::post_id(p,&body);}
+    }
+}
+
+#[test]
+fn unlinked_accounts_have_no_operation_or_approval_authority() {
+    let message = rtk_bridges::ingest::InboundMessage {
+        account: Account {
+            platform: Platform::Slack,
+            workspace: "team".into(),
+            user: "guest".into(),
+        },
+        thread: "thread".into(),
+        text: "data".into(),
+        operation: None,
+        trust: rtk_bridges::ingest::Trust::BridgeAsserted,
+        attachment_urls: vec![],
+    };
+    assert_eq!(
+        message.rights(),
+        BTreeSet::from([rtk_policy::Right::new("send").unwrap()])
+    );
+    assert!(!message.can_approve());
+    assert_eq!(message.wake(), rtk_types::WakeLevel::None);
+}
+
+#[tokio::test]
+async fn child_reads_persisted_loop_record() {
+    let Some(path) = std::env::var_os("RTK_BRIDGE_PROCESS_DB") else {
+        return;
+    };
+    let store = BridgeStore::new(rtk_store::EndpointStore::open(path).unwrap(), pool());
+    assert!(
+        store
+            .is_own_post(Platform::Slack, "team", "own-post")
+            .await
+            .unwrap()
+    );
+}
+#[tokio::test]
+async fn loop_tombstone_survives_a_real_process_restart() {
+    let (dir, store) = store();
+    store
+        .remember_post(
+            Platform::Slack,
+            "team".into(),
+            "own-post".into(),
+            rtk_types::RegistrationId::from_bytes([8; 16]),
+            rtk_types::MessageRef {
+                space: SpaceId::from_bytes([1; 16]),
+                seq: rtk_types::Seq(9),
+                header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+            },
+            Timestamp::from_millis(10),
+        )
+        .await
+        .unwrap();
+    drop(store);
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_reads_persisted_loop_record",
+            "--nocapture",
+        ])
+        .env("RTK_BRIDGE_PROCESS_DB", dir.path().join("bridge.db"))
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

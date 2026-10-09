@@ -4,8 +4,12 @@ use crate::identity::{Account, Identities, Operation};
 use crate::store::{BridgeStore, check_id};
 use crate::{Error, Platform, Result};
 use rtk_crypto::{ComputePool, SigningKey};
-use rtk_types::{Outcome, PrincipalId, RegistrationId, SecretHandleId, Timestamp};
-use rtk_webhooks::signing::{MacAdapter, MacInput};
+#[cfg(feature = "slack")]
+use rtk_types::SecretHandleId;
+use rtk_types::{Outcome, PrincipalId, RegistrationId, Timestamp};
+use rtk_webhooks::signing::MacAdapter;
+#[cfg(feature = "slack")]
+use rtk_webhooks::signing::MacInput;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -75,6 +79,14 @@ pub struct VerifiedEvent {
     body: Zeroizing<Vec<u8>>,
 }
 impl VerifiedEvent {
+    pub fn message(&self) -> Result<InboundMessage> {
+        let json = if self.platform == Platform::Slack {
+            slack_json(&self.body)?
+        } else {
+            serde_json::from_slice(&self.body).map_err(malformed)?
+        };
+        parse_message(self.platform, &json)
+    }
     pub fn event_id(&self) -> &str {
         &self.id
     }
@@ -82,6 +94,7 @@ impl VerifiedEvent {
         self.platform
     }
 }
+#[cfg(any(feature = "slack", feature = "discord", feature = "teams"))]
 fn header<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<&'a str> {
     if headers.get_all(name).iter().count() != 1 {
         return Err(Outcome::SignatureInvalid.into());
@@ -110,6 +123,8 @@ fn id_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
     Ok(id)
 }
 impl Verifier {
+    // All real match arms are removed in a build without HTTP ingest features.
+    #[allow(unreachable_code, unused_variables)]
     pub async fn verify(
         &self,
         source: &str,
@@ -150,7 +165,7 @@ impl Verifier {
                 {
                     return Err(Outcome::SignatureInvalid.into());
                 }
-                let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                let json = slack_json(&body)?;
                 if json.pointer("/event/bot_id").is_some()
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
@@ -261,8 +276,7 @@ impl Ingest {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let json: serde_json::Value = serde_json::from_slice(&event.body).map_err(malformed)?;
-        let mut message = parse_message(event.platform, &json)?;
+        let mut message = event.message()?;
         if message.account.workspace != namespace {
             return Err(Outcome::TargetMismatch.into());
         }
@@ -298,6 +312,42 @@ impl Ingest {
         endpoint.ingest_event(event).await.map_err(mapped)
     }
 }
+fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+        if json.get("bridge_command").is_some() {
+            return Err(Outcome::Malformed.into());
+        }
+        return Ok(json);
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in url::form_urlencoded::parse(body) {
+        if fields.len() >= 32
+            || fields
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(Outcome::Malformed.into());
+        }
+    }
+    let field = |name: &str| {
+        fields
+            .get(name)
+            .filter(|v| !v.is_empty())
+            .ok_or(Error(Outcome::Malformed))
+    };
+    let command = field("command")?
+        .strip_prefix('/')
+        .ok_or(Error(Outcome::Malformed))?;
+    let operation = Operation {
+        name: command.into(),
+        args: serde_json::json!({"text":fields.get("text").map(String::as_str).unwrap_or("")}),
+    };
+    operation.validate()?;
+    let id = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(body));
+    Ok(
+        serde_json::json!({"team_id":field("team_id")?,"event_id":id,"event":{"user":field("user_id")?,"channel":field("channel_id")?,"ts":id,"text":""},"bridge_command":operation}),
+    )
+}
 fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<InboundMessage> {
     let (workspace, user, thread, text, operation) = match platform {
         Platform::Slack => (
@@ -311,7 +361,11 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_owned(),
-            None,
+            json.get("bridge_command")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(malformed)?,
         ),
         Platform::Github => (
             text_at(json, "/repository/full_name")?.into(),
