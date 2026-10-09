@@ -171,7 +171,7 @@ fn workers() -> Workers {
     })
     .unwrap()
 }
-struct Fresh;
+struct StaleConsent;
 static EFFECT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct ProviderMac;
 impl rtk_webhooks::signing::MacAdapter for ProviderMac {
@@ -270,9 +270,51 @@ async fn slack_fake(
     });
     (server, port, rx)
 }
-impl BoundaryChecks for Fresh {
-    async fn check(&self, _: &Registration, _: MessageRef) -> rtk_bridges::Result<()> {
-        Ok(())
+impl BoundaryChecks for StaleConsent {
+    async fn check(
+        &self,
+        registration: &Registration,
+        message: MessageRef,
+        kind: rtk_delivery::OutboundKind,
+    ) -> rtk_bridges::Result<()> {
+        if matches!(
+            kind,
+            rtk_delivery::OutboundKind::NotifyNotice | rtk_delivery::OutboundKind::BurnDeletion
+        ) {
+            return Ok(());
+        }
+        let mut projections = rtk_policy::ProjectionStore::default();
+        projections
+            .accept(rtk_policy::ConsentProjection {
+                principal: registration.config().registrant,
+                space: message.space,
+                cg: 1,
+                value: rtk_proto::DerivativeValue::Allow,
+                bridge_attachments: [registration.config().id].into(),
+                published_at: Timestamp::from_millis(0),
+            })
+            .unwrap();
+        let decision = rtk_policy::evaluate_derivative_export_kind(
+            Timestamp::from_millis(7_200_000),
+            registration.config().registrant,
+            message.space,
+            &rtk_proto::DerivativePolicy {
+                cross_post: rtk_proto::DerivativeValue::Allow,
+                bridge_platforms: [registration.config().platform.name().into()].into(),
+                ..Default::default()
+            },
+            &projections,
+            rtk_policy::DerivativeKind::Bridge {
+                platform: registration.config().platform.name().into(),
+            },
+            Some(registration.config().id),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        );
+        match decision {
+            Ok(rtk_policy::DerivativeExportDecision::Allowed) => Ok(()),
+            Ok(_) => Err(Outcome::PolicyDenied.into()),
+            Err(e) => Err(e.outcome().into()),
+        }
     }
 }
 
@@ -789,7 +831,7 @@ where
             &b,
             request,
             &transport,
-            &Fresh,
+            &StaleConsent,
             &workers(),
             pki.clock.clone(),
         )
@@ -816,7 +858,7 @@ where
             &b,
             request,
             &transport,
-            &Fresh,
+            &StaleConsent,
             &workers(),
             pki.clock.clone(),
         )
@@ -836,6 +878,17 @@ where
             .await
             .iter()
             .any(|entry| rtk_codec::from_slice::<rtk_proto::EvidenceEvent>(entry.body()).is_ok())
+    );
+    assert!(
+        StaleConsent
+            .check(
+                &registration,
+                message,
+                rtk_delivery::OutboundKind::BridgeChat
+            )
+            .await
+            .is_err(),
+        "the boundary rejects content with stale consent"
     );
     let deletion = Delivery::burn_delete(&registration, message, pki.now())
         .await
@@ -896,7 +949,7 @@ where
                 &b,
                 delete_request,
                 &deletion_transport,
-                &Fresh,
+                &StaleConsent,
                 &workers(),
                 pki.clock.clone()
             )
@@ -917,7 +970,7 @@ where
             &b,
             request,
             &transport,
-            &Fresh,
+            &StaleConsent,
             &workers(),
             pki.clock.clone(),
         )

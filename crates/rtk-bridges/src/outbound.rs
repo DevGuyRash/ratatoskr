@@ -121,14 +121,18 @@ pub trait PlatformTransport: Send + Sync {
 }
 /// Real-time domain decisions. Called again before each network call, including retries;
 /// implementations obtain policy, burn and authority from their owning crates.
-/// Re-evaluate author consent using `evaluate_derivative_export_kind` and
-/// `CONSENT_FRESHNESS` on every call. Stale, missing or withdrawn consent must withhold
-/// queued content; permission at preparation time is never permission at retry time.
+/// For content posts, re-evaluate G3 (consent using `evaluate_derivative_export_kind`
+/// and `CONSENT_FRESHNESS`, and whether the message burned) on every call. Stale, missing
+/// or withdrawn consent withholds queued content. Burn deletions and notices do not
+/// export the original content and must not require author consent or an unburned message.
+/// All kinds require G4 (current authority and network policy); registration liveness is
+/// also enforced by the driver. A burn must never prevent its own deletion request.
 pub trait BoundaryChecks: Send + Sync {
     fn check(
         &self,
         registration: &Registration,
         message: MessageRef,
+        kind: OutboundKind,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -820,7 +824,11 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         };
         if let Err(e) = self
             .checks
-            .check(self.registration, self.delivery.message)
+            .check(
+                self.registration,
+                self.delivery.message,
+                self.delivery.kind(self.registration.config.platform),
+            )
             .await
         {
             return failed(e.0);
