@@ -553,9 +553,7 @@ async fn flush<T: FrameTransport>(
     if inflight.sends.len() >= SEND_WINDOW {
         return Ok(());
     }
-    let ready = endpoint
-        .run(|ctx| outbox::sendable(ctx, SEND_WINDOW * 2))
-        .await?;
+    let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
     let mut frames = Vec::new();
     for (id, message) in ready {
         if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {

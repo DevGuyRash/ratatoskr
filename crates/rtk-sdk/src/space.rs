@@ -917,11 +917,32 @@ impl Endpoint {
     /// removal of its old leaf, so its fresh leaf can be added.
     pub(crate) async fn remove_for_readmission(
         &self,
-        space: SpaceId,
-        device: DeviceId,
+        request: crate::rejoin::RejoinRequest,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| remove_device(ctx, space, device, true))
-            .await
+        self.run_changed(move |ctx| {
+            let space = request.space;
+            let device = request.certificate.statement.device;
+            let body = rtk_codec::to_vec(&crate::rejoin::ReadmissionConsent {
+                target: device,
+                consent: request.consent,
+            })?;
+            crate::rejoin::record_readmission(ctx, space, ctx.inner.device, &body)?;
+            let record = load(ctx.tx, space)?;
+            let carrier = outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: crate::rejoin::READMISSION_CONTROL.into(),
+                        body,
+                    }),
+                ),
+            )?;
+            outbox::prepare_membership(ctx, space, Some(carrier))?;
+            remove_device(ctx, space, device, true)
+        })
+        .await
     }
 
     /// What changed in a space's membership since this device last acknowledged it: shown
@@ -2116,9 +2137,7 @@ fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
             }),
         ),
     )?;
-    if !outbox::prepare_queued(ctx, space)? {
-        return Err(Outcome::CeremonyRequired.into());
-    }
+    outbox::prepare_membership(ctx, space, Some(admission_data))?;
     record = load(ctx.tx, space)?;
     let header = outbox::commit_header(ctx, &mut record)?;
     let signer = ctx.inner.keys.mls();
@@ -2192,9 +2211,7 @@ fn remove_device(
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
-    if !outbox::prepare_queued(ctx, space)? {
-        return Err(Outcome::CeremonyRequired.into());
-    }
+    outbox::prepare_membership(ctx, space, None)?;
     record = load(ctx.tx, space)?;
     let target_principal = with_mls(ctx, |p, v| {
         let snapshot = Group::from_space(space).info(p, v)?;
@@ -2369,14 +2386,23 @@ pub(crate) fn commit_accepted(
     };
     let signer = ctx.inner.keys.mls();
     let space = entry.space;
+    let before = roster_devices(ctx, space)?;
+    let held_growth = record.membership_generation > record.acknowledged_generation;
     with_mls(ctx, |p, v| {
         Ok(Group::from_space(space).merge_pending(p, signer, &consents, v, |_| Ok(()))?)
     })?;
     record.pending_commit = None;
     record.cursor = record.cursor.max(seq);
-    // The committer saw exactly the change it made.
+    // The committer acknowledges only its own change. Maintenance must not silently
+    // acknowledge another member's earlier growth while payloads are held (§4.3).
     if !matches!(&**purpose, CommitPurpose::Remove { device } if *device == me.device) {
-        record.acknowledged_devices = roster_devices(ctx, space)?;
+        let current = roster_devices(ctx, space)?;
+        record
+            .acknowledged_devices
+            .retain(|device| current.contains(device));
+        record
+            .acknowledged_devices
+            .extend(current.difference(&before).copied());
     }
     match &**purpose {
         CommitPurpose::Add {
@@ -2386,7 +2412,9 @@ pub(crate) fn commit_accepted(
             ..
         } => {
             record.membership_generation = record.membership_generation.saturating_add(1);
-            record.acknowledged_generation = record.membership_generation;
+            if !held_growth {
+                record.acknowledged_generation = record.membership_generation;
+            }
             let candidate_rights = expected_rights(&record.policy, *candidate);
             record
                 .policy
@@ -2417,6 +2445,7 @@ pub(crate) fn commit_accepted(
             )?;
         }
         CommitPurpose::Remove { device } => {
+            crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
             if *device == me.device {
                 record.state = SpaceState::Removed;
             }
@@ -2492,7 +2521,14 @@ pub(crate) fn process_commit(
             && !record
                 .policy
                 .holds(summary.committer.principal, "space:admin")
-            && !record.policy.holds(summary.committer.principal, "invite")
+            && !(record.policy.holds(summary.committer.principal, "invite")
+                && crate::rejoin::permits_readmission(
+                    tx,
+                    now,
+                    record.space,
+                    summary.committer.device,
+                    removed.device,
+                )?)
         {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
@@ -2509,6 +2545,14 @@ pub(crate) fn record_commit(
     seq: Seq,
 ) -> Result<()> {
     let mut record = load(ctx.tx, space)?;
+    for removed in &summary.removes {
+        crate::rejoin::consume_readmission(
+            ctx.tx,
+            space,
+            summary.committer.device,
+            removed.device,
+        )?;
+    }
     if !summary.adds.is_empty() {
         record.membership_generation = record.membership_generation.saturating_add(1);
         record.grown_at = Some(ctx.now);

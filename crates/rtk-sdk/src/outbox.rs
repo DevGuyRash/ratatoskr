@@ -298,6 +298,26 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
 
 /// The first open outbox entry of `space`.
 fn first_open(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+    if space::load(tx, space)?.pending_commit.is_some() {
+        // Membership maintenance may pass drafts held by a growth confirmation. Prepared
+        // entries still go in chain order; unsealed drafts join only the resulting epoch.
+        let mut after = None;
+        loop {
+            let page =
+                tx.scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), after.as_deref(), 64)?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, ()) in page {
+                if let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)?
+                    && matches!(entry.state, EntryState::Prepared { .. })
+                {
+                    return Ok(Some(entry));
+                }
+                after = Some(key);
+            }
+        }
+    }
     match tx
         .scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), None, 1)?
         .into_iter()
@@ -332,6 +352,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         .clone()
         .unwrap_or_else(|| record.policy.default_burn.clone());
     rtk_retention::policy::check_send(&record.policy.envelope()?, &burn_class, ctx.now)?;
+    // Protocol replies may be queued while a confirmation is pending; their content is
+    // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
         pre_send(ctx, compose.space)?;
     }
@@ -509,10 +531,31 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-/// Whether an entry is content the pre-send rule holds: everything but the protocol's own
-/// commits and control messages.
-fn held_by_pre_send(entry: &OutboxEntry) -> bool {
-    matches!(entry.kind, EntryKind::Message) && entry.meta.kind != Kind::Control
+fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> bool {
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
+        && name == crate::rejoin::READMISSION_CONTROL
+    {
+        return crate::rejoin::check_readmission(ctx, space, ctx.inner.device, body).is_ok();
+    }
+    matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+        if name == space::ADMISSION_CONTROL
+            && space::check_admission_data(ctx, space, ctx.inner.device, body).is_ok())
+}
+
+/// Sealed controls carry content too. Only authenticated admission protocol facts and
+/// content-free MLS maintenance may precede confirmation of a larger content audience.
+fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if !matches!(entry.kind, EntryKind::Message) {
+        return Ok(false);
+    }
+    let Some(bytes) = body(ctx.tx, entry)? else {
+        return Ok(true);
+    };
+    Ok(!admission_carrier(
+        ctx,
+        entry.space,
+        &SealedBody::from_plaintext(&bytes)?.payload,
+    ))
 }
 
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
@@ -680,6 +723,45 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
     Ok(true)
 }
 
+/// Prepare the already sendable prefix for a membership commit. Held drafts remain unsealed;
+/// an Add's authenticated carrier must be linked immediately before its commit.
+pub(crate) fn prepare_membership(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    admission: Option<OutboxId>,
+) -> Result<()> {
+    defer_held_prepared(ctx, space)?;
+    prepare_queued(ctx, space)?;
+    if let Some(id) = admission {
+        let mut record = space::load(ctx.tx, space)?;
+        let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        if !prepare_entry(ctx, &mut record, entry)? {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        space::store(ctx.tx, &record)?;
+    }
+    Ok(())
+}
+
+fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
+        return Ok(());
+    }
+    if let Some(mut entry) = first_open(ctx.tx, space)?
+        && held_by_pre_send(ctx, &entry)?
+        && matches!(entry.state, EntryState::Prepared { .. })
+    {
+        // The received growth commit advanced the MLS epoch past this unaccepted send.
+        // Its old ciphertext can no longer be accepted; any earlier accepted send was
+        // already applied before that commit by the contiguous receive cursor. Relink the
+        // unsent suffix only after maintenance, without sealing it to the larger audience.
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Queued;
+        store(ctx.tx, &entry)?;
+    }
+    Ok(())
+}
+
 fn prepare_entry(
     ctx: &mut Ctx<'_>,
     record: &mut SpaceRecord,
@@ -695,7 +777,7 @@ fn prepare_entry(
     // Content queued before a growth is sealed only for a membership this device accepted
     // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
     // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
-    if held_by_pre_send(&entry) {
+    if held_by_pre_send(ctx, &entry)? {
         space::store(ctx.tx, record)?;
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
@@ -781,7 +863,7 @@ pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     if matches!(entry.kind, EntryKind::Commit(_)) {
         return Ok(());
     }
-    if held_by_pre_send(&entry) {
+    if held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
             SendGate::Paused(id) => return Err(SdkError::CeremonyRequired(id)),
@@ -814,10 +896,15 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !record.erasure_pending || record.pending_commit.is_some() || !record.is_operational() {
         return Ok(());
     }
+    defer_held_prepared(ctx, space)?;
     // Drain earlier sends through the bounded send window before linking the update. Bulk
     // preparation here would encrypt the whole offline backlog inside one send transaction.
-    if first_open(ctx.tx, space)?.is_some() {
-        return Ok(());
+    if let Some(entry) = first_open(ctx.tx, space)? {
+        if !matches!(entry.state, EntryState::Queued)
+            || !matches!(entry_gate(ctx, &entry)?, SendGate::Paused(_))
+        {
+            return Ok(());
+        }
     }
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
@@ -858,7 +945,7 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
             continue;
         }
         if let Some(entry) = &next
-            && held_by_pre_send(entry)
+            && held_by_pre_send(ctx, entry)?
         {
             match entry_gate(ctx, entry)? {
                 SendGate::Open => {}
@@ -933,6 +1020,16 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
 }
 
 impl Endpoint {
+    /// Prepare a bounded batch for an endpoint transport driver. Applies the current
+    /// membership hold, epoch, burn and authority gates even to previously prepared entries.
+    /// Returned ciphertexts retain their idempotency keys until the broker acknowledges them.
+    pub async fn outbox_batch(&self, limit: usize) -> Result<Vec<(OutboxId, SendMessage)>> {
+        if limit == 0 || limit > 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.run(move |ctx| sendable(ctx, limit)).await
+    }
+
     /// Queue a message. It is `durably-queued` when this returns; a connected
     /// [`BrokerClient`](crate::BrokerClient) sends it.
     pub async fn send(&self, compose: Compose) -> Result<OutboxId> {

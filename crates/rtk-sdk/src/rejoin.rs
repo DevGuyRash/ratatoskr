@@ -45,6 +45,95 @@ pub struct RejoinState {
 }
 
 const REJOIN: &[u8] = b"rejoin";
+pub(crate) const READMISSION_CONTROL: &str = "rtk-sdk.readmission";
+const READMISSION: &str = "readmission-consent";
+const READMISSION_USED: &str = "readmission-consumed";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReadmissionConsent {
+    pub target: rtk_types::DeviceId,
+    pub consent: Signed<JoinConsent>,
+}
+fn readmission_key(
+    space: SpaceId,
+    committer: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        committer.as_bytes(),
+        target.as_bytes(),
+    ]
+    .concat()
+}
+pub(crate) fn check_readmission(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    bytes: &[u8],
+) -> Result<ReadmissionConsent> {
+    let value: ReadmissionConsent = rtk_codec::from_slice(bytes)?;
+    let principal =
+        facts::principal_of(ctx.tx, sender).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let target =
+        facts::principal_of(ctx.tx, value.target).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    value
+        .consent
+        .verify(&facts::device_key(ctx.tx, ctx.now, target, value.target)?)?;
+    if value.consent.statement.space != space
+        || value.consent.statement.inviter_principal != principal
+        || value.consent.statement.expiry <= ctx.now
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(value)
+}
+pub(crate) fn record_readmission(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let value = check_readmission(ctx, space, sender, bytes)?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+    if ctx.tx.exists(READMISSION_USED, &digest)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    ctx.tx.put(
+        READMISSION,
+        &readmission_key(space, sender, value.target),
+        &value,
+    )
+}
+pub(crate) fn permits_readmission(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Result<bool> {
+    let Some(value) =
+        tx.get::<ReadmissionConsent>(READMISSION, &readmission_key(space, sender, target))?
+    else {
+        return Ok(false);
+    };
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+    Ok(value.consent.statement.expiry > now && !tx.exists(READMISSION_USED, &digest)?)
+}
+pub(crate) fn consume_readmission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Result<()> {
+    let key = readmission_key(space, sender, target);
+    if let Some(value) = tx.get::<ReadmissionConsent>(READMISSION, &key)? {
+        let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+        tx.put(READMISSION_USED, &digest, &())?;
+        tx.delete(READMISSION, &key)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
@@ -320,8 +409,7 @@ impl Endpoint {
     /// First step of readmitting a restored device (an `invite` holder): commit the removal of
     /// its old leaf.
     pub async fn readmit_remove(&self, request: &RejoinRequest) -> Result<OutboxId> {
-        self.remove_for_readmission(request.space, request.certificate.statement.device)
-            .await
+        self.remove_for_readmission(request.clone()).await
     }
 
     /// Second step, once the removal is merged: admit the device's fresh leaf through the

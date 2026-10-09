@@ -303,6 +303,14 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::rejoin::READMISSION_CONTROL if !history_only => {
+                crate::rejoin::record_readmission(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
             }

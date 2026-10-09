@@ -350,3 +350,83 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
         d.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invite_holder_cannot_remove_a_peer_without_that_peers_rejoin_consent() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7581, PrincipalKind::Human).await;
+    let mut raw = common::raw::RawDevice::new(&pki, 7582);
+    alice
+        .endpoint
+        .record_principal(raw.facts.clone())
+        .await
+        .unwrap();
+    raw.know(&alice.facts);
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let rtk_sdk::DirectSpace::Proposed { space, invitation } = alice
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            raw.principal,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("proposal")
+    };
+    let offer = raw.offer(&pki, *invitation);
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    raw.join(&pki, &alice.endpoint.welcome(pending).await.unwrap());
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    // Both direct-space principals hold invite. It authorizes Add and consented recovery,
+    // not removal of the other principal on the inviter's initiative (§12.2, §4.6).
+    let request = rtk_types::RequestId::from_bytes([75; 16]);
+    let header = rtk_proto::PublicHeader {
+        space,
+        thread: info.main_thread,
+        sender_device: raw.device,
+        kind: rtk_types::Kind::Control,
+        op_class: OpClass::Membership,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: rtk_proto::AncestryDigest::root(&space, &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: rtk_types::Generation(0),
+        size_bucket: rtk_proto::SizeBucket(0),
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake_requested: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+        budget_claim: None,
+        burn_class: Default::default(),
+        retention_class: Default::default(),
+        effect_class: None,
+        idempotency_key: rtk_proto::IdempotencyKey([75; 16]),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: info.policy_generation,
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    };
+    let send = raw.remove(&pki, space, header, alice.device);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= accepted.annotation.statement.seq
+    })
+    .await;
+    let after = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        after.state,
+        SpaceState::Contradicted,
+        "the unauthorized MLS commit is refused before merging"
+    );
+    assert_eq!(after.epoch, info.epoch);
+    assert!(after.devices.contains(&alice.device));
+    a.close().await;
+}

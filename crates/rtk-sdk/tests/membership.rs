@@ -832,7 +832,17 @@ async fn content_queued_before_a_growth_is_held_until_a_human_confirms_the_growt
         bob.endpoint.space_info(space).await.unwrap().epoch == epoch
     })
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // Exercise exactly the transport driver's batch preparation, without sampling a timer.
+    // This fails whether a broken driver already accepted the message or is about to send it.
+    assert!(
+        bob.endpoint
+            .outbox_batch(32)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(id, _)| *id != queued)
+    );
+    assert!(bob.endpoint.sent_ref(queued).await.is_err());
     assert_eq!(
         bob.endpoint.outbox_status(queued).await.unwrap(),
         rtk_sdk::OutboxStatus::Queued,
@@ -984,4 +994,173 @@ async fn the_airlock_applies_backpressure_and_releases_declined_capacity() {
     ));
     assert_eq!(bob.endpoint.airlock().await.unwrap().len(), 128);
     assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn membership_maintenance_passes_held_drafts_without_releasing_their_content() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7801, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7802, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 7803, PrincipalKind::Human).await;
+    let dave = Member::enroll(&pki, 7804, PrincipalKind::Human).await;
+    for (a, b) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&alice, &dave),
+        (&bob, &carol),
+        (&bob, &dave),
+        (&carol, &dave),
+    ] {
+        introduce(a, b).await;
+    }
+    let (a, b, space) = team_of_two(&pki, &broker, &alice, &bob).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    let d = BrokerClient::start(dave.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    d.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let rights = ["read", "send", "invite", "space:admin"]
+        .into_iter()
+        .map(|r| rtk_policy::Right::new(r).unwrap())
+        .collect();
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "burn this prior content".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let burn = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    b.close().await;
+    let control = bob
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                attempt_id: rtk_types::AttemptId::from_bytes([78; 16]),
+                details: b"sealed effect details".to_vec(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let draft = bob
+        .endpoint
+        .send_text(space, thread, "held ordinary content".into())
+        .await
+        .unwrap();
+    bob.endpoint
+        .export_bundle(
+            space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+    join(&pki, &alice, &a, &carol, space).await;
+    for delivery in broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|d| d.annotation.statement.seq > before)
+    {
+        bob.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    assert!(
+        bob.endpoint
+            .membership_changes(space)
+            .await
+            .unwrap()
+            .proposal
+            .is_some()
+    );
+    let invitation = bob.endpoint.invite(space, dave.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = dave.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("offer")
+    };
+    let pending = bob.endpoint.admit(*offer).await.unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    b.wait_accepted(pending.commit, WAIT).await.unwrap();
+    dave.endpoint
+        .accept_welcome(bob.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .membership_changes(space)
+            .await
+            .unwrap()
+            .proposal
+            .is_some(),
+        "own Add cannot acknowledge Carol's earlier growth"
+    );
+    for id in [control, draft] {
+        assert!(bob.endpoint.sent_ref(id).await.is_err());
+    }
+    // A local burn accelerates epoch erasure even with those held entries ahead of it.
+    let epoch = bob.endpoint.space_info(space).await.unwrap().epoch;
+    bob.endpoint.burn_local(burn).await.unwrap();
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().epoch > epoch
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .membership_changes(space)
+            .await
+            .unwrap()
+            .proposal
+            .is_some()
+    );
+    for id in [control, draft] {
+        assert!(bob.endpoint.sent_ref(id).await.is_err());
+    }
+    // Emergency removal also does not need the unrelated growth confirmation.
+    let removal = bob
+        .endpoint
+        .remove_device(space, carol.device)
+        .await
+        .unwrap();
+    b.wait_accepted(removal, WAIT).await.unwrap();
+    assert!(
+        !bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&carol.device)
+    );
+    for id in [control, draft] {
+        assert!(bob.endpoint.sent_ref(id).await.is_err());
+    }
+    a.close().await;
+    b.close().await;
+    c.close().await;
+    d.close().await;
 }
