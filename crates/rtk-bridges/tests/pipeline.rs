@@ -121,7 +121,7 @@ fn checks(principal: PrincipalId, locked: bool) -> RegistrationChecks {
         authority: Ok(()),
         space_policy: Ok(()),
         approval: Ok(()),
-        approved_text: Some("slack: this platform keeps what it receives.".into()),
+        approved_text: Some("Slack: this platform keeps what it receives.".into()),
         locked,
         private_repository: true,
     }
@@ -332,6 +332,22 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     let journal = Journal::new(dir.path(), space).await;
     let now = pki.now();
     let c = config(1, space, principal, device, Mode::Mirror, now);
+    assert_eq!(
+        c.approval_text(),
+        "Slack: this platform keeps what it receives."
+    );
+    assert_eq!(
+        config(2, space, principal, device, notify_mode(), now).approval_text(),
+        "Activity of this space is reported to Slack for 1 member (notify)."
+    );
+    assert_eq!(
+        Delivery::deletion_notice(
+            Platform::Slack,
+            Timestamp::from_millis((14 * 60 + 2) * 60_000)
+        ),
+        "copied to Slack at 14:02; deletion requested, not guaranteed."
+    );
+
     let mut public_repository = c.clone();
     public_repository.id = RegistrationId::from_bytes([99; 16]);
     public_repository.platform = Platform::Github;

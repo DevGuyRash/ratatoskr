@@ -90,9 +90,9 @@ impl Config {
         match self.mode {
             Mode::Notify { .. } => format!(
                 "Activity of this space is reported to {} for 1 member (notify).",
-                self.platform.name()
+                self.platform.display_name()
             ),
-            Mode::Mirror => format!("{}: {MIRROR_APPROVAL}", self.platform.name()),
+            Mode::Mirror => format!("{}: {MIRROR_APPROVAL}", self.platform.display_name()),
             Mode::RelaySealed => format!(
                 "{} Visible to mail providers: {}.",
                 RELAY_LABEL, UNPROTECTED_FIELDS

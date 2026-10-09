@@ -468,7 +468,7 @@ impl Delivery {
         let minutes = at.as_millis() / 60_000;
         format!(
             "copied to {} at {:02}:{:02}; deletion requested, not guaranteed.",
-            platform.name(),
+            platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
         )

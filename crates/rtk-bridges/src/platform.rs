@@ -18,6 +18,19 @@ pub enum Platform {
     Telegram,
 }
 impl Platform {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Email => "Email",
+            Self::Slack => "Slack",
+            Self::Github => "GitHub",
+            Self::Discord => "Discord",
+            Self::Sms => "SMS",
+            Self::Teams => "Microsoft Teams",
+            Self::Voice => "Voice",
+            Self::Matrix => "Matrix",
+            Self::Telegram => "Telegram",
+        }
+    }
     pub const ORDER: [Self; 9] = [
         Self::Email,
         Self::Slack,
