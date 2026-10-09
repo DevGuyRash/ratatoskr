@@ -1043,28 +1043,41 @@ impl Custodian {
         #[cfg(feature = "egress-proxy")]
         if let Some(plan) = &prepared.contained {
             self.mark_calling(attempt.as_ref()).await?;
-            let result = self
-                .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
-                .await;
-            return match result {
-                Ok((output, echo)) => {
-                    self.deliver_into_cell(
-                        cell_id,
-                        record,
-                        rtk_secrets::release::Provenance::UncertifiedMediated,
-                    )
+            let result = async {
+                let (output, echo) = self
+                    .execute_contained(plan, &prepared.clause.destination, &value, request.handle)
                     .await?;
-                    self.finish_use(
-                        record, request, &prepared, &admitted, attempt, output, echo, now,
-                    )
-                    .await
-                }
+                self.deliver_into_cell(
+                    cell_id,
+                    record,
+                    rtk_secrets::release::Provenance::UncertifiedMediated,
+                )
+                .await
+                .map_err(|error| Error::unknown(error.reason))?;
+                self.finish_use(
+                    record, request, &prepared, &admitted, attempt, output, echo, now,
+                )
+                .await
+                .map_err(|error| Error::unknown(error.reason))
+            }
+            .await;
+            return match result {
+                Ok(answer) => Ok(answer),
                 Err(error) => {
+                    let unknown = matches!(error.outcome, Outcome::OutcomeUnknown { .. });
                     self.fail_use(request, &prepared, &admitted, attempt, error, now)
                         .await
+                        .map_err(|error| {
+                            if unknown {
+                                Error::unknown(error.reason)
+                            } else {
+                                error
+                            }
+                        })
                 }
             };
         }
+
         let adapter = prepared
             .adapter
             .clone()
@@ -1580,7 +1593,8 @@ impl Custodian {
                     record,
                     output_provenance(prepared.clause.class, binding.release.is_some()),
                 )
-                .await?;
+                .await
+                .map_err(|error| Error::unknown(error.reason))?;
                 (
                     AttemptStage::Done {
                         output: output.clone(),

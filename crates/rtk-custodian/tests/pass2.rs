@@ -2971,22 +2971,41 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
         "http://localhost/outside",
         "https://[",
         "/api/next",
+        "destroyed-cell",
     ] {
+        let delivery_failure = location == "destroyed-cell";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
         let later_connect_failure = location == "/api/next";
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
         let switch = Arc::new(AtomicBool::new(false));
         let fake = Fake::start(&ca, {
             let switch = switch.clone();
+            let (entered, release) = (entered.clone(), release.clone());
             move |_| {
                 if later_connect_failure {
                     switch.store(true, Ordering::SeqCst);
                 }
-                Reply::Raw(
+                let response = Reply::Raw(
                     303,
-                    vec![("location", location.into())],
+                    vec![(
+                        "location",
+                        if delivery_failure {
+                            "/outside"
+                        } else {
+                            location
+                        }
+                        .into(),
+                    )],
                     b"redirect response".to_vec(),
-                )
+                );
+                if delivery_failure {
+                    entered.notify_one();
+                    Reply::Wait(release.clone(), Box::new(response))
+                } else {
+                    response
+                }
             }
         })
         .await;
@@ -3054,8 +3073,17 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
             env.now(),
         );
         call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
-        let answer = custodian.use_secret(call.clone()).await;
-        if later_connect_failure {
+        let answer = if delivery_failure {
+            let (service, request) = (custodian.clone(), call.clone());
+            let running = tokio::spawn(async move { service.use_secret(request).await });
+            entered.notified().await;
+            custodian.destroy_cell(cell.id).await.unwrap();
+            release.notify_one();
+            running.await.unwrap()
+        } else {
+            custodian.use_secret(call.clone()).await
+        };
+        if later_connect_failure || delivery_failure {
             assert!(
                 matches!(
                     answer.result,
@@ -3069,7 +3097,13 @@ async fn contained_redirects_preserve_response_and_post_send_uncertainty() {
             assert_eq!(output.status, 303);
             assert_eq!(output.body, b"redirect response");
         }
-        let mut retry = cell.call(
+        let replacement = if delivery_failure {
+            Some(Cell::register(&custodian, env.now()).await)
+        } else {
+            None
+        };
+        let retry_cell = replacement.as_ref().unwrap_or(&cell);
+        let mut retry = retry_cell.call(
             &creator,
             &p,
             &clause.name,
