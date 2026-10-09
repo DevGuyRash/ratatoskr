@@ -1,0 +1,464 @@
+//! Device claims are authenticated context, never grants of admission authority (§4.3).
+mod common;
+
+use common::{Member, WAIT, introduce, join};
+use rtk_crypto::{KeyClass, KeyStore, StatementClass};
+use rtk_identity::{AdmissionRight, CommitterAdmission};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{KeyPackageRef, PrincipalKind, Signed};
+use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind, SpaceState};
+use rtk_types::{HasOutcome, OpClass, Outcome};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_current_committing_device_can_authenticate_a_claim() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 7501, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7502, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let claim = CommitterAdmission {
+        space,
+        candidate_principal: bob.principal,
+        committer_principal: alice.principal,
+        committer: alice.device,
+        right: AdmissionRight::Invite,
+        key_package_ref: KeyPackageRef([23; 32]),
+        policy_generation: 1,
+    };
+    // A hostile broker can still produce its former statement class, but it grants no right.
+    let broker_claim = Signed {
+        signature: pki
+            .broker
+            .sign(
+                StatementClass::new(
+                    "ratatoskr.identity.admission-authorization",
+                    KeyClass::Broker,
+                ),
+                &claim,
+            )
+            .unwrap(),
+        statement: claim.clone(),
+    };
+    assert_eq!(
+        bob.endpoint
+            .record_committer_admission(broker_claim)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let other_key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let forged = Signed::sign(claim.clone(), &other_key).unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_committer_admission(forged)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let signed = Signed::sign(claim, &key).unwrap();
+    bob.endpoint
+        .record_committer_admission(signed.clone())
+        .await
+        .unwrap();
+    let removal = Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: alice.principal,
+            device: alice.device,
+            removed_at: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    bob.endpoint
+        .record_device_removal(removal, key.verifying_key())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_committer_admission(signed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted,
+        "a previously valid claim cannot resurrect a revoked committer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_claims_for_other_packages_and_generations_cannot_replace_the_pending_add() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7511, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7512, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 7513, PrincipalKind::Human).await;
+    for (a, b) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(a, b).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    let before = bob.endpoint.space_info(space).await.unwrap();
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("Carol consents")
+    };
+    let package = offer.consent.statement.key_package_ref;
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let deliveries: Vec<_> = broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|d| d.annotation.statement.seq > before.cursor)
+        .collect();
+    let commit = deliveries
+        .iter()
+        .find(|d| d.annotation.statement.seq == commit_seq)
+        .unwrap()
+        .clone();
+    assert_eq!(commit.header.statement.op_class, OpClass::Membership);
+    for delivery in deliveries
+        .into_iter()
+        .filter(|d| d.annotation.statement.seq < commit_seq)
+    {
+        let reports = bob.endpoint.process_delivery(delivery).await.unwrap();
+        assert!(reports.iter().all(|r| r.denial.is_none()));
+    }
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let generation = commit.header.statement.policy_generation.0;
+    for (key_package_ref, policy_generation) in [
+        (KeyPackageRef([24; 32]), generation),
+        (package, generation + 1),
+    ] {
+        let unrelated = Signed::sign(
+            CommitterAdmission {
+                space,
+                candidate_principal: carol.principal,
+                committer_principal: alice.principal,
+                committer: alice.device,
+                right: AdmissionRight::Invite,
+                key_package_ref,
+                policy_generation,
+            },
+            &key,
+        )
+        .unwrap();
+        bob.endpoint
+            .record_committer_admission(unrelated)
+            .await
+            .unwrap();
+    }
+    let reports = bob.endpoint.process_delivery(commit).await.unwrap();
+    assert!(reports.iter().all(|r| r.denial.is_none()));
+    let after = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.state, SpaceState::Active);
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert!(after.members.contains(&carol.principal));
+    assert_eq!(
+        bob.endpoint
+            .invite(space, alice.principal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "receiving valid claims does not give Bob the invite right"
+    );
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_carriers_cannot_poison_another_space_or_committer() {
+    #[derive(serde::Serialize)]
+    struct Carrier {
+        consent: Signed<rtk_proto::JoinConsent>,
+        certificate: Signed<rtk_proto::DeviceCertificate>,
+        committer: Signed<CommitterAdmission>,
+    }
+    for same_space in [false, true] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, 7561, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, 7562, PrincipalKind::Human).await;
+        let carol = Member::enroll(&pki, 7563, PrincipalKind::Human).await;
+        let dave = Member::enroll(&pki, 7564, PrincipalKind::Human).await;
+        for (a, b) in [
+            (&alice, &bob),
+            (&alice, &carol),
+            (&alice, &dave),
+            (&bob, &dave),
+        ] {
+            introduce(a, b).await;
+        }
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        let d = BrokerClient::start(dave.endpoint.clone(), broker.connector());
+        for client in [&a, &b, &d] {
+            client.connected(WAIT).await.unwrap();
+        }
+        let space = alice
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &alice, &a, &dave, space).await;
+        join(&pki, &alice, &a, &bob, space).await;
+        let attack_space = if same_space {
+            space
+        } else {
+            let other = dave
+                .endpoint
+                .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+                .await
+                .unwrap();
+            join(&pki, &dave, &d, &bob, other).await;
+            other
+        };
+        if same_space {
+            let grant = alice
+                .endpoint
+                .publish_authority(
+                    space,
+                    dave.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some(
+                            ["send", "invite"]
+                                .into_iter()
+                                .map(|right| rtk_policy::Right::new(right).unwrap())
+                                .collect(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = a.wait_accepted(grant, WAIT).await.unwrap();
+            for member in [&bob, &dave] {
+                common::eventually(&member.endpoint, || async {
+                    member.endpoint.space_info(space).await.unwrap().cursor >= seq
+                })
+                .await;
+            }
+        }
+        b.close().await;
+        let before = bob.endpoint.space_info(space).await.unwrap();
+        let attack_before = bob.endpoint.space_info(attack_space).await.unwrap().cursor;
+        let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+        let JoinDecision::Offer(offer) = carol
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        else {
+            panic!("offer")
+        };
+        let package = offer.consent.statement.key_package_ref;
+        let key = dave
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let forged = Carrier {
+            consent: Signed::sign(
+                rtk_proto::JoinConsent {
+                    space: attack_space,
+                    key_package_ref: package,
+                    inviter_principal: dave.principal,
+                    expiry: pki
+                        .now()
+                        .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                },
+                &key,
+            )
+            .unwrap(),
+            certificate: dave.facts.chain[0].certificate.clone(),
+            committer: Signed::sign(
+                CommitterAdmission {
+                    space: attack_space,
+                    candidate_principal: dave.principal,
+                    committer_principal: dave.principal,
+                    committer: dave.device,
+                    right: AdmissionRight::Invite,
+                    key_package_ref: package,
+                    policy_generation: dave
+                        .endpoint
+                        .space_info(attack_space)
+                        .await
+                        .unwrap()
+                        .policy_generation
+                        .0,
+                },
+                &key,
+            )
+            .unwrap(),
+        };
+        let thread = dave
+            .endpoint
+            .space_info(attack_space)
+            .await
+            .unwrap()
+            .main_thread;
+        let attack = dave
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                attack_space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "rtk-sdk.admission".into(),
+                    body: rtk_codec::to_vec(&forged).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let attack_seq = d.wait_accepted(attack, WAIT).await.unwrap();
+        if same_space {
+            for delivery in broker.log(space).await.into_iter().filter(|d| {
+                d.annotation.statement.seq > before.cursor
+                    && d.annotation.statement.seq <= attack_seq
+            }) {
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+        let pending = alice.endpoint.admit(*offer).await.unwrap();
+        let commit_seq = a.wait_accepted(pending.commit, WAIT).await.unwrap();
+        for delivery in broker.log(space).await.into_iter().filter(|d| {
+            d.annotation.statement.seq > before.cursor && d.annotation.statement.seq <= commit_seq
+        }) {
+            bob.endpoint.process_delivery(delivery).await.unwrap();
+        }
+        assert_eq!(
+            bob.endpoint.space_info(space).await.unwrap().epoch,
+            before.epoch,
+            "Add waits for Carol's facts"
+        );
+        if !same_space {
+            for delivery in broker.log(attack_space).await.into_iter().filter(|d| {
+                d.annotation.statement.seq > attack_before
+                    && d.annotation.statement.seq <= attack_seq
+            }) {
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+        bob.endpoint
+            .record_principal(carol.facts.clone())
+            .await
+            .unwrap();
+        let after = bob.endpoint.space_info(space).await.unwrap();
+        assert_eq!(after.state, SpaceState::Active);
+        assert_eq!(after.epoch, before.epoch + 1);
+        assert!(after.members.contains(&carol.principal));
+        a.close().await;
+        d.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invite_holder_cannot_remove_a_peer_without_that_peers_rejoin_consent() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7581, PrincipalKind::Human).await;
+    let mut raw = common::raw::RawDevice::new(&pki, 7582);
+    alice
+        .endpoint
+        .record_principal(raw.facts.clone())
+        .await
+        .unwrap();
+    raw.know(&alice.facts);
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let rtk_sdk::DirectSpace::Proposed { space, invitation } = alice
+        .endpoint
+        .open_direct(
+            pki.template(SpaceTemplate::Direct),
+            raw.principal,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("proposal")
+    };
+    let offer = raw.offer(&pki, *invitation);
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    raw.join(&pki, &alice.endpoint.welcome(pending).await.unwrap());
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    // Both direct-space principals hold invite. It authorizes Add and consented recovery,
+    // not removal of the other principal on the inviter's initiative (§12.2, §4.6).
+    let request = rtk_types::RequestId::from_bytes([75; 16]);
+    let header = rtk_proto::PublicHeader {
+        space,
+        thread: info.main_thread,
+        sender_device: raw.device,
+        kind: rtk_types::Kind::Control,
+        op_class: OpClass::Membership,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: rtk_proto::AncestryDigest::root(&space, &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: rtk_types::Generation(0),
+        size_bucket: rtk_proto::SizeBucket(0),
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake_requested: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+        budget_claim: None,
+        burn_class: Default::default(),
+        retention_class: Default::default(),
+        effect_class: None,
+        idempotency_key: rtk_proto::IdempotencyKey([75; 16]),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: info.policy_generation,
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    };
+    let send = raw.remove(&pki, space, header, alice.device);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= accepted.annotation.statement.seq
+    })
+    .await;
+    let after = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        after.state,
+        SpaceState::Contradicted,
+        "the unauthorized MLS commit is refused before merging"
+    );
+    assert_eq!(after.epoch, info.epoch);
+    assert!(after.devices.contains(&alice.device));
+    a.close().await;
+}

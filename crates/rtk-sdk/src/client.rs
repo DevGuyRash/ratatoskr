@@ -1,0 +1,797 @@
+//! The broker client (§4.9, §5): one owned driver task runs one session at a time over any
+//! [`FrameTransport`], and reconnects with bounded backoff when the session is lost.
+//!
+//! A session starts with proof of possession: the device certifies a fresh session key over
+//! the transcript of its hello and the broker's signed challenge (which carries both capability
+//! offers and the selection), binding the TLS exporter on native direct TLS. From then on every
+//! frame this device sends travels in a [`FrameBatch`] signed with the session key, carried as
+//! one [`SessionBatch`] frame. The session resumes every space from its cursor (burn feed first
+//! is the broker's catch-up order), flushes the outbox with the entries' stable idempotency
+//! keys, and feeds every delivery through the validation pipeline.
+//!
+//! An endpoint that finds a space's sequence at the broker behind what it already holds reports
+//! `broker-record-regressed`, holds its outbox (no authority action is resent blindly) and
+//! starts no E2/E3 work through this broker until the regression is resolved (§4.6, §19).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::time::Duration;
+
+use rtk_crypto::{KeyClass, SigningKey};
+use rtk_proto::{
+    AttemptAck, AttemptAppend, BrokerChallenge, CapabilityOffer, ClientHello, Cursor, CursorEnd,
+    Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts,
+    Refused, SendAccepted, SessionClose, SessionId, SessionProof, SessionProve, SessionReady,
+    SessionResume, Signed, caps,
+};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use crate::endpoint::Endpoint;
+use crate::error::{Result, SdkError};
+use crate::outbox::{self, EntryState, OutboxId, OutboxStatus};
+use crate::receive;
+use crate::space::{self, SpaceState};
+use crate::store::kind;
+
+/// The operation of a session-key-signed frame batch carried as one frame.
+pub const SESSION_BATCH_OP: &str = "session.batch";
+
+/// The envelope of a session-signed [`FrameBatch`] on a frame transport.
+pub struct SessionBatch;
+
+impl SessionBatch {
+    /// Wrap a signed batch as one frame under `core.signature-binding`.
+    pub fn wrap(batch: &Signed<FrameBatch>) -> Result<Frame> {
+        Ok(Frame {
+            cap: caps::SIGNATURE_BINDING
+                .parse()
+                .map_err(|_| SdkError::Invalid("capability id"))?,
+            op: SESSION_BATCH_OP.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(batch)?,
+        })
+    }
+
+    /// Whether `frame` is a session batch.
+    pub fn is(frame: &Frame) -> bool {
+        frame.cap.as_str() == caps::SIGNATURE_BINDING && frame.op == SESSION_BATCH_OP
+    }
+
+    /// Decode a session batch frame (the signature is checked by the receiver).
+    pub fn open(frame: &Frame) -> Result<Signed<FrameBatch>> {
+        if !Self::is(frame) {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
+        Ok(rtk_codec::from_slice_with_limits(
+            &frame.body,
+            rtk_codec::Limits {
+                max_size: frame.body.len(),
+                ..rtk_codec::Limits::DEFAULT
+            },
+        )?)
+    }
+}
+
+/// Opens one transport to the broker, with the TLS exporter value when the binding is native
+/// direct TLS (none behind a terminating proxy or in memory).
+pub trait Connector: Send + 'static {
+    /// The transport type.
+    type Transport: FrameTransport + 'static;
+    /// Connect.
+    fn connect(
+        &mut self,
+    ) -> impl Future<Output = Result<(Self::Transport, Option<[u8; 32]>)>> + Send;
+}
+
+/// Where the client stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientStatus {
+    /// Dialing or authenticating.
+    Connecting,
+    /// A session is established.
+    Connected {
+        /// The session.
+        session: SessionId,
+    },
+    /// The last session ended; the client retries.
+    Disconnected(Option<Outcome>),
+    /// The broker's record of a space is behind what this endpoint holds:
+    /// `broker-record-regressed`. The outbox is held and no E2/E3 work starts.
+    BrokerRegressed {
+        /// The space.
+        space: SpaceId,
+        /// The highest sequence this endpoint holds.
+        held: Seq,
+        /// The broker's sequence.
+        broker: Seq,
+    },
+    /// Closed by its owner.
+    Closed,
+}
+
+enum Command {
+    Flush,
+    Evidence {
+        space: SpaceId,
+        event: Box<EvidenceEvent>,
+        reply: oneshot::Sender<Result<AttemptAck>>,
+    },
+    Close,
+}
+
+/// The broker client: a handle on one owned driver task. Dropping it aborts the task.
+pub struct BrokerClient {
+    commands: mpsc::Sender<Command>,
+    status: watch::Receiver<ClientStatus>,
+    endpoint: Endpoint,
+    tasks: JoinSet<()>,
+}
+
+const COMMAND_CAPACITY: usize = 64;
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+const SEND_WINDOW: usize = 32;
+const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Execution-evidence appends awaiting the broker's acknowledgment at once, at most: past it an
+/// append is refused with `overloaded` until acknowledgments arrive (§10.3).
+const EVIDENCE_WINDOW: usize = 64;
+/// How long an evidence append waits for its acknowledgment before it is answered
+/// `journal-unavailable`. The append may still land: its stable deduplication key makes a
+/// retry recognize it (§19).
+const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
+
+impl BrokerClient {
+    /// Start the driver for `endpoint` over connections from `connector`.
+    pub fn start<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
+        let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (status_tx, status) = watch::channel(ClientStatus::Connecting);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(drive(endpoint.clone(), connector, receiver, status_tx));
+        BrokerClient {
+            commands,
+            status,
+            endpoint,
+            tasks,
+        }
+    }
+
+    /// A receiver of status changes.
+    pub fn status(&self) -> watch::Receiver<ClientStatus> {
+        self.status.clone()
+    }
+
+    /// Wait until a session is established.
+    pub async fn connected(&self, timeout: Duration) -> Result<()> {
+        let mut status = self.status.clone();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if matches!(*status.borrow_and_update(), ClientStatus::Connected { .. }) {
+                    return Ok(());
+                }
+                status
+                    .changed()
+                    .await
+                    .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
+            }
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?
+    }
+
+    /// Ask the driver to send what the outbox holds now.
+    pub fn flush(&self) {
+        let _ = self.commands.try_send(Command::Flush);
+    }
+
+    /// Wait until an outbox entry is accepted (or fails with a typed refusal).
+    pub async fn wait_accepted(&self, id: OutboxId, timeout: Duration) -> Result<Seq> {
+        let mut changes = self.endpoint.changes();
+        self.flush();
+        tokio::time::timeout(timeout, async {
+            loop {
+                match self.endpoint.outbox_status(id).await? {
+                    OutboxStatus::Accepted { seq } => return Ok(seq),
+                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
+                    OutboxStatus::Queued => {}
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
+                self.flush();
+            }
+        })
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::DurablyQueued))?
+    }
+
+    /// Append an execution-evidence event to the broker's journal and wait for its durable
+    /// acknowledgment (§10.3). Without a session the answer is `journal-unavailable`.
+    pub async fn append_evidence(
+        &self,
+        space: SpaceId,
+        event: EvidenceEvent,
+    ) -> Result<AttemptAck> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Evidence {
+                space,
+                event: Box::new(event),
+                reply,
+            })
+            .await
+            .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?;
+        // Dropping the receiver withdraws the request; the session forgets it.
+        tokio::time::timeout(EVIDENCE_ACK_DEADLINE, response)
+            .await
+            .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
+            .map_err(|_| SdkError::Outcome(Outcome::JournalUnavailable))?
+    }
+
+    /// Whether the broker was found regressed.
+    pub fn regressed(&self) -> bool {
+        matches!(*self.status.borrow(), ClientStatus::BrokerRegressed { .. })
+    }
+
+    /// Close the session and stop the driver.
+    pub async fn close(mut self) {
+        let _ = self.commands.send(Command::Close).await;
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+enum SessionEnd {
+    Closed,
+    Lost(Option<Outcome>),
+}
+
+async fn drive<C: Connector>(
+    endpoint: Endpoint,
+    mut connector: C,
+    mut commands: mpsc::Receiver<Command>,
+    status: watch::Sender<ClientStatus>,
+) {
+    let mut backoff = Duration::from_millis(25);
+    loop {
+        if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
+            status.send_replace(ClientStatus::Connecting);
+        }
+        let end = match connector.connect().await {
+            Ok((transport, exporter)) => {
+                let end = run_session(&endpoint, transport, exporter, &mut commands, &status).await;
+                match end {
+                    Ok(end) => end,
+                    Err(error) => SessionEnd::Lost(Some(error.outcome())),
+                }
+            }
+            Err(error) => SessionEnd::Lost(Some(error.outcome())),
+        };
+        match end {
+            SessionEnd::Closed => {
+                status.send_replace(ClientStatus::Closed);
+                return;
+            }
+            SessionEnd::Lost(outcome) => {
+                tracing::info!(target: "rtk_sdk", "broker session lost; reconnecting");
+                if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
+                    status.send_replace(ClientStatus::Disconnected(outcome));
+                }
+            }
+        }
+        let wait = tokio::time::sleep(backoff);
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                _ = &mut wait => break,
+                command = commands.recv() => match command {
+                    None | Some(Command::Close) => {
+                        status.send_replace(ClientStatus::Closed);
+                        return;
+                    }
+                    Some(Command::Evidence { reply, .. }) => {
+                        let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
+                    }
+                    Some(Command::Flush) => {}
+                },
+            }
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+struct Session<T: FrameTransport> {
+    transport: T,
+    key: SigningKey,
+    session: SessionId,
+    batch: u64,
+    corr: u64,
+}
+
+impl<T: FrameTransport> Session<T> {
+    fn corr(&mut self) -> u64 {
+        self.corr = self.corr.wrapping_add(1).max(1);
+        self.corr
+    }
+
+    /// Send frames as one session-signed batch.
+    async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        self.batch = self.batch.saturating_add(1);
+        let batch = FrameBatch {
+            session: self.session,
+            batch: self.batch,
+            frames,
+        };
+        let signed = Signed::sign(batch, &self.key)?;
+        self.transport.send(SessionBatch::wrap(&signed)?).await?;
+        Ok(())
+    }
+}
+
+async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -> Result<Frame> {
+    let frame = tokio::time::timeout(deadline, transport.recv())
+        .await
+        .map_err(|_| SdkError::Outcome(Outcome::TimedOut))??;
+    if frame.is::<Refused>() {
+        return Err(SdkError::Outcome(frame.open::<Refused>()?.outcome));
+    }
+    if frame.is::<SessionClose>() {
+        return Err(SdkError::Outcome(
+            frame
+                .open::<SessionClose>()?
+                .reason
+                .unwrap_or(Outcome::TargetUnavailable),
+        ));
+    }
+    Ok(frame)
+}
+
+/// The proof-of-possession handshake (§4.9).
+async fn handshake<T: FrameTransport>(
+    endpoint: &Endpoint,
+    mut transport: T,
+    exporter: Option<[u8; 32]>,
+) -> Result<Session<T>> {
+    let identity = endpoint.identity().await?;
+    let (key, nonce) = endpoint
+        .run(|ctx| {
+            Ok((
+                SigningKey::generate(&mut *ctx.rng, KeyClass::Session),
+                ctx.random::<32>(),
+            ))
+        })
+        .await?;
+    let hello = ClientHello {
+        device: endpoint.device(),
+        session_key: key.verifying_key(),
+        nonce,
+        offer: CapabilityOffer::local(endpoint.inner.supported.iter().cloned())?,
+    };
+    transport.send(Frame::wrap(0, &hello)?).await?;
+    let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
+    let challenge: Signed<BrokerChallenge> = frame.open()?;
+    let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
+    statement.check(&hello)?;
+    let proof = SessionProof {
+        device: endpoint.device(),
+        session: statement.session,
+        session_key: key.verifying_key(),
+        transcript: rtk_proto::transcript(&hello, &challenge)?,
+        tls_exporter: exporter,
+        expires: endpoint.now().saturating_add(SESSION_LIFETIME),
+    };
+    let proof = Signed::sign(proof, endpoint.signing_key())?;
+    transport
+        .send(Frame::wrap(
+            0,
+            &SessionProve {
+                proof,
+                certificate: identity.certificate,
+                credential: identity.credential,
+            },
+        )?)
+        .await?;
+    let ready: SessionReady = recv_within(&mut transport, HANDSHAKE_DEADLINE)
+        .await?
+        .open()?;
+    if ready.session != statement.session {
+        return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+    }
+    Ok(Session {
+        transport,
+        key,
+        session: statement.session,
+        batch: 0,
+        corr: 0,
+    })
+}
+
+#[derive(Default)]
+struct Inflight {
+    sends: BTreeMap<u64, OutboxId>,
+    ids: BTreeSet<OutboxId>,
+    evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
+    /// Entries to retry after a short delay (overloaded, epoch-stale).
+    retry: BTreeSet<OutboxId>,
+    /// Spaces whose catch-up has not ended yet.
+    catching_up: BTreeMap<SpaceId, Seq>,
+    /// Spaces this session resumed.
+    subscribed: BTreeSet<SpaceId>,
+    /// Whether the session sent its first resume.
+    resumed: bool,
+}
+
+async fn run_session<T: FrameTransport>(
+    endpoint: &Endpoint,
+    transport: T,
+    exporter: Option<[u8; 32]>,
+    commands: &mut mpsc::Receiver<Command>,
+    status: &watch::Sender<ClientStatus>,
+) -> Result<SessionEnd> {
+    let mut session = handshake(endpoint, transport, exporter).await?;
+    let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
+    if !regressed {
+        status.send_replace(ClientStatus::Connected {
+            session: session.session,
+        });
+    }
+    let mut inflight = Inflight::default();
+    // Resume every space from its cursor.
+    resume(endpoint, &mut session, &mut inflight).await?;
+    let mut changes = endpoint.changes();
+    let mut retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
+    loop {
+        let held = endpoint.broker_regressed();
+        if !held && inflight.catching_up.is_empty() {
+            flush(endpoint, &mut session, &mut inflight).await?;
+        }
+        flush_receipts(endpoint, &mut session).await?;
+        tokio::select! {
+            frame = session.transport.recv() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        fail_evidence(&mut inflight);
+                        return Ok(SessionEnd::Lost(Some(error.outcome())));
+                    }
+                };
+                if let Some(end) = handle_frame(endpoint, &mut inflight, status, frame).await? {
+                    fail_evidence(&mut inflight);
+                    return Ok(end);
+                }
+            }
+            command = commands.recv() => match command {
+                None | Some(Command::Close) => {
+                    let _ = session.send(vec![Frame::wrap(0, &SessionClose { reason: None })?]).await;
+                    fail_evidence(&mut inflight);
+                    return Ok(SessionEnd::Closed);
+                }
+                Some(Command::Flush) => {}
+                Some(Command::Evidence { space, event, reply }) => {
+                    // Withdrawn requests (their caller gave up) free their place first.
+                    inflight.evidence.retain(|_, waiting| !waiting.is_closed());
+                    let corr = session.corr();
+                    if inflight.evidence.len() >= EVIDENCE_WINDOW {
+                        let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
+                    } else {
+                        match Frame::wrap(corr, &AttemptAppend { space, event: *event }) {
+                            Ok(frame) => {
+                                inflight.evidence.insert(corr, reply);
+                                session.send(vec![frame]).await?;
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error.into()));
+                            }
+                        }
+                    }
+                }
+            },
+            _ = changes.changed() => {
+                // Spaces joined since the session started are resumed from their cursors.
+                resume(endpoint, &mut session, &mut inflight).await?;
+            }
+            _ = &mut retry_timer => {
+                retry_timer = Box::pin(tokio::time::sleep(RETRY_DELAY));
+                inflight.evidence.retain(|_, waiting| !waiting.is_closed());
+                let retry = std::mem::take(&mut inflight.retry);
+                for id in retry {
+                    inflight.ids.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+/// Resume every operational space this session has not resumed yet.
+async fn resume<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+    inflight: &mut Inflight,
+) -> Result<()> {
+    let subscribed = inflight.subscribed.clone();
+    let cursors = endpoint
+        .run(move |ctx| {
+            Ok(space::all(ctx.tx)?
+                .into_iter()
+                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
+                .filter(|r| !subscribed.contains(&r.space))
+                .map(|r| Cursor {
+                    space: r.space,
+                    after: r.cursor,
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    if cursors.is_empty() && inflight.resumed {
+        return Ok(());
+    }
+    inflight.resumed = true;
+    for cursor in &cursors {
+        inflight.catching_up.insert(cursor.space, cursor.after);
+        inflight.subscribed.insert(cursor.space);
+    }
+    let corr = session.corr();
+    session
+        .send(vec![Frame::wrap(corr, &SessionResume { cursors })?])
+        .await
+}
+
+fn fail_evidence(inflight: &mut Inflight) {
+    for (_, reply) in std::mem::take(&mut inflight.evidence) {
+        let _ = reply.send(Err(SdkError::Outcome(Outcome::JournalUnavailable)));
+    }
+}
+
+/// Send prepared outbox entries not yet in flight, within the send window.
+async fn flush<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+    inflight: &mut Inflight,
+) -> Result<()> {
+    if inflight.sends.len() >= SEND_WINDOW {
+        return Ok(());
+    }
+    let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
+    let mut frames = Vec::new();
+    for (id, message) in ready {
+        if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
+            continue;
+        }
+        let corr = session.corr();
+        frames.push(Frame::wrap(corr, &message)?);
+        inflight.sends.insert(corr, id);
+        inflight.ids.insert(id);
+    }
+    session.send(frames).await
+}
+
+/// Report queued receipts and typed denials, deleting them once the session has sent them; a
+/// session lost before that reports them again on the next one.
+async fn flush_receipts<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+) -> Result<()> {
+    let (receipts, denials) = endpoint
+        .run(|ctx| crate::dispatch::pending_reports(ctx.tx, 64))
+        .await?;
+    if receipts.is_empty() && denials.is_empty() {
+        return Ok(());
+    }
+    let mut frames = Vec::new();
+    if !receipts.is_empty() {
+        let corr = session.corr();
+        frames.push(Frame::wrap(
+            corr,
+            &Receipts {
+                receipts: receipts.iter().map(|(_, r)| r.clone()).collect(),
+            },
+        )?);
+    }
+    for (_, denial) in &denials {
+        let corr = session.corr();
+        frames.push(Frame::wrap(corr, denial)?);
+    }
+    session.send(frames).await?;
+    endpoint
+        .run(move |ctx| {
+            for (key, _) in &receipts {
+                ctx.tx.delete(kind::RECEIPT_OUT, key)?;
+            }
+            for (key, _) in &denials {
+                ctx.tx.delete(kind::DENIAL_OUT, key)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn handle_frame(
+    endpoint: &Endpoint,
+    inflight: &mut Inflight,
+    status: &watch::Sender<ClientStatus>,
+    frame: Frame,
+) -> Result<Option<SessionEnd>> {
+    if frame.is::<Deliver>() {
+        let deliver: Deliver = frame.open()?;
+        // Receipts and denials were queued with the item; the session sends them.
+        match endpoint.process_delivery(deliver).await {
+            Ok(_) => {}
+            Err(SdkError::Outcome(Outcome::NotFound)) => {}
+            Err(error) => {
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed; it is redelivered on resume");
+            }
+        }
+    } else if frame.is::<SendAccepted>() {
+        let accepted: SendAccepted = frame.open()?;
+        if let Some(id) = inflight.sends.remove(&frame.corr) {
+            let broker = endpoint.inner.trust.broker;
+            accepted.receipt.verify(&broker)?;
+            let annotation = accepted.annotation;
+            let taken = endpoint
+                .run_changed(move |ctx| {
+                    receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
+                })
+                .await?;
+            match taken {
+                receive::Taken::Applied(_) => {
+                    inflight.ids.remove(&id);
+                }
+                // Sequenced past a gap: applied once the earlier items arrive, not resent.
+                receive::Taken::Held => {}
+                receive::Taken::Already => {
+                    inflight.ids.remove(&id);
+                }
+            }
+        }
+    } else if frame.is::<Refused>() {
+        let refused: Refused = frame.open()?;
+        if let Some(id) = inflight.sends.remove(&frame.corr) {
+            refuse(endpoint, inflight, id, refused.outcome).await?;
+        } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
+            let _ = reply.send(Err(SdkError::Outcome(refused.outcome)));
+        }
+    } else if frame.is::<Overloaded>() {
+        if let Some(id) = inflight.sends.remove(&frame.corr) {
+            inflight.retry.insert(id);
+        } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
+            let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
+        }
+    } else if frame.is::<AttemptAck>() {
+        let ack: AttemptAck = frame.open()?;
+        if let Some(reply) = inflight.evidence.remove(&frame.corr) {
+            let _ = reply.send(Ok(ack));
+        }
+    } else if frame.is::<CursorEnd>() {
+        let end: CursorEnd = frame.open()?;
+        let held = endpoint
+            .run(move |ctx| Ok(space::find(ctx.tx, end.space)?.map(|r| r.cursor)))
+            .await?;
+        inflight.catching_up.remove(&end.space);
+        if let Some(held) = held
+            && end.through < held
+        {
+            // The broker's record is older than this endpoint's own state (§4.6, §19). The
+            // endpoint stops E2/E3 work before anyone is told.
+            tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
+            endpoint.set_regressed(true);
+            status.send_replace(ClientStatus::BrokerRegressed {
+                space: end.space,
+                held,
+                broker: end.through,
+            });
+        }
+    } else if frame.is::<Denial>() {
+        let denial: Denial = frame.open()?;
+        endpoint
+            .run_changed(move |ctx| {
+                ctx.tx.put(
+                    kind::DENIAL,
+                    &crate::store::seq_key(denial.message.space, denial.message.seq),
+                    &denial.outcome,
+                )
+            })
+            .await?;
+    } else if frame.is::<SessionClose>() {
+        let close: SessionClose = frame.open()?;
+        return Ok(Some(SessionEnd::Lost(close.reason)));
+    }
+    Ok(None)
+}
+
+async fn refuse(
+    endpoint: &Endpoint,
+    inflight: &mut Inflight,
+    id: OutboxId,
+    outcome: Outcome,
+) -> Result<()> {
+    inflight.ids.remove(&id);
+    match outcome {
+        Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
+            // The broker may already have sequenced it. Preserve its signed header, MLS bytes
+            // and idempotency key so the retry resolves the original send or pending commit.
+            inflight.retry.insert(id);
+        }
+        Outcome::EpochStale => {
+            // Catch up on the missing commit first; the same header is re-sealed and retried.
+            let commit = endpoint
+                .run_changed(move |ctx| {
+                    let Some(entry) = outbox::load(ctx.tx, id)? else {
+                        return Ok(false);
+                    };
+                    if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
+                        outbox::unlink_refused(ctx, &entry)?;
+                        space::commit_refused(ctx, &entry)?;
+                        let mut entry = entry;
+                        entry.state = EntryState::Failed(Outcome::EpochStale);
+                        outbox::store(ctx.tx, &entry)?;
+                        return Ok(true);
+                    }
+                    if let Err(error) = outbox::reseal(ctx, id) {
+                        if error.outcome() != Outcome::TargetBurned {
+                            return Err(error);
+                        }
+                        outbox::unlink_refused(ctx, &entry)?;
+                        let mut entry = entry;
+                        entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
+                        outbox::store(ctx.tx, &entry)?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .await?;
+            if !commit {
+                inflight.ids.insert(id);
+                inflight.retry.insert(id);
+            }
+        }
+        other => {
+            endpoint
+                .run_changed(move |ctx| {
+                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                        outbox::unlink_refused(ctx, &entry)?;
+                        if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
+                            space::commit_refused(ctx, &entry)?;
+                        }
+                        entry.state = EntryState::Failed(other);
+                        outbox::store(ctx.tx, &entry)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    pub(crate) fn set_regressed(&self, regressed: bool) {
+        self.inner
+            .regressed
+            .store(regressed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a broker this endpoint talks to was found regressed (`broker-record-regressed`).
+    pub fn broker_regressed(&self) -> bool {
+        self.inner
+            .regressed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Resolve a reported regression once the owner has reconciled with the broker.
+    pub fn resolve_regression(&self) {
+        self.set_regressed(false);
+    }
+
+    /// The typed denial a recipient returned for one of this endpoint's messages.
+    pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
+        self.run(move |ctx| {
+            ctx.tx.get(
+                kind::DENIAL,
+                &crate::store::seq_key(message.space, message.seq),
+            )
+        })
+        .await
+    }
+}

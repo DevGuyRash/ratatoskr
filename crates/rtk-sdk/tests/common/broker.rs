@@ -1,0 +1,1160 @@
+//! A small in-test broker: `rtk-delivery`'s sequencer machine decides acceptance and
+//! deduplication, `rtk-store` persists the space log and claims and runs the journal-first
+//! commit of execution evidence, and sessions authenticate with the device's proof of
+//! possession and send session-key-signed frame batches. It serves in-memory transports and,
+//! for the WSS binding, real TLS on loopback. The real broker pairing is covered by rtk-e2e.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use futures::{SinkExt, StreamExt};
+use rtk_crypto::{
+    BrokerFrankingKey, ComputePool, FrankingContext, SeededRng, SigningKey, VerifyingKey,
+};
+use rtk_delivery::{
+    ClaimCoordinator, QuorumStatus, SendRequest, Sequencer, SequencerConfig, SequencerDecision,
+};
+use rtk_env::Clock;
+use rtk_proto::{
+    AttemptAck, AttemptAppend, BrokerChallenge, BrokerId, CapabilityOffer, ClientHello, CursorEnd,
+    DedupKey, Deliver, DeliveryAnnotation, Denial, EvidenceEvent, Frame, FrameBatch,
+    FrameTransport, Issuer, JournalEntry, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipt,
+    ReceiptKind, ReceiptSubject, Receipts, Refused, Scope, SendAccepted, SendMessage, SessionClose,
+    SessionId, SessionProve, SessionReady, SessionResume, Signed, StateChange, TransportError,
+};
+use rtk_sdk::{Connector, SessionBatch};
+use rtk_store::{
+    AppendOutcome, ApplyFuture, ApplyTxn, JournalApplier, JournalStore, PrimaryStore, SeqClaim,
+    SequencedTxn, SequencerLease, StoreError,
+};
+use rtk_types::{
+    DeviceId, DurationMs, EffectClass, Generation, HasOutcome, OpClass, Outcome, RequestId, Seq,
+    SpaceId, WakeLevel,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+const SESSION_QUEUE: usize = 256;
+
+fn accept_all<T>(_: &mut T) -> ApplyFuture<'_> {
+    Box::pin(async { Ok(()) })
+}
+
+fn apply_nothing<'a, T>(_: &'a mut T, _: &'a JournalEntry) -> ApplyFuture<'a> {
+    Box::pin(async { Ok(()) })
+}
+
+struct SpaceLog {
+    sequencer: Sequencer,
+    epoch: u64,
+    senders: BTreeMap<Seq, DeviceId>,
+    effects: BTreeMap<RequestId, EffectClass>,
+    claims: BTreeMap<RequestId, ClaimCoordinator>,
+}
+
+struct SessionHandle {
+    device: DeviceId,
+    principal: rtk_types::PrincipalId,
+    outbound: mpsc::Sender<Frame>,
+    spaces: BTreeSet<SpaceId>,
+}
+
+/// What a session of `principal` receives of `deliver`: everything when the message's audience
+/// includes it, its authenticated header alone otherwise (§6.3 audience routing).
+fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
+    match &deliver.header.statement.audience {
+        rtk_proto::Audience::Principals(audience) if !audience.contains(&principal) => Deliver {
+            annotation: deliver.annotation.clone(),
+            header: deliver.header.clone(),
+            mls: Vec::new(),
+        },
+        _ => deliver.clone(),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    spaces: BTreeMap<SpaceId, SpaceLog>,
+    sessions: BTreeMap<u64, SessionHandle>,
+}
+
+struct Inner<P, J> {
+    key: SigningKey,
+    id: BrokerId,
+    franking: BrokerFrankingKey,
+    primary: P,
+    journal: J,
+    compute: Arc<ComputePool>,
+    clock: Arc<dyn Clock>,
+    state: tokio::sync::Mutex<State>,
+    tasks: StdMutex<JoinSet<()>>,
+    next_session: AtomicU64,
+    drop_next_acceptance: AtomicBool,
+    unknown_next_acceptance: AtomicBool,
+    withhold_evidence: AtomicBool,
+    after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
+    /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
+    unfenced_results: AtomicBool,
+    accepted: AtomicU64,
+    receipts: AtomicU64,
+    keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
+}
+
+/// The in-test broker.
+pub struct TestBroker<P, J> {
+    inner: Arc<Inner<P, J>>,
+}
+
+impl<P, J> Clone for TestBroker<P, J> {
+    fn clone(&self) -> Self {
+        TestBroker {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<P, J> TestBroker<P, J>
+where
+    P: PrimaryStore + JournalApplier + Send + Sync + 'static,
+    J: JournalStore + Send + Sync + 'static,
+{
+    pub fn new(
+        key: SigningKey,
+        primary: P,
+        journal: J,
+        clock: Arc<dyn Clock>,
+        compute: Arc<ComputePool>,
+    ) -> Self {
+        let id = BrokerId::from_key(&key.verifying_key());
+        TestBroker {
+            inner: Arc::new(Inner {
+                franking: BrokerFrankingKey::generate(&mut SeededRng::from_u64(77)),
+                key,
+                id,
+                primary,
+                journal,
+                compute,
+                clock,
+                state: tokio::sync::Mutex::new(State::default()),
+                tasks: StdMutex::new(JoinSet::new()),
+                next_session: AtomicU64::new(1),
+                drop_next_acceptance: AtomicBool::new(false),
+                unknown_next_acceptance: AtomicBool::new(false),
+                withhold_evidence: AtomicBool::new(false),
+                after_attempt: StdMutex::new(None),
+                unfenced_results: AtomicBool::new(false),
+                accepted: AtomicU64::new(0),
+                receipts: AtomicU64::new(0),
+                keys: StdMutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Dedicated audit-store fixture; tests use a separate broker instance so this is never
+    /// mixed into the execution-evidence journal.
+    pub async fn audit_record(
+        &self,
+        space: SpaceId,
+        event: rtk_retention::audit::AuditEvent,
+    ) -> Signed<rtk_retention::audit::AuditRecord> {
+        let scope = Scope::Space(space);
+        self.inner
+            .journal
+            .advance_generation(scope, Generation(1), self.inner.id)
+            .await
+            .unwrap();
+        let head = self.inner.journal.head(scope).await.unwrap();
+        let log = rtk_retention::audit::AuditLog::from_head(head);
+        let signed = log.prepare(event, Generation(1), &self.inner.key).unwrap();
+        let entry = &signed.statement.entry;
+        self.inner
+            .journal
+            .append_cas(
+                scope,
+                entry.position(),
+                self.lease(),
+                entry.prev_hash(),
+                entry.dedup_key(),
+                entry.body().to_vec(),
+            )
+            .await
+            .unwrap();
+        signed
+    }
+
+    pub fn key(&self) -> VerifyingKey {
+        self.inner.key.verifying_key()
+    }
+
+    /// Advance decision time at the journal commit, before returning its acknowledgment.
+    pub fn advance_after_next_attempt(&self, clock: rtk_env::ManualClock, by: DurationMs) {
+        *self.inner.after_attempt.lock().unwrap() = Some((clock, by));
+    }
+
+    fn lease(&self) -> SequencerLease {
+        SequencerLease::new(Generation(1), self.inner.id)
+    }
+
+    /// The next acceptance is sequenced but its answer is lost (a cut after the send).
+    pub fn drop_next_acceptance(&self) {
+        self.inner
+            .drop_next_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
+    pub fn withhold_evidence_acks(&self) {
+        self.inner.withhold_evidence.store(true, Ordering::SeqCst);
+    }
+
+    /// Sequence results and renewals without checking the claim they name: a faulty or hostile
+    /// broker, so only the endpoints' own checks stand between a forged result and a request.
+    pub fn stop_fencing_results(&self) {
+        self.inner.unfenced_results.store(true, Ordering::SeqCst);
+    }
+
+    /// Messages sequenced so far.
+    pub fn accepted(&self) -> u64 {
+        self.inner.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Receipts endpoints reported.
+    pub fn receipts(&self) -> u64 {
+        self.inner.receipts.load(Ordering::SeqCst)
+    }
+
+    pub fn unknown_next_acceptance(&self) {
+        self.inner
+            .unknown_next_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub async fn restore_gate(&self, decision: &rtk_store::RestoreDecision)
+    where
+        P: rtk_store::RestoreStore,
+    {
+        self.inner
+            .primary
+            .set_restore_decision(decision)
+            .await
+            .unwrap();
+    }
+
+    pub async fn evidence_entries(&self, space: SpaceId) -> Vec<rtk_proto::JournalEntry> {
+        self.inner
+            .journal
+            .read_from(Scope::Space(space), 1, 128)
+            .await
+            .unwrap()
+    }
+
+    /// Close every live session (the clients reconnect and resume).
+    pub fn cut(&self) {
+        let mut tasks = self.inner.tasks.lock().unwrap();
+        tasks.abort_all();
+    }
+
+    /// Serve one session on `transport`.
+    pub fn serve<T: FrameTransport + 'static>(&self, transport: T, exporter: Option<[u8; 32]>) {
+        let broker = self.clone();
+        let mut tasks = self.inner.tasks.lock().unwrap();
+        tasks.spawn(async move {
+            let _ = broker.session(transport, exporter).await;
+        });
+    }
+
+    /// A connector over in-memory transports.
+    pub fn connector(&self) -> MemoryConnector<P, J> {
+        MemoryConnector {
+            broker: self.clone(),
+        }
+    }
+
+    /// The sequenced items of a space, in order.
+    pub async fn log(&self, space: SpaceId) -> Vec<Deliver> {
+        self.inner
+            .primary
+            .read_space_from(space, Seq(1), 100_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| rtk_codec::from_slice(&item.ciphertext).unwrap())
+            .collect()
+    }
+
+    /// Serve the actual journal, page by page, followed by its challenge-bound completeness
+    /// statement. The same helper exercises SQLite and PostgreSQL journal implementations.
+    pub async fn replay_evidence(&self, endpoint: &rtk_sdk::Endpoint, space: SpaceId) {
+        let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+        let head = self.inner.journal.head(Scope::Space(space)).await.unwrap();
+        let mut position = 1;
+        while position <= head.position {
+            let entries = self
+                .inner
+                .journal
+                .read_from(Scope::Space(space), position, 128)
+                .await
+                .unwrap();
+            assert!(!entries.is_empty());
+            position = entries.last().unwrap().position() + 1;
+            endpoint.replay_evidence(space, entries).await.unwrap();
+        }
+        let claims = self
+            .inner
+            .state
+            .lock()
+            .await
+            .spaces
+            .get(&space)
+            .map(|log| {
+                log.claims
+                    .iter()
+                    .map(|(request, claim)| (*request, claim.next_generation()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proof = Signed::sign(
+            rtk_sdk::EvidenceHead {
+                space,
+                nonce,
+                head,
+                at: self.inner.clock.now(),
+                claims,
+            },
+            &self.inner.key,
+        )
+        .unwrap();
+        endpoint.finish_evidence_replay(proof, None).await.unwrap();
+    }
+
+    /// Serialize the principal's read counter in the actual primary backend before returning
+    /// the grant. A lost grant consumes an attempt; no other device can reuse its ordinal.
+    pub async fn read_claim(
+        &self,
+        request: rtk_sdk::ReadClaimRequest,
+    ) -> rtk_sdk::Result<Signed<rtk_sdk::ReadClaimGrant>> {
+        let Issuer::Device(device) = request.receipt.statement.issuer() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let ReceiptSubject::Message(message) = *request.receipt.statement.subject() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let key = *self
+            .inner
+            .keys
+            .lock()
+            .unwrap()
+            .get(&device)
+            .ok_or(Outcome::NotAdmitted)?;
+        request.receipt.verify(&key)?;
+        let principal = self
+            .inner
+            .state
+            .lock()
+            .await
+            .sessions
+            .values()
+            .find(|s| s.device == device)
+            .map(|s| s.principal)
+            .ok_or(Outcome::NotAdmitted)?;
+        if principal != request.principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let items = self
+            .inner
+            .primary
+            .read_space_from(message.space, message.seq, 1)
+            .await?;
+        let deliver: Deliver =
+            rtk_codec::from_slice(&items.first().ok_or(Outcome::NotFound)?.ciphertext)?;
+        if deliver.annotation.statement.message_ref() != message {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let id = DedupKey(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+            "read-claim",
+            message,
+            principal,
+        ))?));
+        let mut tx = self
+            .inner
+            .primary
+            .sequenced(message.space, self.lease())
+            .await?;
+        let mut claims: rtk_retention::copy::ReadClaims =
+            match tx.get(rtk_store::StateTable::Receipts, id).await? {
+                Some(bytes) => rtk_codec::from_slice(&bytes)?,
+                None => rtk_retention::copy::ReadClaims::new(
+                    message,
+                    principal,
+                    &deliver.header.statement.burn_class,
+                )?,
+            };
+        claims.recover_unconfirmed(); // consumed ordinals stay consumed even if the device vanished
+        claims.claim(device)?;
+        let prior = claims.clone();
+        let roster = [(
+            device,
+            rtk_retention::integrity::DeviceAuthority { principal, key },
+        )]
+        .into_iter()
+        .collect();
+        claims.record_attempt(&request.receipt, &roster)?;
+        tx.put(
+            rtk_store::StateTable::Receipts,
+            id,
+            rtk_codec::to_vec(&claims)?,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Signed::sign(
+            rtk_sdk::ReadClaimGrant {
+                prior,
+                receipt: request.receipt,
+            },
+            &self.inner.key,
+        )?)
+    }
+
+    /// Sequence a raw send as if a session of `device` had submitted it (a hostile or
+    /// non-SDK sender). Returns the broker's answer.
+    pub async fn sequence_raw(&self, device: DeviceId, send: SendMessage) -> Frame {
+        self.sequence(None, device, 0, send).await
+    }
+
+    async fn ensure_space(&self, state: &mut State, space: SpaceId) -> Result<(), StoreError> {
+        if state.spaces.contains_key(&space) {
+            return Ok(());
+        }
+        let primary = &self.inner.primary;
+        primary.ensure_space(space).await?;
+        primary
+            .advance_generation(space, Generation(1), self.inner.id)
+            .await?;
+        self.inner
+            .journal
+            .advance_generation(Scope::Space(space), Generation(1), self.inner.id)
+            .await?;
+        let holder = DeviceId::from_bytes(self.inner.id.as_bytes()[..16].try_into().unwrap());
+        let mut sequencer =
+            Sequencer::new(space, Generation(1), holder, SequencerConfig::default());
+        sequencer.set_quorum(QuorumStatus::Established);
+        state.spaces.insert(
+            space,
+            SpaceLog {
+                sequencer,
+                epoch: 0,
+                senders: BTreeMap::new(),
+                effects: BTreeMap::new(),
+                claims: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn session<T: FrameTransport>(
+        &self,
+        mut transport: T,
+        exporter: Option<[u8; 32]>,
+    ) -> Result<(), TransportError> {
+        // Proof-of-possession handshake (§4.9).
+        let hello: ClientHello = transport.recv().await?.open()?;
+        let session_id = SessionId::from_bytes(rand_bytes(
+            self.inner.next_session.fetch_add(1, Ordering::SeqCst),
+        ));
+        let offer = CapabilityOffer::local(
+            rtk_proto::mandatory().map(|d| d.capability_id()).chain(
+                ["space.direct", "locator", "register"]
+                    .iter()
+                    .filter_map(|id| id.parse().ok()),
+            ),
+        )
+        .map_err(TransportError::Frame)?;
+        let selection =
+            rtk_proto::negotiate(&offer, &hello.offer).map_err(TransportError::Frame)?;
+        let challenge = Signed::sign(
+            BrokerChallenge {
+                broker: self.inner.id,
+                session: session_id,
+                hello: hello.digest().map_err(TransportError::Frame)?,
+                nonce: rand_bytes(7).repeat(2).try_into().unwrap(),
+                offer,
+                selection,
+                issued_at: self.inner.clock.now(),
+            },
+            &self.inner.key,
+        )
+        .map_err(TransportError::Frame)?;
+        transport.send(Frame::wrap(0, &challenge)?).await?;
+        let prove: SessionProve = transport.recv().await?.open()?;
+        let device_key = prove.certificate.statement.device_key;
+        let refused = |outcome| Frame::wrap(0, &Refused { outcome });
+        let proof = match prove.proof.verify(&device_key) {
+            Ok(proof) => proof.clone(),
+            Err(_) => {
+                transport.send(refused(Outcome::SignatureInvalid)?).await?;
+                return Ok(());
+            }
+        };
+        if proof.check(&hello, &challenge, exporter).is_err()
+            || prove.certificate.statement.device != hello.device
+        {
+            transport.send(refused(Outcome::SignatureInvalid)?).await?;
+            return Ok(());
+        }
+        let device = hello.device;
+        let principal = prove.certificate.statement.principal;
+        self.register_device(device, device_key);
+        transport
+            .send(Frame::wrap(
+                0,
+                &SessionReady {
+                    session: session_id,
+                    expires: proof.expires,
+                },
+            )?)
+            .await?;
+        let number = self.inner.next_session.fetch_add(1, Ordering::SeqCst);
+        let (outbound, mut queue) = mpsc::channel(SESSION_QUEUE);
+        self.inner.state.lock().await.sessions.insert(
+            number,
+            SessionHandle {
+                device,
+                principal,
+                outbound,
+                spaces: BTreeSet::new(),
+            },
+        );
+        let mut last_batch = 0u64;
+        let result = loop {
+            tokio::select! {
+                frame = transport.recv() => {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(error) => break Err(error),
+                    };
+                    if !SessionBatch::is(&frame) {
+                        // Every frame after the handshake travels in a session-signed batch.
+                        let _ = transport.send(refused(Outcome::SignatureInvalid)?).await;
+                        break Ok(());
+                    }
+                    let batch = SessionBatch::open(&frame).map_err(|_| TransportError::Closed)?;
+                    let Ok(statement) = batch.verify(&proof.session_key) else {
+                        let _ = transport.send(refused(Outcome::SignatureInvalid)?).await;
+                        break Ok(());
+                    };
+                    if statement.session != session_id || statement.batch <= last_batch {
+                        let _ = transport.send(refused(Outcome::SignatureInvalid)?).await;
+                        break Ok(());
+                    }
+                    last_batch = statement.batch;
+                    let FrameBatch { frames, .. } = statement.clone();
+                    let mut end = false;
+                    for inner in frames {
+                        if let Some(reply) = self.handle(number, device, inner, &mut end).await {
+                            for frame in reply {
+                                transport.send(frame).await?;
+                            }
+                        }
+                    }
+                    if end {
+                        break Ok(());
+                    }
+                }
+                Some(frame) = queue.recv() => {
+                    transport.send(frame).await?;
+                }
+            }
+        };
+        self.inner.state.lock().await.sessions.remove(&number);
+        result
+    }
+
+    async fn handle(
+        &self,
+        session: u64,
+        device: DeviceId,
+        frame: Frame,
+        end: &mut bool,
+    ) -> Option<Vec<Frame>> {
+        if frame.is::<SessionResume>() {
+            let resume: SessionResume = frame.open().ok()?;
+            let mut out = Vec::new();
+            for cursor in resume.cursors {
+                {
+                    let mut state = self.inner.state.lock().await;
+                    if let Some(handle) = state.sessions.get_mut(&session) {
+                        handle.spaces.insert(cursor.space);
+                    }
+                }
+                let items = self
+                    .inner
+                    .primary
+                    .read_space_from(cursor.space, Seq(cursor.after.0 + 1), 100_000)
+                    .await
+                    .unwrap_or_default();
+                let principal = {
+                    let state = self.inner.state.lock().await;
+                    state.sessions.get(&session).map(|handle| handle.principal)
+                };
+                let mut through = cursor.after;
+                for item in items {
+                    let deliver: Deliver = rtk_codec::from_slice(&item.ciphertext).ok()?;
+                    through = item.seq;
+                    let deliver = match principal {
+                        Some(principal) => routed(&deliver, principal),
+                        None => deliver,
+                    };
+                    out.push(Frame::wrap(0, &deliver).ok()?);
+                }
+                let head = self
+                    .inner
+                    .primary
+                    .read_space_from(cursor.space, Seq(1), 100_000)
+                    .await
+                    .unwrap_or_default()
+                    .last()
+                    .map_or(Seq(0), |item| item.seq);
+                out.push(
+                    Frame::wrap(
+                        0,
+                        &CursorEnd {
+                            space: cursor.space,
+                            through: head.max(through.min(head)),
+                        },
+                    )
+                    .ok()?,
+                );
+            }
+            return Some(out);
+        }
+        if frame.is::<SendMessage>() {
+            let send: SendMessage = frame.open().ok()?;
+            {
+                let mut state = self.inner.state.lock().await;
+                if let Some(handle) = state.sessions.get_mut(&session) {
+                    handle.spaces.insert(send.header.statement.space);
+                }
+            }
+            let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .unknown_next_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::OutcomeUnknown { reason: None },
+                        },
+                    )
+                    .unwrap(),
+                ]);
+            }
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .drop_next_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                return None;
+            }
+            return Some(vec![reply]);
+        }
+        if frame.is::<Receipts>() {
+            if let Ok(receipts) = frame.open::<Receipts>() {
+                self.inner
+                    .receipts
+                    .fetch_add(receipts.receipts.len() as u64, Ordering::SeqCst);
+            }
+            return None;
+        }
+        if frame.is::<Denial>() {
+            let denial: Denial = frame.open().ok()?;
+            let state = self.inner.state.lock().await;
+            let sender = state
+                .spaces
+                .get(&denial.message.space)
+                .and_then(|log| log.senders.get(&denial.message.seq))
+                .copied();
+            if let Some(sender) = sender {
+                for handle in state.sessions.values() {
+                    if handle.device == sender {
+                        let _ = handle.outbound.try_send(Frame::wrap(0, &denial).ok()?);
+                    }
+                }
+            }
+            return None;
+        }
+        if frame.is::<AttemptAppend>() {
+            if self.inner.withhold_evidence.load(Ordering::SeqCst) {
+                return Some(Vec::new());
+            }
+            let append: AttemptAppend = frame.open().ok()?;
+            return Some(vec![self.evidence(frame.corr, append).await]);
+        }
+        if frame.is::<SessionClose>() {
+            *end = true;
+            return None;
+        }
+        Some(vec![
+            Frame::wrap(
+                frame.corr,
+                &Refused {
+                    outcome: Outcome::Malformed,
+                },
+            )
+            .ok()?,
+        ])
+    }
+
+    async fn evidence(&self, corr: u64, append: AttemptAppend) -> Frame {
+        let attempt_id = match &append.event {
+            EvidenceEvent::Attempt(a) => a.record().statement.attempt_id,
+            EvidenceEvent::Outcome(o) => o.statement.attempt_id,
+            EvidenceEvent::Reconciliation(r) => r.statement.attempt_id,
+            EvidenceEvent::ApprovalConsumption(_) => rtk_types::AttemptId::from_bytes([0; 16]),
+        };
+        {
+            let mut state = self.inner.state.lock().await;
+            if self.ensure_space(&mut state, append.space).await.is_err() {
+                return Frame::wrap(
+                    corr,
+                    &Refused {
+                        outcome: Outcome::JournalUnavailable,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        // A reconciler's resolution verifies under its device key in the space's evidence
+        // state; the real broker records it once it authorizes the named reconciler.
+        if let EvidenceEvent::Reconciliation(record) = &append.event
+            && let Some(key) = self.device_key(record.statement.reconciler)
+        {
+            let registered = async {
+                let mut tx = self
+                    .inner
+                    .primary
+                    .begin_apply(
+                        rtk_store::JournalKind::Evidence,
+                        Scope::Space(append.space),
+                        Some(self.lease()),
+                    )
+                    .await?;
+                tx.put(
+                    rtk_store::device_key_id(record.statement.reconciler),
+                    key.to_bytes().to_vec(),
+                )
+                .await?;
+                tx.commit().await
+            }
+            .await;
+            if registered.is_err() {
+                return Frame::wrap(
+                    corr,
+                    &Refused {
+                        outcome: Outcome::JournalUnavailable,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let result = rtk_store::commit_evidence_event(
+            &self.inner.primary,
+            &self.inner.journal,
+            append.space,
+            self.lease(),
+            &append.event,
+            self.inner.compute.clone(),
+            accept_all::<P::ApplyTxn>,
+            &apply_nothing::<P::ApplyTxn>,
+        )
+        .await;
+        if result.is_ok()
+            && matches!(append.event, EvidenceEvent::Attempt(_))
+            && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()
+        {
+            clock.advance(by);
+        }
+        match result {
+            Ok(AppendOutcome::Committed(head)) => Frame::wrap(
+                corr,
+                &AttemptAck {
+                    attempt_id,
+                    position: head.position,
+                    deduplicated: false,
+                },
+            )
+            .unwrap(),
+            Ok(AppendOutcome::Deduplicated(entry)) => Frame::wrap(
+                corr,
+                &AttemptAck {
+                    attempt_id,
+                    position: entry.position(),
+                    deduplicated: true,
+                },
+            )
+            .unwrap(),
+            Err(StoreError::Fenced) => Frame::wrap(
+                corr,
+                &Refused {
+                    outcome: Outcome::Fenced,
+                },
+            )
+            .unwrap(),
+            Err(error) => Frame::wrap(
+                corr,
+                &Refused {
+                    outcome: error.outcome(),
+                },
+            )
+            .unwrap(),
+        }
+    }
+
+    async fn sequence(
+        &self,
+        session: Option<u64>,
+        device: DeviceId,
+        corr: u64,
+        send: SendMessage,
+    ) -> Frame {
+        let refuse = |outcome| Frame::wrap(corr, &Refused { outcome }).unwrap();
+        let header = send.header.statement.clone();
+        if header.sender_device != device {
+            return refuse(Outcome::PolicyDenied);
+        }
+        let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
+            return refuse(Outcome::Malformed);
+        };
+        if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
+            return refuse(Outcome::HeaderMismatch);
+        }
+        let Ok(digest) = send.header.digest() else {
+            return refuse(Outcome::Malformed);
+        };
+        let now = self.inner.clock.now();
+        let mut state = self.inner.state.lock().await;
+        if self.ensure_space(&mut state, header.space).await.is_err() {
+            return refuse(Outcome::TargetUnavailable);
+        }
+        let log = state.spaces.get_mut(&header.space).unwrap();
+        let request = SendRequest {
+            sender_device: header.sender_device,
+            space: header.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+            generation: log.sequencer.generation(),
+            holder: log.sequencer.holder(),
+            header_digest: digest,
+        };
+        let decision = match log.sequencer.accept(now, request.clone()) {
+            Ok(decision) => decision,
+            Err(error) => return refuse(error.outcome()),
+        };
+        let acceptance = match decision {
+            SequencerDecision::Overloaded { retry_after, .. } => {
+                return Frame::wrap(corr, &Overloaded { retry_after }).unwrap();
+            }
+            SequencerDecision::Deduplicated(prior) => {
+                // The earlier result of a retried send.
+                let items = self
+                    .inner
+                    .primary
+                    .read_space_from(header.space, prior.seq, 1)
+                    .await
+                    .unwrap();
+                let deliver: Deliver = rtk_codec::from_slice(&items[0].ciphertext).unwrap();
+                let receipt = self.accepted_receipt(&deliver, now);
+                return Frame::wrap(
+                    corr,
+                    &SendAccepted {
+                        receipt,
+                        annotation: deliver.annotation,
+                        wake: None,
+                        deduplicated: true,
+                    },
+                )
+                .unwrap();
+            }
+            SequencerDecision::Accepted(acceptance) => acceptance,
+        };
+        if envelope.epoch != log.epoch {
+            return refuse(Outcome::EpochStale);
+        }
+        // A claim is fenced by its generation (§14.2).
+        let mut claim_record = None;
+        if header.claimed_state_change == Some(StateChange::Claim) {
+            let effect_class = log
+                .effects
+                .get(&header.request_id)
+                .copied()
+                .unwrap_or(EffectClass::E3);
+            let coordinator = log
+                .claims
+                .entry(header.request_id)
+                .or_insert_with(|| ClaimCoordinator::new(header.request_id));
+            coordinator.set_quorum(QuorumStatus::Established);
+            let expected = coordinator.next_generation().next();
+            if expected != Some(header.claim_generation) {
+                return refuse(Outcome::Fenced);
+            }
+            if coordinator
+                .acquire(device, now, DurationMs::from_mins(10))
+                .is_err()
+            {
+                return refuse(Outcome::Fenced);
+            }
+            claim_record = Some((header.request_id, header.claim_generation, effect_class));
+        }
+        // A renewal or a result is fenced by the claim it names (§10.4, §14.2): a result closes
+        // its request (named through `parent_request`) only from the current holder.
+        let fenced_request = match header.claimed_state_change {
+            Some(StateChange::Renew | StateChange::Decline) => Some(header.request_id),
+            Some(StateChange::Complete | StateChange::Cancel | StateChange::DeadLetter) => {
+                header.parent_request
+            }
+            _ => None,
+        };
+        if let Some(request) = fenced_request
+            && !self.inner.unfenced_results.load(Ordering::SeqCst)
+        {
+            let current = log.claims.get(&request).is_some_and(|coordinator| {
+                coordinator
+                    .check(device, header.claim_generation, now)
+                    .is_ok()
+            });
+            if !current {
+                return refuse(Outcome::Fenced);
+            }
+        }
+        if header.kind == rtk_types::Kind::Request
+            && let Some(class) = header.effect_class
+        {
+            log.effects.insert(header.request_id, class);
+        }
+        let annotation = Signed::sign(
+            DeliveryAnnotation {
+                space: header.space,
+                seq: acceptance.seq,
+                generation: acceptance.generation,
+                delivered_at: now,
+                wake_granted: header.wake_requested.min(WakeLevel::Urgent),
+                header_digest: digest,
+                epoch: envelope.epoch,
+                franking_tag: rtk_crypto::broker_tag(
+                    &self.inner.franking,
+                    &header.content_commitment,
+                    &FrankingContext {
+                        sender: header.sender_device,
+                        space: header.space,
+                        epoch: envelope.epoch,
+                        seq: acceptance.seq,
+                    },
+                ),
+            },
+            &self.inner.key,
+        )
+        .unwrap();
+        let deliver = Deliver {
+            annotation: annotation.clone(),
+            header: send.header.clone(),
+            mls: send.mls.clone(),
+        };
+        let dedup = DedupKey(rtk_crypto::sha256(
+            &rtk_codec::to_vec(&request.key()).unwrap(),
+        ));
+        let mut txn = match self
+            .inner
+            .primary
+            .sequenced(header.space, self.lease())
+            .await
+        {
+            Ok(txn) => txn,
+            Err(error) => return refuse(error.outcome()),
+        };
+        let item = match txn
+            .append_ciphertext(dedup, rtk_codec::to_vec(&deliver).unwrap())
+            .await
+        {
+            Ok(item) => item,
+            Err(error) => return refuse(error.outcome()),
+        };
+        assert_eq!(
+            item.seq, acceptance.seq,
+            "store and sequencer agree on the sequence"
+        );
+        if let Some((request_id, generation, effect_class)) = claim_record {
+            let executor_key = self.device_key(device);
+            if let Some(executor_key) = executor_key
+                && let Err(error) = txn
+                    .put_claim(SeqClaim {
+                        request: request_id,
+                        generation,
+                        executor: device,
+                        executor_key,
+                        effect_class,
+                        claimable_at: now,
+                        closed_at: None,
+                    })
+                    .await
+            {
+                return refuse(error.outcome());
+            }
+        }
+        if let Err(error) = txn.commit().await {
+            return refuse(error.outcome());
+        }
+        let log = state.spaces.get_mut(&header.space).unwrap();
+        log.sequencer.commit(request, &decision).unwrap();
+        if header.op_class == OpClass::Membership {
+            log.epoch += 1;
+        }
+        log.senders.insert(acceptance.seq, device);
+        self.inner.accepted.fetch_add(1, Ordering::SeqCst);
+        for (number, handle) in &state.sessions {
+            if Some(*number) != session && handle.spaces.contains(&header.space) {
+                let routed = routed(&deliver, handle.principal);
+                let _ = handle.outbound.try_send(Frame::wrap(0, &routed).unwrap());
+            }
+        }
+        let receipt = self.accepted_receipt(&deliver, now);
+        Frame::wrap(
+            corr,
+            &SendAccepted {
+                receipt,
+                annotation,
+                wake: None,
+                deduplicated: false,
+            },
+        )
+        .unwrap()
+    }
+
+    fn device_key(&self, device: DeviceId) -> Option<VerifyingKey> {
+        self.inner.keys.lock().unwrap().get(&device).copied()
+    }
+
+    /// Record a device's key, as session authentication does.
+    pub fn register_device(&self, device: DeviceId, key: VerifyingKey) {
+        self.inner.keys.lock().unwrap().insert(device, key);
+    }
+
+    fn accepted_receipt(&self, deliver: &Deliver, now: rtk_types::Timestamp) -> Signed<Receipt> {
+        Signed::sign(
+            Receipt::new(
+                ReceiptKind::AcceptedByBroker,
+                ReceiptSubject::Message(deliver.annotation.statement.message_ref()),
+                Issuer::Broker(self.inner.id),
+                now,
+            )
+            .unwrap(),
+            &self.inner.key,
+        )
+        .unwrap()
+    }
+}
+
+fn rand_bytes(seed: u64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&seed.to_be_bytes());
+    bytes[8..].copy_from_slice(&seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+    bytes
+}
+
+/// A connector that opens in-memory sessions with the test broker.
+pub struct MemoryConnector<P, J> {
+    broker: TestBroker<P, J>,
+}
+
+impl<P, J> Connector for MemoryConnector<P, J>
+where
+    P: PrimaryStore + JournalApplier + Send + Sync + 'static,
+    J: JournalStore + Send + Sync + 'static,
+{
+    type Transport = MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(MemoryTransport, Option<[u8; 32]>)> {
+        let (client, server) = MemoryTransport::pair(SESSION_QUEUE, MAX_FRAME_LEN);
+        self.broker.serve(server, None);
+        Ok((client, None))
+    }
+}
+
+/// The server side of a WSS session: frames as binary WebSocket messages over TLS.
+pub struct WsServerTransport<S> {
+    socket: tokio_tungstenite::WebSocketStream<S>,
+}
+
+impl<S> FrameTransport for WsServerTransport<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    fn max_frame_len(&self) -> usize {
+        MAX_FRAME_LEN
+    }
+
+    async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+        let bytes = frame.encode()?;
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                bytes.into(),
+            ))
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    async fn recv(&mut self) -> Result<Frame, TransportError> {
+        loop {
+            match self.socket.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                    return Ok(Frame::decode(&bytes, MAX_FRAME_LEN)?);
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))
+                | Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => continue,
+                _ => return Err(TransportError::Closed),
+            }
+        }
+    }
+}
+
+impl<P, J> TestBroker<P, J>
+where
+    P: PrimaryStore + JournalApplier + Send + Sync + 'static,
+    J: JournalStore + Send + Sync + 'static,
+{
+    /// Listen for WSS sessions on a loopback port with a certificate from `ca`; the session
+    /// proof must bind the TLS exporter of the connection it arrives on.
+    pub async fn listen_wss(&self, ca: &rtk_testkit::TestCa) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+        let broker = self.clone();
+        let mut tasks = self.inner.tasks.lock().unwrap();
+        tasks.spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    continue;
+                };
+                let mut exporter = [0u8; 32];
+                let bound = tls
+                    .get_ref()
+                    .1
+                    .export_keying_material(&mut exporter, rtk_sdk::EXPORTER_LABEL, None)
+                    .is_ok();
+                let Ok(socket) = tokio_tungstenite::accept_async(tls).await else {
+                    continue;
+                };
+                broker.serve(WsServerTransport { socket }, bound.then_some(exporter));
+            }
+        });
+        port
+    }
+}

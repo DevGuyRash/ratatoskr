@@ -1,0 +1,430 @@
+//! Endpoint-local state over `rtk-store`'s [`EndpointStore`] (§5.1).
+//!
+//! Every read/decide/write sequence runs in one `BEGIN IMMEDIATE` transaction, and OpenMLS
+//! state lives in the same database through [`MlsKv`] over that transaction, so MLS state
+//! commits atomically with the outbox and history writes it belongs to and rolls back with them.
+//! After a rollback nothing in memory survives: `rtk-mls` reloads its group from storage on
+//! every call (docs/notes/openmls.md, reload rule).
+//!
+//! Records are RCE-encoded under a `kind` and an ordered binary key; payloads that carry key
+//! material or plaintext (bodies, seeds) sit in a separate column read into zeroizing buffers.
+//! The database is private (`0600`), deletes are secure (`secure_delete=ON`) and the WAL is
+//! truncated after every commit, so burned plaintext does not linger.
+
+use rtk_codec::Limits;
+use rtk_mls::{KvError, MlsKv};
+use rtk_store::{EndpointStore, StoreError};
+use rtk_types::{Seq, SpaceId};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use zeroize::Zeroizing;
+
+use crate::error::Result;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS mls_kv(k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sdk_records(
+    kind TEXT NOT NULL,
+    key BLOB NOT NULL,
+    value BLOB NOT NULL,
+    secret BLOB,
+    PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+";
+
+/// Decoding limits for the endpoint's own records: large, but bounded.
+const STORED: Limits = Limits {
+    max_size: 256 * 1024 * 1024,
+    max_depth: 64,
+    max_seq_len: 1 << 20,
+};
+
+/// Record kinds. Each names one collection in `sdk_records`.
+pub(crate) mod kind {
+    pub const SINGLETON: &str = "singleton";
+    pub const PEER: &str = "peer";
+    pub const ADMISSION: &str = "admission";
+    pub const ADMISSION_DATA: &str = "admission-data";
+    pub const SPACE: &str = "space";
+    pub const THREAD: &str = "thread";
+    pub const JOIN: &str = "join";
+    pub const AIRLOCK: &str = "airlock";
+    pub const DIRECT_PROPOSAL: &str = "direct-proposal";
+    pub const THREAD_ORIGIN: &str = "thread-origin";
+    pub const THREAD_TITLE_SOURCE: &str = "thread-title-source";
+    pub const THREAD_TITLE_INDEX: &str = "thread-title-index";
+    pub const ANDON: &str = "andon";
+    pub const WELCOME: &str = "welcome";
+    pub const MESSAGE: &str = "message";
+    pub const AHEAD: &str = "ahead";
+    pub const OUTBOX: &str = "outbox";
+    pub const OUTBOX_ID: &str = "outbox-id";
+    pub const INBOX: &str = "inbox";
+    pub const COPY: &str = "copy";
+    pub const CLAIM: &str = "claim";
+    pub const RECEIPT_OUT: &str = "receipt-out";
+    pub const DENIAL: &str = "denial";
+    pub const BURN: &str = "burn";
+    pub const BURN_FEED: &str = "burn-feed";
+    pub const REQUEST: &str = "request";
+    pub const EFFECT_KEY: &str = "effect-key";
+    pub const ATTEMPT: &str = "attempt";
+    pub const ATTEMPT_COPY: &str = "attempt-copy";
+    pub const OUTCOME_DETAILS: &str = "outcome-details";
+    pub const REGISTER: &str = "register";
+    pub const APPROVAL: &str = "approval";
+    pub const REACTION: &str = "reaction";
+    pub const LOCATOR_KEY: &str = "locator-key";
+    pub const LOCATOR_CURRENT: &str = "locator-current";
+    pub const AUTO_REPLY: &str = "auto-reply";
+    pub const IMPORT_PROGRESS: &str = "import-progress";
+    pub const DENIAL_OUT: &str = "denial-out";
+    pub const NOTICE: &str = "notice";
+    pub const REMINDER: &str = "reminder";
+    pub const EQUIVOCATION: &str = "equivocation";
+    pub const PROPOSAL: &str = "proposal";
+    pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
+    pub const APPROVAL_CONSUMED: &str = "approval-consumed";
+    pub const RECONCILIATION: &str = "reconciliation";
+    pub const CONTRADICTION: &str = "contradiction";
+    pub const REGISTER_INDEX: &str = "register-index";
+    pub const SEQ_GENERATION: &str = "seq-generation";
+    pub const SENDER_CHAIN: &str = "sender-chain";
+    pub const CHAIN_EVIDENCE: &str = "chain-evidence";
+    pub const DENIAL_SENT: &str = "denial-sent";
+    pub const THREAD_SUBSCRIPTION: &str = "thread-subscription";
+    pub const REPLIED_TO: &str = "replied-to";
+    pub const CO_DEVICES: &str = "co-devices";
+    pub const MENTION_RESULT: &str = "mention-result";
+    pub const SUBSCRIPTION_OFFER: &str = "subscription-offer";
+    pub const QUOTE: &str = "quote";
+    pub const REDACTION: &str = "redaction";
+    /// The inbox entries still pending, by `space ‖ seq`.
+    pub const INBOX_PENDING: &str = "inbox-pending";
+    /// The outbox entries not yet accepted or failed, by `space ‖ order`.
+    pub const OUTBOX_OPEN: &str = "outbox-open";
+    /// Pending structured quotes, by target followed by outbox ID.
+    pub const OUTBOX_QUOTE: &str = "outbox-quote";
+    pub const OUTBOX_REDACTED: &str = "outbox-redacted";
+}
+
+/// The least key above every key that starts with `prefix`; none when no such key exists (an
+/// empty or all-`0xff` prefix), so a prefix is read as a key range through the primary key.
+pub(crate) fn upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+/// `space ‖ seq` as an order-preserving key.
+pub(crate) fn seq_key(space: SpaceId, seq: Seq) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(&seq.0.to_be_bytes());
+    key
+}
+
+pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(value)?)
+}
+
+pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
+}
+
+/// The endpoint database.
+#[derive(Clone)]
+pub(crate) struct Db {
+    store: EndpointStore,
+    gate: Arc<Mutex<()>>,
+}
+
+impl Db {
+    pub(crate) fn new(store: EndpointStore, device_key: [u8; 32]) -> Result<Self> {
+        let db = Db {
+            store,
+            gate: device_gate(device_key),
+        };
+        db.txn(|tx| {
+            tx.raw().execute_batch(SCHEMA)?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    /// Run `apply` in one immediate transaction. A closure error rolls everything back, MLS
+    /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
+    /// it did. Callers reload durable state and retry only through their idempotency contract.
+    pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        // EndpointStore truncates the WAL after committing. SQLite serializes writes but
+        // not that post-commit checkpoint against another independently opened handle.
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failure = None;
+        let result = self.store.with_txn(|tx| match apply(&Tx { tx }) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                failure = Some(error);
+                Err(StoreError::Invalid("transaction rolled back".into()))
+            }
+        });
+        match (result, failure) {
+            (Ok(value), _) => Ok(value),
+            (Err(_), Some(error)) => Err(error),
+            (Err(error), None) => Err(error.into()),
+        }
+    }
+}
+
+/// One live endpoint transaction.
+pub(crate) struct Tx<'a> {
+    tx: &'a Transaction<'a>,
+}
+
+impl Tx<'_> {
+    pub(crate) fn raw(&self) -> &Transaction<'_> {
+        self.tx
+    }
+
+    /// The record of `kind` under `key`.
+    pub(crate) fn get<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        key: &[u8],
+    ) -> Result<Option<T>> {
+        let value: Option<Vec<u8>> = self
+            .tx
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value.map(|bytes| decode(&bytes)).transpose()
+    }
+
+    /// The secret column of the record of `kind` under `key`.
+    pub(crate) fn get_secret(&self, kind: &str, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let value: Option<Option<Vec<u8>>> = self
+            .tx
+            .query_row(
+                "SELECT secret FROM sdk_records WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.flatten().map(Zeroizing::new))
+    }
+
+    /// Store `value` under `key`, keeping any secret column already there.
+    pub(crate) fn put<T: Serialize + ?Sized>(
+        &self,
+        kind: &str,
+        key: &[u8],
+        value: &T,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,NULL)
+             ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
+            params![kind, key, encode(value)?],
+        )?;
+        Ok(())
+    }
+
+    /// Store `value` and its secret column together.
+    pub(crate) fn put_with_secret<T: Serialize + ?Sized>(
+        &self,
+        kind: &str,
+        key: &[u8],
+        value: &T,
+        secret: Option<&[u8]>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
+            params![kind, key, encode(value)?, secret],
+        )?;
+        Ok(())
+    }
+
+    /// Delete the secret column only (a burn keeps the metadata row).
+    pub(crate) fn clear_secret(&self, kind: &str, key: &[u8]) -> Result<()> {
+        self.tx.execute(
+            "UPDATE sdk_records SET secret=NULL WHERE kind=?1 AND key=?2",
+            params![kind, key],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a record exists.
+    pub(crate) fn exists(&self, kind: &str, key: &[u8]) -> Result<bool> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT 1 FROM sdk_records WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
+            params![kind, key],
+        )?;
+        Ok(())
+    }
+
+    /// Delete every record of `kind` whose key starts with `prefix`.
+    pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
+        match upper_bound(prefix) {
+            Some(upper) => self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
+                params![kind, prefix, upper],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2",
+                params![kind, prefix],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every record of `kind` whose key starts with `prefix`, in key order. For collections
+    /// that grow with history, use [`scan_after`](Self::scan_after) with a limit.
+    pub(crate) fn scan<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, T)>> {
+        self.scan_after(kind, prefix, None, usize::MAX)
+    }
+
+    /// At most `limit` records of `kind` whose key starts with `prefix` and sorts after
+    /// `after`, in key order: a bounded page read as a key range of the primary key.
+    pub(crate) fn scan_after<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, T)>> {
+        // The lower bound is the prefix, or the key after which the page starts.
+        let lower = match after {
+            Some(after) if after >= prefix => after,
+            _ => prefix,
+        };
+        let exclusive = after.is_some_and(|after| after >= prefix);
+        let upper = upper_bound(prefix);
+        let sql = match (exclusive, upper.is_some()) {
+            (false, true) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
+                 ORDER BY key LIMIT ?4"
+            }
+            (true, true) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>?2 AND key<?3
+                 ORDER BY key LIMIT ?4"
+            }
+            (false, false) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND ?3 IS NULL
+                 ORDER BY key LIMIT ?4"
+            }
+            (true, false) => {
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>?2 AND ?3 IS NULL
+                 ORDER BY key LIMIT ?4"
+            }
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.tx.prepare(sql)?;
+        let rows = statement.query_map(params![kind, lower, upper, limit], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            out.push((key, decode(&value)?));
+        }
+        Ok(out)
+    }
+
+    /// The last record of `kind` whose key starts with `prefix`.
+    pub(crate) fn last<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+    ) -> Result<Option<(Vec<u8>, T)>> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = match upper_bound(prefix) {
+            Some(upper) => self.tx.query_row(
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
+                 ORDER BY key DESC LIMIT 1",
+                params![kind, prefix, upper],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+            None => self.tx.query_row(
+                "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2
+                 ORDER BY key DESC LIMIT 1",
+                params![kind, prefix],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+        }
+        .optional()?;
+        row.map(|(key, value)| Ok((key, decode(&value)?)))
+            .transpose()
+    }
+
+    /// Delete every MLS record: a restored endpoint discards its MLS state (§4.6).
+    pub(crate) fn discard_mls_state(&self) -> Result<()> {
+        self.tx.execute("DELETE FROM mls_kv", [])?;
+        Ok(())
+    }
+}
+
+impl MlsKv for Tx<'_> {
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, KvError> {
+        self.tx
+            .query_row("SELECT v FROM mls_kv WHERE k=?1", [key], |row| row.get(0))
+            .optional()
+            .map_err(|_| KvError::Unavailable)
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), KvError> {
+        self.tx
+            .execute(
+                "INSERT INTO mls_kv(k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(|_| KvError::Unavailable)
+    }
+
+    fn delete(&self, key: &[u8]) -> std::result::Result<(), KvError> {
+        self.tx
+            .execute("DELETE FROM mls_kv WHERE k=?1", [key])
+            .map(|_| ())
+            .map_err(|_| KvError::Unavailable)
+    }
+}
+
+fn device_gate(key: [u8; 32]) -> Arc<Mutex<()>> {
+    type Gates = BTreeMap<[u8; 32], Weak<Mutex<()>>>;
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}

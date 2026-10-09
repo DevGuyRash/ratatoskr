@@ -1,0 +1,791 @@
+//! Sequencing at the endpoint (§5, §18.2–§18.5): sequencer generations fence per space, the
+//! receive cursor and sender chains follow the authenticated order, and a Welcome's position
+//! is the broker-signed position of the commit that added the device.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{CHARGE_E2, Member, NOTIFY_E3, Pki, WAIT, direct_space, eventually, introduce};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{Audience, Deliver, Payload, PrincipalKind, Signed, TextPayload};
+use rtk_sdk::{BrokerClient, Compose, HistoryStatus, RequestSpec, SpaceKind, SpaceState};
+use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq, SpaceId, WakeLevel};
+
+/// The broker log's item for `message`, with its annotation re-signed by the broker key at
+/// `generation` (as a successor sequencer would sign it).
+async fn at_generation<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    message: MessageRef,
+    generation: Generation,
+) -> Deliver
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let item = logged(broker, message).await;
+    let mut annotation = item.annotation.statement.clone();
+    annotation.generation = generation;
+    Deliver {
+        annotation: Signed::sign(annotation, &pki.broker).unwrap(),
+        header: item.header,
+        mls: item.mls,
+    }
+}
+
+/// The broker log's item for `message`.
+async fn logged<P, J>(broker: &common::TestBroker<P, J>, message: MessageRef) -> Deliver
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    broker
+        .log(message.space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == message.seq)
+        .unwrap()
+}
+
+/// `item` signed by the broker key as if sequenced at `seq` instead.
+fn moved_to(pki: &Pki, item: &Deliver, seq: Seq) -> Deliver {
+    let mut annotation = item.annotation.statement.clone();
+    annotation.seq = seq;
+    Deliver {
+        annotation: Signed::sign(annotation, &pki.broker).unwrap(),
+        header: item.header.clone(),
+        mls: item.mls.clone(),
+    }
+}
+
+/// Alice and Bob in a direct space; Bob goes offline and Alice sends `count` texts.
+async fn offline_texts<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    seeds: u64,
+    count: usize,
+) -> (Member, Member, BrokerClient, SpaceId, Vec<MessageRef>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, seeds, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, seeds + 1, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    b.close().await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for n in 0..count {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, format!("message {n}"))
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    (alice, bob, a, space, sent)
+}
+
+async fn status(member: &Member, space: SpaceId, message: MessageRef) -> Option<HistoryStatus> {
+    member
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message == message)
+        .map(|entry| entry.status)
+}
+
+async fn a_sequencer_generation_fences_only_its_own_space_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 501, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 502, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let one = direct_space(pki, &alice, &a, &bob).await;
+    let two = direct_space(pki, &alice, &a, &bob).await;
+    b.close().await;
+    let mut sent = Vec::new();
+    for space in [one, two, one] {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(space, thread, "hello".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    // Space one's sequencer moved on to generation 2.
+    bob.endpoint
+        .process_delivery(at_generation(pki, broker, sent[0], Generation(2)).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&bob, one, sent[0]).await,
+        Some(HistoryStatus::Validated)
+    );
+    // Space two's own sequencer is still at generation 1: nothing fences it.
+    bob.endpoint
+        .process_delivery(at_generation(pki, broker, sent[1], Generation(1)).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&bob, two, sent[1]).await,
+        Some(HistoryStatus::Validated)
+    );
+    // In space one an older generation is fenced.
+    bob.endpoint
+        .process_delivery(at_generation(pki, broker, sent[2], Generation(1)).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&bob, one, sent[2]).await,
+        Some(HistoryStatus::Denied(Outcome::Fenced))
+    );
+    a.close().await;
+}
+
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 511, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 512, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: bob.principal,
+            },
+        )
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    // The two share no space: an introduction, accepted from Bob's airlock in a ceremony.
+    assert!(matches!(
+        bob.endpoint.consider_invitation(invitation).await.unwrap(),
+        rtk_sdk::JoinDecision::Held { .. }
+    ));
+    let offer = common::accept_from_airlock(&bob, space).await;
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+
+    // Moving the position (to make every later delivery look already processed) breaks the
+    // broker's signature over it: the Welcome is discarded unprocessed.
+    let mut forged = welcome.clone();
+    forged.commit.statement.seq = rtk_types::Seq(u64::MAX);
+    let refused = bob.endpoint.accept_welcome(forged).await.unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        Outcome::SignatureInvalid
+    );
+    assert!(bob.endpoint.space_info(space).await.is_err());
+
+    bob.endpoint.accept_welcome(welcome.clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        welcome.commit.statement.seq
+    );
+    a.close().await;
+    b.close().await;
+}
+
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (_alice, bob, a, space, sent) = offline_texts(pki, broker, 521, 3).await;
+    bob.endpoint
+        .process_delivery(logged(broker, sent[0]).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    // The broker suppresses the second message and sequences the third in its place, with a
+    // valid broker signature: only the sender's chain shows the gap.
+    let third = logged(broker, sent[2]).await;
+    bob.endpoint
+        .process_delivery(moved_to(pki, &third, sent[1].seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
+    a.close().await;
+}
+
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (_alice, bob, a, space, sent) = offline_texts(pki, broker, 531, 3).await;
+    // The third arrives first and is held ahead of the cursor; then a different item, also
+    // broker-signed, for the same position.
+    bob.endpoint
+        .process_delivery(logged(broker, sent[2]).await)
+        .await
+        .unwrap();
+    let second = logged(broker, sent[1]).await;
+    bob.endpoint
+        .process_delivery(moved_to(pki, &second, sent[2].seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
+    a.close().await;
+}
+
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 541, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 542, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut note = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "a note to myself".into(),
+            supersedes: None,
+        }),
+    );
+    note.audience = Audience::Principals(BTreeSet::from([alice.principal]));
+    let id = alice.endpoint.send(note).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let hidden = alice.endpoint.sent_ref(id).await.unwrap();
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "for both of us".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let shown = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        status(&bob, space, shown).await == Some(HistoryStatus::Validated)
+    })
+    .await;
+    assert_eq!(
+        status(&bob, space, hidden).await,
+        Some(HistoryStatus::NotAddressed)
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active,
+        "the sender's chain continues across the header"
+    );
+    a.close().await;
+    b.close().await;
+}
+
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 551, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 552, PrincipalKind::Agent).await;
+    let carol = Member::enroll(pki, 553, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    // Carol knows Bob (she joins his group); Bob does not know Carol yet.
+    carol
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(pki, &alice, &a, &bob, space).await;
+    let before = bob.endpoint.space_info(space).await.unwrap().epoch;
+    // Carol is added before Bob has her identity facts; the device claim travels with the Add.
+    common::join(pki, &alice, &a, &carol, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "after the add".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let after = alice.endpoint.sent_ref(id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The commit waits at Bob's cursor: not skipped, not refused.
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.epoch, before);
+    assert_eq!(info.state, SpaceState::Active);
+    assert_eq!(status(&bob, space, after).await, None);
+
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        status(&bob, space, after).await == Some(HistoryStatus::Validated)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().epoch,
+        alice.endpoint.space_info(space).await.unwrap().epoch
+    );
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
+async fn a_header_only_commit_accepts_its_full_retransmission_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let alice = Member::enroll(pki, 7801, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 7802, PrincipalKind::Human).await;
+    let carol = Member::enroll(pki, 7803, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    let before = bob.endpoint.space_info(space).await.unwrap();
+    common::join(pki, &alice, &a, &carol, space).await;
+    let id = alice
+        .endpoint
+        .send_text(
+            space,
+            before.main_thread,
+            "after the restored commit".into(),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    let items: Vec<_> = broker
+        .log(space)
+        .await
+        .into_iter()
+        .filter(|item| item.annotation.statement.seq > before.cursor)
+        .collect();
+    let at = items
+        .iter()
+        .position(|item| item.header.statement.op_class == rtk_types::OpClass::Membership)
+        .expect("the Add commit");
+    for item in &items[..at] {
+        bob.endpoint.process_delivery(item.clone()).await.unwrap();
+    }
+    let commit = items[at].clone();
+    let mut header_only = commit.clone();
+    header_only.mls.clear();
+    bob.endpoint.process_delivery(header_only).await.unwrap();
+    for item in &items[at + 1..] {
+        bob.endpoint.process_delivery(item.clone()).await.unwrap();
+    }
+    let waiting = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(waiting.epoch, before.epoch);
+    assert_eq!(waiting.cursor.0 + 1, commit.annotation.statement.seq.0);
+    assert_eq!(status(&bob, space, message).await, None);
+
+    // An unrelated signed header cannot fill the placeholder, even with its broker annotation.
+    let mut mismatched = commit.clone();
+    mismatched.header = items.last().unwrap().header.clone();
+    assert!(
+        bob.endpoint
+            .process_delivery(mismatched)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().cursor,
+        waiting.cursor
+    );
+    let reports = bob.endpoint.process_delivery(commit.clone()).await.unwrap();
+    assert!(reports.iter().all(|report| report.denial.is_none()));
+    let after = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert!(after.members.contains(&carol.principal));
+    assert_eq!(after.cursor, message.seq);
+    assert_eq!(
+        status(&bob, space, message).await,
+        Some(HistoryStatus::Validated)
+    );
+    assert!(matches!(bob.endpoint.body(message).await.unwrap().payload,
+        Payload::Text(text) if text.text == "after the restored commit"));
+    assert!(
+        bob.endpoint
+            .process_delivery(commit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().epoch,
+        after.epoch
+    );
+    a.close().await;
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_only_commit_accepts_its_full_retransmission_on_sqlite() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_header_only_commit_accepts_its_full_retransmission_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_only_commit_accepts_its_full_retransmission_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_header_only_commit_accepts_its_full_retransmission_case(&pki, &broker).await;
+}
+
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let (alice, bob, a, space, _) = offline_texts(pki, broker, 561, 0).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    // A token for one operation used for another: refused at step 4.
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, _) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: NOTIFY_E3.into(),
+            args: Vec::new(),
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    // Bob processes it with no session: the denial is queued with the item, not lost.
+    bob.endpoint
+        .process_delivery(logged(broker, message).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint.refusal(message).await.unwrap(),
+        Some(rtk_sdk::Refusal {
+            step: 4,
+            outcome: Outcome::PolicyDenied
+        })
+    );
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain_case<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 571, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 572, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, request) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: CHARGE_E2.into(),
+            args: Vec::new(),
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    // Bob claims at a generation the broker fences: the claim is never sequenced.
+    let refused = rtk_sdk::EffectRunner::new(bob.endpoint.clone())
+        .claim(&b, space, request, Generation(5))
+        .await
+        .unwrap_err();
+    assert_eq!(rtk_types::HasOutcome::outcome(&refused), Outcome::Fenced);
+    // His next message links to the last one the space saw.
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "after the refusal".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let message = bob.endpoint.sent_ref(id).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        status(&alice, space, message).await == Some(HistoryStatus::Validated)
+    })
+    .await;
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequencer_generation_fences_only_its_own_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_sequencer_generation_fences_only_its_own_space_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequencer_generation_fences_only_its_own_space_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_sequencer_generation_fences_only_its_own_space_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case(&pki, &broker)
+        .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_suppressed_message_breaks_its_senders_chain_and_contradicts_the_space_case(&pki, &broker)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    two_items_held_ahead_for_one_position_are_kept_as_equivocation_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    two_items_held_ahead_for_one_position_are_kept_as_equivocation_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case(
+        &pki, &broker,
+    )
+    .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_on_postgresql()
+ {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case(
+        &pki, &broker,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_denial_survives_a_lost_connection_and_explain_names_its_step_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_survives_a_lost_connection_and_explain_names_its_step_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_denial_survives_a_lost_connection_and_explain_names_its_step_case(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_leaves_no_gap_in_its_senders_chain_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    a_refused_send_leaves_no_gap_in_its_senders_chain_case(&pki, &broker).await;
+}

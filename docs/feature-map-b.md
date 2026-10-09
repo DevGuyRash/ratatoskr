@@ -108,7 +108,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | Feature ID | Name | Owning crate | Other crates touched | How an e2e or integration test proves it |
 |---|---|---|---|---|
 | ADP-17.1-PROFILE | Member adapter profile | rtk-adapters | rtk-proto, rtk-types, rtkd-core, rtk-labels | e2e: `rtk member status` reports wake tier, enforcement class, reach class and custodian class as separate fields matching the configured adapter. |
-| ADP-17.1-TIER-A | Tier A native SDK push | rtk-sdk | rtk-broker, rtk-wake | e2e: an SDK-embedded agent receives a woken message over WSS push within the W1 latency bound and reports `injected-into-context`. |
+| ADP-17.1-TIER-A | Tier A native SDK push | rtk-sdk | rtk-broker, rtk-wake, rtk-e2e | e2e: an SDK-embedded agent receives a woken message over WSS push and reports `injected-into-context`. W1 latency certification requires the `rtk-e2e` fleet benchmark (SEC-15.3-W1) under the §15.3 reference workload, hardware and configuration. |
 | ADP-17.1-TIER-B | Tier B lifecycle hooks | rtk-adapters | rtk-cli, rtkd-core, rtk-sdk | e2e: installing hooks for a scripted harness causes its session-start and prompt hooks to call `rtk` and pick up pending messages at those lifecycle points. |
 | ADP-17.1-TIER-C | Tier C PTY wrapper | rtk-adapters | rtkd-core, rtk-kt, rtk-labels | e2e with a fake TUI: injection happens only at a positively recognized idle screen and returns `written-to-pty`; partial input, prompts or streaming fall back to tier D/E. |
 | ADP-17.1-TIER-D | Tier D activation | rtk-adapters | rtk-wake, rtk-sdk, rtkd-core | e2e: a dormant agent configured for activation is launched by the daemon on a granted wake and receives the message on start, within the activation concurrency cap. |

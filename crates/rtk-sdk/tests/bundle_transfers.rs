@@ -1,0 +1,144 @@
+mod common;
+use common::{Member, Pki, WAIT, introduce};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    BundleItem, Payload, PrincipalKind, SecretEnvelope, SecretPayload, UnverifiedBundle,
+};
+use rtk_sdk::{BrokerClient, Compose, JoinDecision, SpaceKind};
+use rtk_types::{DurationMs, HasOutcome, Outcome};
+
+async fn transfers<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 6601, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 6602, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("group admission allowed")
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let after = welcome.commit.statement.seq;
+    let file = alice
+        .endpoint
+        .export_welcome_bundle(welcome.clone(), bob.device)
+        .await
+        .unwrap();
+    let missing = bob.endpoint.import_bundle(file.clone()).await.unwrap();
+    assert_eq!(missing.items[0].outcome, Some(Outcome::PolicyInputStale));
+    assert!(bob.endpoint.space_info(space).await.is_err());
+    let imported = bob
+        .endpoint
+        .import_bundle_with_welcomes(file.clone(), vec![welcome.clone()])
+        .await
+        .unwrap();
+    assert_eq!(imported.items[0].outcome, None);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, after);
+    let repeat = bob
+        .endpoint
+        .import_bundle_with_welcomes(file, vec![welcome])
+        .await
+        .unwrap();
+    assert_eq!(repeat.items[0].outcome, None);
+    let key = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(6603));
+    let envelope =
+        rtk_crypto::hpke_seal(&key.public_key(), b"custody", b"", b"opaque custody input").unwrap();
+    let handle = rtk_types::SecretHandle::new(
+        rtk_types::SecretHandleId::from_bytes([43; 16]),
+        "opaque handle".into(),
+        rtk_types::SecretKind::Token,
+        Vec::new(),
+        None,
+        pki.now().saturating_add(DurationMs::from_days(1)),
+        Vec::new(),
+    );
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Secret(SecretPayload {
+                handle,
+                envelopes: vec![SecretEnvelope {
+                    device: bob.device,
+                    custodian_key: key.public_key(),
+                    envelope: envelope.clone(),
+                }],
+                policy: vec![1, 2, 3],
+            }),
+        ))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let source = alice.endpoint.sent_ref(id).await.unwrap();
+    let files = alice
+        .endpoint
+        .export_bundle(space, after, 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    let mut found = None;
+    for file in files {
+        let bundle = UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&alice.endpoint.device_key())
+            .unwrap();
+        let index = bundle
+            .items()
+            .iter()
+            .position(|item| matches!(item, BundleItem::Secret(_)));
+        let mut report = bob.endpoint.import_bundle(file.clone()).await.unwrap();
+        if report.freshness == Some(Outcome::OfflineStale) {
+            bob.endpoint.release_offline_stale().await.unwrap();
+            report = bob.endpoint.import_bundle(file).await.unwrap();
+        }
+        if let Some(index) = index {
+            assert_eq!(report.items[index].outcome, None);
+            found = Some((report.bundle, index));
+        }
+    }
+    let (bundle, index) = found.expect("secret-envelope item exported");
+    let verified = bob
+        .endpoint
+        .bundle_secret_for_custodian(bundle, index, source, key.public_key())
+        .await
+        .unwrap();
+    assert_eq!(verified.message(), source);
+    assert_eq!(verified.payload().envelopes[0].envelope, envelope);
+    bob.endpoint.burn_local(source).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .bundle_secret_for_custodian(bundle, index, source, key.public_key())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    a.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_on_sqlite() {
+    let pki = common::system_pki();
+    transfers(&pki, &pki.sqlite_broker()).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    transfers(&pki, &broker).await;
+}

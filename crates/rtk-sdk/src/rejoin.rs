@@ -1,0 +1,429 @@
+//! Recovery and safe rejoin (§4.6, §19): the startup check compares the database's monotonic
+//! state generation with the key store's counter (the hardware counter where one exists); a
+//! restored database discards and zeroizes all MLS state, rejoins every space with a fresh
+//! leaf (Remove(old) + Add(new) by an `invite` holder), and starts no E2/E3 attempt until its
+//! journals and feeds are resynchronized. The decision is `rtk-identity`'s
+//! [`safe_rejoin_decision`](rtk_identity::safe_rejoin_decision).
+
+use rtk_crypto::KeyStore;
+use rtk_identity::{KeyAdmissionStatus, SafeRejoinDecision, SafeRejoinInput};
+use rtk_mls::KeyPackage;
+use rtk_proto::{DeviceCertificate, JoinConsent, Signed};
+use rtk_types::{DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::{Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnchors, with_mls};
+use crate::error::{Result, SdkError};
+use crate::facts;
+use crate::outbox::{self, EntryState, OutboxId};
+use crate::space::{self, PendingAdmission, SpaceState};
+use crate::store::{Tx, kind};
+
+/// What the startup check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartupState {
+    /// No identity is installed yet.
+    NotEnrolled,
+    /// Normal operation.
+    Normal,
+    /// A reopened database awaits authenticated broker and peer generation evidence.
+    Synchronizing,
+    /// The database was restored: MLS state was discarded, every space is rejoining, and no
+    /// E2/E3 attempt or secret use starts until resynchronization completes.
+    Restored,
+    /// The device key is revoked or suspect: device admission must run again first.
+    ReadmissionRequired,
+}
+
+/// The persisted progress of a safe rejoin.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejoinState {
+    /// When the restore was detected.
+    pub detected_at: Option<Timestamp>,
+    /// Whether journals and feeds still need resynchronizing before E2/E3 work.
+    pub resync_pending: bool,
+}
+
+const REJOIN: &[u8] = b"rejoin";
+pub(crate) const READMISSION_CONTROL: &str = "rtk-sdk.readmission";
+const READMISSION: &str = "readmission-consent";
+const READMISSION_USED: &str = "readmission-consumed";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReadmissionConsent {
+    pub target: rtk_types::DeviceId,
+    pub consent: Signed<JoinConsent>,
+}
+fn readmission_key(
+    space: SpaceId,
+    committer: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        committer.as_bytes(),
+        target.as_bytes(),
+    ]
+    .concat()
+}
+pub(crate) fn check_readmission(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    bytes: &[u8],
+) -> Result<ReadmissionConsent> {
+    let value: ReadmissionConsent = rtk_codec::from_slice(bytes)?;
+    let principal =
+        facts::principal_of(ctx.tx, sender).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let target =
+        facts::principal_of(ctx.tx, value.target).ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    value
+        .consent
+        .verify(&facts::device_key(ctx.tx, ctx.now, target, value.target)?)?;
+    if value.consent.statement.space != space
+        || value.consent.statement.inviter_principal != principal
+        || value.consent.statement.expiry <= ctx.now
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(value)
+}
+pub(crate) fn record_readmission(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let value = check_readmission(ctx, space, sender, bytes)?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+    if ctx.tx.exists(READMISSION_USED, &digest)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    ctx.tx.put(
+        READMISSION,
+        &readmission_key(space, sender, value.target),
+        &value,
+    )
+}
+pub(crate) fn permits_readmission(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Result<bool> {
+    let Some(value) =
+        tx.get::<ReadmissionConsent>(READMISSION, &readmission_key(space, sender, target))?
+    else {
+        return Ok(false);
+    };
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+    Ok(value.consent.statement.expiry > now && !tx.exists(READMISSION_USED, &digest)?)
+}
+pub(crate) fn consume_readmission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    sender: rtk_types::DeviceId,
+    target: rtk_types::DeviceId,
+) -> Result<()> {
+    let key = readmission_key(space, sender, target);
+    if let Some(value) = tx.get::<ReadmissionConsent>(READMISSION, &key)? {
+        let digest = rtk_proto::tagged_digest("ratatoskr.sdk.readmission", &value.consent)?;
+        tx.put(READMISSION_USED, &digest, &())?;
+        tx.delete(READMISSION, &key)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
+    Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
+}
+
+/// The startup check (spec 02 §4.5).
+pub(crate) fn startup(
+    tx: &Tx<'_>,
+    keystore: &dyn KeyStore,
+    trust: &TrustAnchors,
+    now: Timestamp,
+) -> Result<StartupState> {
+    let mut local: LocalDevice = tx
+        .get(kind::SINGLETON, LOCAL)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let Some(identity) = tx.get::<Identity>(kind::SINGLETON, IDENTITY)? else {
+        return Ok(StartupState::NotEnrolled);
+    };
+    let key_status = match facts::load(tx, identity.certificate.statement.principal)? {
+        Some(facts) => match facts.device_set(now) {
+            Ok(set)
+                if set
+                    .device(local.device)
+                    .is_some_and(|device| device.is_active()) =>
+            {
+                KeyAdmissionStatus::Active
+            }
+            _ => KeyAdmissionStatus::Revoked,
+        },
+        None => KeyAdmissionStatus::Active,
+    };
+    let _ = trust;
+    let decision = rtk_identity::safe_rejoin_decision(SafeRejoinInput {
+        local_generation: local.generation,
+        // Without a session there is no broker record yet; the broker's view is checked on
+        // resume (`broker-record-regressed`).
+        broker_generation: local.generation,
+        hardware_counter: Some(keystore.state_counter()),
+        local_epoch: 0,
+        broker_epoch: 0,
+        queued_handshakes: 0,
+        checkpoint_generation: None,
+        key_status,
+    })?;
+    match decision {
+        SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
+            crate::dispatch::recover_claims(tx)?;
+            facts::resume_burn_feeds(tx)?;
+            crate::evidence::resume(tx)?;
+            let mut state = rejoin_state(tx)?;
+            state.resync_pending = true;
+            tx.put(kind::SINGLETON, REJOIN, &state)?;
+            Ok(StartupState::Synchronizing)
+        }
+        SafeRejoinDecision::Restored | SafeRejoinDecision::ReadmissionRequired => {
+            tracing::warn!(target: "rtk_sdk", "restored endpoint detected; discarding MLS state");
+            discard_restored_state(tx)?;
+            // Continue the generation above anything this device registered before.
+            local.generation = local.generation.max(keystore.state_counter());
+            tx.put(kind::SINGLETON, LOCAL, &local)?;
+            tx.put(
+                kind::SINGLETON,
+                REJOIN,
+                &RejoinState {
+                    detected_at: Some(now),
+                    resync_pending: true,
+                },
+            )?;
+            Ok(if decision == SafeRejoinDecision::Restored {
+                StartupState::Restored
+            } else {
+                StartupState::ReadmissionRequired
+            })
+        }
+    }
+}
+
+/// The broker showed this endpoint a message its own device signed that its state does not
+/// know: its database is older than what it already sent (restored from a snapshot together
+/// with its key store, or copied). Whatever the key store's counter says, this is a restore
+/// (§4.6 rule 91): discard MLS state, rejoin every space, and start no E2/E3 work until resync.
+pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
+    let state = rejoin_state(ctx.tx)?;
+    if state.resync_pending && state.detected_at.is_some() {
+        return Ok(());
+    }
+    discard_restored_state(ctx.tx)?;
+    let mut local: LocalDevice = ctx
+        .tx
+        .get(kind::SINGLETON, LOCAL)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    local.generation = local
+        .generation
+        .max(ctx.inner.keystore.state_counter())
+        .saturating_add(1);
+    ctx.tx.put(kind::SINGLETON, LOCAL, &local)?;
+    ctx.tx.put(
+        kind::SINGLETON,
+        REJOIN,
+        &RejoinState {
+            detected_at: Some(ctx.now),
+            resync_pending: true,
+        },
+    )?;
+    ctx.startup_change.set(Some(StartupState::Restored));
+    Ok(())
+}
+
+/// Zeroize restored MLS state (never decrypt with, send from, or merge it), mark every space
+/// rejoining, and return prepared outbox entries to the queue so nothing sealed under the old
+/// ratchet is ever sent.
+fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
+    crate::evidence::resume(tx)?;
+    tx.discard_mls_state()?;
+    // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
+    // viewed after the snapshot: none of them is ever dispatched again (§8.4).
+    let entries: Vec<(Vec<u8>, crate::dispatch::InboxEntry)> = tx.scan(kind::INBOX, &[])?;
+    for (key, mut entry) in entries {
+        let per_principal = crate::receive::message(tx, entry.message.space, entry.message.seq)?
+            .is_some_and(|held| held.header.statement.burn_class.is_per_principal());
+        if per_principal
+            && !matches!(
+                entry.state,
+                crate::dispatch::InboxState::BurnedBeforeDelivery
+            )
+        {
+            entry.state = crate::dispatch::InboxState::ViewConsumedUnconfirmed;
+            crate::dispatch::store_entry(tx, &entry)?;
+            tx.clear_secret(kind::MESSAGE, &key)?;
+        }
+    }
+    // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
+    facts::put_marks(tx, &facts::Marks::default())?;
+    tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
+    facts::resume_burn_feeds(tx)?;
+    for mut record in space::all(tx)? {
+        if record.state == SpaceState::Active {
+            record.state = SpaceState::Rejoining;
+        }
+        record.pending_commit = None;
+        space::store(tx, &record)?;
+        for mut entry in outbox::entries(tx, record.space)? {
+            match (&entry.kind, &entry.state) {
+                (outbox::EntryKind::Commit(_), EntryState::Prepared { .. }) => {
+                    entry.state = EntryState::Failed(Outcome::EpochStale);
+                    outbox::store(tx, &entry)?;
+                }
+                (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
+                    entry.state = EntryState::Queued;
+                    outbox::store(tx, &entry)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A restored device's request to be admitted again with a fresh leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejoinRequest {
+    /// The space.
+    pub space: SpaceId,
+    /// The fresh KeyPackage.
+    #[serde(with = "serde_bytes")]
+    pub key_package: Vec<u8>,
+    /// The join-consent bound to it, naming the readmitting principal.
+    pub consent: Signed<JoinConsent>,
+    /// The device certificate (reused: the key is neither revoked nor suspect).
+    pub certificate: Signed<DeviceCertificate>,
+}
+
+impl Endpoint {
+    /// Whether E2/E3 work and secret use are blocked until journals and feeds are resynced.
+    pub async fn resync_pending(&self) -> Result<bool> {
+        self.run(|ctx| Ok(rejoin_state(ctx.tx)?.resync_pending))
+            .await
+    }
+
+    /// The safe-rejoin progress.
+    pub async fn rejoin_state(&self) -> Result<RejoinState> {
+        self.run(|ctx| rejoin_state(ctx.tx)).await
+    }
+
+    /// Complete resynchronization: the burn and revocation feeds must be current (applied
+    /// through [`apply_feeds`](Self::apply_feeds) after the restore) before E2/E3 work and secret
+    /// use resume (§4.6 rules 97–99).
+    pub async fn complete_resync(&self) -> Result<()> {
+        self.run(|ctx| {
+            let mut state = rejoin_state(ctx.tx)?;
+            let marks = facts::marks(ctx.tx)?;
+            let since = state
+                .detected_at
+                .unwrap_or(rtk_types::Timestamp::from_millis(0));
+            let fresh = |head: Option<(rtk_proto::FeedHead, Timestamp)>, bound: DurationMs| {
+                head.is_some_and(|(_, at)| at >= since && ctx.now.saturating_since(at) <= bound)
+            };
+            if !fresh(
+                marks.revocation,
+                rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+            ) || !fresh(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            for space in space::all(ctx.tx)? {
+                if !crate::evidence::complete(ctx, space.space, since)? {
+                    return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
+                        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                    }));
+                }
+            }
+            // The execution-evidence journal cannot be read back from the broker by this
+            // library, so it cannot be shown complete: every effect this endpoint touched without
+            // a recorded outcome is an evidence gap (§4.6 rules 97–98, spec 02 §4.5 step 10). E3
+            // effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
+            // resolved by lookup only. Effects it never logged are gaps too when claimed again
+            // (a claim above the first generation without evidence is never re-executed).
+            crate::effect::mark_evidence_gaps(ctx)?;
+            state.resync_pending = false;
+            ctx.tx.put(kind::SINGLETON, REJOIN, &state)
+        })
+        .await
+    }
+
+    /// Ask to be admitted again to a space this restored device must rejoin, with a fresh
+    /// KeyPackage and a join-consent naming the readmitting principal (an `invite` holder).
+    pub async fn rejoin_request(
+        &self,
+        space: SpaceId,
+        readmitter: PrincipalId,
+    ) -> Result<RejoinRequest> {
+        self.run(move |ctx| {
+            let identity = ctx.identity()?;
+            let record = space::load(ctx.tx, space)?;
+            if record.state != SpaceState::Rejoining {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let signer = ctx.inner.keys.mls();
+            let cert = identity.certificate.statement.clone();
+            let (key_package, reference) = with_mls(ctx, |p, v| {
+                let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+                Ok((kp.encode()?, kp.reference()))
+            })?;
+            let consent = rtk_identity::sign_join_consent(
+                JoinConsent {
+                    space,
+                    key_package_ref: reference,
+                    inviter_principal: readmitter,
+                    expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            ctx.tx.put(
+                kind::JOIN,
+                &reference.0,
+                &crate::space::PendingJoin {
+                    invitation: None,
+                    consent: consent.clone(),
+                    key_package: key_package.clone(),
+                    accepted_in_ceremony: false,
+                },
+            )?;
+            Ok(RejoinRequest {
+                space,
+                key_package,
+                consent,
+                certificate: identity.certificate,
+            })
+        })
+        .await
+    }
+
+    /// First step of readmitting a restored device (an `invite` holder): commit the removal of
+    /// its old leaf.
+    pub async fn readmit_remove(&self, request: &RejoinRequest) -> Result<OutboxId> {
+        self.remove_for_readmission(request.clone()).await
+    }
+
+    /// Second step, once the removal is merged: admit the device's fresh leaf through the
+    /// ordinary consent-gated path.
+    pub async fn readmit_add(&self, request: RejoinRequest) -> Result<PendingAdmission> {
+        let invitation = self
+            .invite(request.space, request.certificate.statement.principal)
+            .await?;
+        self.admit(crate::space::JoinOffer {
+            invitation,
+            key_package: request.key_package,
+            consent: request.consent,
+            certificate: request.certificate,
+        })
+        .await
+    }
+}

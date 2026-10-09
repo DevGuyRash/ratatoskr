@@ -1,0 +1,257 @@
+//! Boundary operations for webhook verifiers and the separate custodian process (§7.11,
+//! §10.6). Ingest is data-only and atomically deduplicated with its outbox write.
+use crate::endpoint::Ctx;
+use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey, X25519Public};
+use rtk_proto::{ExternalPayload, Payload, SecretPayload, Signed, Statement};
+use rtk_types::{DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+const ROUTE: &str = "ingest-route";
+const EVENT: &str = "ingest-event";
+/// The operator-configured verifier for one ingest registration. The verifier signs only after
+/// provider authentication succeeds; content can never supply a typed request or wake grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestRoute {
+    pub registration: RegistrationId,
+    pub space: SpaceId,
+    pub thread: ThreadId,
+    pub verifier: VerifyingKey,
+    pub source: String,
+    pub host_operated: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestEvent {
+    pub registration: RegistrationId,
+    pub event_id: String,
+    pub received_at: Timestamp,
+    #[serde(with = "serde_bytes")]
+    pub content: Vec<u8>,
+}
+impl Statement for IngestEvent {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.verified-ingest", KeyClass::Device)
+    }
+}
+/// A verified secret message for the local custodian. This carries opaque HPKE ciphertext and
+/// its creator policy, never a value or decryption key. The custodian independently verifies
+/// its policy/envelope binding before installation.
+pub struct VerifiedSecret {
+    message: MessageRef,
+    sender: DeviceId,
+    payload: SecretPayload,
+    constraints: SecretDeliveryConstraints,
+}
+impl VerifiedSecret {
+    pub fn message(&self) -> MessageRef {
+        self.message
+    }
+    pub fn sender(&self) -> DeviceId {
+        self.sender
+    }
+    pub fn payload(&self) -> &SecretPayload {
+        &self.payload
+    }
+    pub fn constraints(&self) -> &SecretDeliveryConstraints {
+        &self.constraints
+    }
+    pub fn into_payload(self) -> SecretPayload {
+        self.payload
+    }
+}
+impl Endpoint {
+    /// Configure the narrow input seam from a provider-verifying service. Registration needs
+    /// current authority and space administration; a host-confidential space refuses a
+    /// host-operated verifier. Production webhook registration is owned by rtk-webhooks.
+    pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
+        self.run(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::recovery_evidence::require_ready(ctx)?;
+            let record = crate::space::load(ctx.tx, route.space)?;
+            crate::space::require_sendable(&record)?;
+            if !record.policy.holds(ctx.principal()?, "space:admin")
+                || route.source.is_empty()
+                || route.source.len() > 256
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if route.host_operated {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
+            if ctx.tx.exists(ROUTE, route.registration.as_bytes())? {
+                return Err(Outcome::CasConflict.into());
+            }
+            ctx.tx.put(ROUTE, route.registration.as_bytes(), &route)
+        })
+        .await
+    }
+    /// Verify an event and commit its deduplication record and sealed-message draft together.
+    /// Replays return the same outbox ID; conflicting bytes under an event ID are refused.
+    pub async fn ingest_event(&self, event: Signed<IngestEvent>) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let route: IngestRoute = ctx
+                .tx
+                .get(ROUTE, event.statement.registration.as_bytes())?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            event.verify(&route.verifier)?;
+            let value = &event.statement;
+            if value.event_id.is_empty()
+                || value.event_id.len() > 512
+                || value.content.len() > rtk_proto::MAX_FRAME_LEN / 2
+                || value.received_at > ctx.now
+            {
+                return Err(Outcome::Malformed.into());
+            }
+            let key = rtk_codec::to_vec(&(value.registration, &value.event_id))?;
+            let digest = rtk_proto::tagged_digest("ratatoskr.sdk.ingest-event", value)?;
+            if let Some((prior, id)) = ctx.tx.get::<([u8; 32], OutboxId)>(EVENT, &key)? {
+                return if prior == digest {
+                    Ok(id)
+                } else {
+                    Err(Outcome::TargetMismatch.into())
+                };
+            }
+            let id = crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    route.space,
+                    route.thread,
+                    Payload::External(ExternalPayload {
+                        source: route.source,
+                        event_id: value.event_id.clone(),
+                        content: value.content.clone(),
+                        received_at: value.received_at,
+                    }),
+                ),
+            )?;
+            ctx.tx.put(EVENT, &key, &(digest, id))?;
+            Ok(id)
+        })
+        .await
+    }
+    /// Verify the complete receive pipeline, freshness and current secret consent before
+    /// handing this device's envelope to its pinned custodian. View limits are consumed first.
+    pub async fn secret_for_custodian(
+        &self,
+        message: MessageRef,
+        custodian: X25519Public,
+    ) -> Result<VerifiedSecret> {
+        let (secret, once) = self
+            .run_changed(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::recovery_evidence::require_ready(ctx)?;
+                if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                    return Ok(Err(outcome));
+                }
+                secret(ctx, message, custodian).map(Ok)
+            })
+            .await?
+            .map_err(SdkError::Outcome)?;
+        if once {
+            self.dispatch(message).await?;
+        }
+        Ok(secret)
+    }
+}
+fn secret(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    custodian: X25519Public,
+) -> Result<(VerifiedSecret, bool)> {
+    let record = crate::space::load(ctx.tx, message.space)?;
+    let validated =
+        crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+    let Payload::Secret(payload) = &validated.body().payload else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    check_secret_constraints(ctx, &record, payload)?;
+    let limits = constraints(ctx, &record)?;
+    let mut payload = payload.clone();
+    payload
+        .envelopes
+        .retain(|e| e.device == ctx.inner.device && e.custodian_key == custodian);
+    if payload.envelopes.len() != 1 {
+        return Err(Outcome::NotVisible.into());
+    }
+    Ok((
+        VerifiedSecret {
+            message,
+            sender: validated.header().statement.sender_device,
+            payload,
+            constraints: limits,
+        },
+        validated.header().statement.burn_class.is_per_principal(),
+    ))
+}
+
+/// Floors the custodian adapter must intersect with the creator's independently verified
+/// use policy. The value type and actual contained-use enforcement remain custodian-owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretDeliveryConstraints {
+    pub policy_generation: rtk_types::Generation,
+    pub minimum_enforcement: Option<rtk_types::EnforcementClass>,
+    pub contained_uses: Option<std::collections::BTreeSet<String>>,
+}
+impl Endpoint {
+    pub async fn secret_delivery_constraints(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<SecretDeliveryConstraints> {
+        self.run(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            constraints(ctx, &record)
+        })
+        .await
+    }
+}
+fn constraints(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<SecretDeliveryConstraints> {
+    let me = ctx.principal()?;
+    let named = record
+        .policy
+        .authority
+        .get(&me)
+        .map(|s| s.statement.rules.contained_secret_uses.clone())
+        .unwrap_or_default();
+    Ok(SecretDeliveryConstraints {
+        policy_generation: record.policy.generation,
+        minimum_enforcement: record.policy.policy.min_s2_enforcement,
+        contained_uses: record
+            .policy
+            .policy
+            .contained_secret_named_only
+            .then_some(named),
+    })
+}
+pub(crate) fn check_secret_constraints(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    payload: &rtk_proto::SecretPayload,
+) -> Result<()> {
+    let limits = constraints(ctx, record)?;
+    if let Some(minimum) = limits.minimum_enforcement {
+        let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
+            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+        if posture.declaration.enforcement < minimum
+            || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+    }
+    if let Some(named) = limits.contained_uses
+        && payload.handle.uses().iter().any(|u| {
+            matches!(
+                u.class,
+                rtk_types::UseClass::Mediated(
+                    rtk_types::MraClass::Mra4 | rtk_types::MraClass::Mra5
+                )
+            ) && !named.contains(&u.name)
+        })
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}

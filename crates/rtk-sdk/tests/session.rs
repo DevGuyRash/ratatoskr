@@ -1,0 +1,264 @@
+//! The broker client (§4.9, §5, §19): proof-of-possession sessions over WSS with real TLS 1.3 on
+//! loopback (the session proof binds the TLS exporter), a woken message dispatched to an
+//! SDK-embedded agent, cursor resume with scoped send idempotency after a cut, and
+//! `broker-record-regressed` against a broker whose record is behind the endpoint's own.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use common::{Member, WAIT, direct_space, eventually, introduce, loopback_network};
+use rtk_net::{Destination, Limits};
+use rtk_proto::{DispatchPayload, Payload, PrincipalKind, TextPayload};
+use rtk_sdk::{
+    BrokerClient, ClientStatus, Compose, EffectRunner, OutboxStatus, SdkError, WssConnector,
+};
+use rtk_testkit::TestCa;
+use rtk_types::{DurationMs, Outcome, RequestId, WakeLevel};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agent() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let ca = TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || WssConnector::new(network.clone(), destination.clone(), Limits::default());
+
+    let alice = Member::enroll(&pki, 101, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 102, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    // An agent is admitted into its human's team space (F3: admission from an own-org invite
+    // holder into a sealed space).
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+
+    let receipts = broker.receipts();
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "wake up".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = WakeLevel::Normal;
+    compose.wake_targets = BTreeSet::from([bob.principal]);
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+
+    // The embedded agent's loop: wait for a change, take the next woken message.
+    let mut changes = bob.endpoint.changes();
+    let dispatched = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(dispatched) = bob.endpoint.next_dispatch().await.unwrap() {
+                return dispatched;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), changes.changed()).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This two-endpoint test proves the Tier-A wake and receipt protocol. PRD §15.3 W1
+    // is p99 across 300 active / 5,000 dormant agents and 200 spaces on named reference
+    // hardware, with the build/configuration published. It is not a per-message debug
+    // deadline. OS scheduling and native crypto are outside the deterministic domain
+    // (§15.4); a busy test host cannot certify W1. WAIT is only this test's hang watchdog.
+    assert_eq!(dispatched.level, WakeLevel::Normal);
+    assert_eq!(dispatched.sender, alice.principal);
+    match dispatched.message_value.payload() {
+        DispatchPayload::Content(Payload::Text(text)) => assert_eq!(text.text, "wake up"),
+        other => panic!("unexpected payload {other:?}"),
+    }
+    bob.endpoint.injected(dispatched.message).await.unwrap();
+    // delivered-to-endpoint and validated, then the injected-into-context claim reach the
+    // broker.
+    let deadline = Instant::now() + WAIT;
+    while broker.receipts() < receipts + 3 {
+        assert!(Instant::now() < deadline, "receipts reach the broker");
+        b.flush();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_cut_after_sequencing_is_retried_with_its_key_and_sequenced_once() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 103, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 104, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let before = broker.log(space).await.len();
+
+    // The broker sequences the send, and its answer is lost with the connection (T-RESUME-1).
+    broker.drop_next_acceptance();
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "exactly once".into())
+        .await
+        .unwrap();
+    a.flush();
+    let deadline = Instant::now() + WAIT;
+    while broker.log(space).await.len() == before {
+        assert!(Instant::now() < deadline, "the send is sequenced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        alice.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Queued,
+        "the client never saw the acceptance"
+    );
+    broker.cut();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let log = broker.log(space).await;
+    assert_eq!(log.len(), before + 1, "one copy, however often it was sent");
+    assert_eq!(log.last().unwrap().annotation.statement.seq, seq);
+    // Bob resumes from his cursor and receives it once.
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 105, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 106, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "seen before the restore".into())
+        .await
+        .unwrap();
+    let held = a.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+
+    // The broker comes back from a backup taken before any of it (same identity, older state).
+    let restored = pki.sqlite_broker();
+    let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    let mut status = a.status();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let ClientStatus::BrokerRegressed {
+                space: regressed,
+                held: at,
+                broker,
+            } = status.borrow_and_update().clone()
+            {
+                assert_eq!(regressed, space);
+                assert_eq!(at, held);
+                assert!(broker < held);
+                return;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("broker-record-regressed");
+    assert!(alice.endpoint.broker_regressed());
+
+    // No authority action is resent blindly: the outbox holds, and no E2/E3 work starts.
+    let queued = alice
+        .endpoint
+        .send_text(space, thread, "held".into())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        alice.endpoint.outbox_status(queued).await.unwrap(),
+        OutboxStatus::Queued
+    );
+    assert!(restored.log(space).await.is_empty());
+    let ca = TestCa::new();
+    let runner = EffectRunner::new(alice.endpoint.clone());
+    let system = rtk_sdk::HttpSystem::new(
+        loopback_network(&ca, pki.clock.clone(), &[443]),
+        Limits::default(),
+        rtk_sdk::EffectTarget {
+            effect_url: "https://127.0.0.1:443/effect".into(),
+            lookup_url: None,
+            declaration: rtk_sdk::ExternalDeclaration {
+                durable_external_keys: true,
+                external_lookup: true,
+                external_retention: DurationMs::from_days(30),
+                duplicate_tolerant: false,
+            },
+        },
+    );
+    let refused = runner
+        .run(&a, space, RequestId::from_bytes([1; 16]), &system)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        SdkError::Outcome(Outcome::BrokerRecordRegressed)
+    ));
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_brokers_uncertain_send_reply_retries_without_resealing_or_duplicating() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7571, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7572, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let before = broker.log(space).await.len();
+    broker.unknown_next_acceptance();
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "uncertain commit reply".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let log = broker.log(space).await;
+    assert_eq!(log.len(), before + 1);
+    assert_eq!(log.last().unwrap().annotation.statement.seq, seq);
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}

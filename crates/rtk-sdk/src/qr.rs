@@ -1,0 +1,68 @@
+//! Bounded SDK QR transport for signed bundles (§5.1, C1). Rendering/scanning pixels belongs
+//! to the frontend; this receiver owns one reassembly and applies only a complete signed file.
+use crate::{BundleImport, Endpoint, Result};
+use rtk_proto::{QrPart, QrReassembly};
+use rtk_types::{Seq, SpaceId};
+
+pub struct QrReceiver {
+    endpoint: Endpoint,
+    pending: Option<QrReassembly>,
+}
+impl QrReceiver {
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            pending: None,
+        }
+    }
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+    pub async fn scan(&mut self, bytes: &[u8]) -> Result<Option<BundleImport>> {
+        let part = QrPart::decode(bytes)?;
+        let now = self.endpoint.now();
+        let assembly = self
+            .pending
+            .get_or_insert_with(|| QrReassembly::start(&part, now));
+        let complete = match assembly.add(&part, now) {
+            Ok(value) => value,
+            Err(error) => {
+                if assembly.expired(now) {
+                    self.pending = None;
+                }
+                return Err(error.into());
+            }
+        };
+        if let Some(bundle) = complete {
+            self.pending = None;
+            return self.endpoint.import_bundle(bundle).await.map(Some);
+        }
+        Ok(None)
+    }
+}
+impl Endpoint {
+    /// Numbered QR sequences, one for each signed split bundle. Parts obey the protocol's
+    /// size and count bounds, and reassembly uses its fixed timeout.
+    pub async fn export_qr(&self, space: SpaceId, after: Seq) -> Result<Vec<Vec<Vec<u8>>>> {
+        let data_len = rtk_proto::MAX_QR_PART_LEN.saturating_sub(128);
+        let files = self
+            .export_bundle(
+                space,
+                after,
+                data_len * rtk_proto::MAX_QR_PARTS,
+                rtk_proto::MAX_BUNDLE_ITEMS,
+            )
+            .await?;
+        let mut sequences = Vec::new();
+        for bytes in files {
+            let id = self.run(|ctx| Ok(ctx.random::<16>())).await?;
+            sequences.push(
+                rtk_proto::qr_parts(id, &bytes, data_len)?
+                    .iter()
+                    .map(QrPart::encode)
+                    .collect::<std::result::Result<_, _>>()?,
+            );
+        }
+        Ok(sequences)
+    }
+}

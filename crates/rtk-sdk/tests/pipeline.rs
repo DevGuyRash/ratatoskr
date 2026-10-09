@@ -1,0 +1,682 @@
+//! The validation pipeline and dispatch gates (§6.4, §8.4, §8.5): a header that disagrees with
+//! its body is refused before injection, a message burned before dispatch is never injected,
+//! and a view-once message is dispatched at most once, even across a crash.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::raw::RawDevice;
+use common::{Member, Pki, WAIT, direct_space, eventually, introduce, join};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::{
+    AncestryDigest, Audience, HeaderBurnClass, IdempotencyKey, Payload, PrincipalKind,
+    PublicHeader, RequestPayload, SealedBody, SizeBucket, TextPayload,
+};
+use rtk_sdk::{BrokerClient, Compose, HistoryStatus, InboxState, SdkError, SpaceKind};
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, Generation, Kind, OpClass, Outcome, RequestId,
+    RetentionClass, WakeLevel,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 11, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 12, PrincipalKind::Human).await;
+    let mut raw = RawDevice::new(&pki, 13);
+    introduce(&alice, &bob).await;
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .record_principal(raw.facts.clone())
+            .await
+            .unwrap();
+        raw.know(&member.facts);
+    }
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    // The hostile device joins through the ordinary consent-gated path.
+    let invitation = alice.endpoint.invite(space, raw.principal).await.unwrap();
+    let offer = raw.offer(&pki, invitation);
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    raw.join(&pki, &welcome);
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.members.len(), 3);
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().epoch == info.epoch
+    })
+    .await;
+
+    // Header says text; the sealed body is a typed request (T-HON-2).
+    let request = RequestId::from_bytes([3; 16]);
+    let header = PublicHeader {
+        space,
+        thread: info.main_thread,
+        sender_device: raw.device,
+        kind: Kind::Text,
+        op_class: OpClass::Inform,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(0),
+        size_bucket: SizeBucket(0),
+        audience: Audience::ThreadSubscribers,
+        wake_requested: WakeLevel::None,
+        wake_targets: BTreeSet::new(),
+        budget_claim: None,
+        burn_class: HeaderBurnClass::default(),
+        retention_class: RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: IdempotencyKey([9; 16]),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: rtk_proto::ChainLink::GENESIS,
+    };
+    let header_template = header.clone();
+    let body = SealedBody::new(
+        Payload::Request(RequestPayload {
+            op: "send".into(),
+            args: Vec::new(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+        }),
+        raw.franking(),
+    );
+    let send = raw.seal(&pki, space, header, &body);
+    let answer = broker.sequence_raw(raw.device, send).await;
+    let accepted: rtk_proto::SendAccepted = answer.open().unwrap();
+    let message = accepted.annotation.statement.message_ref();
+
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .history(space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.message == message)
+        })
+        .await;
+        let history = member.endpoint.history(space).await.unwrap();
+        let entry = history
+            .iter()
+            .find(|entry| entry.message == message)
+            .unwrap();
+        assert_eq!(entry.status, HistoryStatus::Denied(Outcome::HeaderMismatch));
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            member.endpoint.dispatch(message).await,
+            Err(SdkError::Outcome(Outcome::NotFound))
+        ));
+    }
+
+    // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
+    let request = RequestId::from_bytes([4; 16]);
+    let header = PublicHeader {
+        kind: Kind::Request,
+        op_class: OpClass::Inform,
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        effect_class: Some(rtk_types::EffectClass::E2),
+        idempotency_key: IdempotencyKey([10; 16]),
+        ..header_template.clone()
+    };
+    let mut body = SealedBody::new(
+        Payload::Request(RequestPayload {
+            op: common::CHARGE_E2.into(),
+            args: Vec::new(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+        }),
+        raw.franking(),
+    );
+    body.effect_key = Some(rtk_crypto::EffectKey::from_bytes([3; 32]));
+    let send = raw.seal(&pki, space, header, &body);
+    let answer = broker.sequence_raw(raw.device, send).await;
+    let accepted: rtk_proto::SendAccepted = answer.open().unwrap();
+    let message = accepted.annotation.statement.message_ref();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .history(space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.message == message)
+        })
+        .await;
+        let history = member.endpoint.history(space).await.unwrap();
+        let entry = history
+            .iter()
+            .find(|entry| entry.message == message)
+            .unwrap();
+        assert_eq!(entry.status, HistoryStatus::Denied(Outcome::HeaderMismatch));
+        assert!(
+            member
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    // A malicious member bypasses the sender's projection checks. The receiver must
+    // bound even a validly signed manifest before writing its per-source indexes.
+    for variant in 0..5u8 {
+        let payloads = vec![Payload::Text(TextPayload {
+            text: "projection bound probe".into(),
+            supersedes: None,
+        })];
+        let mut manifest = rtk_sdk::ProjectionManifest {
+            selection: rtk_sdk::ExportSelection {
+                sources: vec![message],
+                destination: space,
+                thread: info.main_thread,
+                selection_rule: "explicit selection".into(),
+                audience: [alice.principal].into_iter().collect(),
+                projection: true,
+            },
+            projector: raw.device,
+            source_policy: Generation(1),
+            destination_policy: Generation(1),
+            retention: RetentionClass::default(),
+            burn: HeaderBurnClass::default(),
+            at: pki.now(),
+            content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)
+                .unwrap(),
+            attachments: Vec::new(),
+            declassified: true,
+            host_operated: false,
+            limitation: String::new(),
+        };
+        match variant {
+            0 => manifest.selection.sources.clear(),
+            1 => manifest.selection.sources = vec![message; 65],
+            2 => manifest.selection.selection_rule = "x".repeat(1025),
+            3 => {
+                manifest.selection.audience = (0..1025u128)
+                    .map(|id| rtk_types::PrincipalId::from_bytes(id.to_be_bytes()))
+                    .collect()
+            }
+            _ => {
+                manifest.attachments = vec![
+                    rtk_sdk::AttachmentInfo {
+                        name: "file".into(),
+                        media_type: "text/plain".into(),
+                        size: 1,
+                        ciphertext_hash: [71; 32],
+                    };
+                    65
+                ]
+            }
+        }
+        let content = rtk_sdk::DerivedContent {
+            manifest: raw.signer.sign_statement(manifest).unwrap(),
+            payloads,
+        };
+        let body = SealedBody::new(
+            Payload::External(rtk_proto::ExternalPayload {
+                source: format!("ratatoskr:space/{space}"),
+                event_id: format!("bound-{variant}"),
+                content: rtk_codec::to_vec(&content).unwrap(),
+                received_at: pki.now(),
+            }),
+            raw.franking(),
+        );
+        let request = RequestId::from_bytes([20 + variant; 16]);
+        let header = PublicHeader {
+            kind: Kind::External,
+            request_id: request,
+            ancestry_digest: AncestryDigest::root(&space, &request),
+            idempotency_key: IdempotencyKey([20 + variant; 16]),
+            ..header_template.clone()
+        };
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+            })
+            .await;
+            assert_eq!(
+                member
+                    .endpoint
+                    .history(space)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|m| m.message == reference)
+                    .unwrap()
+                    .status,
+                HistoryStatus::Denied(Outcome::Malformed)
+            );
+            assert!(
+                member
+                    .endpoint
+                    .projection_manifest(reference)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    a.close().await;
+    b.close().await;
+}
+
+async fn burning_pair(
+    clock: Arc<dyn Clock>,
+) -> (
+    Pki,
+    Member,
+    Member,
+    BrokerClient,
+    BrokerClient,
+    rtk_types::SpaceId,
+    common::SqliteBroker,
+) {
+    let pki = Pki::new(clock);
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 21, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 22, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    (pki, alice, bob, a, b, space, broker)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_burned_before_dispatch_is_never_injected() {
+    let clock = ManualClock::new(SystemClock.now());
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(clock.clone())).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "read this within a minute".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterDuration {
+            after: DurationMs::from_mins(1),
+        }]),
+        hide_until_floor: false,
+    });
+    let id = alice.endpoint.send(compose).await.unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message.seq == seq)
+    })
+    .await;
+    let message = bob
+        .endpoint
+        .inbox()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message.seq == seq)
+        .unwrap()
+        .message;
+    // Validated and pending; the trigger fires before anyone dispatches it.
+    clock.advance(DurationMs::from_mins(2));
+    let refused = bob.endpoint.dispatch(message).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        Outcome::BurnedBeforeDelivery.to_string()
+    );
+    let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::BurnedBeforeDelivery);
+    assert!(bob.endpoint.body(message).await.is_err());
+    let history = bob.endpoint.history(space).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .find(|e| e.message == message)
+            .unwrap()
+            .status,
+        HistoryStatus::Burned
+    );
+    let _ = pki;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
+    let (pki, alice, mut bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut first = None;
+    for text in ["once", "once more"] {
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.burn = Some(HeaderBurnClass {
+            triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+            hide_until_floor: false,
+        });
+        let id = alice.endpoint.send(compose).await.unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        first.get_or_insert(seq);
+    }
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox().await.unwrap().len() >= 2
+    })
+    .await;
+    let inbox = bob.endpoint.inbox().await.unwrap();
+    let (one, two) = (inbox[0].message, inbox[1].message);
+
+    // The first is dispatched once and acknowledged: its copy burns.
+    let dispatched = bob.endpoint.dispatch(one).await.unwrap();
+    assert!(dispatched.message_value.requires_dispatch_record());
+    bob.endpoint.acknowledge(one).await.unwrap();
+    assert!(bob.endpoint.dispatch(one).await.is_err());
+
+    // The second is dispatched, and the endpoint dies before the agent confirms it.
+    let _lost = bob.endpoint.dispatch(two).await.unwrap();
+    b.close().await;
+    bob.reopen(&pki).await;
+    let entry = bob.endpoint.inbox_entry(two).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::ViewConsumedUnconfirmed);
+    let refused = bob.endpoint.dispatch(two).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        Outcome::ViewConsumedUnconfirmed.to_string()
+    );
+    a.close().await;
+}
+
+/// Alice sends `op` under a token for `token_op`; returns the request's reference once Bob has
+/// processed it.
+async fn typed_request(
+    alice: &Member,
+    bob: &Member,
+    a: &BrokerClient,
+    space: rtk_types::SpaceId,
+    op: &str,
+    token_op: &str,
+) -> rtk_types::MessageRef {
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([rtk_policy::Right::new(token_op).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, _) = alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op: op.into(),
+            args: vec![9],
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message == message)
+    })
+    .await;
+    message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authority_and_consent_failures_are_refused_before_injection_and_the_sender_told() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    // Step 4: the token does not cover the operation.
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::CHARGE_E2,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(entry.status, HistoryStatus::Denied(Outcome::PolicyDenied));
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::PolicyDenied)
+    })
+    .await;
+
+    // Step 5: the recipient's consent declines dispatch from Alice.
+    let now = pki.now();
+    let deny = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Principal(alice.principal),
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let allow = |action| {
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            action,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            // No later than the rules it replaces: a narrowing never extends an allowance.
+            Some(now.saturating_add(DurationMs::from_days(29))),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    bob.endpoint
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: bob.principal,
+                version: 2,
+                base_version: Some(1),
+                rules: vec![
+                    deny,
+                    allow(rtk_proto::ConsentAction::Contact),
+                    allow(rtk_proto::ConsentAction::Admission),
+                    allow(rtk_proto::ConsentAction::Dispatch),
+                    allow(rtk_proto::ConsentAction::Wake),
+                    allow(rtk_proto::ConsentAction::Secrets),
+                    allow(rtk_proto::ConsentAction::Mention),
+                    allow(rtk_proto::ConsentAction::ReplyNotification),
+                    allow(rtk_proto::ConsentAction::SpacePosture),
+                    allow(rtk_proto::ConsentAction::Derivatives),
+                ],
+                issued_at: now,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::NOTIFY_E3,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(
+        entry.status,
+        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+    );
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_sequenced_items_at_one_position_contradict_the_space() {
+    let (pki, alice, bob, a, b, space, broker) = burning_pair(Arc::new(SystemClock)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "the real one".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    // The sequencer signs a different item at the same position for Bob (AT-BYZ-1).
+    let mut other = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == seq)
+        .unwrap();
+    let mut statement = other.annotation.statement.clone();
+    statement.header_digest = rtk_types::HeaderDigest::from_bytes([0x5A; 32]);
+    other.annotation = rtk_proto::Signed::sign(statement, &pki.broker).unwrap();
+    bob.endpoint.process_delivery(other).await.unwrap();
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, rtk_sdk::SpaceState::Contradicted);
+    // Sending stops and automation pauses there.
+    assert!(
+        bob.endpoint
+            .send_text(space, thread, "x".into())
+            .await
+            .is_err()
+    );
+    assert!(bob.endpoint.automation_paused(space).await.unwrap());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_reaches_a_model_context_only_as_its_handle() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    // The envelope is sealed to a custodian key (§7.11); the value never travels in the clear.
+    let mut rng = rtk_crypto::SeededRng::from_u64(9);
+    let custodian = rtk_crypto::X25519Secret::generate(&mut rng);
+    let value = ["s3cr", "et-value-", "for-the-test"].concat();
+    let envelope =
+        rtk_crypto::hpke_seal(&custodian.public_key(), b"envelope", b"", value.as_bytes()).unwrap();
+    let handle = rtk_types::SecretHandle::new(
+        rtk_types::SecretHandleId::from_bytes([5; 16]),
+        "deploy token".into(),
+        rtk_types::SecretKind::Token,
+        Vec::new(),
+        None,
+        pki.now().saturating_add(DurationMs::from_days(1)),
+        Vec::new(),
+    );
+    let id = alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Secret(rtk_proto::SecretPayload {
+                handle: handle.clone(),
+                envelopes: vec![rtk_proto::SecretEnvelope {
+                    device: bob.device,
+                    custodian_key: custodian.public_key(),
+                    envelope,
+                }],
+                policy: vec![1, 2, 3],
+            }),
+        ))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    // T-PIPE-8: the model context gets the handle, never an envelope or the policy.
+    let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+    match dispatched.message_value.payload() {
+        rtk_proto::DispatchPayload::Secret(given) => assert_eq!(given.id(), handle.id()),
+        other => panic!("expected the handle only, got {other:?}"),
+    }
+    let rtk_proto::Payload::Secret(inner) = &dispatched.message_value.message().body().payload
+    else {
+        panic!("a secret payload");
+    };
+    assert!(inner.envelopes.is_empty() && inner.policy.is_empty());
+    // The local view shows the handle only as well.
+    let view = bob.endpoint.body(message).await.unwrap();
+    let rtk_proto::Payload::Secret(shown) = view.payload else {
+        panic!("a secret payload");
+    };
+    assert!(shown.envelopes.is_empty() && shown.policy.is_empty());
+    a.close().await;
+    b.close().await;
+}

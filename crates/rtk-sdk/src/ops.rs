@@ -1,0 +1,2310 @@
+//! Typed operations on spaces (§6.4–§6.13): typed requests and results, replies and their
+//! resolution, mentions, edits as supersede, registers with conditional writes, approvals,
+//! reactions, progress and claims, locators, and the local effects of every sequenced message.
+//!
+//! Prose never creates authority: text, mentions, replies, locators and register values add no
+//! right to any tool call (§6.4). Only a typed request carrying a capability token that
+//! verifies for its operation dispatches one.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::{AeadKey, AeadNonce, EffectKey};
+use rtk_delivery::Register;
+use rtk_policy::AgentConsentPolicy;
+use rtk_proto::{
+    Approval, ApprovalDecision, ApprovalRequestPayload, ApprovalScope, Audience, BurnRequest,
+    CapabilityRef, ConsentManifest, ControlPayload, DefectReport, Excerpt, Locator, LocatorKeyId,
+    LocatorKind, LocatorTarget, Mention, MentionTarget, NoticePayload, Payload, ProgressPayload,
+    Quote, Reaction, ReactionToken, RegisterWrite, RequestPayload, ResultPayload, ResultStatus,
+    SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
+};
+use rtk_types::{
+    Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq,
+    SpaceId, ThreadId, Timestamp, WakeLevel,
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::endpoint::{Ctx, Endpoint};
+use crate::error::{Result, SdkError};
+use crate::outbox::{self, Compose, OutboxId, RequestHeader};
+use crate::receive::{self, MessageStatus};
+use crate::space::{self, SpaceRecord};
+use crate::store::{Tx, kind, seq_key};
+
+const CONSENT: &[u8] = b"consent-manifest";
+const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
+
+pub(crate) fn consent_config(
+    tx: &Tx<'_>,
+) -> Result<(Option<ConsentManifest>, Option<AgentConsentPolicy>)> {
+    Ok((
+        tx.get(kind::SINGLETON, CONSENT)?,
+        tx.get(kind::SINGLETON, AGENT_POLICY)?,
+    ))
+}
+
+/// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
+#[derive(Clone, Debug)]
+pub struct RequestSpec {
+    /// The space.
+    pub space: SpaceId,
+    /// The thread.
+    pub thread: ThreadId,
+    /// The registry operation.
+    pub op: String,
+    /// Its RCE-encoded arguments.
+    pub args: Vec<u8>,
+    /// The capability token authorizing it.
+    pub capability: CapabilityRef,
+    /// Its deadline; past it the outcome is `timed-out (state unknown)`.
+    pub deadline: Timestamp,
+    /// The parent request; none makes it a root request (`request:root`).
+    pub parent: Option<RequestId>,
+    /// Who should receive it.
+    pub audience: Audience,
+    /// The wake level asked for.
+    pub wake: WakeLevel,
+    /// Whom to wake.
+    pub wake_targets: BTreeSet<PrincipalId>,
+}
+
+/// A request for approval of a typed operation (§6.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The space.
+    pub space: SpaceId,
+    /// The thread.
+    pub thread: ThreadId,
+    /// The request to approve.
+    pub request: RequestId,
+    /// Its generation.
+    pub request_generation: Generation,
+    /// The registry operation.
+    pub op: String,
+    /// Its typed arguments.
+    pub args: Vec<u8>,
+    /// The resolved immutable scope, or a standing scope.
+    pub scope: ApprovalScope,
+}
+
+/// How a reply resolves at this endpoint (§6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyState {
+    /// The target is held and matches; with the quote rendering when there is one.
+    Resolved(Option<Quoted>),
+    /// "Replying to a message you cannot see." With the quote's rendering, if any.
+    TargetUnavailable(Option<Quoted>),
+    /// The target was burned: the excerpt is gone and a redaction marker kept.
+    TargetBurned,
+    /// The reference does not match the held target: flagged, nothing quoted.
+    TargetMismatch,
+}
+
+/// What a reply's verified structure says at this endpoint (§6.7): whether it answers a message
+/// in another thread (rendered with a cross-thread marker), and its effective depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyMeta {
+    /// The held target is in another thread than the reply.
+    pub cross_thread: bool,
+    /// The effective reply depth: the greater of the claimed and the derived depth when every
+    /// ancestor is held, the claimed depth otherwise. A bounded walk contributes only its
+    /// lower bound and leaves `depth_verified` false.
+    pub depth: u32,
+    /// False when an ancestor is missing or the walk is truncated: `depth-unverified`.
+    pub depth_verified: bool,
+}
+
+/// How a quote renders (§6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Quoted {
+    /// Checked against the held target.
+    Verified(String),
+    /// The sender's claim, with the reply sender's trust floor: `unverified-quote`.
+    Unverified(String),
+    /// Hidden with its outcome: `quote-hidden: sync-required`, `quote-denied-by-author`.
+    Hidden(Outcome),
+}
+
+/// The current value of a register (§6.13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterValue {
+    /// The sequence of the latest valid write.
+    pub seq: Seq,
+    /// Its value.
+    pub value: Vec<u8>,
+}
+
+/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
+/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
+/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
+/// delivered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionResult {
+    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
+    Valid,
+    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
+    /// offer it a subscription request.
+    ValidNotDelivered,
+    /// `mention-unresolved`: plain text that never notifies and never admits.
+    Unresolved,
+}
+
+impl MentionResult {
+    /// The typed outcome the mentioner is shown, if any.
+    pub fn outcome(self) -> Option<Outcome> {
+        match self {
+            MentionResult::Valid => None,
+            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
+            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+        }
+    }
+}
+
+pub(crate) const MENTION_RESULT_CONTROL: &str = "rtk-sdk.mention-result";
+/// A member's thread subscription changed: `(thread, subscribed)`. Every member holds every
+/// member's subscriptions, so a mentioner can tell `valid` from `valid, not delivered` (§6.8);
+/// the host sees that a subscription changed, not which (§6.8 metadata).
+pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
+/// An offer to subscribe to a thread, addressed to one unsubscribed member: not a mention,
+/// and it grants nothing (§6.8).
+pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
+
+/// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
+/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+pub(crate) fn report_mention(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    mentioner: PrincipalId,
+    message: MessageRef,
+    status: rtk_wake::MentionStatus,
+) -> Result<()> {
+    let result = match status {
+        rtk_wake::MentionStatus::Notified => return Ok(()),
+        rtk_wake::MentionStatus::ValidNotDelivered => MentionResult::ValidNotDelivered,
+        rtk_wake::MentionStatus::NotNotified => MentionResult::Unresolved,
+    };
+    let mut compose = Compose::new(
+        record.space,
+        record.main_thread,
+        Payload::Control(ControlPayload::Domain {
+            name: MENTION_RESULT_CONTROL.into(),
+            body: rtk_codec::to_vec(&(message, result))?,
+        }),
+    );
+    compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
+    outbox::queue(ctx, compose)?;
+    Ok(())
+}
+
+/// Record a target's report on one of this principal's mentions: only a principal the message
+/// mentioned reports on it, and only to the message's author.
+fn record_mention_result(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    reporter: PrincipalId,
+    me: PrincipalId,
+    body: &[u8],
+) -> Result<()> {
+    let (message, result): (MessageRef, MentionResult) = rtk_codec::from_slice(body)?;
+    let Some(held) = receive::message(tx, message.space, message.seq)? else {
+        return Ok(());
+    };
+    if message.space != space || held.reference() != message || held.sender != me {
+        return Ok(());
+    }
+    let Some(plaintext) = receive::message_body(tx, message.space, message.seq)? else {
+        return Ok(());
+    };
+    let mut mentioned = false;
+    for mention in &SealedBody::from_plaintext(&plaintext)?.mentions {
+        mentioned |= crate::mention::members(tx, space, &mention.target)?.contains(&reporter);
+    }
+    if !mentioned {
+        return Ok(());
+    }
+    let mut key = seq_key(message.space, message.seq);
+    key.extend_from_slice(reporter.as_bytes());
+    tx.put(kind::MENTION_RESULT, &key, &result)
+}
+
+/// The persisted register writes of one space and name, replayed in sequence order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RegisterLog {
+    writes: Vec<(Seq, RegisterWrite, bool)>,
+}
+
+fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// A register write's message burned: the write is marked burned and its value cleared, so the
+/// register falls back to its previous valid write, or unset (§6.13).
+pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
+    let key = register_key(space, name);
+    let Some(mut log) = tx.get::<RegisterLog>(kind::REGISTER, &key)? else {
+        return Ok(());
+    };
+    for (at, write, burned) in &mut log.writes {
+        if *at == seq {
+            *burned = true;
+            write.value.clear();
+        }
+    }
+    tx.put(kind::REGISTER, &key, &log)
+}
+
+/// Replay a register's writes into `rtk-delivery`'s register machine: the current value is the
+/// latest valid write in sequence order, and a conditional write against a stale sequence is
+/// void (§6.13).
+fn register_state(log: &RegisterLog, name: &str) -> Register {
+    let mut register = Register::new(name);
+    for (seq, write, burned) in &log.writes {
+        if register.apply(*seq, write.clone(), Ok(())).is_ok() && *burned {
+            let _ = register.burn(*seq);
+        }
+    }
+    register
+}
+
+/// Apply the local effects of a sequenced message that passed validation (or this device's own
+/// accepted message). Returns a typed outcome for the sender's own entry when the effect was
+/// void (a lost conditional register write is `cas-conflict`).
+///
+/// A message imported from a stale bundle is history only (§5.1): it joins the history and the
+/// order-dependent state every member derives alike (threads, edits, registers, notices,
+/// reactions, locator keys, admission data), but nothing executable or authority-bearing comes
+/// of it: its request is never runnable, and no approval, claim, result, reconciliation or
+/// ceremony evidence in it counts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_sequenced(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    body: &SealedBody,
+    own: bool,
+    history_only: bool,
+) -> Result<Option<Outcome>> {
+    let message = annotation.statement.message_ref();
+    crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
+    crate::derivation::record(ctx, message, sender, &body.payload)?;
+    crate::attachment::record(ctx.tx, message, body)?;
+    if !header.statement.burn_class.is_per_principal() {
+        crate::search::index(ctx.tx, message, body)?;
+    }
+    crate::burn::track_quote(ctx.tx, message, body)?;
+    if own && !history_only {
+        undelivered_mentions(ctx.tx, &header.statement, body, message)?;
+    }
+    match &body.payload {
+        Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::rejoin::READMISSION_CONTROL if !history_only => {
+                crate::rejoin::record_readmission(
+                    ctx,
+                    record.space,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::derivation::CONSENT_CONTROL if !history_only => {
+                crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
+            }
+            crate::admission_key::RECEIVER_CONTROL | crate::admission_key::KEY_CONTROL
+                if !history_only =>
+            {
+                if let Err(error) =
+                    crate::admission_key::apply(ctx, record.space, sender, name, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::reporting::CONTROL if !history_only => {
+                crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            }
+            "rtk-sdk.disclosure" => {
+                crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
+            }
+            crate::mention::CONTROL if !history_only => {
+                crate::mention::apply(ctx, record, sender, bytes)?;
+            }
+            crate::verification::CONTROL if !history_only => {
+                crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
+            }
+            crate::authority::CONTROL if !history_only => {
+                if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
+                    return Ok(Some(error.outcome()));
+                }
+                crate::authority::apply(ctx, &mut record.clone(), bytes)?;
+            }
+            space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
+            space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
+                ctx,
+                record.space,
+                header.statement.sender_device,
+                bytes,
+            )?,
+            LOCATOR_KEY_CONTROL => {
+                // Every key is kept; a key becomes the one new locators use when it is the
+                // space's first, or a `space:admin` holder rotated to it (§6.12).
+                let first = current_locator_key(ctx.tx, record.space)?.is_none();
+                let rotation = record.policy.holds(sender, "space:admin");
+                record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
+            }
+            crate::andon::ANDON_CONTROL if !history_only => {
+                crate::andon::apply(ctx.tx, record, sender, bytes)?;
+            }
+            crate::approval::CEREMONY_CONTROL if !history_only => {
+                crate::approval::record_ceremony(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            MENTION_RESULT_CONTROL => {
+                let me = ctx.principal()?;
+                record_mention_result(ctx.tx, record.space, sender, me, bytes)?;
+            }
+            // This principal's own changes are written when made, so a late copy never
+            // overwrites a newer choice.
+            SUBSCRIPTION_CONTROL if !own && !history_only => {
+                let (thread, subscribed): (ThreadId, bool) = rtk_codec::from_slice(bytes)?;
+                ctx.tx.put(
+                    kind::THREAD_SUBSCRIPTION,
+                    &subscription_key(record.space, thread, sender),
+                    &subscribed,
+                )?;
+            }
+            SUBSCRIPTION_OFFER_CONTROL if !own && !history_only => {
+                let thread: ThreadId = rtk_codec::from_slice(bytes)?;
+                let me = ctx.principal()?;
+                let to_me = matches!(&header.statement.audience,
+                    Audience::Principals(principals) if principals.contains(&me));
+                if to_me && !subscribed(ctx.tx, record.space, thread, me)? {
+                    ctx.tx.put(
+                        kind::SUBSCRIPTION_OFFER,
+                        &space::thread_key(record.space, thread),
+                        &(sender, message),
+                    )?;
+                }
+            }
+            crate::effect::RECONCILIATION_CONTROL if !history_only => {
+                // A resolution that does not verify is not one; the message stays history.
+                if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a reconciliation");
+                }
+            }
+            _ => {}
+        },
+        Payload::Checkpoint(checkpoint) if !history_only => {
+            crate::verification::observe(
+                ctx,
+                rtk_kt::ComparisonArtifacts {
+                    checkpoint: checkpoint.clone(),
+                    kt_checkpoint: crate::verification::note(ctx.tx)?,
+                },
+            )?;
+        }
+        Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {
+            // The executor's sealed attempt copy (§10.3): non-authoritative, but what a
+            // replacement executor consults when the journal is in doubt.
+            crate::effect::receive_attempt_copy(
+                ctx,
+                record.space,
+                header.statement.sender_device,
+                attempt,
+            )?;
+        }
+        Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
+            ctx.tx
+                .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+        }
+        Payload::State(write) => {
+            let key = register_key(record.space, &write.register);
+            let mut log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+            let mut register = register_state(&log, &write.register);
+            let entitled = record.policy.holds(sender, "send");
+            let result = register.apply(
+                message.seq,
+                write.clone(),
+                if entitled {
+                    Ok(())
+                } else {
+                    Err(Outcome::PolicyDenied)
+                },
+            );
+            log.writes.push((message.seq, write.clone(), false));
+            ctx.tx.put(kind::REGISTER, &key, &log)?;
+            ctx.tx.put(
+                kind::REGISTER_INDEX,
+                &seq_key(record.space, message.seq),
+                &write.register,
+            )?;
+            if let Err(error) = result {
+                return Ok(own.then(|| error.outcome()));
+            }
+        }
+        Payload::Text(TextPayload {
+            supersedes: Some(target),
+            ..
+        }) => {
+            // An edit supersedes only its author's own text message (§6.5, §6.10).
+            if target.space == record.space
+                && let Some(mut held) = receive::message(ctx.tx, target.space, target.seq)?
+                && held.reference() == *target
+                && held.sender == sender
+                && held.header.statement.kind == Kind::Text
+                && target.seq < message.seq
+            {
+                held.superseded_by = Some(
+                    held.superseded_by
+                        .map_or(message.seq, |s| s.max(message.seq)),
+                );
+                ctx.tx
+                    .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
+            }
+        }
+        Payload::Request(request) => {
+            if let Err(error) =
+                crate::request::record(ctx.tx, annotation, header, sender, request, history_only)
+            {
+                // A request ID already held for another message is a conflicting identity:
+                // the first stands and this one is not executable.
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "refused a conflicting request identity");
+                return Ok(own.then(|| error.outcome()));
+            }
+            if let Some(key) = &body.effect_key
+                && !history_only
+            {
+                ctx.tx.put_with_secret(
+                    kind::EFFECT_KEY,
+                    &crate::request::key(record.space, header.statement.request_id),
+                    &message,
+                    Some(key.expose_secret()),
+                )?;
+            }
+        }
+        Payload::Result(result) if !history_only => {
+            crate::request::close(ctx.tx, &header.statement, result, message, ctx.now)?;
+        }
+        Payload::Approval(approval) if !history_only => {
+            crate::approval::record(
+                ctx.tx,
+                record.space,
+                message,
+                header.statement.sender_device,
+                sender,
+                approval,
+            )?;
+        }
+        Payload::Reaction(reaction) => {
+            // Reactions coalesce per principal and carry no authority (§6.9).
+            let mut key = seq_key(reaction.target.space, reaction.target.seq);
+            key.extend_from_slice(sender.as_bytes());
+            ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
+        }
+        Payload::Notice(notice) => {
+            match notice.supersedes {
+                // A cancellation: only by the notice's author or a holder of `space:admin`.
+                Some(target) if target.space == record.space => {
+                    let key = seq_key(target.space, target.seq);
+                    if let Some(mut pinned) = ctx.tx.get::<NoticeRecord>(kind::NOTICE, &key)?
+                        && pinned.message == target
+                        && (pinned.author == sender || record.policy.holds(sender, "space:admin"))
+                    {
+                        pinned.cancelled = true;
+                        ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                    }
+                }
+                Some(_) => {}
+                None if record.policy.holds(sender, "notice:post") => {
+                    ctx.tx.put_with_secret(
+                        kind::NOTICE,
+                        &seq_key(record.space, message.seq),
+                        &NoticeRecord {
+                            message,
+                            author: sender,
+                            scope: notice.scope.clone(),
+                            expiry: notice.expiry,
+                            cancelled: false,
+                        },
+                        Some(notice.text.as_bytes()),
+                    )?;
+                }
+                None => {}
+            }
+        }
+        // Progress renews its sender's claim; its note stays in the message alone.
+        Payload::Progress(_) if !history_only => {
+            crate::request::apply_claim(
+                ctx.tx,
+                &header.statement,
+                sender,
+                annotation.statement.delivered_at,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// The mentioner's own view of its mentions once the message is sequenced: a roster member the
+/// message does not reach (not in its explicit audience, or not following its thread) is
+/// `valid, not delivered` (§6.8).
+fn undelivered_mentions(
+    tx: &Tx<'_>,
+    header: &rtk_proto::PublicHeader,
+    body: &SealedBody,
+    message: MessageRef,
+) -> Result<()> {
+    for mention in &body.mentions {
+        for target in crate::mention::members(tx, message.space, &mention.target)? {
+            let delivered = match &header.audience {
+                Audience::Principals(principals) => principals.contains(&target),
+                Audience::ThreadSubscribers => subscribed(tx, header.space, header.thread, target)?,
+            };
+            if !delivered {
+                let mut key = seq_key(message.space, message.seq);
+                key.extend_from_slice(target.as_bytes());
+                tx.put(
+                    kind::MENTION_RESULT,
+                    &key,
+                    &MentionResult::ValidNotDelivered,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether this endpoint's principal is in a message's audience (§6.3): named in an explicit
+/// audience, or subscribed to the message's thread.
+pub(crate) fn addressed(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    header: &rtk_proto::PublicHeader,
+    me: PrincipalId,
+) -> Result<bool> {
+    Ok(match &header.audience {
+        Audience::Principals(principals) => principals.contains(&me),
+        Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread, me)?,
+    })
+}
+
+fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
+    let mut key = space::thread_key(space, thread);
+    key.extend_from_slice(principal.as_bytes());
+    key
+}
+
+/// Whether a member subscribes to a thread. Every member subscribes to every thread until it
+/// unsubscribes (§6.1: a thread is a subscription scope, not a read boundary).
+pub(crate) fn subscribed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(tx
+        .get::<bool>(
+            kind::THREAD_SUBSCRIPTION,
+            &subscription_key(space, thread, principal),
+        )?
+        .unwrap_or(true))
+}
+
+/// The approval statement this endpoint signs for `request` (§6.9). Requires `approval:sign`.
+fn approval_statement(
+    ctx: &Ctx<'_>,
+    request: &ApprovalRequest,
+    decision: ApprovalDecision,
+    expiry: Timestamp,
+) -> Result<Approval> {
+    let record = space::load(ctx.tx, request.space)?;
+    let principal = ctx.principal()?;
+    if !record.policy.holds(principal, "approval:sign") {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    Ok(Approval {
+        space_id: request.space,
+        policy_generation: record.policy.generation,
+        op_id: request.op.clone(),
+        op_digest: rtk_proto::operation_digest(&request.op, &request.args)?,
+        args_digest: rtk_proto::args_digest(&request.args)?,
+        scope_digest: request.scope.digest()?,
+        request_id: request.request,
+        request_generation: request.request_generation,
+        approver_principal: principal,
+        decision,
+        not_before: ctx.now,
+        expiry,
+    })
+}
+
+fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
+    let (id, key): (LocatorKeyId, [u8; 32]) = rtk_codec::from_slice(bytes)?;
+    let key = Zeroizing::new(key);
+    let mut storage_key = space.as_bytes().to_vec();
+    storage_key.extend_from_slice(&id.0);
+    // Members keep every locator key the space has had (append-only, §6.12).
+    if !tx.exists(kind::LOCATOR_KEY, &storage_key)? {
+        tx.put_with_secret(kind::LOCATOR_KEY, &storage_key, &id, Some(key.as_slice()))?;
+    }
+    if current {
+        tx.put(kind::LOCATOR_CURRENT, space.as_bytes(), &id)?;
+    }
+    Ok(())
+}
+
+/// The derived reply depth: the claimed depth checked against held ancestors (§6.7 rule 6).
+/// A reply's verified structure here (§6.7 rules 4 and 8).
+pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> Result<ReplyMeta> {
+    let Some(target) = body.reply_to else {
+        return Ok(ReplyMeta {
+            cross_thread: false,
+            depth: 0,
+            depth_verified: true,
+        });
+    };
+    let thread =
+        receive::message(tx, reply.space, reply.seq)?.map(|held| held.header.statement.thread);
+    let cross_thread = receive::message(tx, target.space, target.seq)?
+        .filter(|held| held.reference() == target)
+        .is_some_and(|held| Some(held.header.statement.thread) != thread);
+    let derived = derived_depth(tx, target)?;
+    Ok(ReplyMeta {
+        cross_thread,
+        depth: match derived {
+            Some(derived) => body
+                .reply_depth
+                .max(u32::try_from(derived).unwrap_or(u32::MAX)),
+            None => body.reply_depth,
+        },
+        depth_verified: derived.is_some_and(|depth| depth <= MAX_REPLY_ANCESTORS),
+    })
+}
+
+const MAX_REPLY_ANCESTORS: u64 = 64;
+
+/// At the traversal limit, return a lower bound for automatic-reply refusal, not a verified
+/// exact depth. Missing ancestors yield no bound (§6.7).
+fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
+    let mut depth = 0u64;
+    let mut current = Some(start);
+    while let Some(target) = current {
+        depth = depth.saturating_add(1);
+        if depth > MAX_REPLY_ANCESTORS {
+            return Ok(Some(depth));
+        }
+        let Some(held) = receive::message(tx, target.space, target.seq)? else {
+            return Ok(None);
+        };
+        if held.reference() != target {
+            return Ok(None);
+        }
+        let Some(plaintext) = receive::message_body(tx, target.space, target.seq)? else {
+            return Ok(None);
+        };
+        current = SealedBody::from_plaintext(&plaintext)?.reply_to;
+    }
+    Ok(Some(depth))
+}
+
+fn locator_aad(id: &LocatorKeyId) -> Vec<u8> {
+    let mut aad = b"ratatoskr.locator".to_vec();
+    aad.extend_from_slice(&id.0);
+    aad
+}
+
+impl Endpoint {
+    /// Configure this principal's consent manifest and operator allow-lists (§12.9, F3). A
+    /// later manifest must narrow the previous one; loosening needs a controller statement.
+    pub async fn configure_consent(
+        &self,
+        manifest: Option<ConsentManifest>,
+        policy: Option<AgentConsentPolicy>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let (old, _) = consent_config(ctx.tx)?;
+            if let Some(new) = &manifest {
+                if new.principal != principal {
+                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                if let Some(old) = &old {
+                    rtk_policy::validate_narrowing(old, new)?;
+                }
+                ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
+            }
+            if let Some(policy) = &policy {
+                ctx.tx.put(kind::SINGLETON, AGENT_POLICY, policy)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Send a text message: injected at recipients as untrusted data, never as authority.
+    pub async fn send_text(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+    ) -> Result<OutboxId> {
+        self.send(Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text,
+                supersedes: None,
+            }),
+        ))
+        .await
+    }
+
+    /// Reply to a message in the same space (§6.7), quoting `excerpt` from it when given. The
+    /// quote is checked here against the held target; the claimed depth is derived from held
+    /// ancestors. A quoting reply's header takes the target's burn class so it is never weaker.
+    pub async fn reply(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        excerpt: Option<String>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, target.space, target.seq)?
+                .filter(|held| held.reference() == target)
+                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            if held.status == MessageStatus::Burned {
+                return Ok(Err(Outcome::TargetBurned));
+            }
+            // The target's retention decision now: an elapsed trigger burns it here first.
+            if held.has_content()
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, target)?
+            {
+                return Ok(Err(outcome));
+            }
+            let depth = derived_depth(ctx.tx, target)?.unwrap_or(1);
+            let mut compose = Compose::new(
+                target.space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: None,
+                }),
+            );
+            compose.reply_to = Some(target);
+            compose.reply_depth = u32::try_from(depth).unwrap_or(u32::MAX);
+            if let Some(excerpt) = excerpt {
+                let body = receive::message_body(ctx.tx, target.space, target.seq)?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+                let body = SealedBody::from_plaintext(&body)?;
+                let excerpt = match &body.payload {
+                    // A secret envelope is never quoted: only its handle.
+                    Payload::Secret(secret) => Excerpt::SecretHandle(secret.handle.id()),
+                    Payload::Text(t) if t.text.contains(&excerpt) => Excerpt::Text(excerpt),
+                    _ => return Err(SdkError::Outcome(Outcome::QuoteNotInTarget)),
+                };
+                if body.derivative_policy.quote == rtk_proto::DerivativeValue::Deny {
+                    return Err(SdkError::Outcome(Outcome::QuoteDeniedByAuthor));
+                }
+                let excerpt_digest = rtk_retention::derivatives::excerpt_digest(&excerpt)?;
+                compose.quote = Some(Quote {
+                    excerpt,
+                    excerpt_digest,
+                });
+                compose.burn = Some(held.header.statement.burn_class.clone());
+            }
+            outbox::queue(ctx, compose).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// An automatic reply by an agent endpoint (§6.7 rule 6, C1): refused at the reply-depth
+    /// cap (the controller is asked instead), and on chains whose depth cannot be verified
+    /// limited to 4 automatic replies per sender per thread per 24 hours.
+    pub async fn auto_reply(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+    ) -> Result<OutboxId> {
+        let checked = self
+            .run(move |ctx| {
+                let held = receive::message(ctx.tx, target.space, target.seq)?
+                    .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+                let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+                // The chain's depth at the target: its claimed depth, and where every ancestor
+                // is held the derived one (the chain of held messages less the root).
+                let claimed = u64::from(SealedBody::from_plaintext(&plaintext)?.reply_depth);
+                let derived = derived_depth(ctx.tx, target)?;
+                rtk_wake::check_auto_reply_depth(
+                    claimed,
+                    derived.map(|d| d.saturating_sub(1)),
+                    rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
+                )?;
+                if derived.is_none() {
+                    let mut key = target.space.as_bytes().to_vec();
+                    key.extend_from_slice(held.sender.as_bytes());
+                    key.extend_from_slice(thread.as_bytes());
+                    let mut times: Vec<Timestamp> =
+                        ctx.tx.get(kind::AUTO_REPLY, &key)?.unwrap_or_default();
+                    let window = rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLY_WINDOW;
+                    times.retain(|at| ctx.now.saturating_since(*at) < window);
+                    if times.len() as u64 >= rtk_types::defaults::UNVERIFIED_DEPTH_AUTO_REPLIES {
+                        return Err(SdkError::Wake(rtk_wake::WakeError::ReplyDepthLimit));
+                    }
+                    times.push(ctx.now);
+                    ctx.tx.put(kind::AUTO_REPLY, &key, &times)?;
+                }
+                Ok(())
+            })
+            .await;
+        checked?;
+        self.reply(target, thread, text, None).await
+    }
+
+    /// Resolve a held reply against its target (§6.7): resolved, target-unavailable,
+    /// target-burned or target-mismatch, with the quote's rendering decided by `rtk-retention`.
+    pub async fn reply_state(&self, reply: MessageRef) -> Result<ReplyState> {
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, reply)? {
+                return Ok(Err(outcome));
+            }
+            reply_state(ctx, reply).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Edit a text message by superseding it (§6.5): only the author, only text. A typed
+    /// request is never edited; a changed request is a new request.
+    pub async fn edit(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, target.space, target.seq)?
+                .filter(|held| held.reference() == target)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.sender != ctx.principal()? || held.header.statement.kind != Kind::Text {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
+                return Ok(Err(outcome));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    target.space,
+                    thread,
+                    Payload::Text(TextPayload {
+                        text,
+                        supersedes: Some(target),
+                    }),
+                ),
+            )
+            .map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// The later message that superseded `message`, if any.
+    pub async fn superseded_by(&self, message: MessageRef) -> Result<Option<Seq>> {
+        self.run(move |ctx| {
+            Ok(receive::message(ctx.tx, message.space, message.seq)?.and_then(|m| m.superseded_by))
+        })
+        .await
+    }
+
+    /// Resolve a mention against the roster at the current epoch (§6.8): a principal outside
+    /// it is `mention-unresolved`, plain text that never notifies and never admits.
+    pub async fn resolve_mention(
+        &self,
+        space: SpaceId,
+        target: PrincipalId,
+    ) -> Result<MentionResult> {
+        let info = self.space_info(space).await?;
+        Ok(if info.members.contains(&target) {
+            MentionResult::Valid
+        } else {
+            MentionResult::Unresolved
+        })
+    }
+
+    /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
+    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
+    /// delivered`. Subscribing settles any offer to subscribe.
+    pub async fn set_subscription(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        subscribed: bool,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            ctx.tx.put(
+                kind::THREAD_SUBSCRIPTION,
+                &subscription_key(space, thread, me),
+                &subscribed,
+            )?;
+            if subscribed {
+                ctx.tx
+                    .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: SUBSCRIPTION_CONTROL.into(),
+                        body: rtk_codec::to_vec(&(thread, subscribed))?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Offer a member who does not follow `thread` a subscription to it (§6.8): a separate
+    /// act from the mention, sent to that member alone (the delivery audience grows by it).
+    /// It is not a mention, and it grants nothing.
+    pub async fn offer_subscription(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        principal: PrincipalId,
+    ) -> Result<OutboxId> {
+        let info = self.space_info(space).await?;
+        if !info.members.contains(&principal) {
+            return Err(SdkError::Outcome(Outcome::MentionUnresolved));
+        }
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let mut compose = Compose::new(
+                space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_OFFER_CONTROL.into(),
+                    body: rtk_codec::to_vec(&thread)?,
+                }),
+            );
+            compose.audience = Audience::Principals(BTreeSet::from([principal]));
+            outbox::queue(ctx, compose)
+        })
+        .await
+    }
+
+    /// The open offers to subscribe to a thread of `space`, with who offered each.
+    pub async fn subscription_offers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<(ThreadId, PrincipalId)>> {
+        self.run(move |ctx| {
+            let offers: Vec<(Vec<u8>, (PrincipalId, MessageRef))> =
+                ctx.tx.scan(kind::SUBSCRIPTION_OFFER, space.as_bytes())?;
+            let mut open = Vec::new();
+            for (key, (offerer, _)) in offers {
+                let thread: [u8; 16] = key
+                    .get(16..32)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(SdkError::Invalid("subscription offer key"))?;
+                open.push((ThreadId::from_bytes(thread), offerer));
+            }
+            Ok(open)
+        })
+        .await
+    }
+
+    /// The results of this principal's mentions in one of its own messages, per mentioned
+    /// principal: valid unless the target's endpoint reported otherwise (§6.8).
+    pub async fn mention_results(
+        &self,
+        message: MessageRef,
+    ) -> Result<Vec<(PrincipalId, MentionResult)>> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.sender == me)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                return Ok(Err(outcome));
+            }
+            let body = receive::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            let body = SealedBody::from_plaintext(&body)?;
+            let mut results = Vec::new();
+            for mention in &body.mentions {
+                for target in crate::mention::members(ctx.tx, message.space, &mention.target)? {
+                    let mut key = seq_key(message.space, message.seq);
+                    key.extend_from_slice(target.as_bytes());
+                    let result = ctx
+                        .tx
+                        .get::<MentionResult>(kind::MENTION_RESULT, &key)?
+                        .unwrap_or(MentionResult::Valid);
+                    results.push((target, result));
+                }
+            }
+            Ok(Ok(results))
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Whether a reply's verified target is this one of this principal's own messages: the
+    /// author's `replied-to` flag (§6.7), gone when the message burns.
+    pub async fn replied_to(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            ctx.tx
+                .exists(kind::REPLIED_TO, &seq_key(message.space, message.seq))
+        })
+        .await
+    }
+
+    /// Send text that mentions principals at the given byte ranges (§6.8). Mentions are sealed
+    /// in the body and resolved against the roster at this epoch; one that does not resolve
+    /// stays plain text and its result is `mention-unresolved`. A roster member who does not
+    /// follow the thread is `valid, not delivered` (offer it a subscription with
+    /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
+    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// [`mention_results`](Self::mention_results). A mention never grants wake.
+    pub async fn send_mentions(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        mentions: Vec<(PrincipalId, u32, u32)>,
+    ) -> Result<(OutboxId, Vec<MentionResult>)> {
+        let info = self.space_info(space).await?;
+        self.run_changed(move |ctx| {
+            let mut sealed = Vec::new();
+            let mut results = Vec::new();
+            for (principal, start, end) in mentions {
+                let in_text =
+                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
+                if !in_text {
+                    return Err(SdkError::Outcome(Outcome::Malformed));
+                }
+                if !info.members.contains(&principal) {
+                    results.push(MentionResult::Unresolved);
+                    continue;
+                }
+                sealed.push(Mention {
+                    target: MentionTarget::Principal(principal),
+                    start,
+                    end,
+                });
+                results.push(if subscribed(ctx.tx, space, thread, principal)? {
+                    MentionResult::Valid
+                } else {
+                    MentionResult::ValidNotDelivered
+                });
+            }
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: None,
+                }),
+            );
+            compose.mentions = sealed;
+            Ok((outbox::queue(ctx, compose)?, results))
+        })
+        .await
+    }
+
+    /// Send a typed request (§6.4): the registry's classes go in the header, a fresh 256-bit
+    /// `effect_key` in the sealed body for E2/E3 operations, the capability token in
+    /// `capability_ref`, and the lineage (hop count, ancestry) from the parent this endpoint
+    /// holds.
+    pub async fn request(&self, spec: RequestSpec) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget(spec, None).await
+    }
+    /// Claim the named budget in the header. A sender claim is not authority: every receiver
+    /// requires the matching broker-signed reservation before validating this request.
+    pub async fn request_with_budget(
+        &self,
+        spec: RequestSpec,
+        budget: Option<rtk_proto::BudgetClaim>,
+    ) -> Result<(OutboxId, RequestId)> {
+        self.run_changed(move |ctx| {
+            let descriptor = ctx.inner.registry.resolve(&spec.op);
+            if spec.deadline <= ctx.now {
+                return Err(SdkError::Outcome(Outcome::TimedOut));
+            }
+            let request_id = RequestId::from_bytes(ctx.random());
+            let parent = match spec.parent {
+                None => None,
+                Some(parent) => {
+                    let held = crate::request::load(ctx.tx, spec.space, parent)?
+                        .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+                    Some((
+                        parent,
+                        held.header.statement.ancestry_digest,
+                        held.header.statement.hop_count,
+                    ))
+                }
+            };
+            let external = matches!(
+                descriptor.effect_class,
+                rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3
+            );
+            let effect_key = external.then(|| EffectKey::generate(&mut *ctx.rng));
+            outbox::check_effect_key(Some(descriptor.effect_class), effect_key.is_some())?;
+            let mut compose = Compose::new(
+                spec.space,
+                spec.thread,
+                Payload::Request(RequestPayload {
+                    op: spec.op.clone(),
+                    args: spec.args,
+                    deadline: spec.deadline,
+                }),
+            );
+            compose.budget_claim = budget;
+            compose.audience = spec.audience;
+            compose.wake = spec.wake;
+            compose.wake_targets = spec.wake_targets;
+            compose.request = Some(RequestHeader {
+                request_id,
+                parent,
+                op_class: descriptor.op_class,
+                effect_class: Some(descriptor.effect_class),
+                capability: Some(spec.capability),
+                effect_key,
+            });
+            let id = outbox::queue(ctx, compose)?;
+            Ok((id, request_id))
+        })
+        .await
+    }
+
+    /// Report a request's result (§6.5, §6.7, §10.4): a sealed `result` message that names its
+    /// request through the public `parent_request` lineage and closes it with the `complete`
+    /// transition at the claim generation this device holds, so the broker and every member
+    /// fence it. Only the device holding the request's current claim can send it.
+    pub async fn send_result(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        status: ResultStatus,
+        output: Vec<u8>,
+    ) -> Result<OutboxId> {
+        let device = self.device();
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            let claim = held
+                .claim
+                .filter(|claim| claim.device == device)
+                .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+            if held.result.is_some() {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Result(ResultPayload {
+                    request,
+                    status,
+                    output,
+                }),
+            );
+            compose.request = Some(RequestHeader {
+                request_id: RequestId::from_bytes(ctx.random()),
+                parent: Some((
+                    request,
+                    held.header.statement.ancestry_digest,
+                    held.header.statement.hop_count,
+                )),
+                op_class: rtk_types::OpClass::Inform,
+                effect_class: None,
+                capability: None,
+                effect_key: None,
+            });
+            compose.state_change = Some((StateChange::Complete, claim.generation));
+            outbox::queue(ctx, compose)
+        })
+        .await
+    }
+
+    /// The result a held request received, if any.
+    pub async fn request_result(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<ResultStatus>> {
+        self.run(move |ctx| {
+            Ok(crate::request::load(ctx.tx, space, request)?
+                .and_then(|record| record.result.map(|(status, _)| status)))
+        })
+        .await
+    }
+
+    /// Write a register (§6.13): a `state` message whose name and value are sealed; with
+    /// `if_seq` the write is valid only if the register's current write is at that sequence.
+    /// The writer learns `cas-conflict` once the write is sequenced.
+    pub async fn write_register(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        register: String,
+        value: Vec<u8>,
+        if_seq: Option<Seq>,
+    ) -> Result<OutboxId> {
+        if register.is_empty() || register.len() > 256 {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
+        self.send(Compose::new(
+            space,
+            thread,
+            Payload::State(RegisterWrite {
+                register,
+                value,
+                if_seq,
+            }),
+        ))
+        .await
+    }
+
+    /// The register's current value: its latest valid write in sequence order.
+    pub async fn register(
+        &self,
+        space: SpaceId,
+        register: String,
+    ) -> Result<Option<RegisterValue>> {
+        self.run_changed(move |ctx| {
+            let key = register_key(space, &register);
+            // The current write's retention decision now: a write whose trigger elapsed burns
+            // here, and the register falls back to the write before it.
+            loop {
+                let log: RegisterLog = ctx.tx.get(kind::REGISTER, &key)?.unwrap_or_default();
+                let Some(current) = register_state(&log, &register).current().cloned() else {
+                    return Ok(Ok(None));
+                };
+                let Some(held) = receive::message(ctx.tx, space, current.seq)? else {
+                    return Ok(Ok(Some(RegisterValue {
+                        seq: current.seq,
+                        value: current.value,
+                    })));
+                };
+                match crate::dispatch::retention_gate(ctx, held.reference())? {
+                    Ok(()) => {
+                        return Ok(Ok(Some(RegisterValue {
+                            seq: current.seq,
+                            value: current.value,
+                        })));
+                    }
+                    Err(Outcome::TargetBurned) => continue,
+                    Err(outcome) => return Ok(Err(outcome)),
+                }
+            }
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
+    /// its typed arguments and the resolved scope, never from prose.
+    pub async fn request_approval(&self, request: ApprovalRequest) -> Result<OutboxId> {
+        self.send(Compose::new(
+            request.space,
+            request.thread,
+            Payload::ApprovalRequest(ApprovalRequestPayload {
+                op: request.op,
+                args: request.args,
+                scope: request.scope,
+                request_id: request.request,
+                request_generation: request.request_generation,
+            }),
+        ))
+        .await
+    }
+
+    /// The approval request for a held request (§6.9): its operation and typed arguments, and the
+    /// resolved immutable scope naming exactly the request message.
+    pub async fn approval_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<ApprovalRequest> {
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())? {
+                return Ok(Err(outcome));
+            }
+            let args = crate::request::args(ctx.tx, space, request)?
+                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            Ok(Ok(ApprovalRequest {
+                space,
+                thread: held.header.statement.thread,
+                request,
+                request_generation: crate::ceremony::REQUEST_GENERATION,
+                op: held.op.clone(),
+                args: args.to_vec(),
+                scope: crate::ceremony::operation_scope(&held.op, &args, held.message())?,
+            }))
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Approve (or reject) a typed operation (§6.9): the normative signed statement, bound to
+    /// the exact operation, arguments and resolved scope. An operation whose registry entry
+    /// requires a human decision gets `ceremony-required` with the proposal a conforming
+    /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
+    pub async fn approve(
+        &self,
+        request: ApprovalRequest,
+        decision: ApprovalDecision,
+        expiry: Timestamp,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
+            let descriptor = ctx.inner.registry.resolve(&request.op);
+            if descriptor.ceremony_required {
+                // Proposed and kept; the machine path refuses (committed, so the proposal stays).
+                return Ok(Err(crate::ceremony::require(
+                    ctx,
+                    crate::ceremony::TypedDecision::HumanApproval(
+                        crate::ceremony::HumanApprovalDecision {
+                            approval,
+                            schema: descriptor.args_schema_id,
+                            args: request.args.clone(),
+                            scope: request.scope.clone(),
+                        },
+                    ),
+                    expiry.saturating_since(ctx.now),
+                )?));
+            }
+            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            Ok(Ok(outbox::queue(
+                ctx,
+                Compose::new(request.space, request.thread, Payload::Approval(signed)),
+            )?))
+        })
+        .await?
+    }
+
+    /// Complete a human-required approval with the human's ceremony confirmation (§20.1, F1):
+    /// the confirmation must sign the digest of exactly this library's rendering of the
+    /// proposal, come from an active device of this principal on a separated channel (a CC-3
+    /// shell gets `separation-required`), within the proposal's lifetime. The approval and the
+    /// ceremony evidence go to the space together, so the executor can check both.
+    pub async fn approve_with_ceremony(
+        &self,
+        proposal: rtk_types::ProposalId,
+        confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let pending = crate::ceremony::pending(ctx.tx, proposal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let crate::ceremony::TypedDecision::HumanApproval(decision) =
+                crate::ceremony::decision(&pending)?
+            else {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            };
+            crate::ceremony::separated_device(
+                ctx,
+                decision.approval.approver_principal,
+                confirmation.statement.device,
+            )?;
+            let approval = decision.approval;
+            let principal = ctx.principal()?;
+            let devices = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .device_set(ctx.now)?;
+            crate::ceremony::complete(
+                &pending,
+                &confirmation,
+                &devices,
+                crate::ceremony::Separation::Required,
+                ctx.now,
+            )?;
+            let space = approval.space_id;
+            let thread = space::load(ctx.tx, space)?.main_thread;
+            let signed = Signed::sign(approval, ctx.inner.keys.signing())?;
+            let evidence = crate::approval::CeremonyEvidence {
+                approval: signed.digest()?,
+                signed_approval: signed.clone(),
+                proposal: crate::ceremony::compact_approval(&pending)?,
+                confirmation,
+            };
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: crate::approval::CEREMONY_CONTROL.into(),
+                        body: rtk_codec::to_vec(&evidence)?,
+                    }),
+                ),
+            )?;
+            let id = outbox::queue(ctx, Compose::new(space, thread, Payload::Approval(signed)))?;
+            ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// React to a message (§6.9): no authority, no wake; per principal the latest token counts.
+    pub async fn react(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        token: ReactionToken,
+    ) -> Result<OutboxId> {
+        let mut compose = Compose::new(
+            target.space,
+            thread,
+            Payload::Reaction(Reaction { target, token }),
+        );
+        compose.wake = WakeLevel::None;
+        self.send(compose).await
+    }
+
+    /// How many principals reacted to `target` with `token`.
+    pub async fn reactions(&self, target: MessageRef, token: ReactionToken) -> Result<usize> {
+        self.run(move |ctx| {
+            let all: Vec<(Vec<u8>, ReactionToken)> = ctx
+                .tx
+                .scan(kind::REACTION, &seq_key(target.space, target.seq))?;
+            Ok(all.into_iter().filter(|(_, t)| *t == token).count())
+        })
+        .await
+    }
+
+    /// Claim a role-addressed request under a lease with fencing generation `generation`
+    /// (§6.6, §14.2): a `progress` message carrying the `claim` state change.
+    pub async fn claim(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.progress_change(
+            space,
+            thread,
+            request,
+            "claimed".into(),
+            StateChange::Claim,
+            generation,
+        )
+        .await
+    }
+
+    /// Report progress on a claimed request; it renews the claim's lease and never wakes.
+    pub async fn progress(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.progress_change(space, thread, request, note, StateChange::Renew, generation)
+            .await
+    }
+
+    async fn progress_change(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        change: StateChange,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let held = crate::request::require(ctx.tx, space, request)?;
+            if held.history_only {
+                return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            // A claim is the first step toward executing: never on a request whose content
+            // is burned, or whose trigger elapsed (it burns here first).
+            if change == StateChange::Claim
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())?
+            {
+                return Ok(Err(outcome));
+            }
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Progress(ProgressPayload { request, note }),
+            );
+            compose.state_change = Some((change, generation));
+            compose.request = Some(RequestHeader {
+                request_id: request,
+                parent: None,
+                op_class: rtk_types::OpClass::Inform,
+                effect_class: None,
+                capability: None,
+                effect_key: None,
+            });
+            outbox::queue(ctx, compose).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
+    /// entries go here and nowhere else.
+    pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| receive::burn_copy(ctx, message.space, message.seq))
+            .await
+    }
+
+    /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,
+    /// header_digest})` with the key ID as associated data, in its native form
+    /// `ratatoskr:loc/<key-id>.<sealed>` (see [`web_locator`] for the web form). It carries no
+    /// content and no authority. A typed request's message makes a `request` locator.
+    pub async fn create_locator(&self, message: MessageRef) -> Result<String> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.has_content()
+                && let Err(outcome) = crate::dispatch::retention_gate(ctx, message)?
+            {
+                return Ok(Err(outcome));
+            }
+            let kind = if held.header.statement.kind == Kind::Request {
+                LocatorKind::Request
+            } else {
+                LocatorKind::Message
+            };
+            seal_locator(ctx, message.space, kind, message.seq, message.header_digest).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// A locator to a thread (§6.12): its announcement message, or the space's main thread.
+    pub async fn create_thread_locator(&self, space: SpaceId, thread: ThreadId) -> Result<String> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let (seq, digest) = if thread == record.main_thread {
+                (Seq(0), HeaderDigest::from_bytes([0; 32]))
+            } else {
+                let origin: MessageRef = ctx
+                    .tx
+                    .get(kind::THREAD_ORIGIN, &space::thread_key(space, thread))?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                (origin.seq, origin.header_digest)
+            };
+            seal_locator(ctx, space, LocatorKind::Thread, seq, digest)
+        })
+        .await
+    }
+
+    /// A locator to the space itself (§6.12).
+    pub async fn create_space_locator(&self, space: SpaceId) -> Result<String> {
+        self.run_changed(move |ctx| {
+            space::load(ctx.tx, space)?;
+            seal_locator(
+                ctx,
+                space,
+                LocatorKind::Space,
+                Seq(0),
+                HeaderDigest::from_bytes([0; 32]),
+            )
+        })
+        .await
+    }
+
+    /// Resolve a locator locally (§6.12): `resolved`, `superseded` (open the latest version,
+    /// marked edited), or the refusals `target-burned`, `target-mismatch` and the uniform
+    /// `not-visible`. It never wakes, fetches, consumes or authorizes anything.
+    pub async fn resolve_locator(&self, locator: String) -> Result<LocatorResolution> {
+        self.run_changed(move |ctx| match resolve_locator(ctx, &locator) {
+            // A burn the gate decided is committed before the refusal.
+            Err(SdkError::Outcome(outcome)) => Ok(Err(outcome)),
+            other => other.map(Ok),
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Rotate a space's locator key (§6.12): requires `space:admin`. New locators use the new
+    /// key; members keep every key the space has had, so old locators still resolve.
+    pub async fn rotate_locator_key(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "space:admin") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            new_locator_key(ctx, &record)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Post a notice (§14.7), the specified derivation behind a pin (§6.10): scoped, expiring,
+    /// retained like any notice and burned with its class. Requires `notice:post`.
+    pub async fn post_notice(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        scope: String,
+        expiry: Timestamp,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "notice:post") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text,
+                        scope,
+                        expiry,
+                        supersedes: None,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Unpin: cancel a notice. Only its author or a holder of `space:admin` can (§6.10).
+    pub async fn cancel_notice(&self, notice: MessageRef, thread: ThreadId) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, notice.space)?;
+            let me = ctx.principal()?;
+            let pinned = ctx
+                .tx
+                .get::<NoticeRecord>(kind::NOTICE, &seq_key(notice.space, notice.seq))?
+                .filter(|pinned| pinned.message == notice)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if pinned.author != me && !record.policy.holds(me, "space:admin") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    notice.space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text: String::new(),
+                        scope: pinned.scope,
+                        expiry: ctx.now,
+                        supersedes: Some(notice),
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// The notices in force in a space: not expired, not cancelled, not burned.
+    pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
+        self.run_changed(move |ctx| {
+            let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
+            let mut active = Vec::new();
+            for (key, notice) in all {
+                if notice.cancelled || notice.expiry <= ctx.now {
+                    continue;
+                }
+                // Each notice message's retention decision now; a burn removes the notice.
+                if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
+                    continue;
+                }
+                let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
+                    continue;
+                };
+                active.push(NoticeView {
+                    message: notice.message,
+                    author: notice.author,
+                    text: String::from_utf8_lossy(&text).into_owned(),
+                    scope: notice.scope,
+                    expiry: notice.expiry,
+                });
+            }
+            Ok(active)
+        })
+        .await
+    }
+
+    /// Delete a message: an author-initiated burn (§6.10, §8.4). The author holds `burn` on its
+    /// own messages; others need `burn` in the space. The signed request goes to the space's
+    /// sequencer, which decides the burn and publishes it in the burn feed; every endpoint,
+    /// this one included, deletes its copy when it applies the feed.
+    pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, message.space)?;
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let me = ctx.principal()?;
+            if held.sender != me && !record.policy.holds(me, "burn") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            Ok(Signed::sign(
+                BurnRequest {
+                    target: message,
+                    requester: ctx.inner.device,
+                    requested_at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?)
+        })
+        .await
+    }
+
+    /// Send a `defect-report` (§11.8) to the principal that owns the target, woken at normal.
+    pub async fn report_defect(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        owner: PrincipalId,
+        report: DefectReport,
+    ) -> Result<OutboxId> {
+        let mut compose = Compose::new(space, thread, Payload::DefectReport(report));
+        compose.audience = Audience::Principals(BTreeSet::from([owner]));
+        compose.wake = WakeLevel::Normal;
+        compose.wake_targets = BTreeSet::from([owner]);
+        self.send(compose).await
+    }
+
+    /// Set an endpoint-local reminder (§6.10): stored and fired on this endpoint only, never
+    /// failed over to another device, and gone with this device.
+    pub async fn set_reminder(&self, at: Timestamp, note: String) -> Result<ReminderId> {
+        self.run(move |ctx| {
+            let id = ReminderId(ctx.random());
+            ctx.tx.put(
+                kind::REMINDER,
+                &id.0,
+                &ReminderRecord {
+                    at,
+                    note,
+                    fired_at: None,
+                },
+            )?;
+            Ok(id)
+        })
+        .await
+    }
+
+    /// Fire every reminder that is due. One that came due while the endpoint was not running
+    /// fires at the next check, marked `late`.
+    pub async fn due_reminders(&self) -> Result<Vec<Reminder>> {
+        self.run(|ctx| {
+            let all: Vec<(Vec<u8>, ReminderRecord)> = ctx.tx.scan(kind::REMINDER, &[])?;
+            let mut due = Vec::new();
+            for (key, mut record) in all {
+                if record.fired_at.is_some() || record.at > ctx.now {
+                    continue;
+                }
+                record.fired_at = Some(ctx.now);
+                ctx.tx.put(kind::REMINDER, &key, &record)?;
+                let id: [u8; 16] = key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| SdkError::Invalid("reminder id"))?;
+                due.push(Reminder {
+                    id: ReminderId(id),
+                    at: record.at,
+                    late: ctx.now.saturating_since(record.at) > REMINDER_LATE,
+                    note: record.note,
+                });
+            }
+            Ok(due)
+        })
+        .await
+    }
+}
+
+/// How late a reminder may fire and still be on time.
+const REMINDER_LATE: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
+
+/// An endpoint-local reminder's ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReminderId(pub [u8; 16]);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReminderRecord {
+    at: Timestamp,
+    note: String,
+    fired_at: Option<Timestamp>,
+}
+
+/// A reminder that fired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reminder {
+    /// Its ID.
+    pub id: ReminderId,
+    /// When it was due.
+    pub at: Timestamp,
+    /// What it says.
+    pub note: String,
+    /// Whether it fired late (the endpoint was not running when it came due).
+    pub late: bool,
+}
+
+/// A notice as members hold it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NoticeRecord {
+    message: MessageRef,
+    author: PrincipalId,
+    scope: String,
+    expiry: Timestamp,
+    cancelled: bool,
+}
+
+/// A notice in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeView {
+    /// The notice message.
+    pub message: MessageRef,
+    /// Its author.
+    pub author: PrincipalId,
+    /// The notice.
+    pub text: String,
+    /// Where it applies.
+    pub scope: String,
+    /// When it expires.
+    pub expiry: Timestamp,
+}
+
+/// How a locator resolved (§6.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocatorResolution {
+    /// The holder can see the target and the digest matches: open it in place.
+    Resolved(MessageRef),
+    /// The target was edited: open the latest version, marked as edited.
+    Superseded {
+        /// The located message.
+        original: MessageRef,
+        /// The latest valid version: the end of its edit chain.
+        latest: MessageRef,
+    },
+    /// A thread locator: open the thread.
+    Thread {
+        /// The space.
+        space: SpaceId,
+        /// The thread.
+        thread: ThreadId,
+    },
+    /// A space locator: open the space.
+    Space(SpaceId),
+}
+
+/// Create and distribute a new locator key for a space; members keep every key it has had.
+fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let body = new_locator_key_body(ctx, record.space)?;
+    outbox::queue(
+        ctx,
+        Compose::new(
+            record.space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LOCATOR_KEY_CONTROL.into(),
+                body: body.to_vec(),
+            }),
+        ),
+    )?;
+    Ok(())
+}
+
+/// A fresh locator key recorded as the space's current one; the encoded `(id, key)`.
+fn new_locator_key_body(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Zeroizing<Vec<u8>>> {
+    let id = LocatorKeyId(ctx.random());
+    let key: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
+    let body = Zeroizing::new(rtk_codec::to_vec(&(id, *key))?);
+    record_locator_key(ctx.tx, space, &body, true)?;
+    Ok(body)
+}
+
+/// The locator key a space is created with (§6.12): its members receive it with their
+/// admission, so every member seals locators under one current key.
+pub(crate) fn initial_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    new_locator_key_body(ctx, space).map(|_| ())
+}
+
+/// After an admission, send the current locator key again so the newcomer holds it (§6.12).
+pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some((id, key)) = current_locator_key(ctx.tx, space)? else {
+        return Ok(());
+    };
+    let record = space::load(ctx.tx, space)?;
+    let key: [u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: LOCATOR_KEY_CONTROL.into(),
+                body: body.to_vec(),
+            }),
+        ),
+    )?;
+    Ok(())
+}
+
+fn current_locator_key(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<(LocatorKeyId, Zeroizing<Vec<u8>>)>> {
+    let Some(id) = tx.get::<LocatorKeyId>(kind::LOCATOR_CURRENT, space.as_bytes())? else {
+        return Ok(None);
+    };
+    let mut storage_key = space.as_bytes().to_vec();
+    storage_key.extend_from_slice(&id.0);
+    Ok(tx
+        .get_secret(kind::LOCATOR_KEY, &storage_key)?
+        .map(|key| (id, key)))
+}
+
+/// Seal `{space, kind, seq, header_digest}` under the space's current locator key. A member
+/// that has not received the key yet waits for it (`policy-input-stale`); no member mints a
+/// key of its own, so concurrent first uses agree.
+fn seal_locator(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    kind: LocatorKind,
+    seq: Seq,
+    header_digest: HeaderDigest,
+) -> Result<String> {
+    let (id, key) =
+        current_locator_key(ctx.tx, space)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    let target = LocatorTarget {
+        space,
+        kind,
+        seq,
+        header_digest,
+    };
+    let key: [u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| SdkError::Invalid("locator key"))?;
+    let nonce = AeadNonce::random(&mut *ctx.rng);
+    let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
+        &nonce,
+        &locator_aad(&id),
+        &rtk_codec::to_vec(&target)?,
+    )?;
+    let mut bytes = nonce.0.to_vec();
+    bytes.extend_from_slice(&sealed);
+    Ok(format!(
+        "{LOCATOR_NATIVE}{}",
+        encode_locator(&Locator {
+            key_id: id,
+            sealed: bytes,
+        })
+    ))
+}
+
+/// The native form's prefix (§6.12).
+const LOCATOR_NATIVE: &str = "ratatoskr:loc/";
+/// The web form's path; the locator rides in the fragment.
+const LOCATOR_WEB_PATH: &str = "/r#";
+/// Longest locator text parsed.
+const MAX_LOCATOR_LEN: usize = 4096;
+
+/// `<key-id>.<sealed>`, each base64url without padding.
+fn encode_locator(locator: &Locator) -> String {
+    format!(
+        "{}.{}",
+        data_encoding::BASE64URL_NOPAD.encode(&locator.key_id.0),
+        data_encoding::BASE64URL_NOPAD.encode(&locator.sealed)
+    )
+}
+
+/// A locator in its native form `ratatoskr:loc/<key-id>.<sealed>` or its web form
+/// `https://<home-broker>/r#<key-id>.<sealed>`.
+fn decode_locator(text: &str) -> Option<Locator> {
+    if text.len() > MAX_LOCATOR_LEN {
+        return None;
+    }
+    let body = match text.strip_prefix(LOCATOR_NATIVE) {
+        Some(body) => body,
+        None => {
+            let rest = text.strip_prefix("https://")?;
+            let (host, body) = rest.split_once(LOCATOR_WEB_PATH)?;
+            if host.is_empty() || host.contains(['/', '?', '#']) {
+                return None;
+            }
+            body
+        }
+    };
+    let (id, sealed) = body.split_once('.')?;
+    let id: [u8; 16] = data_encoding::BASE64URL_NOPAD
+        .decode(id.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()?;
+    let sealed = data_encoding::BASE64URL_NOPAD
+        .decode(sealed.as_bytes())
+        .ok()?;
+    Some(Locator {
+        key_id: LocatorKeyId(id),
+        sealed,
+    })
+}
+
+/// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole
+/// locator rides in the fragment, which never reaches the server (§6.12, §13.4).
+pub fn web_locator(locator: &str, home_broker: &str) -> Result<String> {
+    let parsed = decode_locator(locator).ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let host = home_broker
+        .strip_prefix("https://")
+        .filter(|host| !host.is_empty() && !host.contains(['/', '?', '#']))
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    Ok(format!(
+        "https://{host}{LOCATOR_WEB_PATH}{}",
+        encode_locator(&parsed)
+    ))
+}
+
+fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+    let not_visible = || SdkError::Outcome(Outcome::NotVisible);
+    let locator = decode_locator(text).ok_or_else(not_visible)?;
+    // Find the key by ID in any space this endpoint is a member of.
+    let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
+    let (storage_key, _) = keys
+        .into_iter()
+        .find(|(_, id)| *id == locator.key_id)
+        .ok_or_else(not_visible)?;
+    let key = ctx
+        .tx
+        .get_secret(kind::LOCATOR_KEY, &storage_key)?
+        .ok_or_else(not_visible)?;
+    let key: [u8; 32] = key.as_slice().try_into().map_err(|_| not_visible())?;
+    let nonce_len = rtk_crypto::AEAD_NONCE_LEN;
+    let (nonce, sealed) = locator
+        .sealed
+        .split_at_checked(nonce_len)
+        .ok_or_else(not_visible)?;
+    let nonce: [u8; rtk_crypto::AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| not_visible())?;
+    let plaintext = AeadKey::from_bytes(Zeroizing::new(key))
+        .open(&AeadNonce(nonce), &locator_aad(&locator.key_id), sealed)
+        .map_err(|_| not_visible())?;
+    let target: LocatorTarget = rtk_codec::from_slice(&plaintext).map_err(|_| not_visible())?;
+    // A member who received the target: the space is held, and not left.
+    let record = space::find(ctx.tx, target.space)?
+        .filter(|record| record.state != space::SpaceState::Removed)
+        .ok_or_else(not_visible)?;
+    let zero = HeaderDigest::from_bytes([0; 32]);
+    match target.kind {
+        LocatorKind::Space if target.seq == Seq(0) && target.header_digest == zero => {
+            return Ok(LocatorResolution::Space(target.space));
+        }
+        LocatorKind::Thread if target.seq == Seq(0) && target.header_digest == zero => {
+            return Ok(LocatorResolution::Thread {
+                space: target.space,
+                thread: record.main_thread,
+            });
+        }
+        LocatorKind::Space => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
+        _ => {}
+    }
+    let held = receive::message(ctx.tx, target.space, target.seq)?.ok_or_else(not_visible)?;
+    // Header possession is not receipt of the target (§6.12). A burned body retains its
+    // authenticated sender certificate; metadata-only burn notices never acquire one.
+    if !(held.has_content()
+        || (held.status == MessageStatus::Burned && held.sender_certificate.is_some()))
+    {
+        return Err(not_visible());
+    }
+    if held.status == MessageStatus::Burned {
+        return Err(SdkError::Outcome(Outcome::TargetBurned));
+    }
+    if held.reference().header_digest != target.header_digest {
+        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+    }
+    if held.has_content() {
+        crate::dispatch::retention_gate(ctx, held.reference())?.map_err(SdkError::Outcome)?;
+    }
+    if target.kind == LocatorKind::Thread {
+        // A thread's locator names its announcement.
+        let body = receive::message_body(ctx.tx, target.space, target.seq)?
+            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        let thread = match SealedBody::from_plaintext(&body)?.payload {
+            Payload::Control(ControlPayload::Domain { name, body })
+                if name == space::THREAD_CONTROL =>
+            {
+                rtk_codec::from_slice::<space::ThreadAnnouncement>(&body)?.thread
+            }
+            _ => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
+        };
+        return Ok(LocatorResolution::Thread {
+            space: target.space,
+            thread,
+        });
+    }
+    Ok(match latest_version(ctx, &held)? {
+        Some(latest) => LocatorResolution::Superseded {
+            original: held.reference(),
+            latest,
+        },
+        None => LocatorResolution::Resolved(held.reference()),
+    })
+}
+
+/// Edit chains followed at most this far (each step is one keyed read).
+const MAX_EDIT_CHAIN: usize = 10_000;
+
+/// The latest valid version of an edited message (§6.10, §6.12): its supersede chain followed
+/// to the end, passing over versions burned or hidden here (their metadata rows keep the
+/// chain). None when no later version is valid.
+fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option<MessageRef>> {
+    let space = held.reference().space;
+    let mut latest = None;
+    let mut next = held.superseded_by;
+    for _ in 0..MAX_EDIT_CHAIN {
+        let Some(seq) = next else {
+            break;
+        };
+        let Some(version) = receive::message(ctx.tx, space, seq)? else {
+            break;
+        };
+        if version.sender != held.sender {
+            break;
+        }
+        if version.has_content()
+            && crate::dispatch::retention_gate(ctx, version.reference())?.is_ok()
+        {
+            latest = Some(version.reference());
+        }
+        next = version.superseded_by;
+    }
+    Ok(latest)
+}
+
+pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState> {
+    let held = receive::message(ctx.tx, reply.space, reply.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let plaintext = receive::message_body(ctx.tx, reply.space, reply.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let body = SealedBody::from_plaintext(&plaintext)?;
+    let target = body.reply_to.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if target.space != reply.space {
+        return Ok(ReplyState::TargetMismatch);
+    }
+    // The excerpt was dropped when its target burned; the marker is checked before anything
+    // else, so nothing re-materializes it (spec 04 rules 16–17).
+    if crate::burn::redacted(ctx.tx, reply)? {
+        return Ok(ReplyState::TargetBurned);
+    }
+    let record = space::load(ctx.tx, reply.space)?;
+    let feed: rtk_retention::feed::BurnFeed = ctx
+        .tx
+        .get(kind::BURN_FEED, reply.space.as_bytes())?
+        .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(reply.space));
+    // Redaction markers live in this endpoint's store and were checked above.
+    let managed = rtk_retention::derivatives::ManagedQuotes::default();
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let target_held = receive::message(ctx.tx, target.space, target.seq)?;
+    if let Some(held_target) = &target_held {
+        if held_target.reference().header_digest != target.header_digest {
+            return Ok(ReplyState::TargetMismatch);
+        }
+        if held_target.status == MessageStatus::Burned {
+            return Ok(ReplyState::TargetBurned);
+        }
+        // The target's own retention decision now: an elapsed trigger burns it here (and with
+        // it this reply's excerpt); a hidden target lends no excerpt.
+        if held_target.has_content() {
+            match crate::dispatch::retention_gate(ctx, target)? {
+                Ok(()) => {}
+                Err(Outcome::TargetBurned) => return Ok(ReplyState::TargetBurned),
+                Err(_) => return Ok(ReplyState::TargetUnavailable(None)),
+            }
+        }
+    }
+    let target_body = match &target_held {
+        Some(_) => receive::message_body(ctx.tx, target.space, target.seq)?
+            .map(|p| SealedBody::from_plaintext(&p))
+            .transpose()?,
+        None => None,
+    };
+    let reply_class = rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: held.header.statement.burn_class.clone(),
+        retention: held.header.statement.retention_class,
+    };
+    let held_target = match (&target_held, &target_body) {
+        (Some(message), Some(body)) => Some(rtk_retention::derivatives::HeldTarget {
+            message: rtk_retention::integrity::SequencedHeader {
+                header: &message.header,
+                annotation: &message.annotation,
+            },
+            body,
+            local_copy: None,
+        }),
+        _ => None,
+    };
+    let rendering = rtk_retention::derivatives::render_quote(
+        rtk_retention::derivatives::QuoteContext {
+            reply: &reply_class,
+            target,
+            quote: body.quote.as_ref(),
+            held: held_target,
+            feed: &feed,
+            managed: &managed,
+            max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+            devices: &roster,
+            broker_key: &ctx.inner.trust.broker,
+        },
+        ctx.now,
+    );
+    let _ = record;
+    let text = body.quote.as_ref().map(|q| match &q.excerpt {
+        Excerpt::Text(text) => text.clone(),
+        Excerpt::SecretHandle(id) => format!("[secret {}]", id.to_bare_string()),
+    });
+    Ok(match rendering {
+        Ok(rtk_retention::derivatives::QuoteRendering::Bare) => ReplyState::Resolved(None),
+        Ok(rtk_retention::derivatives::QuoteRendering::Verified) => {
+            ReplyState::Resolved(text.map(Quoted::Verified))
+        }
+        Ok(rtk_retention::derivatives::QuoteRendering::Unverified) => {
+            ReplyState::TargetUnavailable(text.map(Quoted::Unverified))
+        }
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetBurned)) => {
+            ReplyState::TargetBurned
+        }
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch)) => {
+            ReplyState::TargetMismatch
+        }
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetUnavailable)) => {
+            ReplyState::TargetUnavailable(None)
+        }
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(outcome)) => {
+            if target_held.is_some() {
+                ReplyState::Resolved(Some(Quoted::Hidden(outcome)))
+            } else {
+                ReplyState::TargetUnavailable(Some(Quoted::Hidden(outcome)))
+            }
+        }
+        Err(error) => return Err(error.into()),
+    })
+}

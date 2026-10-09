@@ -1,0 +1,477 @@
+//! Recovery and safe rejoin (§4.6): an endpoint restored from a disk snapshot finds its key
+//! store's monotonic counter ahead of its database, discards and never uses its restored MLS
+//! state, rejoins with a fresh leaf (Remove(old) + Add(new) by an `invite` holder, consent-gated
+//! like any admission), and starts no E2/E3 work until its feeds are resynchronized. A restore
+//! that took the key store back too is caught by the endpoint's own messages coming back from
+//! the broker; a view recorded after the snapshot is never usable again.
+
+mod common;
+
+use common::{Member, WAIT, direct_space, eventually, introduce};
+use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPayload};
+use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceState, StartupState};
+use rtk_types::{BurnClass, BurnTrigger, HasOutcome, Outcome};
+
+#[tokio::test]
+async fn startup_process_child() {
+    let Some(dir) = std::env::var_os("RTK_SDK_STARTUP_PROBE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let machine = rtk_crypto::MachineId::detect().unwrap();
+    let unlock = rtk_crypto::MachineKey::load_or_create(&dir.join("machine-key")).unwrap();
+    let keys = rtk_crypto::FileKeyStore::open(
+        &dir.join("keys"),
+        rtk_crypto::Unlock::MachineKey(&unlock),
+        &machine,
+    )
+    .unwrap();
+    let pki = common::system_pki();
+    let mut config = pki.config(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()), 3972);
+    config.keystore = std::sync::Arc::new(keys);
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(dir.join("restored.db")).unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.startup_state(), StartupState::Synchronizing);
+    assert_eq!(
+        endpoint
+            .require_fresh_authority()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: endpoint.device(),
+            nonce: challenge.nonce,
+            generation: challenge.local.statement.generation + 1,
+            at: pki.now(),
+            epochs: challenge
+                .local
+                .statement
+                .epochs
+                .into_iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .synchronize_startup(evidence, Vec::new())
+            .await
+            .unwrap(),
+        StartupState::Restored
+    );
+    for space in endpoint.spaces().await.unwrap() {
+        let info = endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Rejoining);
+        assert!(info.devices.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_new_process_rejects_a_whole_machine_snapshot_before_using_its_ratchet() {
+    use rtk_crypto::KeyStore;
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 3971, PrincipalKind::Human).await;
+    member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let unlock = rtk_crypto::MachineKey::load_or_create(&dir.path().join("machine-key")).unwrap();
+    {
+        let keys = rtk_crypto::FileKeyStore::create(
+            &dir.path().join("keys"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            rtk_crypto::Argon2Params::default(),
+            &rtk_crypto::MachineId::detect().unwrap(),
+        )
+        .unwrap();
+        keys.put_signing_key(
+            rtk_sdk::DEVICE_KEY,
+            &member
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        keys.put_agreement_key(
+            rtk_sdk::WRAP_KEY,
+            &member
+                .keystore
+                .agreement_key(rtk_sdk::WRAP_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        while keys.state_counter() < member.keystore.state_counter() {
+            keys.advance_state_counter().unwrap();
+        }
+    }
+    std::fs::write(dir.path().join("restored.db"), member.snapshot()).unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "startup_process_child", "--nocapture"])
+        .env("RTK_SDK_STARTUP_PROBE", dir.path())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(WAIT, child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_reopened_database_needs_fresh_signed_evidence_before_mls_can_run() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 3901, PrincipalKind::Human).await;
+    let _space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let recorded = member.endpoint.device_state().await.unwrap().statement;
+    let endpoint = rtk_sdk::Endpoint::open(
+        rtk_store::EndpointStore::open(&member.db).unwrap(),
+        pki.config(member.keystore.clone(), 3902),
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.startup_state(), StartupState::Synchronizing);
+    assert_eq!(
+        endpoint
+            .require_fresh_authority()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(
+        endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo
+            )
+            .await
+            .is_err(),
+        "uncompared state must never advance a ratchet"
+    );
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    let evidence = rtk_proto::Signed::sign(
+        rtk_sdk::StartupEvidence {
+            device: recorded.device,
+            nonce: challenge.nonce,
+            generation: recorded.generation,
+            at: pki.now(),
+            epochs: recorded
+                .epochs
+                .iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space: *space,
+                    epoch: *epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .synchronize_startup(evidence.clone(), Vec::new())
+            .await
+            .unwrap(),
+        StartupState::Normal
+    );
+    assert!(
+        endpoint
+            .synchronize_startup(evidence, Vec::new())
+            .await
+            .is_err(),
+        "a startup response is single-use"
+    );
+    endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+}
+
+async fn restored_rejoin_case<P, J>(
+    pki: &common::Pki,
+    broker: &common::TestBroker<P, J>,
+    deny_contact: bool,
+) where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = rtk_testkit::TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    let network = common::loopback_network(&ca, pki.clock.clone(), &[port]);
+    let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/")).unwrap();
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            network.clone(),
+            destination.clone(),
+            rtk_net::Limits::default(),
+        )
+    };
+
+    let alice = Member::enroll(pki, 121, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(pki, 122, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let snapshot = bob.snapshot();
+
+    // Bob keeps working after the snapshot: his state generation and his key store's
+    // monotonic counter move on.
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "after the snapshot".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    b.close().await;
+
+    // The disk comes back from the snapshot.
+    bob.restore(pki, &snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Rejoining);
+    assert!(info.devices.is_empty(), "no restored MLS state is used");
+    assert!(bob.endpoint.resync_pending().await.unwrap());
+    // Nothing is sealed under the discarded ratchet.
+    assert!(
+        bob.endpoint
+            .send_text(space, thread, "x".into())
+            .await
+            .is_ok()
+    );
+
+    let b = BrokerClient::start(bob.endpoint.clone(), connector());
+    b.connected(WAIT).await.unwrap();
+    let request = bob
+        .endpoint
+        .rejoin_request(space, alice.principal)
+        .await
+        .unwrap();
+    let removal = alice.endpoint.readmit_remove(&request).await.unwrap();
+    a.wait_accepted(removal, WAIT).await.unwrap();
+    let pending = alice.endpoint.readmit_add(request).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    if deny_contact {
+        bob.narrow_consent(
+            pki,
+            vec![
+                rtk_proto::ConsentRule::new(
+                    rtk_proto::ConsentSubject::Anyone,
+                    rtk_proto::ConsentAction::Contact,
+                    rtk_proto::ConsentDecision::Deny,
+                    None,
+                    rtk_proto::ConsentScope::Global,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ],
+            &[
+                rtk_proto::ConsentAction::Contact,
+                rtk_proto::ConsentAction::Admission,
+                rtk_proto::ConsentAction::Dispatch,
+                rtk_proto::ConsentAction::Wake,
+            ],
+        )
+        .await;
+        assert!(
+            bob.endpoint.accept_welcome(welcome).await.is_err(),
+            "rejoin never overrides a current contact denial"
+        );
+        a.close().await;
+        b.close().await;
+        return;
+    }
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+    assert_eq!(
+        info.epoch,
+        alice.endpoint.space_info(space).await.unwrap().epoch
+    );
+    assert!(info.devices.contains(&bob.device));
+
+    // Messages flow again under the fresh leaf.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "welcome back".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    let dispatched = bob.endpoint.dispatch(message).await.unwrap();
+    match dispatched.message_value.payload() {
+        DispatchPayload::Content(Payload::Text(text)) => assert_eq!(text.text, "welcome back"),
+        other => panic!("unexpected payload {other:?}"),
+    }
+
+    // E2/E3 work stays blocked until the feeds are resynchronized after the restore.
+    assert!(matches!(
+        bob.endpoint.complete_resync().await,
+        Err(SdkError::Outcome(Outcome::PolicyInputStale))
+    ));
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    assert!(bob.endpoint.complete_resync().await.is_err());
+    broker.replay_evidence(&bob.endpoint, space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    assert!(!bob.endpoint.resync_pending().await.unwrap());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoint_restored_from_a_snapshot_rejoins_with_a_fresh_leaf() {
+    let pki = common::system_pki();
+    for deny in [false, true] {
+        let broker = pki.sqlite_broker();
+        restored_rejoin_case(&pki, &broker, deny).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_direct_space_rejoins_with_current_consent_on_postgresql() {
+    let pki = common::system_pki();
+    for deny in [false, true] {
+        let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+            return;
+        };
+        restored_rejoin_case(&pki, &broker, deny).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_machine_restore_is_caught_by_the_endpoints_own_messages() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 131, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 132, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    // The database and the key store are snapshotted together.
+    let (snapshot, keystore) = bob.snapshot_with_keystore();
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "sent after the snapshot".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    b.close().await;
+
+    // Both come back: authenticated broker evidence catches the rollback before MLS is used.
+    bob.restore_with_keystore(&pki, &snapshot, keystore).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    // The broker shows Bob his own message, which his state does not know: a restore.
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.startup_state() == StartupState::Restored
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Rejoining
+    );
+    assert!(bob.endpoint.resync_pending().await.unwrap());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_recorded_after_a_snapshot_is_never_usable_again_after_its_restore() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 141, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 142, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "view once".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    b.close().await;
+    let snapshot = bob.snapshot();
+    bob.endpoint.dispatch(message).await.unwrap();
+    bob.endpoint.acknowledge(message).await.unwrap();
+
+    // The disk comes back from before the view: the view moved the monotonic generation.
+    bob.restore(&pki, &snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+    assert_eq!(entry.state, InboxState::ViewConsumedUnconfirmed);
+    assert_eq!(
+        bob.endpoint.dispatch(message).await.unwrap_err().outcome(),
+        Outcome::ViewConsumedUnconfirmed
+    );
+    a.close().await;
+}

@@ -1,0 +1,246 @@
+//! Authenticated startup comparisons (§4.6): restored MLS state is unusable until the broker
+//! answers a fresh challenge and the comparison includes available peer observations.
+use crate::endpoint::{Ctx, Endpoint, with_mls_read};
+use crate::store::kind;
+use crate::{Result, SdkError, StartupState};
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_mls::Group;
+use rtk_proto::{Signed, Statement};
+use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// Device-signed monotonic state registered with the broker at every send/commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceState {
+    /// Register owner.
+    pub device: DeviceId,
+    /// Monotonic endpoint generation.
+    pub generation: u64,
+    /// Local MLS epochs; no keys or ratchets are included.
+    pub epochs: Vec<(SpaceId, u64)>,
+}
+impl Statement for DeviceState {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.device-state", KeyClass::Device)
+    }
+}
+/// A fresh request for the broker's device-generation record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupChallenge {
+    /// Unpredictable challenge, renewed after every restart.
+    pub nonce: [u8; 32],
+    /// Device-signed local state for registration and comparison.
+    pub local: Signed<DeviceState>,
+}
+/// A broker's explanation of an epoch gap, checked before using the local ratchet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochObservation {
+    /// Space scope.
+    pub space: SpaceId,
+    /// Current sequenced epoch.
+    pub epoch: u64,
+    /// Pending handshake messages accounting for the gap.
+    pub queued_handshakes: u64,
+}
+/// A peer's independently authenticated observation of this device's registered generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerGeneration {
+    /// Common space in which the observation was made.
+    pub space: SpaceId,
+    /// Observing member device.
+    pub observer: DeviceId,
+    /// Device whose generation was observed.
+    pub device: DeviceId,
+    /// Highest signed generation the observer holds.
+    pub generation: u64,
+}
+impl Statement for PeerGeneration {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.peer-generation", KeyClass::Device)
+    }
+}
+/// Broker-authenticated startup response. Transport assembly supplies this before MLS resumes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupEvidence {
+    /// Queried device.
+    pub device: DeviceId,
+    /// Fresh challenge it answers.
+    pub nonce: [u8; 32],
+    /// Broker's highest recorded device generation.
+    pub generation: u64,
+    /// Observation time, covered by the broker signature.
+    pub at: Timestamp,
+    /// Every locally held operational space must be covered.
+    pub epochs: Vec<EpochObservation>,
+}
+impl Statement for StartupEvidence {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.startup-evidence", KeyClass::Broker)
+    }
+}
+const CHALLENGE: &[u8] = b"startup-challenge";
+
+pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
+    if *ctx
+        .inner
+        .startup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        == StartupState::Synchronizing
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Signed state for the broker's monotonic register. Service assembly registers it with
+    /// every accepted send and commit; it contains no secret material.
+    pub async fn device_state(&self) -> Result<Signed<DeviceState>> {
+        self.run(|ctx| {
+            let mut epochs = Vec::new();
+            for space in crate::space::all(ctx.tx)? {
+                if space.state == crate::SpaceState::Active {
+                    let epoch = with_mls_read(ctx, |p, v| {
+                        Ok(Group::from_space(space.space).info(p, v)?.epoch)
+                    })?;
+                    epochs.push((space.space, epoch));
+                }
+            }
+            Ok(Signed::sign(
+                DeviceState {
+                    device: ctx.inner.device,
+                    generation: ctx.local()?.generation,
+                    epochs,
+                },
+                ctx.inner.keys.signing(),
+            )?)
+        })
+        .await
+    }
+
+    /// Obtain a new challenge after opening a database. Until its signed response verifies,
+    /// outbound encryption, inbound decryption, dispatch and external actions stay blocked.
+    pub async fn startup_challenge(&self) -> Result<StartupChallenge> {
+        let local = self.device_state().await?;
+        self.run(move |ctx| {
+            let nonce = ctx.random();
+            ctx.tx.put(kind::SINGLETON, CHALLENGE, &nonce)?;
+            Ok(StartupChallenge { nonce, local })
+        })
+        .await
+    }
+
+    /// Compare authenticated broker, hardware and peer evidence before using a reopened MLS
+    /// database. A whole-machine rollback is detected even when its keystore rolled back too.
+    pub async fn synchronize_startup(
+        &self,
+        evidence: Signed<StartupEvidence>,
+        peers: Vec<Signed<PeerGeneration>>,
+    ) -> Result<StartupState> {
+        let local = self.device_state().await?.statement;
+        self.run_changed(move |ctx| {
+            let value = evidence.verify(&ctx.inner.trust.broker)?;
+            let nonce: [u8; 32] = ctx
+                .tx
+                .get(kind::SINGLETON, CHALLENGE)?
+                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+            if value.device != ctx.inner.device
+                || value.nonce != nonce
+                || value.at > ctx.now
+                || ctx.now.saturating_since(value.at)
+                    > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            let mut peer_generation = None;
+            for peer in peers {
+                let p = &peer.statement;
+                let principal = crate::facts::principal_of(ctx.tx, p.observer)
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let space = crate::space::load(ctx.tx, p.space)?;
+                if p.device != ctx.inner.device
+                    || p.observer == p.device
+                    || !space.policy.holds(principal, "read")
+                {
+                    return Err(SdkError::Outcome(Outcome::NotAdmitted));
+                }
+                peer.verify(&crate::facts::device_key(
+                    ctx.tx, ctx.now, principal, p.observer,
+                )?)?;
+                peer_generation = Some(peer_generation.unwrap_or(0).max(p.generation));
+            }
+            let identity = ctx.identity()?;
+            let active = crate::facts::device_key(
+                ctx.tx,
+                ctx.now,
+                identity.credential.statement.principal_id,
+                ctx.inner.device,
+            )
+            .is_ok();
+            let mut decision = rtk_identity::SafeRejoinDecision::Normal;
+            let epochs = if local.epochs.is_empty() {
+                vec![(None, 0)]
+            } else {
+                local.epochs.iter().map(|(s, e)| (Some(*s), *e)).collect()
+            };
+            for (space, epoch) in epochs {
+                let observation = space
+                    .map(|space| {
+                        value
+                            .epochs
+                            .iter()
+                            .find(|e| e.space == space)
+                            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+                    })
+                    .transpose()?;
+                let next = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
+                    local_generation: local.generation,
+                    broker_generation: value.generation,
+                    hardware_counter: Some(ctx.inner.keystore.state_counter()),
+                    local_epoch: epoch,
+                    broker_epoch: observation.map_or(0, |e| e.epoch),
+                    queued_handshakes: observation.map_or(0, |e| e.queued_handshakes),
+                    checkpoint_generation: peer_generation,
+                    key_status: if active {
+                        rtk_identity::KeyAdmissionStatus::Active
+                    } else {
+                        rtk_identity::KeyAdmissionStatus::Revoked
+                    },
+                })?;
+                if next != rtk_identity::SafeRejoinDecision::Normal {
+                    decision = next;
+                    break;
+                }
+            }
+            let state = match decision {
+                rtk_identity::SafeRejoinDecision::Normal => {
+                    if crate::rejoin::rejoin_state(ctx.tx)?.detected_at.is_some() {
+                        StartupState::Restored
+                    } else {
+                        StartupState::Normal
+                    }
+                }
+                rtk_identity::SafeRejoinDecision::BrokerRegressed => {
+                    ctx.inner
+                        .regressed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    StartupState::Synchronizing
+                }
+                rtk_identity::SafeRejoinDecision::Restored
+                | rtk_identity::SafeRejoinDecision::ReadmissionRequired => {
+                    crate::rejoin::restored_by_evidence(ctx)?;
+                    if active {
+                        StartupState::Restored
+                    } else {
+                        StartupState::ReadmissionRequired
+                    }
+                }
+            };
+            ctx.startup_change.set(Some(state));
+            ctx.tx.delete(kind::SINGLETON, CHALLENGE)?;
+            Ok(state)
+        })
+        .await
+    }
+}

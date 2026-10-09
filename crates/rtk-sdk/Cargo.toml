@@ -9,6 +9,49 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-retention.workspace = true
+rtk-wake.workspace = true
+rtk-delivery.workspace = true
+rtk-mls.workspace = true
+rtk-store.workspace = true
+rtk-net.workspace = true
+rtk-kt.workspace = true
+rtk-labels.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+futures.workspace = true
+http.workspace = true
+rusqlite.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+rtk-testkit.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-store-pg.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
+proptest.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
 
 [lints]
 workspace = true

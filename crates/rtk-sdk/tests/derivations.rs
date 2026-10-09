@@ -1,0 +1,478 @@
+//! Complete cross-post/projection path: consent, ceremony, durable effect, separately keyed
+//! delivery and source burn. The blob binding uses real TLS on both broker store backends.
+mod common;
+use common::{Member, Pki, WAIT, eventually, introduce, join};
+use rtk_policy::{Right, SpaceTemplate};
+use rtk_proto::{
+    ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, DerivativeValue, Payload,
+    PrincipalKind, TextPayload,
+};
+use rtk_sdk::{
+    AuthorityRules, BrokerClient, Compose, EffectOutcome, EffectRunner, ExportSelection,
+    RequestSpec, SdkError, SpaceKind,
+};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
+use std::collections::BTreeSet;
+
+async fn derivatives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let alice = Member::enroll(pki, 6101, PrincipalKind::Human).await;
+    let bob = Member::enroll(pki, 6102, PrincipalKind::Human).await;
+    let carol = Member::enroll(pki, 6103, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let source = bob
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &bob, &b, &alice, source).await;
+    let destination = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(pki, &alice, &a, &carol, destination).await;
+    let source_thread = bob.endpoint.space_info(source).await.unwrap().main_thread;
+    let thread = alice
+        .endpoint
+        .space_info(destination)
+        .await
+        .unwrap()
+        .main_thread;
+    let rights: BTreeSet<Right> = [
+        "read",
+        "send",
+        "claim",
+        "approval:sign",
+        "approval:verify",
+        "declassify",
+        "project",
+    ]
+    .into_iter()
+    .map(|r| Right::new(r).unwrap())
+    .collect();
+    let id = bob
+        .endpoint
+        .publish_authority(
+            source,
+            alice.principal,
+            AuthorityRules {
+                rights: Some(rights.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    // Explicit author consent is required, and the message policy remains independently binding.
+    let id = bob
+        .endpoint
+        .publish_derivative_consent(source, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let blobs = common::blobs::Blobs::start(pki).await;
+    let data = b"projection attachment canary".repeat(4000);
+    let attachment = bob
+        .endpoint
+        .prepare_attachment(
+            source,
+            std::io::Cursor::new(data.clone()),
+            "data.txt".into(),
+            "text/plain".into(),
+            data.len() as u64,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let source_hash = attachment.info().ciphertext_hash;
+    let mut compose = Compose::new(
+        source,
+        source_thread,
+        Payload::Text(TextPayload {
+            text: "selected source".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.project = DerivativeValue::Allow;
+    compose.derivative_policy.cross_post = DerivativeValue::Allow;
+    compose.attachments.push(attachment);
+    let id = bob.endpoint.send(compose).await.unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    let message = bob.endpoint.sent_ref(id).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut plan = ExportSelection {
+        sources: vec![message],
+        destination,
+        thread,
+        selection_rule: "the explicitly selected source".into(),
+        audience: [alice.principal, carol.principal].into_iter().collect(),
+        projection: true,
+    };
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(plan.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "bare project and declassify rights do not authorize an unscoped disclosure"
+    );
+    let id = bob
+        .endpoint
+        .publish_authority(
+            source,
+            alice.principal,
+            AuthorityRules {
+                rights: Some(rights),
+                export_grants: ["project", "declassify"]
+                    .into_iter()
+                    .map(|right| rtk_sdk::ExportGrant {
+                        right: Right::new(right).unwrap(),
+                        source_thread: Some(source_thread),
+                        destination,
+                        audience: plan.audience.clone(),
+                        issued_at: pki.now(),
+                        expiry: pki.now().saturating_add(DurationMs::from_mins(10)),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut wrong_audience = plan.clone();
+    wrong_audience.audience.remove(&carol.principal);
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(wrong_audience)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let other_thread = bob
+        .endpoint
+        .create_thread(source, "outside the grant".into())
+        .await
+        .unwrap();
+    let id = bob
+        .endpoint
+        .send_text(source, other_thread, "outside source scope".into())
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let mut wrong_source = plan.clone();
+    wrong_source.sources = vec![bob.endpoint.sent_ref(id).await.unwrap()];
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(wrong_source)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system(plan.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    // The signed manifest and sealed body share one aggregate limit across all sources.
+    // The first source has one attachment; these sources take the total to 64, then 65.
+    let small_data = b"bounded projection attachment";
+    let mut extra_sources = Vec::new();
+    for count in [63, 1] {
+        let mut compose = Compose::new(
+            source,
+            source_thread,
+            Payload::Text(TextPayload {
+                text: format!("source with {count} attachments"),
+                supersedes: None,
+            }),
+        );
+        compose.derivative_policy.project = DerivativeValue::Allow;
+        for index in 0..count {
+            compose.attachments.push(
+                bob.endpoint
+                    .prepare_attachment(
+                        source,
+                        std::io::Cursor::new(small_data.to_vec()),
+                        format!("part-{index}.txt"),
+                        "text/plain".into(),
+                        small_data.len() as u64,
+                        &blobs,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let id = bob.endpoint.send(compose).await.unwrap();
+        let seq = b.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+        })
+        .await;
+        extra_sources.push(bob.endpoint.sent_ref(id).await.unwrap());
+    }
+    let mut oversized = plan.clone();
+    oversized.sources.extend(&extra_sources);
+    assert_eq!(
+        alice
+            .endpoint
+            .export_system_with_blobs(oversized, data.len() as u64, &blobs)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Malformed,
+        "65 attachments across valid sources are refused before exporting"
+    );
+    plan.sources.push(extra_sources[0]);
+    let system = alice
+        .endpoint
+        .export_system_with_blobs(plan.clone(), data.len() as u64, &blobs)
+        .await
+        .unwrap();
+    let capability = bob
+        .endpoint
+        .grant_capability(
+            source,
+            bob.endpoint.device_key(),
+            [Right::new("declassify").unwrap()].into_iter().collect(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let (id, request) = bob
+        .endpoint
+        .request(RequestSpec {
+            space: source,
+            thread: source_thread,
+            op: "fork".into(),
+            args: rtk_codec::to_vec(&plan).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let seq = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let runner = EffectRunner::new(alice.endpoint.clone());
+    runner
+        .claim(&a, source, request, Generation(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        runner
+            .run(&a, source, request, &system)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let ask = alice
+        .endpoint
+        .approval_request(source, request)
+        .await
+        .unwrap();
+    let SdkError::CeremonyRequired(proposal) = alice
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            pki.now().saturating_add(DurationMs::from_mins(10)),
+        )
+        .await
+        .unwrap_err()
+    else {
+        panic!("ceremony required")
+    };
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = alice.endpoint.proposal(proposal).await.unwrap();
+    let confirmed = alice
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let id = alice
+        .endpoint
+        .approve_with_ceremony(proposal, confirmed)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let EffectOutcome::Done { response, .. } =
+        runner.run(&a, source, request, &system).await.unwrap()
+    else {
+        panic!("export must complete")
+    };
+    let exported: rtk_sdk::OutboxId = rtk_codec::from_slice(&response.body).unwrap();
+    let seq = a.wait_accepted(exported, WAIT).await.unwrap();
+    let copy = alice.endpoint.sent_ref(exported).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(destination).await.unwrap().cursor >= seq
+    })
+    .await;
+    let content = carol.endpoint.derived_content(copy).await.unwrap();
+    assert_eq!(content.manifest.statement.selection, plan);
+    assert_eq!(content.manifest.statement.attachments.len(), 64);
+    assert_eq!(content.payloads.len(), 2);
+    content
+        .manifest
+        .verify(&alice.endpoint.device_key())
+        .unwrap();
+    assert!(matches!(&content.payloads[0], Payload::Text(t) if t.text == "selected source"));
+    assert_ne!(
+        content.manifest.statement.attachments[0].ciphertext_hash,
+        source_hash
+    );
+    assert_eq!(
+        &*carol
+            .endpoint
+            .read_attachment(copy, 0, data.len() as u64, &blobs)
+            .await
+            .unwrap(),
+        &data
+    );
+    assert_eq!(
+        &*carol
+            .endpoint
+            .read_attachment(copy, 63, small_data.len() as u64, &blobs)
+            .await
+            .unwrap(),
+        small_data
+    );
+    assert!(!blobs.has_plaintext(b"projection attachment canary"));
+    carol.endpoint.burn_local(copy).await.unwrap();
+    assert!(carol.endpoint.projection_manifest(copy).await.is_err());
+    assert!(
+        !carol
+            .snapshot()
+            .windows(32)
+            .any(|bytes| bytes == content.manifest.statement.content_digest),
+        "burn removes the recipient's digest oracle as well as its message"
+    );
+
+    let EffectOutcome::Done {
+        response: repeated, ..
+    } = runner.run(&a, source, request, &system).await.unwrap()
+    else {
+        panic!("export remains complete");
+    };
+    // The idempotency contract is the same destination copy. A concurrent erasure update
+    // from Carol may legitimately advance the space cursor without creating another copy.
+    assert_eq!(
+        rtk_codec::from_slice::<rtk_sdk::OutboxId>(&repeated.body).unwrap(),
+        exported
+    );
+    assert_eq!(alice.endpoint.sent_ref(exported).await.unwrap(), copy);
+    alice.endpoint.burn_local(message).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .derived_content(copy)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    // The projector has erased its copy, but the retained destination reference lets the
+    // broker driver propagate a global source burn through the ordinary signed burn API.
+    let inventory = alice
+        .endpoint
+        .projection_inventory(source, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].message, copy);
+    assert_eq!(inventory[0].sources, plan.sources);
+    assert!(
+        !alice
+            .snapshot()
+            .windows(32)
+            .any(|bytes| bytes == content.manifest.statement.content_digest),
+        "the projector retains routing references, not a content-derived manifest"
+    );
+    let burn = alice
+        .endpoint
+        .request_burn(inventory[0].message)
+        .await
+        .unwrap();
+    burn.verify(&alice.endpoint.device_key()).unwrap();
+    assert_eq!(burn.statement.target, copy);
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projections_on_sqlite() {
+    let pki = common::system_pki();
+    derivatives(&pki, &pki.sqlite_broker()).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projections_on_postgresql() {
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    derivatives(&pki, &broker).await;
+}

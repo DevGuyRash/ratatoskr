@@ -1,0 +1,805 @@
+//! The endpoint: its key store, private database, clock, randomness and trust anchors (§4.1,
+//! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rtk_crypto::{ComputePool, KeyStore, Rng, SigningKey, VerifyingKey};
+use rtk_env::Clock;
+use rtk_identity::{
+    EnrollmentProof, EnrollmentTicket, EnrollmentToken, IdentityAuthorityKeyCertificate, OrgRoot,
+};
+use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
+use rtk_policy::OperationRegistry;
+use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
+use rtk_store::EndpointStore;
+use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::error::{Result, SdkError};
+use crate::facts::{self, PrincipalFacts};
+use crate::keys::{DeviceKeys, SealedLocal};
+use crate::rejoin::{self, StartupState};
+use crate::store::{Db, Tx, kind};
+
+/// What an endpoint needs that is not its own state.
+pub struct EndpointConfig {
+    /// Where the device key, the local wrap key and the monotonic state counter live.
+    pub keystore: Arc<dyn KeyStore>,
+    /// The only source of decision time.
+    pub clock: Arc<dyn Clock>,
+    /// The only source of randomness (`OsRng` in production, a seeded RNG in tests).
+    pub rng: Box<dyn Rng + Send>,
+    /// The bounded pool every transaction and every CPU-bound crypto step runs on.
+    pub pool: Arc<ComputePool>,
+    /// The release-attested approved MLS suites.
+    pub profiles: ApprovedProfiles,
+    /// Pinned keys.
+    pub trust: TrustAnchors,
+    /// The deployment's operation registry: the core operations and the namespaced extension
+    /// operations it declares, each with its classes (§6.4, §10.2). Members of a space check
+    /// each other's headers against it, so they share one.
+    pub operations: OperationRegistry,
+    /// Wake budgets at this endpoint (§11.5).
+    pub wake: crate::dispatch::WakeLimits,
+}
+
+/// Keys the endpoint trusts without asking anyone.
+#[derive(Clone, Debug)]
+pub struct TrustAnchors {
+    /// Pinned KT log and witness authority, shared by every admission.
+    pub kt: crate::facts::KtTrust,
+    /// Pinned org roots; credentials verify through their identity-authority certificates.
+    pub org_roots: Vec<OrgRoot>,
+    /// The home broker's key: it signs annotations, broker receipts and session challenges.
+    pub broker: VerifyingKey,
+    /// Release signers for built-in space templates.
+    pub release_signers: Vec<VerifyingKey>,
+}
+
+impl TrustAnchors {
+    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
+        self.org_roots
+            .iter()
+            .find(|root| root.org() == org)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+    }
+}
+
+/// This device's installed identity: its certificate, who signed it, and its principal's
+/// credential with the identity-authority key that issued it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    /// The device certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The key that signed the certificate (the admitting device or recovery signer).
+    pub certificate_signer: VerifyingKey,
+    /// The principal credential.
+    pub credential: Signed<PrincipalCredential>,
+    /// The identity-authority key that signed the credential, certified by a pinned root.
+    pub authority: IdentityAuthorityKeyCertificate,
+}
+
+/// The persisted device record: its ID, the sealed MLS seed, and the monotonic state
+/// generation registered with the broker at every send and commit (§4.6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LocalDevice {
+    pub device: DeviceId,
+    pub seed: SealedLocal,
+    pub generation: u64,
+}
+
+pub(crate) const LOCAL: &[u8] = b"local";
+pub(crate) const IDENTITY: &[u8] = b"identity";
+
+pub(crate) struct Inner {
+    pub db: Db,
+    pub keystore: Arc<dyn KeyStore>,
+    pub keys: DeviceKeys,
+    pub device: DeviceId,
+    pub clock: Arc<dyn Clock>,
+    rng: Mutex<Box<dyn Rng + Send>>,
+    pub crypto: RustCrypto,
+    pub profiles: ApprovedProfiles,
+    pub supported: BTreeSet<CapabilityId>,
+    pub registry: OperationRegistry,
+    pub trust: TrustAnchors,
+    pub changes: watch::Sender<u64>,
+    pub startup: Mutex<StartupState>,
+    /// Set when a broker's record was found behind this endpoint's state.
+    pub regressed: std::sync::atomic::AtomicBool,
+    /// One execution lock per effect, shared by every runner of this endpoint.
+    pub effect_locks: crate::effect::EffectLocks,
+    /// Wake state that lasts across dispatches.
+    pub wake: Mutex<crate::dispatch::WakeRuntime>,
+}
+
+/// One endpoint. Cheap to clone; every clone shares the same database and keys.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub(crate) inner: Arc<Inner>,
+    // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
+    // make a worker drop and join the ComputePool thread it is currently running on.
+    pub(crate) pool: Arc<ComputePool>,
+}
+
+/// One live endpoint transaction with everything a decision needs.
+pub(crate) struct Ctx<'a> {
+    pub inner: &'a Inner,
+    pub tx: &'a Tx<'a>,
+    pub now: Timestamp,
+    pub rng: &'a mut dyn Rng,
+    /// Publish a startup transition only after its corresponding database transaction commits.
+    pub startup_change: std::cell::Cell<Option<StartupState>>,
+}
+
+impl Ctx<'_> {
+    /// The installed identity, or `not-admitted` before enrollment completes.
+    pub fn identity(&self) -> Result<Identity> {
+        self.tx
+            .get(kind::SINGLETON, IDENTITY)?
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+    }
+
+    pub fn principal(&self) -> Result<PrincipalId> {
+        Ok(self.identity()?.certificate.statement.principal)
+    }
+
+    pub fn local(&self) -> Result<LocalDevice> {
+        self.tx
+            .get(kind::SINGLETON, LOCAL)?
+            .ok_or(SdkError::Invalid("endpoint has no device record"))
+    }
+
+    /// Advance and return the monotonic state generation (§4.6): written here, then the key
+    /// store's counter catches up after the transaction commits.
+    pub fn next_generation(&self) -> Result<u64> {
+        let mut local = self.local()?;
+        local.generation = local
+            .generation
+            .checked_add(1)
+            .ok_or(SdkError::Invalid("generation overflow"))?;
+        self.tx.put(kind::SINGLETON, LOCAL, &local)?;
+        Ok(local.generation)
+    }
+
+    pub fn random<const N: usize>(&mut self) -> [u8; N] {
+        let mut bytes = [0u8; N];
+        self.rng.fill_bytes(&mut bytes);
+        bytes
+    }
+}
+
+/// Run `apply` with the MLS provider over this transaction and the validation inputs: the
+/// certificate check authenticates a certificate against the recorded device-set chain of its
+/// principal (§4.3 check (a)).
+pub(crate) fn with_mls<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    with_mls_read(ctx, apply)
+}
+
+/// Inspect public group state while startup comparison is pending. Callers must not encrypt,
+/// decrypt, or merge through this path.
+pub(crate) fn with_mls_read<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    let tx = ctx.tx;
+    let now = ctx.now;
+    let inner = ctx.inner;
+    let check = |cert: &DeviceCertificate| facts::check_certificate(tx, now, &inner.trust, cert);
+    let v = rtk_mls::Validation {
+        now,
+        supported: &inner.supported,
+        profiles: &inner.profiles,
+        verify_certificate: &check,
+    };
+    let p = Provider::new(&inner.crypto, &mut *ctx.rng, tx);
+    apply(&p, &v)
+}
+
+/// The capabilities this build supports: every active mandatory-security capability plus the
+/// space-required ones this library implements.
+pub(crate) fn supported() -> BTreeSet<CapabilityId> {
+    let mut ids: BTreeSet<CapabilityId> = rtk_proto::mandatory()
+        .map(|def| def.capability_id())
+        .collect();
+    for extra in ["space.direct", "locator", "register"] {
+        if let Some(def) = rtk_types::capabilities::lookup(extra)
+            && !def.is_withdrawn()
+        {
+            ids.insert(def.capability_id());
+        }
+    }
+    ids
+}
+
+impl Endpoint {
+    /// Create a new device in an empty endpoint database: generate its device key on this
+    /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
+    /// wrap key. Refused when the database or keystore already holds a device.
+    pub async fn create(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
+        install_operations(&mut config.operations)?;
+        let EndpointConfig {
+            pool,
+            keystore,
+            clock,
+            rng,
+            profiles,
+            trust,
+            operations,
+            wake,
+        } = config;
+        let worker_keystore = keystore.clone();
+        let (db, keys, device, rng) = pool
+            .submit(move || -> Result<_> {
+                // Serialize initial publication of a keystore's one device key. Ordinary
+                // transactions use a per-device gate, never this initialization lock.
+                static CREATE: Mutex<()> = Mutex::new(());
+                let _creation = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut rng = rng;
+                let keystore = worker_keystore;
+                if keystore.signing_key(crate::keys::DEVICE_KEY)?.is_some() {
+                    return Err(Outcome::CasConflict.into());
+                }
+                let mut id = [0u8; 16];
+                rng.fill_bytes(&mut id);
+                let device = DeviceId::from_bytes(id);
+                let (keys, seed) = DeviceKeys::generate(&mut *rng)?;
+                let public = keys.verifying_key().to_bytes();
+                let had_wrap = keystore.agreement_key(crate::keys::WRAP_KEY)?.is_some();
+                let db = Db::new(store, public)?;
+                let created = db.txn(|tx| {
+                    if tx.exists(kind::SINGLETON, LOCAL)? {
+                        return Err(SdkError::Outcome(Outcome::CasConflict));
+                    }
+                    let seed = keys.persist(keystore.as_ref(), &mut *rng, &seed)?;
+                    rtk_env::failpoint!("endpoint.created_keys")?;
+                    tx.put(
+                        kind::SINGLETON,
+                        LOCAL,
+                        &LocalDevice {
+                            device,
+                            seed,
+                            generation: keystore.state_counter(),
+                        },
+                    )?;
+                    Ok((keys, device))
+                });
+                let (keys, device) = match created {
+                    Ok(value) => value,
+                    Err(error) => {
+                        // Keystore publication is outside SQLite. Remove only this attempt's
+                        // keys, and only after observing that no local device committed. A
+                        // post-commit failure leaves the durable device available to open().
+                        let mut recorded = None;
+                        let _ = db.txn(|tx| {
+                            recorded = Some(tx.exists(kind::SINGLETON, LOCAL)?);
+                            Ok(())
+                        });
+                        if recorded == Some(false)
+                            && keystore
+                                .signing_key(crate::keys::DEVICE_KEY)?
+                                .is_some_and(|k| k.verifying_key().to_bytes() == public)
+                        {
+                            keystore.remove(crate::keys::DEVICE_KEY)?;
+                            if !had_wrap {
+                                keystore.remove(crate::keys::WRAP_KEY)?;
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                tracing::info!(target: "rtk_sdk", "created a new endpoint device");
+                Ok((db, keys, device, rng))
+            })?
+            .await??;
+        Ok(Endpoint::assemble(
+            db,
+            keys,
+            device,
+            EndpointConfig {
+                pool,
+                keystore,
+                clock,
+                rng,
+                profiles,
+                trust,
+                operations,
+                wake,
+            },
+            StartupState::NotEnrolled,
+        ))
+    }
+
+    /// Open an existing endpoint: reload the device key from the key store, rebuild the MLS
+    /// signer from its sealed seed, and run the startup check of safe rejoin (§4.6).
+    pub async fn open(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
+        install_operations(&mut config.operations)?;
+        let pool = config.pool.clone();
+        let keystore = config.keystore.clone();
+        let clock = config.clock.clone();
+        let trust = config.trust.clone();
+        let (db, keys, device, startup) = pool
+            .submit(move || -> Result<_> {
+                let device_key = keystore
+                    .signing_key(crate::keys::DEVICE_KEY)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let db = Db::new(store, device_key.verifying_key().to_bytes())?;
+                let now = clock.now();
+                let (keys, device, startup) = db.txn(|tx| {
+                    let local: LocalDevice = tx
+                        .get(kind::SINGLETON, LOCAL)?
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
+                    let startup = rejoin::startup(tx, keystore.as_ref(), &trust, now)?;
+                    Ok((keys, local.device, startup))
+                })?;
+                Ok((db, keys, device, startup))
+            })?
+            .await??;
+        Ok(Endpoint::assemble(db, keys, device, config, startup))
+    }
+
+    fn assemble(
+        db: Db,
+        keys: DeviceKeys,
+        device: DeviceId,
+        config: EndpointConfig,
+        startup: StartupState,
+    ) -> Endpoint {
+        let (changes, _) = watch::channel(0);
+        Endpoint {
+            pool: config.pool,
+            inner: Arc::new(Inner {
+                db,
+                keystore: config.keystore,
+                keys,
+                device,
+                clock: config.clock,
+                rng: Mutex::new(config.rng),
+                crypto: RustCrypto::default(),
+                profiles: config.profiles,
+                supported: supported(),
+                registry: config.operations,
+                trust: config.trust,
+                changes,
+                startup: Mutex::new(startup),
+                regressed: std::sync::atomic::AtomicBool::new(false),
+                effect_locks: Default::default(),
+                wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+            }),
+        }
+    }
+
+    /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;
+    /// storage uncertainty must be resolved from durable state, never treated as rollback.
+    pub(crate) async fn run<T, F>(&self, apply: F) -> Result<T>
+    where
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = self.inner.clone();
+        self.pool.submit(move || inner.transact(apply))?.await?
+    }
+
+    /// Like [`run`](Self::run), and wakes anyone watching [`changes`](Self::changes) afterwards.
+    pub(crate) async fn run_changed<T, F>(&self, apply: F) -> Result<T>
+    where
+        F: FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let result = self.run(apply).await;
+        self.notify();
+        result
+    }
+
+    pub(crate) fn notify(&self) {
+        self.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A signal that changes whenever the inbox, outbox or space state changed.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.inner.changes.subscribe()
+    }
+
+    /// This device.
+    pub fn device(&self) -> DeviceId {
+        self.inner.device
+    }
+
+    /// This device's public key.
+    pub fn device_key(&self) -> VerifyingKey {
+        self.inner.keys.verifying_key()
+    }
+
+    /// The decision time now.
+    pub fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    /// The state the startup check of safe rejoin left the endpoint in.
+    pub fn startup_state(&self) -> StartupState {
+        *self
+            .inner
+            .startup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_startup(&self, state: StartupState) {
+        *self
+            .inner
+            .startup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        self.inner.keys.signing()
+    }
+
+    /// The proof of possession an enrollment ticket asks for (§4.2): this device's locally
+    /// generated key signs the ticket's ID.
+    pub fn enrollment_proof(
+        &self,
+        ticket: &EnrollmentTicket,
+        token: &EnrollmentToken,
+    ) -> Result<EnrollmentProof> {
+        Ok(EnrollmentProof::sign(
+            ticket,
+            token,
+            self.inner.device,
+            self.inner.keys.signing(),
+        )?)
+    }
+
+    /// Sign a device certificate as this device: either this device's own first certificate
+    /// (a new principal's first device admits itself) or, once enrolled, a certificate this
+    /// device admits for another device of the same principal (device linking, §4.3).
+    pub async fn certify_device(
+        &self,
+        certificate: DeviceCertificate,
+    ) -> Result<Signed<DeviceCertificate>> {
+        let device = self.inner.device;
+        let key = self.device_key();
+        self.run(move |ctx| {
+            if certificate.admitted_by != Admitter::Device(device) {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            if certificate.device == device {
+                if certificate.device_key != key {
+                    return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+                }
+            } else if ctx.principal()? != certificate.principal {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            Ok(Signed::sign(certificate, ctx.inner.keys.signing())?)
+        })
+        .await
+    }
+
+    /// Install this device's identity once enrollment has produced its certificate and its
+    /// principal's credential. Both are checked against this device's key and the pinned roots,
+    /// and the principal's own device set is recorded as authenticated facts.
+    pub async fn install_identity(&self, identity: Identity) -> Result<()> {
+        let device = self.inner.device;
+        let key = self.device_key();
+        self.run_changed(move |ctx| {
+            let certificate = identity
+                .certificate
+                .verify(&identity.certificate_signer)?
+                .clone();
+            if certificate.device != device || certificate.device_key != key {
+                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+            }
+            let root = ctx.inner.trust.root(identity.credential.statement.org)?;
+            let credential = rtk_identity::verify_principal_credential(
+                &identity.credential,
+                &identity.authority,
+                root,
+                ctx.now,
+            )?;
+            if credential.principal_id != certificate.principal {
+                return Err(SdkError::Outcome(Outcome::NotAdmitted));
+            }
+            let facts = PrincipalFacts {
+                credential: identity.credential.clone(),
+                authority: identity.authority.clone(),
+                chain: vec![facts::ChainEntry {
+                    certificate: identity.certificate.clone(),
+                    signer: identity.certificate_signer,
+                }],
+                recovery_key: None,
+                recovery_binding: None,
+                recovery_changes: Vec::new(),
+                kt: Vec::new(),
+                removals: Vec::new(),
+            };
+            match facts::load(ctx.tx, credential.principal_id)? {
+                Some(_) => {}
+                None => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
+            }
+            ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+            Ok(())
+        })
+        .await?;
+        if self.startup_state() == StartupState::NotEnrolled {
+            self.set_startup(StartupState::Normal);
+        }
+        Ok(())
+    }
+
+    /// The installed identity.
+    pub async fn identity(&self) -> Result<Identity> {
+        self.run(|ctx| ctx.identity()).await
+    }
+
+    /// Record authenticated identity facts about a principal (its credential and device-set
+    /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
+    /// shorter or diverging chain than the one recorded is refused.
+    pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+        self.run_changed(move |ctx| {
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            // A commit waiting for these facts can be taken now.
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
+    }
+
+    /// Apply an authenticated device-set removal. Every later admission, message, approval
+    /// and tool-call check sees the revoked device; older snapshots cannot resurrect it.
+    pub async fn record_device_removal(
+        &self,
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        signer: VerifyingKey,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut facts = facts::load(ctx.tx, removal.statement.principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.removals.push(crate::facts::DeviceRemoval {
+                after_certificates: facts.chain.len(),
+                removal,
+                signer,
+            });
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        })
+        .await
+    }
+
+    /// Add a recovery-verifier change authorized by the previous recovery key and an active
+    /// device. A device approval alone cannot replace an enrolled recovery verifier.
+    pub async fn record_recovery_change(
+        &self,
+        rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+        device_signature: rtk_crypto::Signature,
+        signer: VerifyingKey,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut facts = facts::load(ctx.tx, rotation.statement.principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.recovery_changes.push(crate::facts::RecoveryChange {
+                after_certificates: facts.chain.len(),
+                rotation,
+                device_signature,
+                signer,
+            });
+            facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            ctx.next_generation()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Apply a real KT checkpoint through the pinned log/witness verifier. Its freshness ends
+    /// at the witnesses' attested expiry; a repeated checkpoint never starts a new lifetime.
+    pub async fn apply_kt_checkpoint(
+        &self,
+        checkpoint: rtk_kt::CheckpointNote,
+        consistency: Vec<u8>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let trust = &ctx.inner.trust.kt;
+            let previous: Option<rtk_kt::CheckpointNote> =
+                ctx.tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
+            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let verified = rtk_kt::evaluate_freshness(
+                &checkpoint,
+                previous.as_ref(),
+                &consistency,
+                &trust.witnesses,
+                ctx.now,
+                max_age,
+                &trust.origin,
+                &trust.log_key,
+            )?;
+            if let rtk_kt::KtFreshness::Contradicted { left, right } = &verified {
+                ctx.tx
+                    .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+                for space in crate::space::all(ctx.tx)? {
+                    crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+                }
+                return Ok(Err(Outcome::PolicyDenied));
+            }
+            let head = verified.require_fresh(ctx.now)?;
+            let mut marks = facts::marks(ctx.tx)?;
+            marks.kt = Some(rtk_proto::KtTreeHead {
+                tree_size: head.head().size,
+                root_hash: head.head().root,
+            });
+            marks.kt_at = Some(Timestamp::from_millis(
+                head.expires_at()
+                    .as_millis()
+                    .saturating_sub(max_age.as_millis()),
+            ));
+            marks.kt_witnesses = head.counted() as u64;
+            facts::put_marks(ctx.tx, &marks)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"verified-kt-checkpoint", &checkpoint)?;
+            ctx.tx
+                .put(kind::SINGLETON, crate::verification::KT_NOTE, &checkpoint)?;
+            crate::receive::retry_waiting(ctx)?;
+            Ok(Ok(()))
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// Record a device-signed admission claim bound to its KeyPackage and policy generation
+    /// (§4.3 check (c)). The signature authenticates the committer; the endpoint's sealed policy
+    /// and MLS roster decide whether that device may admit the candidate when the Add is applied.
+    pub async fn record_committer_admission(
+        &self,
+        admission: Signed<rtk_identity::CommitterAdmission>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            facts::record_committer_admission(ctx, admission)?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
+    }
+
+    /// Apply authority feed heads (revocations, burns, KT) obtained from an authoritative
+    /// source. Heads never move backwards.
+    pub async fn apply_feeds(&self, feeds: Signed<crate::facts::AuthorityFeeds>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            facts::apply_feeds(ctx, feeds)?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
+    }
+
+    /// Apply a space's burn feed from this endpoint's cursor and the broker-signed head that
+    /// confirms it (§8.5). A gap or fork moves the space to `contradicted` (§7.7).
+    pub async fn apply_burn_feed(
+        &self,
+        space: rtk_types::SpaceId,
+        entries: Vec<facts::BurnFeedEntry>,
+        head: Signed<rtk_retention::feed::BurnFeedHead>,
+    ) -> Result<()> {
+        let applied = self
+            .run_changed(move |ctx| facts::apply_burn_feed(ctx, space, &entries, &head))
+            .await;
+        if let Err(SdkError::Retention(rtk_retention::Error::Contradicted(reason))) = &applied {
+            tracing::warn!(target: "rtk_sdk", reason, "burn feed contradicted");
+            self.run_changed(move |ctx| crate::space::contradict(ctx, space))
+                .await?;
+        }
+        applied
+    }
+
+    /// The D1 pairing gate: pairing codes are unavailable in this build (§22.3), with the
+    /// exact typed refusal naming the missing review record; the capability is never offered.
+    pub fn pair(&self) -> Result<()> {
+        rtk_identity::pairing()?;
+        Ok(())
+    }
+}
+
+impl Inner {
+    pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
+        let now = self.clock.now();
+        let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        let durable_generation = std::cell::Cell::new(None);
+        let startup_change = std::cell::Cell::new(None);
+        let result = self.db.txn(|tx| {
+            let mut ctx = Ctx {
+                inner: self,
+                tx,
+                now,
+                rng: &mut **rng,
+                startup_change: std::cell::Cell::new(None),
+            };
+            // Bounded cleanup participates in ordinary endpoint activity, including reads
+            // after an offline interval. No expired backup remains an idempotency response.
+            crate::backup::purge_expired(&mut ctx)?;
+            let value = apply(&mut ctx);
+            // Also catch up a generation committed by an earlier transaction whose reply was
+            // lost. Reading it does not retry that transaction's mutation.
+            if value.is_ok() {
+                durable_generation.set(
+                    tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?
+                        .map(|v| v.generation),
+                );
+            }
+            startup_change.set(ctx.startup_change.get());
+            value
+        });
+        drop(rng);
+        let committed = result.is_ok()
+            || matches!(
+                &result,
+                Err(SdkError::Store(
+                    rtk_store::StoreError::CommittedCheckpointPending
+                ))
+            );
+        if committed && let Some(generation) = durable_generation.get() {
+            catch_up_counter(self.keystore.as_ref(), generation).map_err(|_| {
+                // The database already committed; a keystore failure cannot undo the write.
+                SdkError::Outcome(Outcome::OutcomeUnknown { reason: None })
+            })?;
+        }
+        if committed && let Some(state) = startup_change.get() {
+            *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        } else if startup_change.get().is_some()
+            && matches!(
+                &result,
+                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
+            )
+        {
+            // A lost commit reply cannot authorize using a possibly restored ratchet. A new
+            // authenticated startup comparison recovers the durable state.
+            *self.startup.lock().unwrap_or_else(PoisonError::into_inner) =
+                StartupState::Synchronizing;
+        }
+        result
+    }
+}
+
+/// The key store's monotonic counter follows the database generation and never leads it, so a
+/// counter ahead of the database is the sign of a restored database (§4.6). The database
+/// commits first; a crash before the counter catches up leaves the counter behind, which is
+/// not mistaken for a restore.
+pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Result<()> {
+    // Several handles can observe the same committed generation after an uncertain reply.
+    // Serialize this short read/increment sequence so they cannot overshoot that generation.
+    static COUNTERS: Mutex<()> = Mutex::new(());
+    let _counter = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    while keystore.state_counter() < generation {
+        keystore.advance_state_counter()?;
+    }
+    Ok(())
+}
+
+fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
+    for (op, right) in [
+        (crate::backup::BACKUP_OPERATION, "read"),
+        (crate::reporting::REPORT_OPERATION, "report"),
+    ] {
+        let descriptor = rtk_policy::OperationDescriptor::new(
+            op,
+            format!("{op}/1"),
+            [rtk_policy::Right::new(right)?],
+            rtk_types::OpClass::Act,
+            rtk_types::EffectClass::E2,
+            rtk_types::E3Stance::AtMostOnce,
+            false,
+            false,
+        )?;
+        if let Some(old) = registry
+            .descriptors()
+            .find(|d| d.op_name == descriptor.op_name)
+        {
+            if old != &descriptor {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            continue;
+        }
+        registry.register(descriptor)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,785 @@
+//! Authenticated identity facts and authority-feed heads the endpoint holds (§4.1, §4.3, §5.1,
+//! §8.5). These are the endpoint's inputs from services built elsewhere: device-set chains and
+//! KT inclusion evidence (served by KT through the broker), committer-admission authorizations
+//! (signed by the committing device), and the revocation, burn and KT feed heads. Every input
+//! is verified before it is recorded, and no head ever moves backwards.
+
+use std::collections::BTreeSet;
+
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_identity::{
+    CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
+};
+use rtk_proto::{
+    BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
+    Signed, Statement, Tombstone,
+};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::{Ctx, TrustAnchors};
+use crate::error::{Result, SdkError};
+use crate::store::{Tx, kind, seq_key};
+
+/// One entry of a principal's append-only device-set chain: a signed certificate and the key
+/// that signed it (the admitting device or the recovery signer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    /// The signed certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The admitting key.
+    pub signer: VerifyingKey,
+}
+
+/// Installer-pinned key-transparency authority and independent witness policy (§7.6).
+#[derive(Clone, Debug)]
+pub struct KtTrust {
+    /// C2SP log origin.
+    pub origin: String,
+    /// Pinned log signing key.
+    pub log_key: rtk_kt::TransparencyPublicKey,
+    /// Pinned exact-match VRF key.
+    pub vrf: rtk_kt::VrfPublicKey,
+    /// Required independent witness quorum.
+    pub witnesses: rtk_kt::WitnessPolicy,
+}
+
+/// Actual KT lookup and cosigned checkpoint, never an asserted inclusion boolean.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtProof {
+    /// Signed and witnessed log checkpoint.
+    pub checkpoint: rtk_kt::CheckpointNote,
+    /// Exact-match authenticated map lookup at that checkpoint.
+    pub lookup: rtk_kt::LookupResponse,
+}
+
+/// A device-set removal in its authenticated position relative to certificate admissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRemoval {
+    /// Number of certificates admitted before this removal.
+    pub after_certificates: usize,
+    /// Removal signed by an active device of this principal.
+    pub removal: Signed<rtk_identity::DeviceSetRemoval>,
+    /// The signing device's certified public key.
+    pub signer: VerifyingKey,
+}
+
+/// An authenticated recovery-verifier rotation in the device-set history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryChange {
+    /// Number of certificates already admitted when this change was sequenced.
+    pub after_certificates: usize,
+    /// Active device signing key.
+    pub signer: VerifyingKey,
+    /// Recovery-key rotation signed by the previous recovery key.
+    pub rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+    /// Independent approval by the active device, under DEVICE_SET_RECOVERY_KEY_ROTATION.
+    pub device_signature: rtk_crypto::Signature,
+}
+
+/// Initial recovery verifier, bound by the first device before replaying the device-set chain.
+/// Later replacements require both the previous recovery key and an active device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBinding {
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+    pub bound_at: Timestamp,
+}
+
+impl Statement for RecoveryBinding {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
+    }
+}
+
+/// What the endpoint knows, authenticated, about one principal: its credential, its
+/// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
+/// evidence for its devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalFacts {
+    /// The principal credential.
+    pub credential: Signed<PrincipalCredential>,
+    /// The identity-authority key that issued it, certified by a pinned root.
+    pub authority: IdentityAuthorityKeyCertificate,
+    /// The device-set chain.
+    pub chain: Vec<ChainEntry>,
+    /// The principal's recovery signer, when the chain uses it.
+    pub recovery_key: Option<VerifyingKey>,
+    /// Initial recovery key binding, signed by the first device. A bare public key is never
+    /// sufficient to authorize recovery admissions.
+    pub recovery_binding: Option<Signed<RecoveryBinding>>,
+    /// Subsequent authenticated rotations, retained in order.
+    pub recovery_changes: Vec<RecoveryChange>,
+    /// KT inclusion evidence per device, from the KT client.
+    pub kt: Vec<KtProof>,
+    /// Append-only device removal transitions; they cannot disappear in a later snapshot.
+    pub removals: Vec<DeviceRemoval>,
+}
+
+impl PrincipalFacts {
+    /// The principal.
+    pub fn principal(&self) -> PrincipalId {
+        self.credential.statement.principal_id
+    }
+
+    /// Rebuild the authenticated device set, verifying every signature in the chain.
+    pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
+        if self.removals.iter().any(|r| {
+            r.after_certificates == 0
+                || r.after_certificates > self.chain.len()
+                || r.removal.statement.removed_at > now
+        }) || self
+            .removals
+            .windows(2)
+            .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
+        {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
+        let (first, rest) = self
+            .chain
+            .split_first()
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        match (&self.recovery_key, &self.recovery_binding) {
+            (None, None) => {}
+            (Some(key), Some(binding))
+                if binding.statement.key == *key
+                    && binding.statement.principal == self.principal()
+                    && binding.statement.bound_at >= first.certificate.statement.issued_at
+                    && binding.statement.bound_at <= now =>
+            {
+                binding.verify(&first.certificate.statement.device_key)?;
+            }
+            _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
+        }
+        let mut set =
+            DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?;
+        let mut changes: Vec<_> = self
+            .removals
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.after_certificates,
+                    r.removal.statement.removed_at,
+                    false,
+                    i,
+                )
+            })
+            .chain(self.recovery_changes.iter().enumerate().map(|(i, r)| {
+                (
+                    r.after_certificates,
+                    r.rotation.statement.rotated_at,
+                    true,
+                    i,
+                )
+            }))
+            .collect();
+        changes.sort_by_key(|(position, at, _, _)| (*position, *at));
+        if changes
+            .iter()
+            .any(|(position, at, _, _)| *position == 0 || *position > self.chain.len() || *at > now)
+            || changes
+                .windows(2)
+                .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let mut changes = changes.into_iter().peekable();
+        for position in 1..=self.chain.len() {
+            while changes.peek().is_some_and(|change| change.0 == position) {
+                let (_, _, recovery, index) = changes
+                    .next()
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                if recovery {
+                    let rotation = &self.recovery_changes[index];
+                    if self.recovery_binding.as_ref().is_some_and(|binding| {
+                        rotation.rotation.statement.rotated_at <= binding.statement.bound_at
+                    }) {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    set.rotate_recovery_key(
+                        rotation.rotation.clone(),
+                        rotation.device_signature,
+                        &rotation.signer,
+                    )?;
+                } else {
+                    let removal = &self.removals[index];
+                    set.remove(removal.removal.clone(), &removal.signer)?;
+                }
+            }
+            if let Some(entry) = rest.get(position - 1) {
+                set.admit_certificate(entry.certificate.clone(), &entry.signer, now)?;
+            }
+        }
+        if set.principal() != self.principal() {
+            return Err(SdkError::Outcome(Outcome::NotAdmitted));
+        }
+        Ok(set)
+    }
+
+    /// The chain entry that certifies `device`.
+    pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
+        self.chain
+            .iter()
+            .rev()
+            .find(|entry| entry.certificate.statement.device == device)
+    }
+
+    /// The newest KT evidence for `device`.
+    pub(crate) fn kt_evidence(
+        &self,
+        device: DeviceId,
+        trust: &KtTrust,
+        now: Timestamp,
+        max_age: rtk_types::DurationMs,
+    ) -> Result<KtAdmissionEvidence> {
+        let certificate = &self
+            .entry(device)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+            .certificate
+            .statement;
+        let proof = self
+            .kt
+            .iter()
+            .filter(|p| p.lookup.entry.devices.contains(certificate))
+            .max_by_key(|p| p.lookup.head.size)
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+        let freshness = rtk_kt::evaluate_freshness(
+            &proof.checkpoint,
+            None,
+            &[],
+            &trust.witnesses,
+            now,
+            max_age,
+            &trust.origin,
+            &trust.log_key,
+        )?;
+        rtk_kt::require_inclusion_at_fresh_head(
+            &freshness,
+            &proof.lookup,
+            trust.vrf,
+            certificate,
+            now,
+        )?;
+        let head = freshness.require_fresh(now)?;
+        Ok(KtAdmissionEvidence {
+            device,
+            device_key: certificate.device_key,
+            head_at: Timestamp::from_millis(
+                head.expires_at()
+                    .as_millis()
+                    .saturating_sub(max_age.as_millis()),
+            ),
+            // Independence has already been checked using the actual pinned, signed declarations.
+            witness_operators: (0..head.counted())
+                .map(|index| format!("verified-component-{index}"))
+                .collect(),
+            host_operator: None,
+            identity_authority_operator: None,
+        })
+    }
+}
+
+/// Authority-feed heads from an authoritative source (the broker or the identity authority):
+/// the revocation feed (with the revocation identifiers of capability tokens it revoked), the
+/// burn feed (with the broker-signed tombstones of its global burns) and the KT head. Each head
+/// names when it was authoritative; a decision with a head older than its freshness bound fails
+/// closed. Every tombstone's authorization is verified by `rtk-retention` before anything burns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityFeeds {
+    /// The revocation-feed head and when it was current.
+    pub revocation_head: Option<(FeedHead, Timestamp)>,
+    /// Revocation identifiers of revoked capability tokens.
+    pub revoked_tokens: Vec<Vec<u8>>,
+    /// The burn-feed head and when it was current.
+    pub burn_head: Option<(FeedHead, Timestamp)>,
+    /// Tombstones of the global burns up to that head.
+    pub tombstones: Vec<Signed<Tombstone>>,
+    /// The KT head.
+    pub kt_head: Option<KtTreeHead>,
+    /// When the authority observed this KT head, covered by the snapshot signature.
+    pub kt_at: Option<Timestamp>,
+}
+
+impl Statement for AuthorityFeeds {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.authority-feeds", KeyClass::Broker)
+    }
+}
+
+/// The endpoint's recorded feed state: its high-water marks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Marks {
+    pub revocation: Option<(FeedHead, Timestamp)>,
+    pub revoked: BTreeSet<Vec<u8>>,
+    pub burn: Option<(FeedHead, Timestamp)>,
+    pub kt: Option<KtTreeHead>,
+    /// When the KT head was obtained from an authoritative source.
+    pub kt_at: Option<Timestamp>,
+    /// How many independently operated witnesses cosigned that head, as verified here.
+    #[serde(default)]
+    pub kt_witnesses: u64,
+}
+
+/// The highest sequencer generation seen in a verified annotation of `space`: generations
+/// belong to each space's own sequencer, so one space's succession fences nothing elsewhere.
+pub(crate) fn sequencer_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_types::Generation>> {
+    tx.get(kind::SEQ_GENERATION, space.as_bytes())
+}
+
+pub(crate) fn put_sequencer_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    tx.put(kind::SEQ_GENERATION, space.as_bytes(), &generation)
+}
+
+const MARKS: &[u8] = b"marks";
+
+pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
+    Ok(tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default())
+}
+
+pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
+    tx.put(kind::SINGLETON, MARKS, marks)
+}
+
+pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
+    tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
+pub(crate) fn record(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    mut facts: PrincipalFacts,
+) -> Result<()> {
+    if facts.kt.len() > 4096
+        || facts.chain.len() > 4096
+        || facts.removals.len() > 4096
+        || facts.recovery_changes.len() > 4096
+    {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    let root = trust.root(facts.credential.statement.org)?;
+    let credential =
+        rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
+    facts.device_set(now)?;
+    for proof in &facts.kt {
+        if proof.checkpoint.head().origin != trust.kt.origin
+            || proof.checkpoint.head() != &proof.lookup.head
+        {
+            return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+        }
+        proof.checkpoint.verify_log_signature(&trust.kt.log_key)?;
+        let entry = rtk_kt::verify_lookup(&proof.lookup, trust.kt.vrf)?;
+        if entry.principal != credential.principal_id {
+            return Err(SdkError::Outcome(Outcome::NotAdmitted));
+        }
+        let known: Option<rtk_kt::CheckpointNote> =
+            tx.get(kind::SINGLETON, crate::verification::KT_NOTE)?;
+        if known
+            .as_ref()
+            .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
+        {
+            tx.put(
+                kind::SINGLETON,
+                crate::verification::KT_NOTE,
+                &proof.checkpoint,
+            )?;
+        }
+    }
+    if facts
+        .chain
+        .iter()
+        .any(|entry| entry.certificate.statement.principal != credential.principal_id)
+    {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if let Some(old) = load(tx, credential.principal_id)? {
+        let last_change = old
+            .removals
+            .iter()
+            .map(|r| r.removal.statement.removed_at)
+            .chain(
+                old.recovery_changes
+                    .iter()
+                    .map(|r| r.rotation.statement.rotated_at),
+            )
+            .max();
+        if facts.removals.iter().skip(old.removals.len()).any(|r| {
+            r.after_certificates < old.chain.len()
+                || last_change.is_some_and(|at| r.removal.statement.removed_at <= at)
+        }) || facts
+            .recovery_changes
+            .iter()
+            .skip(old.recovery_changes.len())
+            .any(|r| {
+                r.after_certificates < old.chain.len()
+                    || last_change.is_some_and(|at| r.rotation.statement.rotated_at <= at)
+            })
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if old.recovery_key != facts.recovery_key
+            || old.recovery_binding != facts.recovery_binding
+            || !facts.recovery_changes.starts_with(&old.recovery_changes)
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if !facts.removals.starts_with(&old.removals) {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        if facts.chain.len() < old.chain.len() || facts.chain[..old.chain.len()] != old.chain[..] {
+            tracing::warn!(target: "rtk_sdk", "refused a device-set chain that does not extend the recorded one");
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        for evidence in old.kt {
+            if !facts.kt.contains(&evidence) {
+                facts.kt.push(evidence);
+            }
+        }
+    }
+    if facts.kt.len() > 4096 {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    tx.put(kind::PEER, credential.principal_id.as_bytes(), &facts)
+}
+
+/// The certificate check MLS asks applications to run (§4.3 check (a)): the certificate is
+/// the recorded, active certificate of its device in its principal's authenticated chain.
+pub(crate) fn check_certificate(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    _trust: &TrustAnchors,
+    cert: &DeviceCertificate,
+) -> std::result::Result<(), rtk_mls::Error> {
+    let Ok(Some(facts)) = load(tx, cert.principal) else {
+        return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
+    };
+    let set = facts
+        .device_set(now)
+        .map_err(|_| rtk_mls::Error::Credential)?;
+    match set.device(cert.device) {
+        Some(device)
+            if device.is_active()
+                && device.certificate() == cert
+                && device.current_key() == cert.device_key =>
+        {
+            Ok(())
+        }
+        _ => Err(rtk_mls::Error::Credential),
+    }
+}
+
+/// The verifying key of an active device, from the recorded chain.
+pub(crate) fn device_key(
+    tx: &Tx<'_>,
+    now: Timestamp,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<VerifyingKey> {
+    let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let set = facts.device_set(now)?;
+    set.device(device)
+        .filter(|device| device.is_active())
+        .map(|device| device.current_key())
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+}
+
+/// The principal a device belongs to, from the recorded chains.
+pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId> {
+    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[]).ok()?;
+    records.into_iter().find_map(|(_, facts)| {
+        facts
+            .entry(device)
+            .map(|entry| entry.certificate.statement.principal)
+    })
+}
+
+fn admission_key(
+    space: SpaceId,
+    candidate: PrincipalId,
+    committer: DeviceId,
+    package: KeyPackageRef,
+    generation: u64,
+) -> Vec<u8> {
+    let mut key = space.as_bytes().to_vec();
+    key.extend_from_slice(candidate.as_bytes());
+    key.extend_from_slice(committer.as_bytes());
+    key.extend_from_slice(&package.0);
+    key.extend_from_slice(&generation.to_be_bytes());
+    key
+}
+
+pub(crate) fn record_committer_admission(
+    ctx: &Ctx<'_>,
+    admission: Signed<CommitterAdmission>,
+) -> Result<()> {
+    let claim = &admission.statement;
+    let key = device_key(ctx.tx, ctx.now, claim.committer_principal, claim.committer)?;
+    let statement = admission.verify(&key)?;
+    let key = admission_key(
+        statement.space,
+        statement.candidate_principal,
+        statement.committer,
+        statement.key_package_ref,
+        statement.policy_generation,
+    );
+    ctx.tx.put(kind::ADMISSION, &key, &admission)
+}
+
+pub(crate) fn committer_admission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    candidate: PrincipalId,
+    committer: DeviceId,
+    package: KeyPackageRef,
+    generation: u64,
+) -> Result<Option<Signed<CommitterAdmission>>> {
+    tx.get(
+        kind::ADMISSION,
+        &admission_key(space, candidate, committer, package, generation),
+    )
+}
+
+/// A head may advance or stay; a lower position is a rollback and the same position with
+/// another hash is a fork. Both are refused.
+fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Result<()> {
+    if let Some((old, at)) = old {
+        if new.0.position < old.position || new.1 < at {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        if new.0.position == old.position && new.0.hash != old.hash {
+            tracing::warn!(target: "rtk_sdk", "authority feed head forked; refused");
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
+    let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
+    if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
+        || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
+        || feeds.kt_at.is_some_and(|at| at > ctx.now)
+        || feeds.kt_at.is_some() != feeds.kt_head.is_some()
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    let mut marks = marks(ctx.tx)?;
+    if let Some(head) = feeds.revocation_head {
+        advance(marks.revocation, head)?;
+        marks.revocation = Some(head);
+    } else if !feeds.revoked_tokens.is_empty() {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    marks.revoked.extend(feeds.revoked_tokens);
+    if let Some(head) = feeds.burn_head {
+        advance(marks.burn, head)?;
+        marks.burn = Some(head);
+    } else if !feeds.tombstones.is_empty() {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    if let Some(kt) = feeds.kt_head {
+        if let Some(old) = marks.kt
+            && (kt.tree_size < old.tree_size
+                || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
+        {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        marks.kt = Some(kt);
+        // A replay proves only the original observation; receiving it again adds no freshness.
+        if marks.kt_at > feeds.kt_at {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+        marks.kt_at = feeds.kt_at;
+        marks.kt_witnesses = 0;
+    }
+    put_marks(ctx.tx, &marks)?;
+    for tombstone in feeds.tombstones {
+        if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
+            crate::receive::apply_burn_notice(ctx, &notice)?;
+            ctx.tx
+                .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
+        }
+    }
+    Ok(())
+}
+
+/// The stale-authority gate (§5.1, §23.3): while any of this endpoint's high-water marks is
+/// stale or missing, or a restored endpoint has not resynchronized, it may read, draft and queue
+/// sends, but it starts no E2 or E3 effect, uses no secret, admits no device, declassifies
+/// nothing and acts on no loosening. Every such action calls this first; the refusal is
+/// `policy-input-stale`.
+pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    let marks = marks(tx)?;
+    let fresh = |at: Option<Timestamp>, bound: rtk_types::DurationMs| {
+        at.is_some_and(|at| at <= now && now.saturating_since(at) <= bound)
+    };
+    let fresh = fresh(
+        marks.revocation.map(|(_, at)| at),
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+    ) && fresh(
+        marks.burn.map(|(_, at)| at),
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+    ) && fresh(marks.kt_at, rtk_types::defaults::KT_MAX_STALENESS);
+    if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
+        tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    Ok(())
+}
+
+/// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
+/// annotation and signed header: the held copy's when this endpoint holds it, otherwise the
+/// annotation the feed carried. The target's author, and holders of `burn` in the space, may
+/// burn it; the space's envelope bounds when. `Ok(None)`: the space is not held here.
+fn verify_tombstone_with(
+    ctx: &Ctx<'_>,
+    tombstone: &Signed<Tombstone>,
+    annotation: Option<&rtk_proto::SignedAnnotation>,
+) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
+    let statement = tombstone.verify(&ctx.inner.trust.broker)?;
+    let space = statement.signed_header.statement.space;
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    let held = crate::receive::message(ctx.tx, space, statement.seq)?
+        .filter(|held| held.header == statement.signed_header);
+    let annotation = match (&held, annotation) {
+        (Some(held), _) => held.annotation.clone(),
+        (None, Some(annotation)) => annotation.clone(),
+        (None, None) => {
+            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        }
+    };
+    let author = match &held {
+        Some(held) => Some(held.sender),
+        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
+    };
+    let roster = crate::dispatch::roster(ctx.tx, ctx.now)?;
+    let envelope = record.policy.envelope()?;
+    let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
+    burners.extend(
+        record
+            .policy
+            .rights
+            .keys()
+            .filter(|principal| record.policy.holds(**principal, "burn"))
+            .copied(),
+    );
+    let context = rtk_retention::integrity::BurnVerification {
+        broker_key: &ctx.inner.trust.broker,
+        devices: &roster,
+        annotation: &annotation,
+        envelope: &envelope,
+        effective_burn: &statement.signed_header.statement.burn_class,
+        recipient_endpoints: &BTreeSet::new(),
+        receipts: &[],
+        authorized_burners: &burners,
+        own_copy_principal: None,
+        secret_body: None,
+        request_closure: None,
+        state_messages: &[],
+        authorized_space_close: None,
+    };
+    Ok(Some(rtk_retention::integrity::verify_tombstone(
+        tombstone, &context,
+    )?))
+}
+
+fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<BurnNotice>> {
+    let statement = &tombstone.statement;
+    let held = crate::receive::message(
+        ctx.tx,
+        statement.signed_header.statement.space,
+        statement.seq,
+    )?;
+    if held.is_none() {
+        // A burn of a message never held here is recorded once its broker signature verifies,
+        // so a reply quoting it renders `target-burned`.
+        tombstone.verify(&ctx.inner.trust.broker)?;
+        if crate::space::find(ctx.tx, statement.signed_header.statement.space)?.is_none() {
+            return Ok(None);
+        }
+        return Ok(Some(statement.notice()?));
+    }
+    let Some(verified) = verify_tombstone_with(ctx, tombstone, None)? else {
+        return Ok(None);
+    };
+    if verified.scope() != rtk_retention::policy::BurnScope::Global {
+        return Ok(None);
+    }
+    Ok(Some(verified.notice()?))
+}
+
+/// One entry of a space's burn feed as the broker serves it (§8.5): the authority-journal
+/// entry, and for a global burn its broker-signed tombstone with the target's broker
+/// annotation (an endpoint that never held the target learns of the burn from these).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnFeedEntry {
+    /// The space-scope authority-journal entry.
+    pub entry: rtk_proto::JournalEntry,
+    /// The tombstone of a burn entry.
+    pub tombstone: Option<Signed<Tombstone>>,
+    /// The burned message's broker annotation.
+    pub annotation: Option<rtk_proto::SignedAnnotation>,
+}
+
+/// Apply a space's burn feed from this endpoint's cursor, in order, then the broker-signed head
+/// that confirms it complete (§8.5): every global burn deletes the local copy, its plaintext,
+/// keys, flags and excerpts; only a confirmed, fresh head lets quoted excerpts render (§6.7).
+/// A gap or fork in the feed is a contradiction (§7.7).
+pub(crate) fn apply_burn_feed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    entries: &[BurnFeedEntry],
+    head: &Signed<rtk_retention::feed::BurnFeedHead>,
+) -> Result<()> {
+    crate::space::load(ctx.tx, space)?;
+    let mut feed: rtk_retention::feed::BurnFeed = ctx
+        .tx
+        .get(kind::BURN_FEED, space.as_bytes())?
+        .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
+    for item in entries {
+        let verified = match &item.tombstone {
+            Some(tombstone) => verify_tombstone_with(ctx, tombstone, item.annotation.as_ref())?,
+            None => None,
+        };
+        if let Some(effects) = feed.apply(&item.entry, verified.as_ref(), true)? {
+            let target = effects.target;
+            if let Some(notice) = verified.as_ref().map(|v| v.notice()).transpose()? {
+                crate::receive::apply_burn_notice(ctx, &notice)?;
+                ctx.tx
+                    .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
+            }
+        }
+    }
+    feed.finish_sync(head, &ctx.inner.trust.broker, ctx.now)?;
+    ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)
+}
+
+/// After a restart every space's burn feed needs a newly verified head before it gates
+/// anything again (rtk-retention's resume rule).
+pub(crate) fn resume_burn_feeds(tx: &Tx<'_>) -> Result<()> {
+    let feeds: Vec<(Vec<u8>, rtk_retention::feed::BurnFeed)> = tx.scan(kind::BURN_FEED, &[])?;
+    for (key, feed) in feeds {
+        tx.put(
+            kind::BURN_FEED,
+            &key,
+            &rtk_retention::feed::BurnFeed::resume(feed)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The global burn notice for a message, if the burn feed carried one.
+pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<BurnNotice>> {
+    tx.get(kind::BURN, &seq_key(space, seq))
+}

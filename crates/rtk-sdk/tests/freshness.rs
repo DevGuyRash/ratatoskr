@@ -1,0 +1,165 @@
+//! Authority attestations retain their actual observation time (§5.1, §7.6, §12.1).
+mod common;
+
+use common::{Member, Pki};
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_policy::SpaceTemplate;
+use rtk_proto::PrincipalKind;
+use rtk_sdk::SpaceKind;
+use rtk_types::DurationMs;
+use rtk_types::{HasOutcome, Outcome};
+
+#[tokio::test]
+async fn recovery_authority_needs_an_active_devices_signed_binding() {
+    use rtk_crypto::KeyStore;
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 3504, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 3505, PrincipalKind::Human).await;
+    let recovery = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(3506),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let mut forged = alice.facts.clone();
+    forged.recovery_key = Some(recovery.verifying_key());
+    assert!(
+        bob.endpoint.record_principal(forged).await.is_err(),
+        "a supplied recovery public key is not authority"
+    );
+    let signer = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let binding_at = alice.facts.chain[0].certificate.statement.issued_at;
+    let mut enrolled = alice.facts.clone();
+    enrolled.recovery_key = Some(recovery.verifying_key());
+    enrolled.recovery_binding = Some(
+        rtk_proto::Signed::sign(
+            rtk_sdk::RecoveryBinding {
+                principal: alice.principal,
+                key: recovery.verifying_key(),
+                bound_at: binding_at,
+            },
+            &signer,
+        )
+        .unwrap(),
+    );
+    bob.endpoint.record_principal(enrolled).await.unwrap();
+    clock.advance(DurationMs::from_millis(1));
+    let replacement = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(3507),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let rotation = rtk_proto::Signed::sign(
+        rtk_identity::RecoveryKeyRotation {
+            principal: alice.principal,
+            new_key: replacement.verifying_key(),
+            rotated_at: pki.now(),
+        },
+        &recovery,
+    )
+    .unwrap();
+    let device_signature = signer
+        .sign(
+            rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            &rotation.statement,
+        )
+        .unwrap();
+    let forged_rotation =
+        rtk_proto::Signed::sign(rotation.statement.clone(), &replacement).unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_recovery_change(forged_rotation, device_signature, signer.verifying_key())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid,
+        "an active device cannot rotate without the previous recovery key"
+    );
+    let foreign_device = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let foreign_signature = foreign_device
+        .sign(
+            rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION,
+            &rotation.statement,
+        )
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_recovery_change(rotation.clone(), foreign_signature, signer.verifying_key())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid,
+        "the old recovery key cannot rotate without the active device"
+    );
+    bob.endpoint
+        .record_recovery_change(rotation, device_signature, signer.verifying_key())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .record_principal(alice.facts)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale,
+        "a later snapshot cannot erase the authenticated recovery change"
+    );
+}
+
+#[tokio::test]
+async fn forged_feeds_and_kt_lookups_are_refused() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 3502, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 3503, PrincipalKind::Human).await;
+    let mut feeds = pki.feeds(2);
+    feeds.statement.revoked_tokens.push(vec![1, 2, 3]);
+    assert_eq!(
+        alice
+            .endpoint
+            .apply_feeds(feeds)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let mut facts = bob.facts.clone();
+    facts.kt[0].lookup.entry.devices.clear();
+    assert!(alice.endpoint.record_principal(facts).await.is_err());
+    alice
+        .endpoint
+        .record_principal(bob.facts.clone())
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_kt_checkpoint(bob.facts.kt[0].checkpoint.clone(), Vec::new())
+        .await
+        .unwrap();
+}
+use std::sync::Arc;
+
+#[tokio::test]
+async fn a_replayed_feed_cannot_refresh_kt_age() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 3501, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let old = pki.feeds(1);
+    clock.advance(rtk_types::defaults::KT_MAX_STALENESS.saturating_add(DurationMs::from_millis(1)));
+    assert!(member.endpoint.automation_paused(space).await.unwrap());
+    member.endpoint.apply_feeds(old).await.unwrap();
+    assert!(
+        member.endpoint.automation_paused(space).await.unwrap(),
+        "replaying a head must not attest that it is current now"
+    );
+}

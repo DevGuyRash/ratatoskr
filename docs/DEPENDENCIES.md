@@ -84,7 +84,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Why:** structured logging and spans everywhere (architecture §3.1 rule 7), with secret-bearing types kept out of fields by construction.
 - **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
 - **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std`. Both `rtk-custodian` and `rtk-broker` use event macros, so the `attributes` default and its `tracing-attributes` proc macro are not built.
+- **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker` and `rtk-sdk` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built.
 
 ### `tracing-subscriber`
 
@@ -627,7 +627,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`) and atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files).
+- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).

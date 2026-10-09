@@ -1,4 +1,152 @@
-//! Services: the endpoint library.
+//! Services: the endpoint library ("the library").
 //!
-//! PRD: §4-§9, §13, §17.5.
+//! PRD sections implemented by this core pass: §4.1–§4.6 (device identity and keys through the
+//! key store, enrollment client side, admission checks (a)–(f) at every member, join-consent
+//! before any Welcome, the pre-send rule with its change banner and ceremony hold, recovery and
+//! safe rejoin with the monotonic state generation), §4.9 (session proof of possession), §4.10
+//! (capability tokens checked at every boundary, `policy-input-stale`), §5 (frames over a
+//! `FrameTransport`, cursor resume, scoped send idempotency, offline outbox, reconnect), §5.1
+//! (bundles with freshness stamps, `bundle-stale`, `offline-stale`, crash-safe import, the
+//! stale-authority gate), §6.1–§6.5 (spaces from signed templates, threads, typed requests with
+//! capability tokens, header honesty, the seven-step validation pipeline, dispatch gates and the
+//! tool gate), §6.7–§6.13 (replies and gated quotes, mentions, approvals, reactions, progress,
+//! edits as supersede, notices, endpoint-local reminders, direct and note-to-self spaces and
+//! `rtk dm`, locators, registers with CAS), §7.1–§7.4 (MLS through `rtk-mls`, with its state
+//! committed in the endpoint transaction), §8.1–§8.5 (erasure after burn, recipient-copy burns,
+//! view-once claims, the per-space burn feed and its sync gate), §10.3–§10.4 (the
+//! [`EffectRunner`], journal-first, with replacement-executor takeover), §18.5 (equivocation
+//! detection), §19 (`broker-record-regressed`), §20 (automation pauses under a warning).
+//!
+//! # Shape
+//!
+//! An [`Endpoint`] owns one private SQLite database ([`rtk_store::EndpointStore`]). Every
+//! read/decide/write sequence runs as one `BEGIN IMMEDIATE` transaction on the bounded
+//! [`rtk_crypto::ComputePool`], never on the I/O executor; OpenMLS state lives in the same
+//! transaction ([`rtk_mls::MlsKv`] over it), so MLS state commits atomically with the outbox and
+//! history rows it belongs to and rolls back with them. Decisions come from the tier-1 crates:
+//! admission from `rtk-identity`, authority and consent from `rtk-policy`, burn from
+//! `rtk-retention`, wake from `rtk-wake`, sequencing and effects from `rtk-delivery`.
+//!
+//! A [`BrokerClient`] drives one broker session over any [`rtk_proto::FrameTransport`]: it
+//! authenticates with a device-certified session key, resumes every space from its cursor,
+//! flushes the offline outbox with stable idempotency keys, feeds deliveries through the
+//! validation pipeline, and reconnects with bounded backoff. [`WssConnector`] dials the broker
+//! over WSS through `rtk-net`. The [`EffectRunner`] runs every E2/E3 effect journal-first
+//! through the client, with failpoints `executor.pb1`–`executor.pb5` at its persistence
+//! boundaries; deliveries carry `endpoint.apply_delivery`, bundle import `import.after_item`.
+//!
+//! Seams for services built elsewhere are explicit inputs: [`PrincipalFacts`] (device-set chains
+//! and KT evidence from KT serving), [`AuthorityFeeds`] (revocation, burn and KT heads from the
+//! broker or identity authority), [`BurnFeedEntry`] with a signed head (a space's burn feed
+//! served by the broker), device-signed [`CommitterAdmission`](rtk_identity::CommitterAdmission)
+//! claims (also carried by the sealed admission control before each Add),
+//! Welcome/KeyPackage artifacts the caller carries between endpoints, and the signed
+//! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
+
+mod admission_key;
+mod andon;
+mod approval;
+mod archive;
+mod attachment;
+mod authority;
+mod backup;
+mod budget;
+mod bundle;
+mod burn;
+mod ceremony;
+mod chain;
+mod client;
+mod conformance;
+mod consent;
+mod derivation;
+mod dispatch;
+mod effect;
+mod endpoint;
+mod error;
+mod evidence;
+mod facts;
+mod handoff;
+mod keys;
+mod mention;
+mod ops;
+mod outbox;
+mod posture;
+mod qr;
+mod read_claim;
+mod receive;
+mod recovery_evidence;
+mod reinitialize;
+mod rejoin;
+mod reporting;
+mod reputation;
+mod request;
+mod search;
+mod space;
+mod store;
+mod verification;
+mod wss;
+
+pub use admission_key::{
+    AdmissionPublicKey, AdmissionReceiver, EncryptedJoinRequest, JoinRequestData,
+};
+pub use andon::{Andon, AndonScope};
+pub use archive::{
+    ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
+};
+pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
+pub use authority::{AuthorityRules, AuthoritySnapshot, ExportGrant};
+pub use backup::{
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+};
+pub use budget::BudgetReservation;
+pub use bundle::{BundleImport, ImportedItem};
+pub use ceremony::{
+    AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
+    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RenderedProposal, TypedDecision,
+};
+pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
+pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use derivation::{
+    DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
+};
+pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
+pub use effect::{
+    CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
+    EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+};
+pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
+pub use error::{Result, SdkError};
+pub use evidence::EvidenceHead;
+pub use facts::{
+    AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
+    RecoveryBinding, RecoveryChange,
+};
+pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
+pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
+pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
+pub use ops::{
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
+    ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
+};
+pub use outbox::{Compose, OutboxId, OutboxStatus};
+pub use posture::{ControllerLocation, MemberPosture};
+pub use qr::QrReceiver;
+pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
+pub use recovery_evidence::{
+    DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
+};
+pub use reinitialize::{
+    RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
+};
+pub use rejoin::{RejoinState, StartupState};
+pub use reporting::{
+    EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
+};
+pub use reputation::{ReputationResponse, ReputationSignal, ReputationView, SignalId, SignalKind};
+pub use space::{
+    AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
+    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
+};
+pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

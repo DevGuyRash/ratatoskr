@@ -1,0 +1,107 @@
+//! The WSS binding (§5): frames as binary WebSocket messages over a connection `rtk-net` dials
+//! through its validated destination policy and TLS 1.3 configuration (private-CA pinning,
+//! no 0-RTT). Endpoints only dial out. The connector exports the TLS keying material the
+//! session proof binds on native direct TLS (§4.9).
+
+use rtk_net::{Destination, Limits, Network, SendProgress, WebSocket, WebSocketMessage};
+use rtk_proto::{Frame, FrameTransport, MAX_FRAME_LEN, ProtoError, TransportError};
+
+use crate::client::Connector;
+use crate::error::Result;
+
+/// The RFC 8446 exporter label of the session's channel binding.
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-ratatoskr-session";
+
+/// A frame transport over one WSS connection.
+pub struct WssTransport {
+    socket: WebSocket,
+    max_frame_len: usize,
+}
+
+impl FrameTransport for WssTransport {
+    fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
+    /// Sends one binary message. The client never drops a pending send, so a partially
+    /// flushed message is not left behind.
+    async fn send(&mut self, frame: Frame) -> std::result::Result<(), TransportError> {
+        let bytes = frame.encode()?;
+        if bytes.len() > self.max_frame_len {
+            return Err(ProtoError::FrameTooLarge {
+                len: bytes.len(),
+                limit: self.max_frame_len,
+            }
+            .into());
+        }
+        self.socket
+            .send(
+                WebSocketMessage::Binary(bytes.into()),
+                SendProgress::default(),
+            )
+            .await
+            .map_err(|_| TransportError::Closed)
+    }
+
+    async fn recv(&mut self) -> std::result::Result<Frame, TransportError> {
+        loop {
+            match self.socket.receive().await {
+                Ok(Some(WebSocketMessage::Binary(bytes))) => {
+                    return Ok(Frame::decode(&bytes, self.max_frame_len)?);
+                }
+                Ok(Some(WebSocketMessage::Ping(_) | WebSocketMessage::Pong(_))) => continue,
+                Ok(Some(WebSocketMessage::Text(_))) => {
+                    return Err(ProtoError::Invalid("text frame on a binary binding").into());
+                }
+                Ok(Some(_)) | Ok(None) | Err(_) => return Err(TransportError::Closed),
+            }
+        }
+    }
+}
+
+/// Dials the broker's WSS endpoint.
+pub struct WssConnector {
+    network: Network,
+    destination: Destination,
+    limits: Limits,
+}
+
+impl WssConnector {
+    /// A connector to `destination` (a `wss://` URL) through `network`. Each operation on the
+    /// connection, including waiting for the next frame, is bounded by `limits.absolute`.
+    pub fn new(network: Network, destination: Destination, limits: Limits) -> Self {
+        WssConnector {
+            network,
+            destination,
+            limits: Limits {
+                request_bytes: limits.request_bytes.min(MAX_FRAME_LEN),
+                response_bytes: limits.response_bytes.min(MAX_FRAME_LEN),
+                ..limits
+            },
+        }
+    }
+}
+
+impl Connector for WssConnector {
+    type Transport = WssTransport;
+
+    async fn connect(&mut self) -> Result<(WssTransport, Option<[u8; 32]>)> {
+        let socket = self
+            .network
+            .connect_websocket(
+                self.destination.clone(),
+                self.limits,
+                SendProgress::default(),
+            )
+            .await?;
+        let mut exporter = [0u8; 32];
+        socket.export_keying_material(&mut exporter, EXPORTER_LABEL, None)?;
+        Ok((
+            WssTransport {
+                socket,
+                max_frame_len: self.limits.response_bytes,
+            },
+            Some(exporter),
+        ))
+    }
+}
