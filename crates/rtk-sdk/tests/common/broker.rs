@@ -91,6 +91,7 @@ struct Inner<P, J> {
     tasks: StdMutex<JoinSet<()>>,
     next_session: AtomicU64,
     drop_next_acceptance: AtomicBool,
+    unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
@@ -138,6 +139,7 @@ where
                 tasks: StdMutex::new(JoinSet::new()),
                 next_session: AtomicU64::new(1),
                 drop_next_acceptance: AtomicBool::new(false),
+                unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
@@ -213,6 +215,20 @@ where
     /// Receipts endpoints reported.
     pub fn receipts(&self) -> u64 {
         self.inner.receipts.load(Ordering::SeqCst)
+    }
+
+    pub fn unknown_next_acceptance(&self) {
+        self.inner
+            .unknown_next_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub async fn evidence_entries(&self, space: SpaceId) -> Vec<rtk_proto::JournalEntry> {
+        self.inner
+            .journal
+            .read_from(Scope::Space(space), 1, 128)
+            .await
+            .unwrap()
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -606,6 +622,22 @@ where
             if reply.is::<SendAccepted>()
                 && self
                     .inner
+                    .unknown_next_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::OutcomeUnknown { reason: None },
+                        },
+                    )
+                    .unwrap(),
+                ]);
+            }
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
                     .drop_next_acceptance
                     .swap(false, Ordering::SeqCst)
             {
@@ -752,11 +784,7 @@ where
             Err(error) => Frame::wrap(
                 corr,
                 &Refused {
-                    outcome: if matches!(error.outcome(), Outcome::Fenced) {
-                        Outcome::Fenced
-                    } else {
-                        Outcome::JournalUnavailable
-                    },
+                    outcome: error.outcome(),
                 },
             )
             .unwrap(),
@@ -938,7 +966,7 @@ where
         if let Some((request_id, generation, effect_class)) = claim_record {
             let executor_key = self.device_key(device);
             if let Some(executor_key) = executor_key
-                && txn
+                && let Err(error) = txn
                     .put_claim(SeqClaim {
                         request: request_id,
                         generation,
@@ -949,9 +977,8 @@ where
                         closed_at: None,
                     })
                     .await
-                    .is_err()
             {
-                return refuse(Outcome::Fenced);
+                return refuse(error.outcome());
             }
         }
         if let Err(error) = txn.commit().await {

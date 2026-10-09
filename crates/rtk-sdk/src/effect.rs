@@ -6,7 +6,7 @@
 //!    key and keep it in the local attempt log;
 //! 2. append the record, the disclosure intent of a disclosure and the consumed approvals as one
 //!    evidence event and wait for the broker's durable journal acknowledgment
-//!    (`journal-unavailable` or `fenced` means no call), then emit the sealed `attempt` copy;
+//!    (an unavailable, fenced or uncertain append means no call), then emit the sealed `attempt` copy;
 //! 3. take the one-call permit (persisted, so no second caller can take it) and hand it to the
 //!    [`ExternalSystem`] with `attempt_id` and `ext_key`;
 //! 4. seal the outcome details as a space message, then append the coarse outcome record; an
@@ -746,6 +746,12 @@ impl EffectRunner {
             Ok(_) => Ok(JournalResult::DurableApplied),
             Err(SdkError::Outcome(Outcome::Fenced)) => Ok(JournalResult::Fenced),
             Err(SdkError::Outcome(Outcome::JournalUnavailable)) => Ok(JournalResult::Unavailable),
+            // The broker may have committed this exact event, but it did not acknowledge it.
+            // Keep the pending attempt and resend its unchanged deduplication key. An explicit
+            // evidence gap remains a separate refusal; retrying cannot repair missing history.
+            Err(SdkError::Outcome(Outcome::OutcomeUnknown { reason: None })) => {
+                Ok(JournalResult::Unavailable)
+            }
             Err(error) => Err(error),
         }
     }

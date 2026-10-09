@@ -1289,3 +1289,75 @@ async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated
     t.b.close().await;
     t.c.close().await;
 }
+
+async fn uncertain_append<P, J>(p: Pair<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e2_target(&fake),
+    );
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    failpoints::set("journal.after_append", Action::Error);
+    let result = runner.run(&p.b, p.space, p.request, &system).await;
+    failpoints::remove("journal.after_append");
+    assert_eq!(
+        result.unwrap_err().outcome(),
+        Outcome::JournalUnavailable,
+        "an uncertain append is no acknowledgment, so its exact event stays retryable"
+    );
+    assert_eq!(
+        fake.counts().requests,
+        0,
+        "no call before durable acknowledgment"
+    );
+    let attempts = runner.attempts(p.space, p.request).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    let prior = p.broker.evidence_entries(p.space).await;
+    assert_eq!(
+        prior.len(),
+        1,
+        "the broker really committed before losing its reply"
+    );
+    assert!(matches!(
+        runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(runner.attempts(p.space, p.request).await.unwrap(), attempts);
+    let after = p.broker.evidence_entries(p.space).await;
+    assert_eq!(
+        after[0], prior[0],
+        "retry preserves the complete event and its deduplication key"
+    );
+    assert_eq!(after.len(), 2, "one attempt and one outcome");
+    assert_eq!(fake.counts().performed, 1);
+    p.a.close().await;
+    p.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncertain_journal_append_retries_the_same_event_on_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    uncertain_append(pair(CHARGE_E2, 7551).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncertain_journal_append_retries_the_same_event_on_postgresql() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    uncertain_append(pair_at(pki, broker, CHARGE_E2, 7553).await).await;
+}

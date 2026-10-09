@@ -710,7 +710,9 @@ async fn refuse(
 ) -> Result<()> {
     inflight.ids.remove(&id);
     match outcome {
-        Outcome::Overloaded => {
+        Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
+            // The broker may already have sequenced it. Preserve its signed header, MLS bytes
+            // and idempotency key so the retry resolves the original send or pending commit.
             inflight.retry.insert(id);
         }
         Outcome::EpochStale => {

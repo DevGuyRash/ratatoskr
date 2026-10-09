@@ -227,3 +227,36 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     ));
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_brokers_uncertain_send_reply_retries_without_resealing_or_duplicating() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7571, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7572, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let before = broker.log(space).await.len();
+    broker.unknown_next_acceptance();
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "uncertain commit reply".into())
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let log = broker.log(space).await;
+    assert_eq!(log.len(), before + 1);
+    assert_eq!(log.last().unwrap().annotation.statement.seq, seq);
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+}
