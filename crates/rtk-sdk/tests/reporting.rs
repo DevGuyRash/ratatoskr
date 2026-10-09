@@ -26,17 +26,41 @@ async fn reporting<P, J>(
     b.connected(WAIT).await.unwrap();
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
         .await
         .unwrap();
     join(pki, &alice, &a, &bob, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let host_recipient = bob
+        .endpoint
+        .accept_reports(
+            true,
+            DurationMs::from_days(1),
+            pki.now().saturating_add(DurationMs::from_days(2)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .declare_reporting(ReportingPolicy {
+                space,
+                recipient: host_recipient,
+                enabled: true
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+
     let id = alice
         .endpoint
         .publish_authority(
             space,
             alice.principal,
             AuthorityRules {
+                host_exports: true,
                 rights: Some(
                     [
                         "read",
@@ -61,7 +85,7 @@ async fn reporting<P, J>(
     let recipient = bob
         .endpoint
         .accept_reports(
-            false,
+            true,
             DurationMs::from_days(1),
             pki.now().saturating_add(DurationMs::from_days(2)),
         )
@@ -77,6 +101,28 @@ async fn reporting<P, J>(
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    let grant = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            AuthorityRules {
+                rights: Some(
+                    ["read", "send"]
+                        .into_iter()
+                        .map(|r| Right::new(r).unwrap())
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let grant_seq = a.wait_accepted(grant, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= grant_seq
+    })
+    .await;
     let id = bob
         .endpoint
         .send_text(space, thread, "verifiable reported content".into())
@@ -104,6 +150,19 @@ async fn reporting<P, J>(
         preserve: true,
         audit: Some(audit),
     };
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(3, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().label,
+        rtk_types::ConfidentialityLabel::Sealed
+    );
     let system = alice.endpoint.report_system(plan.clone()).await.unwrap();
     let capability = alice
         .endpoint
@@ -158,6 +217,21 @@ async fn reporting<P, J>(
         alice.endpoint.preserved_report(source).await.unwrap(),
         packet
     );
+    let evidence = alice.endpoint.disclosures(space, None, 10).await.unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(evidence[0].intent.statement.host_operated);
+    assert_eq!(
+        evidence[0].outcome.as_ref().unwrap().statement.status,
+        rtk_proto::OutcomeStatus::Done
+    );
+    eventually(&bob.endpoint, || async {
+        !bob.endpoint
+            .disclosures(space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
     let report = bob.endpoint.open_report(packet).await.unwrap();
     let roster = [(
         bob.device,

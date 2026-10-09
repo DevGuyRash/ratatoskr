@@ -32,6 +32,9 @@ pub struct AuthorityRules {
     pub revoked: bool,
     #[serde(default)]
     pub contained_secret_uses: BTreeSet<String>,
+    /// Explicit sequenced permission for this member to use host-readable disclosure paths.
+    #[serde(default)]
+    pub host_exports: bool,
 }
 impl Default for AuthorityRules {
     fn default() -> Self {
@@ -44,6 +47,7 @@ impl Default for AuthorityRules {
             minimums: SpaceMinimums::default(),
             revoked: false,
             contained_secret_uses: BTreeSet::new(),
+            host_exports: false,
         }
     }
 }
@@ -100,6 +104,11 @@ fn validate_rules(
     principal: PrincipalId,
     rules: &AuthorityRules,
 ) -> Result<()> {
+    if rules.host_exports
+        && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !record.policy.rights.contains_key(&principal) {
         return Err(Outcome::PolicyDenied.into());
     }

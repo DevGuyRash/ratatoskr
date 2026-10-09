@@ -729,6 +729,22 @@ async fn concurrent_runners_of_one_effect_call_the_external_system_exactly_once(
     assert_eq!(counts.requests, 1, "one call reached the external system");
     assert_eq!(counts.performed, 1);
     assert_eq!(counts.duplicates, 0);
+    let mut changed = e3_target(&fake);
+    changed.effect_url.push_str("/another-destination");
+    let changed = HttpSystem::new(
+        loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        changed,
+    );
+    assert_eq!(
+        runners[0]
+            .run(&p.b, p.space, p.request, &changed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(fake.counts().requests, 1);
     p.a.close().await;
     p.b.close().await;
 }

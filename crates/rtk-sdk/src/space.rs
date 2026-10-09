@@ -1503,7 +1503,11 @@ fn earned_label(
         plaintext_services: Vec::new(),
         host_parties: BTreeSet::new(),
         standing_host_readable_paths: Vec::new(),
-        host_readable_exports_enabled: false,
+        host_readable_exports_enabled: record
+            .policy
+            .authority
+            .values()
+            .any(|s| s.statement.rules.host_exports),
         kt: rtk_labels::labels::KtStatus {
             head_at: marks.kt_at,
             max_staleness: record.policy.kt_max_staleness,
@@ -2490,4 +2494,21 @@ pub(crate) fn create_reinitialized(
         ctx.inner.keys.signing(),
     )?;
     materialize(ctx, plan)
+}
+
+pub(crate) fn host_export_for(record: &SpaceRecord, principal: PrincipalId) -> Result<()> {
+    if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+        || !record
+            .policy
+            .authority
+            .get(&principal)
+            .is_some_and(|s| s.statement.rules.host_exports && !s.statement.rules.revoked)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn host_export_gate(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    host_export_for(record, ctx.principal()?)
 }

@@ -109,8 +109,8 @@ pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use derivation::{DerivedContent, ExportSelection, ExportSystem, ProjectionManifest};
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
-    CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
-    ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+    CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
+    EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};

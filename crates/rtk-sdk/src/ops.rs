@@ -315,6 +315,9 @@ pub(crate) fn apply_sequenced(
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
             }
+            "rtk-sdk.disclosure" => {
+                crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
+            }
             crate::mention::CONTROL if !history_only => {
                 crate::mention::apply(ctx, record, sender, bytes)?;
             }

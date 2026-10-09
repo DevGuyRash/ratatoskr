@@ -157,14 +157,12 @@ impl Endpoint {
                 if let Some(old) = ctx
                     .tx
                     .get::<EvidenceHead>(LAST_COMPLETE, value.space.as_bytes())?
-                {
-                    if old.head.position > value.head.position
+                    && (old.head.position > value.head.position
                         || old.head.generation > value.head.generation
                         || (old.head.position == value.head.position
-                            && old.head.hash != value.head.hash)
-                    {
-                        return Err(gap());
-                    }
+                            && old.head.hash != value.head.hash))
+                {
+                    return Err(gap());
                 }
                 if let Some(witnessed) = witnessed {
                     let trust = &ctx.inner.trust.kt;
@@ -232,6 +230,7 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
             }
             if let Some(intent) = event.disclosure() {
                 intent.verify(&historical_key(ctx, record.statement.executor)?)?;
+                crate::effect::record_disclosure(ctx.tx, intent)?;
             }
             crate::effect::record_attempt_copy(ctx, record)?;
             crate::approval::restore_consumption(

@@ -75,10 +75,8 @@ pub(crate) fn apply(
         return Err(Outcome::PolicyDenied.into());
     }
     check_recipient(ctx, &value.recipient)?;
-    if value.recipient.statement.host_operated
-        && record.policy.label == rtk_types::ConfidentialityLabel::HostConfidential
-    {
-        return Err(Outcome::PolicyDenied.into());
+    if value.recipient.statement.host_operated {
+        crate::space::host_export_for(&record, sender)?;
     }
     ctx.tx.put(POLICY, space.as_bytes(), &value)
 }
@@ -125,10 +123,8 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             check_recipient(ctx, &policy.recipient)?;
-            if policy.recipient.statement.host_operated
-                && record.policy.label == rtk_types::ConfidentialityLabel::HostConfidential
-            {
-                return Err(Outcome::PolicyDenied.into());
+            if policy.recipient.statement.host_operated {
+                crate::space::host_export_gate(ctx, &record)?;
             }
             crate::outbox::queue(
                 ctx,
@@ -269,6 +265,12 @@ impl ExternalSystem for ReportSystem {
                     crate::receive::message_body(ctx.tx, plan.source.space, plan.source.seq)?
                         .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
                 let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                rtk_crypto::verify_opening(
+                    &held.header.statement.content_commitment,
+                    &body.franking_key,
+                    &held.header.statement.commitment_input()?,
+                    &body.encode()?,
+                )?;
                 let recipient = &current.recipient.statement;
                 let report_policy = rtk_retention::report::ReportPolicy {
                     enabled: true,

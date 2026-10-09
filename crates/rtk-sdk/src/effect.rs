@@ -464,6 +464,13 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::PolicyDenied.into());
     }
     let space = space::load(ctx.tx, permit.space)?;
+    if log
+        .disclosure
+        .as_ref()
+        .is_some_and(|d| d.statement.host_operated)
+    {
+        crate::space::host_export_gate(ctx, &space)?;
+    }
     crate::approval::recheck(ctx, &space, &request, args, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
         || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.engaged()
@@ -489,6 +496,15 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     tx.put(kind::ATTEMPT, &key, log)?;
+    if log.outcome_acked
+        && let Some(outcome) = &log.outcome
+    {
+        tx.put(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(log.space, outcome.statement.attempt_id),
+            outcome,
+        )?;
+    }
     ctx.next_generation()?;
     Ok(())
 }
@@ -850,6 +866,37 @@ impl EffectRunner {
         }
         let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
+        if let Some(record) = &log.record {
+            let args = self.args(space, request).await?;
+            if record.statement.args_commitment.0
+                != rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    system.target(),
+                    &log.effect,
+                )?
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if log.disclosure.is_none()
+                && let Some(id) = record.statement.disclosure_ref
+            {
+                log.disclosure = self
+                    .endpoint
+                    .run(move |ctx| {
+                        ctx.tx.get(
+                            "disclosure-intent",
+                            &[space.as_bytes().to_vec(), id.as_bytes().to_vec()].concat(),
+                        )
+                    })
+                    .await?;
+            }
+            if !same_disclosure(log.disclosure.as_ref(), system.disclosure()) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+
         let mut run = Run {
             runner: self,
             client,
@@ -1394,6 +1441,13 @@ impl<S: ExternalSystem> Run<'_, S> {
         event: EvidenceEvent,
     ) -> Result<EffectOutcome> {
         self.recheck_approvals(&log).await?;
+        if self.system.disclosure().is_some_and(|d| d.host_operated) {
+            let space = log.space;
+            self.endpoint()
+                .run(move |ctx| crate::space::host_export_gate(ctx, &space::load(ctx.tx, space)?))
+                .await?;
+        }
+
         let record = log
             .record
             .clone()
@@ -1410,6 +1464,9 @@ impl<S: ExternalSystem> Run<'_, S> {
             .run(move |ctx| {
                 persist_log(ctx, &mut saved)?;
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
+                if let Some(intent) = &saved.disclosure {
+                    record_disclosure(ctx.tx, intent)?;
+                }
                 Ok(saved.revision)
             })
             .await?;
@@ -1431,6 +1488,18 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Payload::Control(ControlPayload::Attempt(record)),
             ))
             .await?;
+        if let Some(intent) = &log.disclosure {
+            self.endpoint()
+                .send(Compose::new(
+                    log.space,
+                    log.thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: "rtk-sdk.disclosure".into(),
+                        body: rtk_codec::to_vec(intent)?,
+                    }),
+                ))
+                .await?;
+        }
         Ok(())
     }
 
@@ -1463,6 +1532,13 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
     ) -> Result<EffectOutcome> {
         self.recheck_approvals(&log).await?;
+        if self.system.disclosure().is_some_and(|d| d.host_operated) {
+            let space = log.space;
+            self.endpoint()
+                .run(move |ctx| crate::space::host_export_gate(ctx, &space::load(ctx.tx, space)?))
+                .await?;
+        }
+
         let checks = self.runner.checks(&self.held, &log).await?;
         let permit = machine.start_call(&self.effect_key, &checks, self.endpoint().now())?;
         let attempt = permit.attempt_id;
@@ -1811,4 +1887,93 @@ pub(crate) fn local_disclosure(
         .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
     log.disclosure
         .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))
+}
+
+fn same_disclosure(
+    actual: Option<&Signed<DisclosureIntent>>,
+    expected: Option<Disclosure>,
+) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(actual), Some(expected)) => {
+            let actual = &actual.statement;
+            actual.object == expected.object
+                && actual.path == expected.path
+                && actual.recipient_class == expected.recipient_class
+                && actual.host_operated == expected.host_operated
+                && actual.expiry == expected.expiry
+        }
+        _ => false,
+    }
+}
+pub(crate) fn record_disclosure(
+    tx: &crate::store::Tx<'_>,
+    signed: &Signed<DisclosureIntent>,
+) -> Result<()> {
+    let d = &signed.statement;
+    let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
+    if let Some(old) = tx.get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?
+        && old != *signed
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    tx.put("disclosure-intent", &key, signed)
+}
+/// Endpoint-declared evidence is never presented as a broker observation. A missing or
+/// unknown outcome is a possible exposure; the intent is retained across burn and retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisclosureEvidence {
+    pub intent: Signed<DisclosureIntent>,
+    pub outcome: Option<Signed<OutcomeRecord>>,
+}
+impl Endpoint {
+    pub async fn disclosures(
+        &self,
+        space: SpaceId,
+        after: Option<LedgerId>,
+        limit: usize,
+    ) -> Result<Vec<DisclosureEvidence>> {
+        if limit == 0 || limit > 128 {
+            return Err(Outcome::Overloaded.into());
+        }
+        self.run(move |ctx| {
+            space::load(ctx.tx, space)?;
+            let after =
+                after.map(|id| [space.as_bytes().to_vec(), id.as_bytes().to_vec()].concat());
+            let mut result = Vec::new();
+            for (_, intent) in ctx.tx.scan_after::<Signed<DisclosureIntent>>(
+                "disclosure-intent",
+                space.as_bytes(),
+                after.as_deref(),
+                limit,
+            )? {
+                let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
+                result.push(DisclosureEvidence {
+                    outcome: ctx.tx.get(crate::evidence::OUTCOME, &key)?,
+                    intent,
+                });
+            }
+            Ok(result)
+        })
+        .await
+    }
+}
+
+pub(crate) fn receive_disclosure(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: rtk_types::PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
+    if intent.statement.space != space || intent.statement.time > ctx.now {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    intent.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        sender,
+        intent.statement.actor,
+    )?)?;
+    record_disclosure(ctx.tx, &intent)
 }

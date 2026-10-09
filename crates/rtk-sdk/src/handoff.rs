@@ -4,10 +4,7 @@ use crate::endpoint::Ctx;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey, X25519Public};
 use rtk_proto::{ExternalPayload, Payload, SecretPayload, Signed, Statement};
-use rtk_types::{
-    ConfidentialityLabel, DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId,
-    Timestamp,
-};
+use rtk_types::{DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const ROUTE: &str = "ingest-route";
@@ -75,10 +72,11 @@ impl Endpoint {
             if !record.policy.holds(ctx.principal()?, "space:admin")
                 || route.source.is_empty()
                 || route.source.len() > 256
-                || (route.host_operated
-                    && record.policy.label == ConfidentialityLabel::HostConfidential)
             {
                 return Err(Outcome::PolicyDenied.into());
+            }
+            if route.host_operated {
+                crate::space::host_export_gate(ctx, &record)?;
             }
             if ctx.tx.exists(ROUTE, route.registration.as_bytes())? {
                 return Err(Outcome::CasConflict.into());

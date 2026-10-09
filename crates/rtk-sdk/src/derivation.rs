@@ -49,6 +49,7 @@ pub struct ProjectionManifest {
     pub content_digest: [u8; 32],
     pub attachments: Vec<crate::AttachmentInfo>,
     pub declassified: bool,
+    pub host_operated: bool,
     /// A projector is a declassification authority; recipients cannot detect omitted leaks.
     pub limitation: String,
 }
@@ -148,13 +149,16 @@ impl Endpoint {
     /// be the arguments of an approved `cross-post` or `fork` request run through EffectRunner.
     pub async fn export_system(&self, selection: ExportSelection) -> Result<ExportSystem> {
         let plan = selection.clone();
-        let expiry = self
+        let (expiry, host_operated) = self
             .run_changed(move |ctx| {
                 let (_, manifest) = prepare(ctx, &plan, false)?;
-                Ok(manifest
-                    .retention
-                    .ceiling()
-                    .map(|c| ctx.now.saturating_add(c)))
+                Ok((
+                    manifest
+                        .retention
+                        .ceiling()
+                        .map(|c| ctx.now.saturating_add(c)),
+                    manifest.host_operated,
+                ))
             })
             .await?;
         Ok(ExportSystem {
@@ -162,6 +166,7 @@ impl Endpoint {
             target: format!("ratatoskr:space/{}", selection.destination),
             selection,
             expiry,
+            host_operated,
             attachments: Vec::new(),
         })
     }
@@ -213,17 +218,26 @@ fn prepare(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let audience: BTreeSet<_> = crate::space::roster(ctx, plan.destination)?
+    let members = crate::space::roster(ctx, plan.destination)?;
+    // A third party's relationship to the source operator needs the operator inventory
+    // supplied by the service assembler. Unknown provenance cannot be asserted independent.
+    if members
         .iter()
-        .map(|m| m.principal)
-        .collect();
+        .any(|m| matches!(m.key_custody, rtk_types::KeyCustody::OperatedBy(_)))
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let audience: BTreeSet<_> = members.iter().map(|m| m.principal).collect();
     if audience != plan.audience {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if record.policy.label == rtk_types::ConfidentialityLabel::HostConfidential
-        && dest.policy.policy.confidentiality == rtk_types::Confidentiality::Transparent
-    {
-        return Err(Outcome::PolicyDenied.into());
+    let host_operated = dest.policy.policy.confidentiality
+        == rtk_types::Confidentiality::Transparent
+        || members
+            .iter()
+            .any(|m| m.client_class == rtk_types::ClientClass::HostTrusting);
+    if host_operated {
+        crate::space::host_export_gate(ctx, &record)?;
     }
     let mut classes = Vec::new();
     let mut payloads = Vec::new();
@@ -290,7 +304,7 @@ fn prepare(
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, ctx.now)?;
     let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
-        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments: Vec::new(), declassified: true,
+        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments: Vec::new(), declassified: true, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
     Ok((payloads, manifest))
 }
@@ -302,6 +316,7 @@ pub struct ExportSystem {
     selection: ExportSelection,
     target: String,
     expiry: Option<Timestamp>,
+    host_operated: bool,
     attachments: Vec<crate::PreparedAttachment>,
 }
 impl ExternalSystem for ExportSystem {
@@ -325,11 +340,12 @@ impl ExternalSystem for ExportSystem {
                 DisclosurePath::Snapshot
             },
             recipient_class: RecipientClass::NamedSink,
-            host_operated: false,
+            host_operated: self.host_operated,
             expiry: self.expiry,
         })
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
+        let host_operated = self.host_operated;
         let attachments: Vec<_> = self
             .attachments
             .iter()
@@ -354,6 +370,9 @@ impl ExternalSystem for ExportSystem {
                     return Ok(id);
                 }
                 let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty())?;
+                if manifest.host_operated != host_operated {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 manifest.attachments = attachments.iter().map(|a| a.info()).collect();
                 let retained = manifest.retention;
                 let burn = manifest.burn.clone();
@@ -479,13 +498,16 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<ExportSystem> {
         let plan = selection.clone();
-        let expiry = self
+        let (expiry, host_operated) = self
             .run_changed(move |ctx| {
                 let (_, manifest) = prepare(ctx, &plan, true)?;
-                Ok(manifest
-                    .retention
-                    .ceiling()
-                    .map(|c| ctx.now.saturating_add(c)))
+                Ok((
+                    manifest
+                        .retention
+                        .ceiling()
+                        .map(|c| ctx.now.saturating_add(c)),
+                    manifest.host_operated,
+                ))
             })
             .await?;
         let mut attachments = Vec::new();
@@ -513,6 +535,7 @@ impl Endpoint {
             target: format!("ratatoskr:space/{}", selection.destination),
             selection,
             expiry,
+            host_operated,
             attachments,
         })
     }
@@ -540,11 +563,9 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     const WORK: &str = "derivative-burn-work";
     ctx.tx
         .put(WORK, &seq_key(source.space, source.seq), &source)?;
-    loop {
-        let Some((work_key, original)) = ctx.tx.scan_after::<MessageRef>(WORK, &[], None, 1)?.pop()
-        else {
-            break;
-        };
+    while let Some((work_key, original)) =
+        ctx.tx.scan_after::<MessageRef>(WORK, &[], None, 1)?.pop()
+    {
         ctx.tx.delete(WORK, &work_key)?;
         let prefix = seq_key(original.space, original.seq);
         let mut after = None;
@@ -599,6 +620,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     let old = &content.manifest.statement;
     if current.source_policy != old.source_policy
         || current.destination_policy != old.destination_policy
+        || current.host_operated != old.host_operated
         || rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?
             != old.content_digest
     {
