@@ -161,31 +161,10 @@ pub async fn dispatch(
             if input.principal != endpoint.principal() {
                 return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
             }
-            let now = endpoint.endpoint().now();
-            if input.expiry <= now {
-                return crate::api::reported(operation, Outcome::PolicyDenied, None, None);
-            }
-            let rights = input.rights.iter().cloned().collect();
-            let capability = endpoint
-                .endpoint()
-                .grant_capability(
-                    input.space,
-                    endpoint.endpoint().device_key(),
-                    rights,
-                    input.expiry.saturating_since(now),
-                )
-                .await
-                .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::GrantView {
-                    principal: input.principal,
-                    rights: input.rights,
-                    expiry: input.expiry,
-                    capability_ref: rtk_api::dto::Rce::new(&capability)
-                        .map_err(|_| Error::malformed("capability reference"))?,
-                },
-            )
+            // `CapabilityRef` contains the holder-bound Biscuit bytes. The API catalogue
+            // explicitly forbids returning that credential in JSON; this build has no separate
+            // credential channel for handing it to the caller, so do not mint an orphan token.
+            unavailable(operation, "grant credential channel")
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
             let Some(manifest) = endpoint
