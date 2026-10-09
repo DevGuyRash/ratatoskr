@@ -605,6 +605,19 @@ impl Forwarder {
         ))
     }
     pub fn sync_call(&mut self, call: &Call) -> Result<Vec<DeviceId>, Error> {
+        // An explicit mode change retires every negotiated leg. Only a strictly
+        // newer authenticated call snapshot may change metadata visibility.
+        if call.mode() != self.mode {
+            if call.id() != self.call || call.cap() != self.cap || call.revision() <= self.revision
+            {
+                return Err(Error::PolicyDenied);
+            }
+            let removed = self.legs.keys().copied().collect();
+            self.legs.clear();
+            self.mode = call.mode();
+            self.revision = call.revision();
+            return Ok(removed);
+        }
         self.check_call(call)?;
         let removed = self
             .legs

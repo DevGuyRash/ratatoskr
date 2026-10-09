@@ -217,6 +217,35 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
         media[0].control(Control::SetMuted(true)).await,
         Response::Ack
     ));
+    let stale = fixture.call.clone();
+    let change = fixture
+        .call
+        .set_speaking_mode(
+            rtk_calls::BuildGate::for_test(),
+            rtk_calls::machine::Authority {
+                device: sender,
+                start: true,
+                join: true,
+                administer: true,
+            },
+            SpeakingMode::Visible,
+        )
+        .unwrap();
+    assert!(change.disconnect.contains(&sender));
+    assert!(matches!(
+        forwarder
+            .control(Control::SyncCall(fixture.call.clone()))
+            .await,
+        Response::Ack
+    ));
+    assert!(!forwarder.stats().await.connected);
+    assert!(matches!(
+        forwarder.control(Control::SyncCall(stale)).await,
+        Response::Refused {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
     for child in &mut media {
         child.stop().await;
     }

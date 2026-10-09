@@ -24,6 +24,7 @@ test-support = []
 [dependencies]
 opus-pure.workspace = true
 rtk-types.workspace = true
+rtk-wake.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-env.workspace = true

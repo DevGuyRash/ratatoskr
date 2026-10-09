@@ -112,6 +112,26 @@ pub struct StartCall {
 }
 
 impl Call {
+    /// Authorize the call and its requested wake together. The broker/SDK must
+    /// commit the call before publishing this intent, validate targets against the
+    /// authenticated audience, and apply §11's rights, consent, budgets and coalescing
+    /// through `rtk_wake`. A request is not a wake grant or a dispatched model run.
+    pub fn start_with_wake(
+        gate: BuildGate,
+        authority: Authority,
+        request: StartCall,
+        wake: rtk_wake::WakeRequest,
+    ) -> Result<CallStarted, Error> {
+        let call = Self::start(gate, authority, request)?;
+        let wake = CallStartWake {
+            call: call.id,
+            space: call.space,
+            actor: authority.device,
+            request: wake,
+        };
+        Ok(CallStarted { call, wake })
+    }
+
     pub fn start(gate: BuildGate, authority: Authority, request: StartCall) -> Result<Self, Error> {
         let StartCall {
             id,
@@ -199,7 +219,39 @@ impl Call {
         Ok(())
     }
 
-    /// Space policy can change the mode only between calls; never as a cap fallback.
+    /// Explicit `call.set_speaking_mode` space-policy operation. The daemon supplies
+    /// the current `space:admin` decision and persists the change before publishing
+    /// it. Existing endpoints must stop and rejoin with freshly negotiated SDP and
+    /// fresh stream reservations; old voice metadata must not survive a mode change.
+    /// The driver also updates the space policy/label used for subsequent calls.
+    pub fn set_speaking_mode(
+        &mut self,
+        gate: BuildGate,
+        authority: Authority,
+        mode: SpeakingMode,
+    ) -> Result<SpeakingModeChange, Error> {
+        gate.check()?;
+        self.require_active()?;
+        if !authority.administer || !self.roster.contains(&authority.device) {
+            return Err(Error::PolicyDenied);
+        }
+        let mut change = SpeakingModeChange {
+            call: self.id,
+            previous: self.mode,
+            mode,
+            disconnect: BTreeSet::new(),
+        };
+        if mode != self.mode {
+            let revision = self.next_revision()?;
+            change.disconnect = self.participants.keys().copied().collect();
+            self.participants.clear();
+            self.mode = mode;
+            self.revision = revision;
+        }
+        Ok(change)
+    }
+
+    /// Never switched implicitly to admit participants above the measured cap.
     pub fn mode(&self) -> SpeakingMode {
         self.mode
     }
@@ -298,6 +350,44 @@ impl Call {
             },
         })
     }
+}
+
+/// One successful call.start decision, to be committed before executing its wake.
+pub struct CallStarted {
+    pub call: Call,
+    pub wake: CallStartWake,
+}
+
+/// Constructed only after call:start and roster authorization. Not a public wire
+/// body: broker callers must authenticate the actor again at their boundary.
+pub struct CallStartWake {
+    call: CallId,
+    space: SpaceId,
+    actor: DeviceId,
+    request: rtk_wake::WakeRequest,
+}
+impl CallStartWake {
+    pub fn call(&self) -> CallId {
+        self.call
+    }
+    pub fn space(&self) -> SpaceId {
+        self.space
+    }
+    pub fn actor(&self) -> DeviceId {
+        self.actor
+    }
+    pub fn request(&self) -> &rtk_wake::WakeRequest {
+        &self.request
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakingModeChange {
+    pub call: CallId,
+    pub previous: SpeakingMode,
+    pub mode: SpeakingMode,
+    /// Stop these media processes before granting their rejoin/key handoff.
+    pub disconnect: BTreeSet<DeviceId>,
 }
 
 /// Named recording sink, hosted speech model, carrier or telephony provider. The
