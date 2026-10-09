@@ -271,17 +271,16 @@ async fn run_owned(
         declaration.statement.principal,
         clock.now(),
     )?;
-    if let Some(parent) = parent.as_ref() {
-        if parent.start.operator != declaration.statement.operator.to_string()
+    if let Some(parent) = parent.as_ref()
+        && (parent.start.operator != declaration.statement.operator.to_string()
             || parent.start.infrastructure != declaration.statement.infrastructure
             || parent.start.listen != config.listen
-            || Some(parent.start.custodian) != config.custodian_device
-        {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "gateway request does not match provisioned declaration",
-            ));
-        }
+            || Some(parent.start.custodian) != config.custodian_device)
+    {
+        return Err(Error::new(
+            Outcome::PolicyDenied,
+            "gateway request does not match provisioned declaration",
+        ));
     }
     let pool = Arc::new(ComputePool::new(
         2.try_into().map_err(|_| Error::from(Outcome::Malformed))?,
