@@ -51,7 +51,7 @@ rtk-store.workspace = true
 rtk-store-pg.workspace = true
 rtk-net.workspace = true
 rtk-kt.workspace = true
-rtk-broker.workspace = true
+rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-delivery.workspace = true
 rtk-labels.workspace = true
 rtk-links.workspace = true
