@@ -961,9 +961,43 @@ async fn recognizable_import_patterns_have_no_leakage_budget() {
         format!("unrecognized-prefix_{}", "Aa".repeat(16)),
         "Password123Password123Password123!".into(),
         "Abcdefghijklmnopqrstuvwxyz0123456789".into(),
+        format!("foo_{}", "bX7mQ2rT9vK5".repeat(4)),
+        "1qaz2wsx3edc4rfv5tgb6yhn".into(),
     ] {
         let policy = policy_for_token(&creator, custodian.identity().custodian_key, env.now());
         import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
         assert_eq!(custodian.explain(policy.handle).await.unwrap().cap, 0);
+    }
+}
+
+#[tokio::test]
+async fn dotted_bearers_estimate_only_the_secret_part() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let signature = data_encoding::BASE64URL_NOPAD.encode(&random32());
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"alg":"HS256"}"#);
+    let payload = data_encoding::BASE64URL_NOPAD.encode(br#"{"sub":"public-user"}"#);
+    for (value, expected_cap) in [
+        (
+            [
+                "ya",
+                "29.",
+                &signature,
+                "~",
+                &data_encoding::BASE64URL_NOPAD.encode(&random16()),
+            ]
+            .concat(),
+            48,
+        ),
+        (format!("{header}.{payload}.{signature}"), 48),
+        (format!("{header}.{}.weak", payload.repeat(30)), 0),
+    ] {
+        let policy = policy_for_token(&creator, custodian.identity().custodian_key, env.now());
+        import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+        assert_eq!(
+            custodian.explain(policy.handle).await.unwrap().cap,
+            expected_cap
+        );
     }
 }
