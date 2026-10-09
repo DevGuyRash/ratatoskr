@@ -1210,6 +1210,7 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
 /// A team space of Alice (owner), Bob and Carol, connected, under a manual clock that starts
 /// behind real time.
 struct Team {
+    broker: common::SqliteBroker,
     clock: ManualClock,
     pki: Pki,
     alice: Member,
@@ -1257,8 +1258,8 @@ async fn team(seed: u64, carol_kind: PrincipalKind) -> Team {
             .await
             .ok();
     }
-    std::mem::forget(broker);
     Team {
+        broker,
         clock,
         pki,
         alice,
@@ -1931,5 +1932,82 @@ async fn custodian_use_requests_carry_the_durable_attempt_and_external_key_for_e
         assert_eq!(system.uses.lock().unwrap().len(), 1);
         p.a.close().await;
         p.b.close().await;
+    }
+}
+
+// A journal is still complete when current policy no longer accepts an old reconciler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_replay_completes_after_reconciler_loses_authority() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    for removed_device in [false, true] {
+        let t = team(4101 + u64::from(removed_device) * 10, PrincipalKind::Human).await;
+        let request =
+            effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 3).await;
+        EffectRunner::new(t.bob.endpoint.clone())
+            .claim(&t.b, t.space, request, Generation(1))
+            .await
+            .unwrap();
+        EffectRunner::new(t.alice.endpoint.clone())
+            .reconcile(&t.a, t.space, request, Resolution::ConfirmedNotDone)
+            .await
+            .unwrap();
+        t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
+        if removed_device {
+            let key = t
+                .alice
+                .keystore
+                .signing_key(rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap();
+            let removal = rtk_proto::Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal: t.alice.principal,
+                    device: t.alice.device,
+                    removed_at: t.pki.now(),
+                },
+                &key,
+            )
+            .unwrap();
+            t.carol
+                .endpoint
+                .record_device_removal(removal, key.verifying_key())
+                .await
+                .unwrap();
+        } else {
+            let id = t
+                .alice
+                .endpoint
+                .publish_authority(
+                    t.space,
+                    t.alice.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some([Right::new("send").unwrap()].into_iter().collect()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let seq = t.a.wait_accepted(id, WAIT).await.unwrap();
+            eventually(&t.carol.endpoint, || async {
+                t.carol.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+            })
+            .await;
+            assert_eq!(
+                t.carol
+                    .endpoint
+                    .space_info(t.space)
+                    .await
+                    .unwrap()
+                    .policy_generation,
+                Generation(2)
+            );
+        }
+        // Public replay verifies all pages and the authenticated head, rather than leaving
+        // the space stuck forever at an otherwise valid historical resolution.
+        t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
+        t.a.close().await;
+        t.b.close().await;
+        t.c.close().await;
     }
 }

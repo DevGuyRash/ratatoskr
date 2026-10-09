@@ -3,7 +3,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{EvidenceEvent, JournalEntry, JournalHead, Scope, Signed, Statement};
-use rtk_types::{Generation, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
+use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp, UnknownReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -254,7 +254,19 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
             )?;
         }
         EvidenceEvent::Reconciliation(record) => {
-            crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)?;
+            // Reconciliation authority is current policy, unlike the historical fact that an
+            // attempt happened. A retired reconciler cannot resolve an effect, but must not
+            // prevent the authenticated journal from completing (§10.3–10.4, §19).
+            if let Err(error) =
+                crate::effect::record_reconciliation(ctx, space, &rtk_codec::to_vec(&record)?)
+            {
+                match error.outcome() {
+                    Outcome::NotAdmitted | Outcome::PolicyDenied | Outcome::SignatureInvalid => {
+                        tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a historical reconciliation");
+                    }
+                    _ => return Err(error),
+                }
+            }
         }
         EvidenceEvent::ApprovalConsumption(consumption) => {
             crate::approval::restore_consumption(
