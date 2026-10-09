@@ -250,9 +250,16 @@ async fn git(
     input: &[u8],
     cap: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut command = tokio::process::Command::new("/usr/bin/prlimit");
+    let mut command = tokio::process::Command::new("/usr/bin/bwrap");
     command
         .args([
+            "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
+            "--tmpfs", "/tmp", "--bind",
+        ])
+        .arg(dir)
+        .args(["/work", "--chdir", "/work", "--", "/usr/bin/prlimit",
             "--as=268435456:268435456",
             "--cpu=5:5",
             "--fsize=16777216:16777216",
@@ -325,7 +332,9 @@ async fn canonical_objects(pack: &[u8], want: Option<&str>) -> Result<Vec<Object
     if !pack.starts_with(b"PACK") || count > 4096 || pack.len() > CAP {
         return Err(fixed_error());
     }
-    let dir = tempfile::tempdir().map_err(|_| fixed_error())?;
+    // A private 0700 directory in memory; never inherit a disk-backed TMPDIR.
+    let dir = tempfile::Builder::new().prefix("rtk-git-").tempdir_in("/dev/shm")
+        .map_err(|_| Error::from(rtk_types::Outcome::CapabilityAbsent))?;
     let hash = if want.is_some_and(|w| w.len() == 64) {
         "--object-format=sha256"
     } else {
