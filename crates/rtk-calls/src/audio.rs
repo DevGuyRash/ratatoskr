@@ -9,8 +9,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const SAMPLE_RATE: i32 = 48_000;
 pub const SAMPLES_PER_FRAME: usize = 960;
-/// At most one second of input; consumers drain received audio frequently.
+/// At most one second of capture input.
 pub const MAX_QUEUED_AUDIO: usize = 50;
+/// Two 20 ms intervals from every remote stream at the implementation's maximum
+/// call size, still fitting one bounded IPC frame even with worst-case PCM16 RCE.
+pub const MAX_PLAYBACK_FRAMES: usize = 2 * (crate::machine::MAX_PARTICIPANTS - 1);
 
 /// Exactly one 20 ms mono PCM16 frame. No Debug; samples erase on drop.
 #[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]

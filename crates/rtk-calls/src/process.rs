@@ -3,7 +3,7 @@
 //! is pinned across UDP and timer events, so partial key frames cannot be cancelled.
 use crate::{
     BuildGate, Error,
-    audio::{MAX_QUEUED_AUDIO, ReceivedAudio},
+    audio::{MAX_PLAYBACK_FRAMES, ReceivedAudio},
     ipc::{Bootstrap, Command, Control, Response, Stats},
     keys::EpochKeys,
     media::{Datagram, Endpoint, EndpointOutput, Forwarder, ForwarderOutput, Voice},
@@ -45,7 +45,7 @@ impl State {
             let n = self.stats.received.entry(frame.sender).or_default();
             *n = n.saturating_add(1);
             // Live playback favors fresh audio when its consumer stalls.
-            if self.audio.len() == MAX_QUEUED_AUDIO {
+            if self.audio.len() == MAX_PLAYBACK_FRAMES {
                 self.audio.pop_front();
             }
             self.audio.push_back(frame.audio);

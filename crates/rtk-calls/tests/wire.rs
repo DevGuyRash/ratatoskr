@@ -74,6 +74,37 @@ fn pcm_input_and_playback_have_stable_bounded_wire_encodings() {
     assert_eq!(Response::decode(&golden).unwrap().encode().unwrap(), golden);
 }
 
+#[test]
+fn playback_batch_carries_two_intervals_of_every_stream_at_maximum_call_size() {
+    use rtk_calls::audio::{PcmFrame, ReceivedAudio};
+    use rtk_calls::machine::MAX_PARTICIPANTS;
+    let mut frames = Vec::new();
+    for tick in 1..=2 {
+        for sender in 1..MAX_PARTICIPANTS {
+            frames.push(ReceivedAudio {
+                sender: rtk_types::DeviceId::from_bytes([sender as u8; 16]),
+                timestamp: tick * 960,
+                // This value requires the longest PCM16 varint on the wire.
+                pcm: PcmFrame::new(vec![i16::MIN; 960]).unwrap(),
+            });
+        }
+    }
+    let wire = Response::Audio(frames).encode().unwrap();
+    assert!(wire.len() < rtk_ipc::MAX_FRAME_SIZE);
+    let Response::Audio(frames) = Response::decode(&wire).unwrap() else {
+        panic!("audio response");
+    };
+    for sender in 1..MAX_PARTICIPANTS {
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.sender == rtk_types::DeviceId::from_bytes([sender as u8; 16]))
+                .count(),
+            2
+        );
+    }
+}
+
 /// Like rtk-proto's wire fixtures, deliberate changes use RTK_BLESS_GOLDEN=1.
 #[test]
 #[cfg(feature = "test-support")]

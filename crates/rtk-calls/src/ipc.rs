@@ -5,7 +5,7 @@
 use crate::media::Voice;
 use crate::{
     Error,
-    audio::{MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio},
+    audio::{MAX_PLAYBACK_FRAMES, PcmFrame, ReceivedAudio},
     keys::EpochKeys,
     machine::{Call, SpeakingMode},
 };
@@ -117,7 +117,7 @@ pub enum Response {
 }
 impl Response {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if matches!(self, Self::Audio(frames) if frames.len() > MAX_QUEUED_AUDIO) {
+        if matches!(self, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
             return Err(Error::Malformed);
         }
         rtk_codec::to_vec(self).map_err(|_| Error::Malformed)
@@ -125,7 +125,7 @@ impl Response {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let response =
             rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?;
-        if matches!(&response, Self::Audio(frames) if frames.len() > MAX_QUEUED_AUDIO) {
+        if matches!(&response, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
             return Err(Error::Malformed);
         }
         Ok(response)
