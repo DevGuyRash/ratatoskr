@@ -1,0 +1,102 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use xtask::{supply, vendor};
+
+fn fixture(root: &Path) {
+    let package = root.join("vendor/fixture-1.0.0");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(root.join("Cargo.lock"), "version = 4\n[[package]]\nname = 'fixture'\nversion = '1.0.0'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'package-pin'\n").unwrap();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = 'fixture'\nversion = '1.0.0'\n",
+        ),
+        ("lib.rs", "pub const ANSWER: u8 = 42;\n"),
+    ];
+    let mut sums = BTreeMap::new();
+    for (name, text) in files {
+        std::fs::write(package.join(name), text).unwrap();
+        sums.insert(name, supply::digest(text.as_bytes()));
+    }
+    std::fs::write(
+        package.join(".cargo-checksum.json"),
+        serde_json::to_vec(&serde_json::json!({"package":"package-pin", "files":sums})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn vendor_refuses_changed_missing_added_or_unpinned_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture(root);
+    let check = || vendor::verify(&root.join("Cargo.lock"), &root.join("vendor"));
+    check().unwrap();
+    std::fs::write(
+        root.join("vendor/fixture-1.0.0/lib.rs"),
+        "pub const ANSWER: u8 = 43;",
+    )
+    .unwrap();
+    assert!(check().unwrap_err().contains("checksum mismatch"));
+    fixture(root);
+    std::fs::remove_file(root.join("vendor/fixture-1.0.0/lib.rs")).unwrap();
+    assert!(check().unwrap_err().contains("inventory"));
+    fixture(root);
+    std::fs::write(root.join("vendor/fixture-1.0.0/extra.rs"), "").unwrap();
+    assert!(check().unwrap_err().contains("inventory"));
+    std::fs::remove_file(root.join("vendor/fixture-1.0.0/extra.rs")).unwrap();
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        lock.replace("package-pin", "different-pin"),
+    )
+    .unwrap();
+    assert!(check().unwrap_err().contains("package checksum"));
+    fixture(root);
+    std::fs::remove_dir_all(root.join("vendor/fixture-1.0.0")).unwrap();
+    assert!(check().unwrap_err().contains("missing locked packages"));
+}
+
+#[test]
+fn malformed_or_empty_cargo_artifacts_do_not_pass() {
+    for bytes in [b"".as_slice(), b"{}", b"not JSON"] {
+        assert!(supply::executables(bytes).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_tools_and_failed_binary_audits_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo-fixture");
+    std::fs::write(&cargo, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let missing = supply::tools(&cargo, dir.path()).unwrap_err();
+    assert!(
+        missing.contains("cargo-auditable")
+            && missing.contains("cargo-audit (with binary-scanning)")
+    );
+    // The test tool accepts only the required offline build/audit invocations.
+    std::fs::write(&cargo, r#"#!/bin/sh
+case "$*" in
+  'auditable --version'|'audit bin --help') exit 0 ;;
+  'auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir '*)
+    printf '%s\n' '{"reason":"compiler-artifact","profile":{"test":false},"executable":"/fixture/release/rtkd"}' ;;
+  'audit --no-fetch --no-yanked bin /fixture/release/rtkd') echo 'fixture: embedded dependencies missing' >&2; exit 2 ;;
+  *) echo 'unexpected or online command' >&2; exit 7 ;;
+esac
+"#).unwrap();
+    let failure = supply::auditable(&cargo, dir.path(), &dir.path().join("target")).unwrap_err();
+    assert!(
+        failure.contains("embedded dependencies missing"),
+        "{failure}"
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn arbitrary_cargo_output_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
+        let _ = supply::executables(&bytes);
+    }
+}

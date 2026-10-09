@@ -6,11 +6,15 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{deps, forbid_unsafe, license, minimal, results, sans_io, secrets, tiers, workspace};
+use xtask::{
+    deps, forbid_unsafe, license, minimal, results, sans_io, secrets, supply, tiers, workspace,
+};
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
+  vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 source contains no ambient clock, entropy, or I/O access
   license  exact Apache-2.0 OR MIT license and both release license files
   dco      author Signed-off-by trailers after the documented main baseline
@@ -55,6 +59,8 @@ fn main() -> ExitCode {
         (Some("license"), None) => check_license(),
         (Some("dco"), None) => check_dco(),
         (Some("sans-io"), None) => check_sans_io(),
+        (Some("auditable"), None) => check_auditable(),
+        (Some("vendor"), None) => supply::vendor(&workspace::root()),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -75,6 +81,8 @@ fn ci() -> Step {
     check_license()?;
     check_dco()?;
     check_sans_io()?;
+    supply::tools(&supply::cargo_path(), &workspace::root())?;
+    supply::vendor(&workspace::root())?;
     cargo(&[
         "deny",
         "--locked",
@@ -107,6 +115,7 @@ fn ci() -> Step {
         ])?;
     }
     check_minimal()?;
+    check_auditable()?;
     let results = fresh_results_dir()?;
     cargo_with(
         &["test", "--locked", "--workspace"],
@@ -163,6 +172,16 @@ fn check_dco() -> Step {
 
 fn check_sans_io() -> Step {
     report("sans-io", sans_io::check(&workspace::packages()?)?)
+}
+
+fn check_auditable() -> Step {
+    let binaries = supply::auditable(
+        &supply::cargo_path(),
+        &workspace::root(),
+        &workspace::root().join("target/xtask-auditable"),
+    )?;
+    println!("xtask auditable: audited {} binaries", binaries.len());
+    Ok(())
 }
 
 fn check_unsafe() -> Step {

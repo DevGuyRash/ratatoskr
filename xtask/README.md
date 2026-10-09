@@ -11,3 +11,9 @@
 ## Decision source
 
 `cargo xtask sans-io` parses tier-1 Rust source, including inactive platform branches and macro bodies, and rejects direct ambient clocks, entropy sources, filesystem/network/process access, and output macros. Explicit imports and aliases are resolved; injected RNG calls and pure time values are allowed. Comments, string literals, and inline `#[cfg(test)]` modules are not executable production code. This is a source lint, not whole-program effect analysis: dependencies and procedural macro implementations still need review. The stricter dependency-graph obligation remains depends-on-rtk-crypto (its unconditional OS RNG and rtk-env connection must be feature-separated by their owners).
+
+## Offline supply tools
+
+`cargo xtask auditable` requires `cargo-auditable` and `cargo-audit` with binary scanning. It builds all workspace binaries with all features, offline and locked, in `target/xtask-auditable`, then runs `cargo audit --no-fetch --no-yanked bin` on each executable Cargo reports. Cargo-audit uses its locally provisioned advisory database and refuses missing or stale data; this gate neither downloads tools nor refreshes the database. Yanked-package checking remains the separate cargo-deny responsibility. A missing executable artifact, missing tool, or failed audit fails the gate locally and in CI.
+
+`cargo xtask vendor` uses `cargo vendor --offline --locked --versioned-dirs` in a temporary directory, checks every external locked package, package checksum, recorded file hash, and file inventory, and removes the tree on completion. It rejects missing or extra files, unpinned packages, and symlinks. Release source trees stay outside Git, as ARCHITECTURE §11 requires.

@@ -23,5 +23,7 @@ pub mod minimal;
 pub mod results;
 pub mod sans_io;
 pub mod secrets;
+pub mod supply;
 pub mod tiers;
+pub mod vendor;
 pub mod workspace;
