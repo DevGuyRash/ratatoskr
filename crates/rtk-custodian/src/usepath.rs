@@ -364,7 +364,7 @@ impl Custodian {
         record: &HandleRecord,
         request: &UseRequest,
         content: Option<&[u8]>,
-        _facts: &crate::protocol::GateFacts,
+        facts: &crate::protocol::GateFacts,
         now: Timestamp,
     ) -> Result<Prepared> {
         let policy = &record.bundle.policy;
@@ -375,7 +375,7 @@ impl Custodian {
         let mut prepared = Prepared {
             #[cfg(feature = "egress-proxy")]
             contained: None,
-            model_reservation: _facts.model_reservation.clone(),
+            model_reservation: facts.model_reservation.clone(),
             adapter: None,
             operation: None,
             params,
@@ -387,7 +387,7 @@ impl Custodian {
             opened: None,
             plaintext: None,
             network_allowed: true,
-            revocation_as_of: _facts.revocation_as_of,
+            revocation_as_of: facts.revocation_as_of,
             clause,
         };
         if matches!(prepared.clause.form, UseForm::Contained { .. }) {
