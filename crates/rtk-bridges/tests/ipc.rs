@@ -241,77 +241,124 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         // Connection authentication is fresh even when the queued event is older than five minutes.
         let now = Timestamp::from_millis(2_000_000);
         let server = async {
-            let mut stream = listener
-                .accept()
-                .await
-                .unwrap()
-                .authenticate()
-                .await
-                .unwrap();
-            let bytes = stream.recv().await.unwrap();
-            let GateCall::Use(call) = rtk_codec::from_slice(&bytes).unwrap() else {
-                panic!("use");
-            };
-            call.passport.verify(&public).unwrap();
-            assert_eq!(
-                call.passport.statement.effect,
-                rtk_proto::UseEffect::Internal
-            );
-            let body = match platform {
-                "matrix-encrypted" => {
-                    serde_json::json!({"next_batch":"cursor-2","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"}]}}}}})
+            for event_index in 0..if platform == "slack" { 2 } else { 1 } {
+                let mut stream = listener
+                    .accept()
+                    .await
+                    .unwrap()
+                    .authenticate()
+                    .await
+                    .unwrap();
+                let bytes = stream.recv().await.unwrap();
+                let GateCall::Use(call) = rtk_codec::from_slice(&bytes).unwrap() else {
+                    panic!("use");
+                };
+                call.passport.verify(&public).unwrap();
+                assert_eq!(
+                    call.passport.statement.effect,
+                    rtk_proto::UseEffect::Internal
+                );
+                if platform == "slack" {
+                    let request: rtk_custodian::adapter::platform::Request =
+                        serde_json::from_slice(call.content.as_ref().unwrap()).unwrap();
+                    let rtk_custodian::adapter::platform::Request::Socket { acknowledge, .. } =
+                        request
+                    else {
+                        panic!("socket");
+                    };
+                    assert_eq!(
+                        acknowledge.as_deref(),
+                        if event_index == 0 {
+                            None
+                        } else {
+                            Some("echo-envelope")
+                        }
+                    );
                 }
-                "matrix" => {
-                    serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
-                }
-                "telegram" => {
-                    serde_json::json!({"ok":true,"result":[{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
-                }
-                _ => {
-                    serde_json::json!({"event":{"team_id":"team","user_id":"human","channel_id":"channel","command":"/burn","text":"message-17"},"acknowledge":"envelope-17","cursor":null})
-                }
-            };
-            let output=serde_json::to_vec(&serde_json::json!({"status":200,"body":data_encoding::BASE64.encode(&serde_json::to_vec(&body).unwrap())})).unwrap();
-            let answer = GateAnswer::Use(UseAnswer {
-                result: UseResult::Done {
-                    output,
-                    echo_detected: false,
-                    ledger_ordinal: 1,
-                },
-                ledger: None,
-                reserve: None,
-            });
-            stream
-                .send(&rtk_codec::to_vec(&answer).unwrap())
-                .await
-                .unwrap();
+                let body = match platform {
+                    "matrix-encrypted" => {
+                        serde_json::json!({"next_batch":"cursor-2","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"}]}}}}})
+                    }
+                    "matrix" => {
+                        serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
+                    }
+                    "telegram" => {
+                        serde_json::json!({"ok":true,"result":[{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
+                    }
+                    _ if event_index == 0 => {
+                        serde_json::json!({"event":{"event":{"bot_id":"our-bot"}},"acknowledge":"echo-envelope","cursor":null})
+                    }
+                    _ => {
+                        serde_json::json!({"event":{"team_id":"team","user_id":"human","channel_id":"channel","command":"/burn","text":"message-17"},"acknowledge":"envelope-17","cursor":null})
+                    }
+                };
+                let output=serde_json::to_vec(&serde_json::json!({"status":200,"body":data_encoding::BASE64.encode(&serde_json::to_vec(&body).unwrap())})).unwrap();
+                let answer = GateAnswer::Use(UseAnswer {
+                    result: UseResult::Done {
+                        output,
+                        echo_detected: false,
+                        ledger_ordinal: 1,
+                    },
+                    ledger: None,
+                    reserve: None,
+                });
+                stream
+                    .send(&rtk_codec::to_vec(&answer).unwrap())
+                    .await
+                    .unwrap();
+            }
         };
         let client = async {
             let handle = SecretHandleId::from_bytes([3; 16]);
             if platform == "matrix-encrypted" {
-                assert_eq!(
-                    transport
-                        .poll(handle, "platform/test", "workspace", None, now)
-                        .await
-                        .err()
-                        .unwrap()
-                        .outcome(),
-                    Outcome::CapabilityAbsent
-                );
+                let batch = transport
+                    .poll(handle, "platform/test", "workspace", None, now)
+                    .await
+                    .unwrap();
+                assert!(batch.events.is_empty());
+                assert_eq!(batch.next_cursor, "cursor-2");
+                assert_eq!(batch.skipped, vec![Outcome::CapabilityAbsent]);
                 return;
             }
             let event = if platform == "slack" {
-                transport
+                let skipped = transport
                     .receive(handle, "slack/team", None, None, now)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    skipped.event.err().unwrap().outcome(),
+                    Outcome::PolicyDenied
+                );
+                transport
+                    .receive(
+                        handle,
+                        "slack/team",
+                        skipped.acknowledge,
+                        skipped.cursor,
+                        now,
+                    )
                     .await
                     .unwrap()
                     .event
+                    .unwrap()
             } else {
                 let batch = transport
                     .poll(handle, "platform/test", "workspace", None, now)
                     .await
                     .unwrap();
                 assert_eq!(batch.events.len(), 1);
+                assert_eq!(
+                    batch.skipped.len(),
+                    if platform == "matrix" { 2 } else { 1 }
+                );
+                assert_eq!(
+                    batch.next_cursor,
+                    if platform == "matrix" {
+                        "cursor-1"
+                    } else {
+                        "8"
+                    }
+                );
                 batch.events.into_iter().next().unwrap()
             };
             let message = event.message().unwrap();

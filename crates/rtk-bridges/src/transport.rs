@@ -294,7 +294,8 @@ impl<A: BoundUseAuthorizer> PlatformTransport for CustodianPlatform<A> {
 /// Non-secret session continuation. Persist it only after committing the event's SDK receipt.
 /// Slack acknowledgments are sent by the next poll, after the caller has persisted that receipt.
 pub struct SessionEvent {
-    pub event: crate::ingest::VerifiedEvent,
+    /// A refused event still carries its acknowledgment/cursor and must be advanced.
+    pub event: Result<crate::ingest::VerifiedEvent>,
     pub acknowledge: Option<String>,
     pub cursor: Option<rtk_custodian::adapter::platform::Cursor>,
 }
@@ -332,10 +333,10 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
             source,
             json.get("event")
                 .cloned()
-                .ok_or(crate::Error(Outcome::Malformed))?,
+                .unwrap_or(serde_json::Value::Null),
             json.get("acknowledge").and_then(|v| v.as_str()),
             now,
-        )?;
+        );
         let acknowledge = json
             .get("acknowledge")
             .and_then(|v| v.as_str())
@@ -467,6 +468,8 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
 pub struct PollBatch {
     pub events: Vec<crate::ingest::VerifiedEvent>,
     pub next_cursor: String,
+    /// Typed per-event refusals; they do not hold the batch cursor back.
+    pub skipped: Vec<Outcome>,
 }
 impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
     pub async fn poll(
@@ -498,6 +501,7 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
         let mut events = vec![];
+        let mut skipped = vec![];
         let next_cursor = if platform == Platform::Matrix {
             let next = json
                 .get("next_batch")
@@ -512,7 +516,8 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
                         for item in items {
                             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             if kind == "m.room.encrypted" {
-                                return Err(Outcome::CapabilityAbsent.into());
+                                skipped.push(Outcome::CapabilityAbsent);
+                                continue;
                             }
                             if kind != "m.room.message"
                                 || item
@@ -524,24 +529,29 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
                             {
                                 continue;
                             }
-                            let mut event = item.clone();
-                            event["bridge_workspace"] = namespace.into();
-                            event["room_id"] = room.as_str().into();
-                            if let Some(uri) = item.pointer("/content/url").and_then(|v| v.as_str())
-                            {
-                                let (server, id) = uri
-                                    .strip_prefix("mxc://")
-                                    .and_then(|s| s.split_once('/'))
-                                    .ok_or(crate::Error(Outcome::Malformed))?;
-                                let enc = |s: &str| {
-                                    url::form_urlencoded::byte_serialize(s.as_bytes())
-                                        .collect::<String>()
-                                };
-                                event["attachments"] = serde_json::json!([{"url":format!("{}/_matrix/client/v1/media/download/{}/{}",self.origin.as_str(),enc(server),enc(id)),"name":item.pointer("/content/body"),"content_type":item.pointer("/content/info/mimetype")}]);
+                            let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
+                                let mut event = item.clone();
+                                event["bridge_workspace"] = namespace.into();
+                                event["room_id"] = room.as_str().into();
+                                if let Some(uri) =
+                                    item.pointer("/content/url").and_then(|v| v.as_str())
+                                {
+                                    let (server, id) = uri
+                                        .strip_prefix("mxc://")
+                                        .and_then(|s| s.split_once('/'))
+                                        .ok_or(crate::Error(Outcome::Malformed))?;
+                                    let enc = |s: &str| {
+                                        url::form_urlencoded::byte_serialize(s.as_bytes())
+                                            .collect::<String>()
+                                    };
+                                    event["attachments"] = serde_json::json!([{"url":format!("{}/_matrix/client/v1/media/download/{}/{}",self.origin.as_str(),enc(server),enc(id)),"name":item.pointer("/content/body"),"content_type":item.pointer("/content/info/mimetype")}]);
+                                }
+                                crate::ingest::connection_event(platform, source, event, None, now)
+                            })();
+                            match parsed {
+                                Ok(event) => events.push(event),
+                                Err(error) => skipped.push(error.0),
                             }
-                            events.push(crate::ingest::connection_event(
-                                platform, source, event, None, now,
-                            )?);
                             if events.len() > 128 {
                                 return Err(Outcome::Overloaded.into());
                             }
@@ -586,30 +596,35 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
                 {
                     continue;
                 }
-                let mut event = item.clone();
-                event["bridge_workspace"] = namespace.into();
-                let document = message.get("document").or_else(|| {
-                    message
-                        .get("photo")
-                        .and_then(|v| v.as_array())
-                        .and_then(|v| v.last())
-                });
-                if let Some(file) = document {
-                    let id = file
-                        .get("file_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or(crate::Error(Outcome::Malformed))?;
-                    event["attachments"] = serde_json::json!([{"url":format!("https://telegram.invalid/file/{}",url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()),"name":file.get("file_name").and_then(|v|v.as_str()).unwrap_or("attachment"),"content_type":file.get("mime_type").and_then(|v|v.as_str()).unwrap_or("application/octet-stream")}]);
+                let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
+                    let mut event = item.clone();
+                    event["bridge_workspace"] = namespace.into();
+                    let document = message.get("document").or_else(|| {
+                        message
+                            .get("photo")
+                            .and_then(|v| v.as_array())
+                            .and_then(|v| v.last())
+                    });
+                    if let Some(file) = document {
+                        let id = file
+                            .get("file_id")
+                            .and_then(|v| v.as_str())
+                            .ok_or(crate::Error(Outcome::Malformed))?;
+                        event["attachments"] = serde_json::json!([{"url":format!("https://telegram.invalid/file/{}",url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()),"name":file.get("file_name").and_then(|v|v.as_str()).unwrap_or("attachment"),"content_type":file.get("mime_type").and_then(|v|v.as_str()).unwrap_or("application/octet-stream")}]);
+                    }
+                    crate::ingest::connection_event(platform, source, event, None, now)
+                })();
+                match parsed {
+                    Ok(event) => events.push(event),
+                    Err(error) => skipped.push(error.0),
                 }
-                events.push(crate::ingest::connection_event(
-                    platform, source, event, None, now,
-                )?);
             }
             next.to_string()
         };
         Ok(PollBatch {
             events,
             next_cursor,
+            skipped,
         })
     }
 }
