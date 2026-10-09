@@ -315,6 +315,27 @@ impl Endpoint {
         }
         result
     }
+    /// Bind an authenticated broker answer to this endpoint's call, epoch and SFU.
+    /// The broker/SDK verifies the enclosing session signature and correlation ID.
+    pub fn accept_signal_answer(
+        &mut self,
+        answer: &crate::signaling::Answer,
+        now: Instant,
+    ) -> Result<EndpointOutput, Error> {
+        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
+        crate::signaling::check_context(
+            answer.call,
+            answer.space,
+            answer.epoch,
+            context.call,
+            context.space,
+            context.epoch,
+        )?;
+        if answer.forwarder != self.forwarder {
+            return Err(Error::PolicyDenied);
+        }
+        self.accept_answer(answer.sdp.as_str(), now)
+    }
     pub fn receive(
         &mut self,
         now: Instant,
@@ -554,6 +575,28 @@ impl Forwarder {
     }
     pub fn participant_count(&self) -> usize {
         self.legs.len()
+    }
+    /// The device and Call come from the broker's authenticated, committed admission,
+    /// never from the wire body. This adapter does not dial or serve signaling.
+    pub fn join_signal(
+        &mut self,
+        call: &Call,
+        device: DeviceId,
+        offer: &crate::signaling::Offer,
+        now: Instant,
+    ) -> Result<(crate::signaling::Answer, ForwarderOutput), Error> {
+        offer.profile(call)?;
+        let (sdp, out) = self.join(call, device, offer.sdp.as_str(), now)?;
+        Ok((
+            crate::signaling::Answer {
+                call: call.id(),
+                space: call.space(),
+                epoch: call.epoch(),
+                forwarder: self.local,
+                sdp: crate::signaling::Sdp::new(sdp)?,
+            },
+            out,
+        ))
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.legs.values().map(|l| l.session.timeout).min()

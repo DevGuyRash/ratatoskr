@@ -19,6 +19,7 @@ pub mod machine;
 pub mod media;
 #[cfg(unix)]
 pub mod process;
+pub mod signaling;
 
 pub use error::Error;
 
