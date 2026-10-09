@@ -1,0 +1,8 @@
+//! PRD §15.4, §17.4–17.6, §19 and §21.3–21.4 through actual executable boundaries.
+#![cfg(unix)]
+// Reuse the service owners' PKI and wire-client fixtures, never their scenario assertions.
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/journals.rs"]
+mod journals;
+mod support;
