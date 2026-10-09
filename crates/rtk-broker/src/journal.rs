@@ -61,10 +61,8 @@ struct AuthorityRecord {
 }
 
 pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
-    match decode::<AuthorityRecord>(body) {
-        Ok(record) => Ok((record.event, record.data)),
-        Err(_) => Ok((AuthorityEvent::from_body(body)?, AuthorityData::default())),
-    }
+    let record: AuthorityRecord = decode(body)?;
+    Ok((record.event, record.data))
 }
 
 /// Whether the broker serves, and what it refuses (§19).
@@ -356,14 +354,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
     {
-        let body = if data.card.is_none() && data.credential.is_none() && data.delivery.is_none() {
-            event.to_body()?
-        } else {
-            encode(&AuthorityRecord {
-                event: event.clone(),
-                data,
-            })?
-        };
+        let body = encode(&AuthorityRecord { event: event.clone(), data })?;
         self.commit_authority_body(lease, event.scope(), key, body, validate)
             .await
     }
