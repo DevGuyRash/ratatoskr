@@ -149,6 +149,17 @@ impl Org {
                 org: id,
                 root: root.verifying_key(),
                 authorities: vec![certificate],
+                namespace: Some(
+                    Signed::sign(
+                        rtk_identity::OrgNamespace {
+                            org: id,
+                            domain: "example.test".into(),
+                            root_generation: 0,
+                        },
+                        &root,
+                    )
+                    .unwrap(),
+                ),
                 probationary,
             },
         }

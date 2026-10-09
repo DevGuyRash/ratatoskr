@@ -19,6 +19,7 @@ use rtk_types::{DurationMs, EffectClass, Generation, Outcome};
 use tokio::io::AsyncReadExt;
 
 on_both! {
+    credential_handles_require_the_root_pinned_namespace => credential_namespaces;
     unsigned_mis_signed_replayed_or_foreign_batches_end_the_session => batch_proofs;
     https_requests_need_a_fresh_proof_inside_the_replay_window => https_proofs;
     a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
@@ -1350,4 +1351,37 @@ fn tls12_client_hello() -> Vec<u8> {
     let mut record = vec![0x16, 0x03, 0x01, 0x00, handshake.len() as u8];
     record.extend_from_slice(&handshake);
     record
+}
+
+async fn credential_namespaces(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let mut id = env.org.identity();
+    id.credential.statement.handle =
+        Some(rtk_identity::normalize_handle("alice@example.test").unwrap());
+    id.credential =
+        rtk_proto::Signed::sign(id.credential.statement.clone(), &env.org.authority).unwrap();
+    let mut valid = Https::new(broker.addr, &env.ca);
+    assert!(valid.establish(&id).await.is_ok());
+    let mut foreign = env.org.identity();
+    foreign.credential.statement.handle =
+        Some(rtk_identity::normalize_handle("alice@foreign.test").unwrap());
+    foreign.credential =
+        rtk_proto::Signed::sign(foreign.credential.statement.clone(), &env.org.authority).unwrap();
+    let mut rejected = Https::new(broker.addr, &env.ca);
+    assert_eq!(
+        rejected.establish(&foreign).await,
+        Err(Outcome::NotAdmitted)
+    );
+    broker.stop().await;
+    let mut anchor = env.org.anchor.clone();
+    anchor.namespace = None;
+    let broker = env
+        .start(Start {
+            trust: Some(vec![anchor]),
+            ..Start::default()
+        })
+        .await;
+    let mut unpinned = Https::new(broker.addr, &env.ca);
+    assert_eq!(unpinned.establish(&id).await, Err(Outcome::NotAdmitted));
+    broker.stop().await;
 }

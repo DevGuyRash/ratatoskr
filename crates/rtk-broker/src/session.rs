@@ -666,7 +666,11 @@ where
         .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
     let credential = credential.clone();
     run_compute(shared, move || {
-        let root = OrgRoot::new(anchor.org, anchor.root);
+        let mut root = OrgRoot::new(anchor.org, anchor.root);
+        if let Some(namespace) = &anchor.namespace {
+            root.pin_namespace(namespace)
+                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?;
+        }
         for authority in &anchor.authorities {
             if let Ok(verified) =
                 rtk_identity::verify_principal_credential(&credential, authority, &root, now)

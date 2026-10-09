@@ -464,6 +464,8 @@ pub struct TrustAnchor {
     pub root: rtk_crypto::VerifyingKey,
     /// Its identity-authority key certificates.
     pub authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+    /// Optional root-signed binding of this org to its handle namespace (F4).
+    pub namespace: Option<Signed<rtk_identity::OrgNamespace>>,
     /// Whether the org is untrusted: its principals are probationary (§13.3).
     pub probationary: bool,
 }
