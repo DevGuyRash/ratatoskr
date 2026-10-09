@@ -79,15 +79,7 @@ fn cached_response(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
         return Ok(None);
     };
-    let archive = match rtk_codec::from_slice::<ArchiveId>(&bytes) {
-        Ok(id) => id,
-        Err(_) => {
-            let old: Signed<ArchivePackage> = rtk_codec::from_slice(&bytes)?;
-            let id = old.statement.plan.archive;
-            ctx.tx.put(DONE, key, &rtk_codec::to_vec(&id)?)?;
-            id
-        }
-    };
+    let archive: ArchiveId = rtk_codec::from_slice(&bytes)?;
     let (epoch, mut plan): (u64, ArchivePlan) = ctx
         .tx
         .get(EPOCH, &archive.0)?
@@ -734,27 +726,6 @@ impl ExternalSystem for ArchiveSystem {
     }
 }
 pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
-    // Upgrade pre-marker caches too: an endpoint opened on an older database must erase
-    // every stored copy, even before its first lookup under the new code.
-    let mut after = None;
-    loop {
-        let page = tx.scan_after::<Vec<u8>>(DONE, &[], after.as_deref(), 64)?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, bytes) in page {
-            if let Ok(old) = rtk_codec::from_slice::<Signed<ArchivePackage>>(&bytes)
-                && old
-                    .statement
-                    .entries
-                    .iter()
-                    .any(|entry| entry.annotation.statement.message_ref() == source)
-            {
-                tx.put(DONE, &key, &rtk_codec::to_vec(&old.statement.plan.archive)?)?;
-            }
-            after = Some(key);
-        }
-    }
     let prefix = seq_key(source.space, source.seq);
     let mut after = None;
     loop {

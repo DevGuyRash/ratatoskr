@@ -90,13 +90,6 @@ impl Endpoint {
                             break;
                         }
                     }
-                    // Also exclude postings left by an older endpoint build.
-                    if crate::receive::message(ctx.tx, message.space, message.seq)?
-                        .is_some_and(|held| held.header.statement.burn_class.is_per_principal())
-                    {
-                        remove(ctx.tx, message)?;
-                        continue;
-                    }
                     if matches && crate::dispatch::retention_gate(ctx, message)?.is_ok() {
                         found.push(message);
                     }
