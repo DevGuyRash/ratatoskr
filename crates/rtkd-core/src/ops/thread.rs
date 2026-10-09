@@ -45,14 +45,20 @@ pub async fn dispatch(
         }
         (OperationId::ThreadFollow, Request::ThreadFollow(input))
         | (OperationId::ThreadUnfollow, Request::ThreadUnfollow(input)) => {
-            // Resolve the opaque ID from the SDK's visible catalogue before issuing the change.
-            if !endpoint
+            // Resolve only the addressed thread. Subscription policy belongs to the SDK;
+            // following does not require enumerating the entire readable title catalogue.
+            let info = endpoint
                 .endpoint()
-                .threads(input.space)
+                .space_info(input.space)
                 .await
-                .map_err(domain)?
-                .iter()
-                .any(|(thread, _)| *thread == input.thread)
+                .map_err(domain)?;
+            if input.thread != info.main_thread
+                && endpoint
+                    .endpoint()
+                    .thread_title(input.space, input.thread)
+                    .await
+                    .map_err(domain)?
+                    .is_none()
             {
                 return Err(Error::refused(Outcome::NotFound, "thread"));
             }
