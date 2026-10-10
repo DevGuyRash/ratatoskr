@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use http::{Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{Method, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_api::operation_for_tool;
@@ -302,11 +302,29 @@ async fn http_request(
             .body(Full::new(Bytes::new()))
             .expect("static HTTP response");
     }
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > MAX_RPC_BYTES)
+    {
+        return http::Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .body(Full::new(Bytes::new()))
+            .expect("static HTTP response");
+    }
     let mut body = Vec::new();
-    let mut incoming = request.into_body();
+    let mut incoming = Limited::new(request.into_body(), MAX_RPC_BYTES);
     while let Some(frame) = incoming.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
+            Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+                return http::Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Full::new(Bytes::new()))
+                    .expect("static HTTP response");
+            }
             Err(_) => {
                 return http::Response::builder()
                     .status(StatusCode::BAD_REQUEST)
@@ -391,8 +409,8 @@ mod tests {
 
     async fn request(address: std::net::SocketAddr, bytes: &[u8]) -> Vec<u8> {
         let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
-        stream.write_all(bytes).await.expect("HTTP request");
-        stream.shutdown().await.expect("HTTP shutdown");
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.shutdown().await;
         let mut response = Vec::new();
         stream
             .read_to_end(&mut response)
