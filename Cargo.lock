@@ -6232,6 +6232,7 @@ dependencies = [
  "rtk-store-pg",
  "rtk-testkit",
  "rtk-types",
+ "rtkd-core",
  "rustls",
  "serde",
  "serde_json",

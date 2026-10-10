@@ -28,6 +28,36 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().as_bytes().to_vec();
+    // SAFETY: `path` is initialized, immutable and live for the synchronous call.
+    let configuration = success(unsafe { rtk_endpoint_open(path.as_ptr(), path.len()) });
+    let client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+    assert_eq!(rtk_abi_version(), ABI_VERSION);
+    let device = value(client, json!({"op":"device"}));
+    assert!(device["device"].as_str().is_some());
+    assert!(device["public_key"].is_array());
+    assert!(value(client, json!({"op":"identity"})).is_object());
+    success(rtk_free(client));
+
+    let empty = [];
+    // SAFETY: An empty initialized path is live for the synchronous call.
+    assert_eq!(
+        outcome(&unsafe { rtk_endpoint_open(empty.as_ptr(), 0) }),
+        "malformed"
+    );
+    let nul = [b'x', 0, b'y'];
+    // SAFETY: `nul` is initialized, immutable and live for the synchronous call.
+    assert_eq!(
+        outcome(&unsafe { rtk_endpoint_open(nul.as_ptr(), nul.len()) }),
+        "malformed"
+    );
+}
+
 #[test]
 fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
     let pki = common::system_pki();

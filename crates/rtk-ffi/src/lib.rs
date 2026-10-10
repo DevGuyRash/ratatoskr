@@ -17,6 +17,7 @@ mod operations;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
@@ -36,6 +37,8 @@ pub const MAX_BYTES: usize = rtk_api::dto::MAX_JSON_BYTES;
 pub const MAX_WAIT_MS: u32 = 60_000;
 /// Storage for every outcome spelling in the current `rtk-api` catalogue (tested).
 pub const OUTCOME_BYTES: usize = 192;
+/// Stable C ABI revision. The header and [`rtk_abi_version`] expose the same value.
+pub const ABI_VERSION: u32 = 1;
 
 /// ABI v1 result. `code` is exactly `rtk_api::outcomes::exit_code` for a reported outcome.
 /// Success has `code == 0` and `outcome_len == 0`. `value` is documented per function:
@@ -213,6 +216,55 @@ pub fn prepare_enrollment_token(token: Arc<EnrollmentToken>) -> Result<u64, Outc
     handles::insert(Resource::Token(token))
 }
 
+#[cfg(unix)]
+fn open_bootstrapped_endpoint(path: &Path) -> Result<Endpoint, Outcome> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| Outcome::Failed)?;
+    let endpoint = runtime
+        .block_on(rtkd_core::endpoint::EndpointRuntime::open(path))
+        .map_err(|error| error.outcome())?;
+    Ok(endpoint.endpoint().clone())
+}
+
+#[cfg(not(unix))]
+fn open_bootstrapped_endpoint(_path: &Path) -> Result<Endpoint, Outcome> {
+    Err(Outcome::CapabilityAbsent)
+}
+
+/// Bootstrap an endpoint from a private state directory and return a configuration handle.
+/// The path is public configuration only; endpoint keys, the local store and enrollment
+/// material are generated and kept by the SDK/daemon assembly. On targets without the daemon's
+/// platform keystore construction this returns `capability-absent`.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_endpoint_open(data: *const u8, len: usize) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        let text = std::str::from_utf8(bytes).map_err(|_| Outcome::Malformed)?;
+        if text.is_empty() || text.as_bytes().contains(&0) {
+            return Err(Outcome::Malformed);
+        }
+        let endpoint = open_bootstrapped_endpoint(Path::new(text))?;
+        let configuration = handles::insert(Resource::Configuration(Mutex::new(Some(
+            Configuration::Attached(endpoint),
+        ))))?;
+        Ok(RtkResult::success(configuration))
+    })
+}
+
+/// Return the ABI revision compiled into this library.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 /// Attach an SDK transport supplied by the trusted host (for example authenticated IPC).
 /// Replacing a live broker driver is refused. Like C calls, run this outside a Tokio context.
 pub fn connect<C: Connector>(client: u64, connector: C) -> Result<(), Outcome> {
@@ -239,13 +291,13 @@ pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
             return Err(Outcome::Malformed);
         };
         let slot = handles::Reservation::new()?;
-        let config = lock(config)?.take().ok_or(Outcome::Malformed)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(2)
             .enable_all()
             .build()
             .map_err(|_| Outcome::Failed)?;
+        let config = lock(config)?.take().ok_or(Outcome::Malformed)?;
         let endpoint = match config {
             Configuration::Attached(endpoint) => endpoint,
             Configuration::New(pair, reopen) => {

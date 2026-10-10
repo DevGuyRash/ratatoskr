@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define RTK_ABI_VERSION 1
+#define RTK_ABI_VERSION 1u
 #define RTK_OUTCOME_BYTES 192
 #define RTK_MAX_BYTES (8u * 1024u * 1024u)
 #define RTK_MAX_WAIT_MS 60000u
@@ -35,9 +35,20 @@ typedef struct rtk_result {
     uint8_t outcome[RTK_OUTCOME_BYTES];
 } rtk_result;
 
+/* Opens an endpoint state directory and returns a configuration handle. The path
+ * contains no secret value; keys, store and identity are created by the SDK.
+ * Unsupported platform keystores return capability-absent. The path is UTF-8
+ * bytes in one readable allocation and is bounded by RTK_MAX_BYTES.
+ */
+rtk_result rtk_endpoint_open(const uint8_t *path, size_t length);
+
+/* Returns RTK_ABI_VERSION for runtime/header compatibility checks. */
+uint32_t rtk_abi_version(void);
+
 /* Consumes a host-provisioned configuration once; configuration handle remains
  * owned by caller and must be freed. Returns client handle in value. The Rust
- * host uses rtk_ffi::prepare or prepare_existing (README.md). No secret values
+ * host uses rtk_ffi::prepare, prepare_existing, or rtk_endpoint_open (README.md).
+ * No secret values
  * or key bytes are accepted through the C ABI.
  */
 rtk_result rtk_client_create(rtk_handle configuration);
