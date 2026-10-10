@@ -583,7 +583,6 @@ pub(crate) fn operation_authority(
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied));
     }
-    #[cfg(feature = "gateway")]
     if let Some(policy) = ctx
         .tx
         .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())
@@ -648,7 +647,6 @@ const MAX_AHEAD: u64 = 1024;
 /// one of this device's own sends.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Sequenced {
-    #[cfg(feature = "gateway")]
     BrokerNotice(Box<rtk_broker::wire::NoticeDeliver>),
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
@@ -665,7 +663,6 @@ pub(crate) enum Sequenced {
 impl Sequenced {
     fn annotation(&self) -> &SignedAnnotation {
         match self {
-            #[cfg(feature = "gateway")]
             Sequenced::BrokerNotice(notice) => &notice.annotation,
             Sequenced::Delivery { deliver, .. } => &deliver.annotation,
             Sequenced::Accepted { annotation, .. } => annotation,
@@ -834,7 +831,6 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let statement = item.annotation().statement.clone();
     let message = statement.message_ref();
     match item {
-        #[cfg(feature = "gateway")]
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
         Sequenced::Delivery { deliver, freshness } => {
             let annotation = deliver.annotation.clone();

@@ -92,6 +92,9 @@ pub(crate) struct LocalDevice {
 
 pub(crate) const LOCAL: &[u8] = b"local";
 pub(crate) const IDENTITY: &[u8] = b"identity";
+// This key alias exists only while device creation has not returned successfully. It lets
+// startup distinguish an unpublished key from a lost database belonging to a live device.
+const CREATING_KEY: &str = "rtk-sdk.creating-device";
 
 pub(crate) struct Inner {
     pub db: Db,
@@ -228,7 +231,21 @@ impl Endpoint {
     /// Create a new device in an empty endpoint database: generate its device key on this
     /// device (§4.1), keep it in the key store, and seal the MLS signer's seed to the key store's
     /// wrap key. Refused when the database or keystore already holds a device.
-    pub async fn create(store: EndpointStore, mut config: EndpointConfig) -> Result<Endpoint> {
+    pub async fn create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
+        Self::initialize(store, config, false).await
+    }
+
+    /// Open a committed device or finish an interrupted first creation. A missing database
+    /// never authorizes replacement of an already published device key.
+    pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
+        Self::initialize(store, config, true).await
+    }
+
+    async fn initialize(
+        store: EndpointStore,
+        mut config: EndpointConfig,
+        resume: bool,
+    ) -> Result<Endpoint> {
         install_operations(&mut config.operations)?;
         let EndpointConfig {
             pool,
@@ -241,7 +258,9 @@ impl Endpoint {
             wake,
         } = config;
         let worker_keystore = keystore.clone();
-        let (db, keys, device, rng) = pool
+        let worker_clock = clock.clone();
+        let worker_trust = trust.clone();
+        let (db, keys, device, rng, startup) = pool
             .submit(move || -> Result<_> {
                 // Serialize initial publication of a keystore's one device key. Ordinary
                 // transactions use a per-device gate, never this initialization lock.
@@ -249,7 +268,8 @@ impl Endpoint {
                 let _creation = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut rng = rng;
                 let keystore = worker_keystore;
-                if keystore.signing_key(crate::keys::DEVICE_KEY)?.is_some() {
+                let existing = keystore.signing_key(crate::keys::DEVICE_KEY)?;
+                if !resume && existing.is_some() {
                     return Err(Outcome::CasConflict.into());
                 }
                 let mut id = [0u8; 16];
@@ -258,11 +278,50 @@ impl Endpoint {
                 let (keys, seed) = DeviceKeys::generate(&mut *rng)?;
                 let public = keys.verifying_key().to_bytes();
                 let had_wrap = keystore.agreement_key(crate::keys::WRAP_KEY)?.is_some();
+                if resume {
+                    let db = Db::new(
+                        store.clone(),
+                        existing.as_ref().map_or(public, |key| key.verifying_key().to_bytes()),
+                    )?;
+                    let local = db.txn(|tx| {
+                        let local: Option<LocalDevice> = tx.get(kind::SINGLETON, LOCAL)?;
+                        if local.is_none() {
+                            let has_data: bool = tx.raw().query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sdk_records) OR EXISTS(SELECT 1 FROM mls_kv)",
+                                [],
+                                |row| row.get(0),
+                            )?;
+                            if has_data {
+                                return Err(Outcome::PolicyDenied.into());
+                            }
+                        }
+                        Ok(local)
+                    })?;
+                    if let Some(local) = local {
+                        let keys = DeviceKeys::load(keystore.as_ref(), &local.seed)?;
+                        let startup = db.txn(|tx| {
+                            rejoin::startup(tx, keystore.as_ref(), &worker_trust, worker_clock.now())
+                        })?;
+                        keystore.remove(CREATING_KEY)?;
+                        return Ok((db, keys, local.device, rng, startup));
+                    }
+                    if let Some(existing) = existing {
+                        let pending = keystore.signing_key(CREATING_KEY)?;
+                        if pending.as_ref().map(SigningKey::verifying_key)
+                            != Some(existing.verifying_key())
+                        {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        keystore.remove(crate::keys::DEVICE_KEY)?;
+                    }
+                    keystore.remove(CREATING_KEY)?;
+                }
                 let db = Db::new(store, public)?;
                 let created = db.txn(|tx| {
                     if tx.exists(kind::SINGLETON, LOCAL)? {
                         return Err(SdkError::Outcome(Outcome::CasConflict));
                     }
+                    keystore.put_signing_key(CREATING_KEY, keys.signing())?;
                     let seed = keys.persist(keystore.as_ref(), &mut *rng, &seed)?;
                     rtk_env::failpoint!("endpoint.created_keys")?;
                     tx.put(
@@ -293,6 +352,7 @@ impl Endpoint {
                                 .is_some_and(|k| k.verifying_key().to_bytes() == public)
                         {
                             keystore.remove(crate::keys::DEVICE_KEY)?;
+                            keystore.remove(CREATING_KEY)?;
                             if !had_wrap {
                                 keystore.remove(crate::keys::WRAP_KEY)?;
                             }
@@ -300,8 +360,10 @@ impl Endpoint {
                         return Err(error);
                     }
                 };
+                rtk_env::failpoint!("endpoint.initialized")?;
+                keystore.remove(CREATING_KEY)?;
                 tracing::info!(target: "rtk_sdk", "created a new endpoint device");
-                Ok((db, keys, device, rng))
+                Ok((db, keys, device, rng, StartupState::NotEnrolled))
             })?
             .await??;
         Ok(Endpoint::assemble(
@@ -318,7 +380,7 @@ impl Endpoint {
                 operations,
                 wake,
             },
-            StartupState::NotEnrolled,
+            startup,
         ))
     }
 

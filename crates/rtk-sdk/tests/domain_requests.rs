@@ -126,6 +126,22 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         .await
         .unwrap();
     assert_eq!(card.version, 1);
+    let repeated = client
+        .publish_display_name("SDK fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(repeated.version, 1);
+    assert_eq!(repeated.position, None);
+    let renamed = client
+        .publish_display_name("Renamed SDK fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(renamed.version, 2);
+    client.register_endpoint_state().await.unwrap();
+    assert_eq!(
+        client.synchronize_endpoint().await.unwrap(),
+        rtk_sdk::StartupState::Normal
+    );
     #[cfg(feature = "gateway")]
     {
         client.register_gateway_state().await.unwrap();

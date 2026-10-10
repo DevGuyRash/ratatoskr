@@ -24,9 +24,7 @@ use rtk_proto::{
     EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
     SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{
-    ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, Timestamp, WakeTier,
-};
+use rtk_types::{ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, WakeTier};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -212,7 +210,7 @@ impl BrokerClient {
     /// Establish the authenticated control channel before publishing initial space records.
     /// The outbox and cursor resume are held until `flush`, including across reconnects.
     pub fn start_bootstrap<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
-        Self::start_sending(endpoint, connector, false, false)
+        Self::start_sending(endpoint, connector, false, true)
     }
 
     /// Start the standalone gateway's native membership binding.
@@ -249,6 +247,39 @@ impl BrokerClient {
     /// A receiver of status changes.
     pub fn status(&self) -> watch::Receiver<ClientStatus> {
         self.status.clone()
+    }
+
+    /// Compare the freshly reopened endpoint against the authenticated broker before allowing
+    /// MLS state to advance. This read never overwrites the broker's high-water mark.
+    pub async fn synchronize_endpoint(&self) -> Result<crate::StartupState> {
+        let challenge = self.endpoint.startup_challenge().await?;
+        let frame = self
+            .domain_request(
+                caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                "endpoint.startup".into(),
+                challenge,
+            )
+            .await?;
+        self.endpoint
+            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .await
+    }
+
+    /// Publish a device's current monotonic state after initial space publication.
+    pub async fn register_endpoint_state(&self) -> Result<()> {
+        let state = self.endpoint.device_state().await?;
+        let frame = self
+            .domain_request(
+                caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                "endpoint.register".into(),
+                state.statement,
+            )
+            .await?;
+        rtk_codec::from_slice(&frame.body).map_err(SdkError::from)
     }
 
     /// Wait until a session is established.
@@ -398,7 +429,10 @@ impl BrokerClient {
         &self,
         display_name: String,
     ) -> Result<rtk_broker::wire::CardAck> {
-        if display_name.trim().is_empty() || display_name.len() > 256 {
+        if display_name.trim().is_empty()
+            || display_name.len() > 256
+            || display_name.chars().any(char::is_control)
+        {
             return Err(Outcome::Malformed.into());
         }
         let card = self
@@ -406,9 +440,21 @@ impl BrokerClient {
             .run(move |ctx| {
                 let identity = ctx.identity()?;
                 let principal = identity.credential.statement.principal_id;
+                let previous: Option<Signed<Card>> =
+                    ctx.tx.get(kind::SINGLETON, b"principal-card")?;
+                if let Some(previous) = &previous
+                    && previous.statement.name == display_name
+                {
+                    return Ok(previous.clone());
+                }
+                let version = previous
+                    .as_ref()
+                    .map_or(0, |card| card.statement.version)
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
                 let card = Card {
                     subject: rtk_proto::CardSubject::Principal(principal),
-                    version: 1,
+                    version,
                     name: display_name,
                     description: "Ratatoskr native endpoint".into(),
                     capabilities: Vec::new(),
@@ -425,9 +471,11 @@ impl BrokerClient {
                     }),
                     gateway: None,
                     handle: None,
-                    issued_at: Timestamp::from_millis(ctx.now.as_millis()),
+                    issued_at: ctx.now,
                 };
-                Ok(Signed::sign(card, ctx.inner.keys.signing())?)
+                let signed = Signed::sign(card, ctx.inner.keys.signing())?;
+                ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
+                Ok(signed)
             })
             .await?;
         self.request(
@@ -946,7 +994,7 @@ async fn handle_frame(
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
-    #[allow(unused_variables)] native: bool,
+    native: bool,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
         .control
@@ -964,7 +1012,6 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        #[cfg(feature = "gateway")]
         if native {
             let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
             endpoint
