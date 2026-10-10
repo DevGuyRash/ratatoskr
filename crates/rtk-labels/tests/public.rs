@@ -4198,3 +4198,17 @@ fn unavailable_confidentiality_answer_emits_no_weaker_assurance_label() {
             .starts_with("Host-confidential unavailable: bound-violated:")
     );
 }
+
+#[test]
+fn sealed_render_names_the_encryption_endpoints() {
+    let decision = labels::LabelDecision {
+        label: ConfidentialityLabel::Sealed,
+        open_paths: Vec::new(),
+        unavailable_bounds: BTreeSet::new(),
+        operator_statements: Vec::new(),
+        member_embedded_without_witnesses: false,
+    };
+    let rendered = decision.render();
+    assert!(rendered.contains("sender's and recipients' devices"));
+    assert!(!rendered.contains("Encrypted end to end"));
+}
