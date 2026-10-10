@@ -112,3 +112,29 @@ async fn diagnostic_and_message_boundaries_are_typed_over_the_local_api() {
         Outcome::TargetUnavailable,
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundle_export_and_import_use_staged_caller_owned_transfers() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let exported = completed(
+        daemon
+            .call::<ops::BundleExport>(&BundleExportRequest {
+                spaces: vec![up.solo.space],
+                after: None,
+                include_outbox: true,
+                qr: false,
+            })
+            .await,
+    );
+    assert!(!exported.is_empty());
+    assert!(exported.iter().all(|part| part.complete));
+    let imported = completed(
+        daemon
+            .call::<ops::BundleImport>(&BundleImportRequest {
+                uploads: exported.into_iter().map(|part| part.upload).collect(),
+            })
+            .await,
+    );
+    assert_eq!(imported.rejected, 0);
+}
