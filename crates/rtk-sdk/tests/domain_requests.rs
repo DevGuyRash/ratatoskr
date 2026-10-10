@@ -121,6 +121,11 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
     #[cfg(not(feature = "gateway"))]
     let client = BrokerClient::start(alice.endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
+    let card = client
+        .publish_display_name("SDK fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(card.version, 1);
     #[cfg(feature = "gateway")]
     {
         client.register_gateway_state().await.unwrap();

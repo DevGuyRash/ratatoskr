@@ -19,12 +19,14 @@ use std::time::Duration;
 
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
-    AttemptAck, AttemptAppend, BrokerChallenge, CapabilityOffer, ClientHello, Cursor, CursorEnd,
-    CursorRead, Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded,
-    Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof, SessionProve,
-    SessionReady, SessionResume, Signed, caps,
+    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, Card,
+    CardAvailability, ClientHello, Cursor, CursorEnd, CursorRead, Deliver, Denial, EgressSummary,
+    EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
+    SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{
+    ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, Timestamp, WakeTier,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -379,6 +381,60 @@ impl BrokerClient {
             )
             .await?;
         Ok(accepted.data)
+    }
+
+    /// Submit a signed burn request to the authority path of the attached broker.
+    pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_broker::wire::Accepted> {
+        self.request(
+            &rtk_broker::wire::BurnSubmit { request },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Publish the caller's display name as a signed principal directory card. The broker owns
+    /// the listing journal; retrying the same version and card is idempotent.
+    pub async fn publish_display_name(
+        &self,
+        display_name: String,
+    ) -> Result<rtk_broker::wire::CardAck> {
+        if display_name.trim().is_empty() || display_name.len() > 256 {
+            return Err(Outcome::Malformed.into());
+        }
+        let card = self
+            .endpoint
+            .run(move |ctx| {
+                let identity = ctx.identity()?;
+                let principal = identity.credential.statement.principal_id;
+                let card = Card {
+                    subject: rtk_proto::CardSubject::Principal(principal),
+                    version: 1,
+                    name: display_name,
+                    description: "Ratatoskr native endpoint".into(),
+                    capabilities: Vec::new(),
+                    accepted_operations: Vec::new(),
+                    join_mode: None,
+                    admission_key: None,
+                    label: ConfidentialityLabel::Sealed,
+                    label_history: "initial publication".into(),
+                    owner: principal,
+                    egress: EgressSummary::default(),
+                    availability: Some(CardAvailability {
+                        accepts_introductions: false,
+                        wake_tier: WakeTier::A,
+                    }),
+                    gateway: None,
+                    handle: None,
+                    issued_at: Timestamp::from_millis(ctx.now.as_millis()),
+                };
+                Ok(Signed::sign(card, ctx.inner.keys.signing())?)
+            })
+            .await?;
+        self.request(
+            &rtk_broker::wire::CardPublish { card },
+            Duration::from_secs(10),
+        )
+        .await
     }
 
     /// Whether the broker was found regressed.
