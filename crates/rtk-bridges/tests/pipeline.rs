@@ -478,6 +478,24 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             .unwrap()
             .contains(canary)
     );
+    let bounded = Delivery::mirror(
+        &mirror,
+        input(Content::Text {
+            text: "x".repeat(3_000),
+            files: vec![File {
+                name: "too-large.bin".into(),
+                media_type: "application/octet-stream".into(),
+                bytes: vec![0; 512 * 1024 + 1],
+            }],
+        }),
+        bridge_auth(),
+        &projections,
+        now,
+    )
+    .unwrap();
+    let bounded_body = String::from_utf8(slack_request(&bounded, &mirror).unwrap().body).unwrap();
+    assert!(bounded_body.contains(WITHHELD_PLACEHOLDER));
+    assert!(!bounded_body.contains("too-large.bin"));
     for origin in [mirror.config().id, RegistrationId::from_bytes([88; 16])] {
         let mut incoming = input(Content::Text {
             text: canary.into(),

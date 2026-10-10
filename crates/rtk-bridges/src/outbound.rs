@@ -25,6 +25,8 @@ use std::{future::Future, sync::Arc};
 
 pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
+const MAX_PLATFORM_FILE: usize = 512 * 1024;
+const MAX_PLATFORM_FILES: usize = 16;
 /// Install before endpoint creation/opening so each platform has its declared E3 stance.
 pub fn operation_descriptors(platform: Platform) -> Result<Vec<rtk_policy::OperationDescriptor>> {
     [
@@ -377,7 +379,12 @@ impl Delivery {
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
-                    validate_content(&text, &files)?;
+                    let (text, files) = bounded_content(
+                        registration.config.platform,
+                        &text,
+                        files,
+                        &input.locator,
+                    )?;
                     Body::Post { text, files }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
@@ -600,19 +607,62 @@ fn native_request(request: rtk_custodian::adapter::platform::Request) -> Result<
         body: request.encode().map_err(mapped)?,
     })
 }
-fn validate_content(text: &str, files: &[File]) -> Result<()> {
-    if text.len() > 32 * 1024
-        || files.len() > 16
-        || files.iter().any(|f| {
-            f.name.len() > 255
-                || f.media_type.len() > 255
-                || f.bytes.len() > 16 * 1024 * 1024
-                || f.name.chars().any(char::is_control)
-        })
-    {
+fn bounded_content(
+    platform: Platform,
+    text: &str,
+    files: Vec<File>,
+    locator: &Locator,
+) -> Result<(String, Vec<File>)> {
+    if files.iter().any(|f| {
+        f.name.len() > 255
+            || f.media_type.len() > 255
+            || f.name.chars().any(char::is_control)
+            || f.media_type.chars().any(char::is_control)
+    }) {
         return Err(Outcome::Malformed.into());
     }
-    Ok(())
+    let mut omitted_file = files.len() > MAX_PLATFORM_FILES;
+    let mut total = 0usize;
+    let mut accepted = Vec::with_capacity(files.len().min(MAX_PLATFORM_FILES));
+    for file in files.into_iter().take(MAX_PLATFORM_FILES) {
+        let fits = file.bytes.len() <= MAX_PLATFORM_FILE
+            && total
+                .checked_add(file.bytes.len())
+                .is_some_and(|n| n <= MAX_PLATFORM_FILE);
+        if fits {
+            total += file.bytes.len();
+            accepted.push(file);
+        } else {
+            omitted_file = true;
+        }
+    }
+    if text.len() > 32 * 1024 {
+        return Ok((locator_placeholder(locator), vec![]));
+    }
+    let mut text = text.to_owned();
+    if omitted_file {
+        let marker = locator_placeholder(locator);
+        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
+            text.push('\n');
+            text.push_str(&marker);
+        } else {
+            text = marker;
+        }
+    }
+    if text.len() > platform_text_limit(platform) {
+        text = locator_placeholder(locator);
+    }
+    Ok((text, accepted))
+}
+fn locator_placeholder(locator: &Locator) -> String {
+    format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
+}
+const fn platform_text_limit(platform: Platform) -> usize {
+    match platform {
+        Platform::Discord => 2_000,
+        Platform::Telegram => 4_096,
+        _ => 32 * 1024,
+    }
 }
 struct System<'a, T, G> {
     delivery: &'a Delivery,
