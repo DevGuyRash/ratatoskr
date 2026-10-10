@@ -490,45 +490,8 @@ impl EndpointRuntime {
             }
             *slot = None;
         }
-        let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
-        let path = url::Url::parse(endpoint)
-            .map_err(|_| Error::malformed("remote broker endpoint"))?
-            .path()
-            .to_owned();
-        if destination.protocol() != rtk_net::Protocol::Wss
-            || path != "/v1/ws"
-            || provision.addresses.is_empty()
-        {
-            return Err(Error::malformed("remote broker endpoint"));
-        }
-        let mut policy = rtk_net::NetworkPolicy::default();
-        policy.allowed_ports.clear();
-        policy
-            .allowed_ports
-            .insert((rtk_net::Protocol::Wss, destination.port()));
-        policy
-            .internal_destinations
-            .push(rtk_net::InternalDestination {
-                origin: destination.origin().clone(),
-                addresses: provision.addresses.iter().copied().collect::<BTreeSet<_>>(),
-            });
-        let tls = rtk_net::tls::ClientTls::new(
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.clone().into()]),
-            None,
-            None,
-            Arc::new(rtk_env::SystemClock),
-        )
-        .map_err(domain)?;
-        let network = rtk_net::Network::new(
-            policy,
-            Arc::new(PinnedDns {
-                host: destination.host().to_owned(),
-                addresses: provision.addresses.clone(),
-            }),
-            tls,
-        );
         let connector =
-            rtk_sdk::WssConnector::new(network, destination, rtk_net::Limits::default());
+            remote_connector(endpoint, provision.ca.clone(), provision.addresses.clone())?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),
             connector,
@@ -600,6 +563,58 @@ impl EndpointRuntime {
             .map_err(|error| assembly(error, "solo space read"))?;
         Ok((space, info))
     }
+}
+
+/// Build a pinned outbound WSS connector for a public remote-broker provision. The endpoint,
+/// private CA and address allowlist are public trust configuration; no endpoint key material is
+/// accepted. This is the same construction used by [`EndpointRuntime::start_remote_broker`].
+pub fn remote_connector(
+    endpoint: &str,
+    ca: Vec<u8>,
+    addresses: Vec<IpAddr>,
+) -> Result<rtk_sdk::WssConnector> {
+    if ca.is_empty() || ca.len() > 64 * 1024 || addresses.is_empty() || addresses.len() > 16 {
+        return Err(Error::malformed("remote broker provisioning"));
+    }
+    let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
+    let path = url::Url::parse(endpoint)
+        .map_err(|_| Error::malformed("remote broker endpoint"))?
+        .path()
+        .to_owned();
+    if destination.protocol() != rtk_net::Protocol::Wss || path != "/v1/ws" {
+        return Err(Error::malformed("remote broker endpoint"));
+    }
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy.allowed_ports.clear();
+    policy
+        .allowed_ports
+        .insert((rtk_net::Protocol::Wss, destination.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: destination.origin().clone(),
+            addresses: addresses.iter().copied().collect::<BTreeSet<_>>(),
+        });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .map_err(domain)?;
+    let network = rtk_net::Network::new(
+        policy,
+        Arc::new(PinnedDns {
+            host: destination.host().to_owned(),
+            addresses,
+        }),
+        tls,
+    );
+    Ok(rtk_sdk::WssConnector::new(
+        network,
+        destination,
+        rtk_net::Limits::default(),
+    ))
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

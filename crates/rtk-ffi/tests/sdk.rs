@@ -44,6 +44,19 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
     assert!(value(client, json!({"op":"identity"})).is_object());
     success(rtk_free(client));
 
+    let ca = rtk_testkit::TestCa::new();
+    let connector_document = serde_json::to_vec(&json!({
+        "endpoint":"wss://127.0.0.1:443/v1/ws",
+        "ca":ca.cert_der().to_vec(),
+        "addresses":["127.0.0.1"]
+    }))
+    .unwrap();
+    // SAFETY: The document owns initialized immutable bytes for this synchronous call.
+    let connector = success(unsafe {
+        rtk_connector_wss(connector_document.as_ptr(), connector_document.len())
+    });
+    success(rtk_free(connector));
+
     let empty = [];
     // SAFETY: An empty initialized path is live for the synchronous call.
     assert_eq!(

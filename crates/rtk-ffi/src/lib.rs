@@ -27,6 +27,7 @@ use rtk_identity::EnrollmentToken;
 use rtk_sdk::{Connector, Endpoint, EndpointConfig, SdkError, WssConnector};
 use rtk_store::EndpointStore;
 use rtk_types::{HasOutcome, Outcome};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::watch;
@@ -235,6 +236,25 @@ fn open_bootstrapped_endpoint(_path: &Path) -> Result<Endpoint, Outcome> {
     Err(Outcome::CapabilityAbsent)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WssProvision {
+    endpoint: String,
+    ca: Vec<u8>,
+    addresses: Vec<std::net::IpAddr>,
+}
+
+#[cfg(unix)]
+fn provisioned_connector(config: WssProvision) -> Result<WssConnector, Outcome> {
+    rtkd_core::endpoint::remote_connector(&config.endpoint, config.ca, config.addresses)
+        .map_err(|error| error.outcome())
+}
+
+#[cfg(not(unix))]
+fn provisioned_connector(_config: WssProvision) -> Result<WssConnector, Outcome> {
+    Err(Outcome::CapabilityAbsent)
+}
+
 /// Bootstrap an endpoint from a private state directory and return a configuration handle.
 /// The path is public configuration only; endpoint keys, the local store and enrollment
 /// material are generated and kept by the SDK/daemon assembly. On targets without the daemon's
@@ -255,6 +275,24 @@ pub unsafe extern "C" fn rtk_endpoint_open(data: *const u8, len: usize) -> RtkRe
             Configuration::Attached(endpoint),
         ))))?;
         Ok(RtkResult::success(configuration))
+    })
+}
+
+/// Build a pinned outbound WSS connector from public remote-broker configuration and return its
+/// handle. The document contains an exact `wss://…/v1/ws` endpoint, a DER private CA root and a
+/// bounded address allowlist; it never contains endpoint keys or credentials.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_connector_wss(data: *const u8, len: usize) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        let config =
+            serde_json::from_slice::<WssProvision>(bytes).map_err(|_| Outcome::Malformed)?;
+        let connector = provisioned_connector(config)?;
+        let handle = handles::insert(Resource::Connector(Box::new(Mutex::new(Some(connector)))))?;
+        Ok(RtkResult::success(handle))
     })
 }
 

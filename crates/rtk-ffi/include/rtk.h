@@ -42,6 +42,12 @@ typedef struct rtk_result {
  */
 rtk_result rtk_endpoint_open(const uint8_t *path, size_t length);
 
+/* Builds a pinned outbound WSS connector from a JSON document containing
+ * endpoint, DER private CA bytes and an IP address allowlist. The document has
+ * no endpoint keys or credentials. Returns a connector handle for
+ * rtk_client_connect; free it after connecting. */
+rtk_result rtk_connector_wss(const uint8_t *document, size_t length);
+
 /* Returns RTK_ABI_VERSION for runtime/header compatibility checks. */
 uint32_t rtk_abi_version(void);
 
