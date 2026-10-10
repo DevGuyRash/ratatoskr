@@ -212,6 +212,19 @@ impl Daemon {
         self.client = client;
         self.authorization = authorization;
     }
+    pub fn public_bootstrap(&self) -> rtkd_core::endpoint::PublicBootstrap {
+        rtk_codec::from_slice(
+            &std::fs::read(self.state.path().join("endpoint-bootstrap.rce")).unwrap(),
+        )
+        .unwrap()
+    }
+    pub fn provision_remote(&self, provision: &rtkd_core::endpoint::RemoteBrokerProvision) {
+        std::fs::write(
+            self.state.path().join("remote-broker.rce"),
+            rtk_codec::to_vec(provision).unwrap(),
+        )
+        .unwrap();
+    }
     pub async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
         self.client.call::<O>(input, WAIT).await.unwrap()
     }

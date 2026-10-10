@@ -188,21 +188,98 @@ async fn canonical(backend: super::common::Backend) {
     let env = super::common::Env::new(backend)
         .await
         .expect("PostgreSQL is required");
-    let config = super::common::write_config(&env, &env.path("broker"), "");
-    let (_broker, address, mode) =
+    let mut a = Daemon::start().await;
+    let mut b = Daemon::start().await;
+    let mut human = Daemon::start().await;
+    for daemon in [&a, &b, &human] {
+        let response = daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await;
+        assert!(
+            matches!(response.reply, Reply::Completed { .. }),
+            "local bootstrap: {response:?}"
+        );
+    }
+    let bootstraps = [
+        a.public_bootstrap(),
+        b.public_bootstrap(),
+        human.public_bootstrap(),
+    ];
+    let anchors: Vec<_> = bootstraps
+        .iter()
+        .map(|bootstrap| bootstrap.anchor.clone())
+        .collect();
+    let anchor_refs: Vec<_> = anchors.iter().collect();
+    let broker_state = env.path("broker");
+    std::fs::create_dir_all(&broker_state).unwrap();
+    for (index, bootstrap) in bootstraps.iter().enumerate() {
+        let identity = &bootstrap.identity;
+        let entry = rtk_kt::KtEntry {
+            principal: identity.credential.statement.principal_id,
+            devices: vec![identity.certificate.statement.clone()],
+            custodian_keys: Vec::new(),
+            credentials: vec![identity.credential.statement.clone()],
+            controller_set: identity.credential.statement.controller_set.clone(),
+            attributes: Vec::new(),
+        };
+        std::fs::write(
+            broker_state.join(format!("kt-bootstrap-{index}.rce")),
+            rtk_codec::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+    }
+    // Create the broker signing key before its process starts so every daemon can pin the
+    // exact key used in its session challenge.
+    let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
+        .unwrap()
+        .verifying_key();
+    let config = super::common::write_config_for(
+        &env,
+        &broker_state,
+        &super::common::Stores::main(&env),
+        &anchor_refs,
+        "",
+    );
+    let (broker_process, address, mode) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
-    let a = Daemon::start().await;
-    let b = Daemon::start().await;
-    let human = Daemon::start().await;
+    let operator = super::common::Https::new(address, &env.ca)
+        .request("GET", "/v1/operator-statement", Vec::new(), &[])
+        .await;
+    assert_eq!(operator.status, 200, "standalone broker TLS/HTTPS probe");
+    let endpoint = format!("wss://127.0.0.1:{}/v1/ws", address.port());
+    for (daemon, bootstrap) in [
+        (&a, &bootstraps[0]),
+        (&b, &bootstraps[1]),
+        (&human, &bootstraps[2]),
+    ] {
+        daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: endpoint.clone(),
+            ca: env.ca.cert_der().to_vec(),
+            broker: broker_key,
+            anchor: bootstrap.anchor.clone(),
+            addresses: vec![address.ip()],
+        });
+    }
+    a.restart().await;
+    b.restart().await;
+    human.restart().await;
     let mut failures = Vec::new();
-    for (daemon, name) in [(&a, "agent A"), (&b, "agent B"), (&human, "human")] {
+    let mut up_results = Vec::new();
+    for (daemon, bootstrap, name) in [
+        (&a, &bootstraps[0], "agent A"),
+        (&b, &bootstraps[1], "agent B"),
+        (&human, &bootstraps[2], "human"),
+    ] {
         let response = daemon
             .call::<ops::Enroll>(&EnrollRequest {
                 new_device: false,
                 principal: None,
                 display_name: name.into(),
-                org: Some(env.org.id),
+                org: Some(bootstrap.anchor.org),
             })
             .await;
         if !matches!(response.reply, Reply::Completed { .. }) {
@@ -210,19 +287,58 @@ async fn canonical(backend: super::common::Backend) {
         }
         let response = daemon
             .call::<ops::Up>(&UpRequest {
-                broker: Some(format!("wss://{address}/v1/ws")),
+                broker: Some(endpoint.clone()),
                 display_name: None,
             })
             .await;
-        if !matches!(response.reply, Reply::Completed { .. }) {
-            failures.push(format!("{name} broker connection: {:?}", response.reply));
+        match response.reply {
+            Reply::Completed { result } => up_results.push(result),
+            reply => failures.push(format!("{name} broker connection: {reply:?}")),
         }
     }
     assert!(
         failures.is_empty(),
         "canonical prerequisites failed:\n{}",
-        failures.join("\n")
+        format!(
+            "{}\nbroker stdout: {}\nbroker stderr: {}",
+            failures.join("\n"),
+            String::from_utf8_lossy(&broker_process.stdout()),
+            String::from_utf8_lossy(&broker_process.stderr())
+        )
     );
+    let space = up_results[0].solo.space;
+    let sent_response = a
+        .call::<ops::MessageSend>(&MessageSendRequest {
+            space,
+            thread: None,
+            text: "canonical remote message".into(),
+            idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
+            reply_to: None,
+            quote: None,
+            mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Vec::new(),
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        })
+        .await;
+    assert!(matches!(
+        sent_response.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    let reply = super::common::Https::new(address, &env.ca)
+        .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
+        .await;
+    assert_eq!(reply.status, 200);
+    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    assert!(cards.iter().any(|card| card.statement.name == "agent A"));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_sqlite_requires_enrollment_and_shared_broker() {
