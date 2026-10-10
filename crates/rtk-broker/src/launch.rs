@@ -402,7 +402,7 @@ where
         keys,
         leases,
         clock.clone(),
-        tls_config(config, clock)?,
+        tls_config(config, clock.clone())?,
         config.server.listen,
         operator_statement(&config.operator),
         push,
@@ -427,9 +427,27 @@ where
     let broker = match federation(config)? {
         Some(settings) => broker.federation(settings),
         None => broker,
+    };
+    let broker = broker.start().await?;
+    for path in &config.state.bootstrap_kt {
+        let entry: rtk_kt::KtEntry = decode(&read(&config.state_path(path))?)?;
+        let principal = entry.principal;
+        match broker.kt_entry(principal) {
+            Some(existing) if existing != entry => {
+                return Err(BrokerError::Config(
+                    "bootstrap KT entry conflicts with the hosted principal".into(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                broker.kt_append(
+                    rtk_kt::LookupIdentifier::Principal(principal),
+                    entry,
+                    clock.now(),
+                )?;
+            }
+        }
     }
-    .start()
-    .await?;
     let local_addr = broker.local_addr();
     let broker_id = broker.broker_id();
     let report = broker.restore_report().clone();

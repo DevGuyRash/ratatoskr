@@ -2526,9 +2526,19 @@ pub fn write_config_for(
             )
         }
     };
+    let bootstrap_kt = std::fs::read_dir(state)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("kt-bootstrap-")
+                .then(|| format!("\"{name}\""))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\
-         [state]\ndir = \"{state}\"\n\
+         [state]\ndir = \"{state}\"\nbootstrap_kt = [{bootstrap_kt}]\n\
          {stores}\
          [trust]\nanchors = [{anchors}]\n\
          [operator]\noperator = \"Example Operator\"\njurisdiction = \"EU\"\n\
@@ -2539,7 +2549,7 @@ pub fn write_config_for(
          backup_retention_days = 30\nlegal_demand_policy = \"published\"\n\
          transparency_report_cadence = \"yearly\"\n\
          [limits]\ncompute_threads = 2\n\
-         {extra}\n",
+        {extra}\n",
         state = state.display(),
     );
     let path = state.join("broker.toml");

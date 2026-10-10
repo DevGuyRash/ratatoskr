@@ -663,6 +663,11 @@ where
         self.shared.kt.append(identifier, entry, at)
     }
 
+    /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
+    pub fn kt_entry(&self, principal: rtk_types::PrincipalId) -> Option<rtk_kt::KtEntry> {
+        self.shared.kt.entry(principal)
+    }
+
     /// The current KT checkpoint's signer key.
     pub fn kt_log_key(&self) -> rtk_kt::TransparencyPublicKey {
         self.shared.keys.kt_log().public_key()
