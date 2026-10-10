@@ -110,6 +110,29 @@ fn ci() -> Step {
     check_dco_ci()?;
     check_sans_io()?;
     check_src()?;
+    // Select the no-OpenPGP behavioral target explicitly; the other identity integration
+    // targets require the optional parser and are outside this minimal-build check.
+    cargo(&[
+        "test",
+        "--locked",
+        "-p",
+        "rtk-identity",
+        "--no-default-features",
+        "--test",
+        "minimal",
+    ])?;
+    cargo(&[
+        "clippy",
+        "--locked",
+        "-p",
+        "rtk-identity",
+        "--no-default-features",
+        "--test",
+        "minimal",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
     supply::vet(&supply::cargo_path(), &workspace::root())?;
     supply::vendor(&workspace::root())?;

@@ -51,6 +51,8 @@ fn supply_commands_are_wired_and_ci_reaches_vet_with_dco_policy() {
         r#"#!/bin/sh
 case "$*" in
   'fmt --all -- --check'|'auditable --version'|'audit bin --help'|'vet --version') exit 0 ;;
+  'test --locked -p rtk-identity --no-default-features --test minimal') echo 'minimal identity test reached' >&2; exit 0 ;;
+  'clippy --locked -p rtk-identity --no-default-features --test minimal -- -D warnings') echo 'minimal identity clippy reached' >&2; exit 0 ;;
   metadata*) exec "$REAL_CARGO" "$@" ;;
   vet*) echo 'vet command reached'; exit 23 ;;
   vendor*) echo 'vendor command reached'; exit 23 ;;
@@ -102,6 +104,15 @@ esac
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("xtask dco: ok"),
                 "CI must enforce the recorded DCO baseline: {output:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("minimal identity test reached"),
+                "{output:?}"
+            );
+            assert!(
+                stderr.contains("minimal identity clippy reached"),
+                "{output:?}"
             );
         }
     }
