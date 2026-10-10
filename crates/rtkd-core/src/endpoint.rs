@@ -20,13 +20,10 @@ use rtk_kt::{
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
 use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
-use rtk_sdk::{
-    DEVICE_KEY, Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors,
-};
+use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
 use rtk_types::{
-    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, Outcome, PrincipalId,
-    Timestamp,
+    ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, Outcome, PrincipalId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -172,52 +169,21 @@ impl EndpointRuntime {
                 release_signers: local_trust.release_signers.clone(),
             },
         );
-        let endpoint_config = || -> Result<EndpointConfig> {
-            Ok(EndpointConfig {
+        let endpoint = Endpoint::open_or_create(
+            EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
+            EndpointConfig {
                 keystore: keystore.clone(),
-                clock: clock.clone(),
+                clock,
                 rng: Box::new(OsRng),
-                pool: pool.clone(),
+                pool,
                 profiles: approved_profiles(&release)?,
-                trust: trust.clone(),
+                trust,
                 operations: OperationRegistry::core(),
                 wake: rtk_sdk::WakeLimits::default(),
-            })
-        };
-        let db_path = state_dir.join("endpoint.db");
-        let endpoint = if db_path.exists() {
-            match Endpoint::open(
-                EndpointStore::open(&db_path).map_err(domain)?,
-                endpoint_config()?,
-            )
-            .await
-            {
-                Ok(endpoint) => endpoint,
-                Err(error) if error.outcome() == Outcome::NotFound => {
-                    // A crash before the first endpoint transaction commits can leave the
-                    // freshly generated device key beside a database with no LOCAL record.
-                    // Remove only that unpublished key and replay creation; a database that
-                    // already has LOCAL still fails closed with CasConflict below.
-                    if keystore.signing_key(DEVICE_KEY).map_err(domain)?.is_some() {
-                        keystore.remove(DEVICE_KEY).map_err(domain)?;
-                    }
-                    Endpoint::create(
-                        EndpointStore::open(&db_path).map_err(domain)?,
-                        endpoint_config()?,
-                    )
-                    .await
-                    .map_err(domain)?
-                }
-                Err(error) => return Err(domain(error)),
-            }
-        } else {
-            Endpoint::create(
-                EndpointStore::open(&db_path).map_err(domain)?,
-                endpoint_config()?,
-            )
-            .await
-            .map_err(domain)?
-        };
+            },
+        )
+        .await
+        .map_err(domain)?;
         if endpoint.identity().await.is_err() {
             let principal = PrincipalId::from_bytes(
                 rtk_crypto::sha256(endpoint.device().as_bytes())[..16]
@@ -453,12 +419,7 @@ impl EndpointRuntime {
                 "embedded broker exited",
             ));
         }
-        for space in self.endpoint.spaces().await.map_err(domain)? {
-            self.endpoint
-                .publish_space(&session.client, space)
-                .await
-                .map_err(|error| assembly(error, "embedded broker space publication"))?;
-        }
+        self.prepare_broker_spaces(&session.client).await?;
         session.client.flush();
         *slot = Some(session);
         Ok(())
@@ -537,12 +498,7 @@ impl EndpointRuntime {
             .connected(std::time::Duration::from_secs(15))
             .await
             .map_err(|error| assembly(error, "remote broker session"))?;
-        for space in self.endpoint.spaces().await.map_err(domain)? {
-            self.endpoint
-                .publish_space(&client, space)
-                .await
-                .map_err(|error| assembly(error, "remote broker space publication"))?;
-        }
+        self.prepare_broker_spaces(&client).await?;
         if let Some(display_name) = load_display_name(&self.state_dir)? {
             client
                 .publish_display_name(display_name)
@@ -555,6 +511,30 @@ impl EndpointRuntime {
             child: None,
             port: None,
         });
+        Ok(())
+    }
+
+    async fn prepare_broker_spaces(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
+        if self.endpoint.startup_state() == rtk_sdk::StartupState::Synchronizing {
+            let state = client
+                .synchronize_endpoint()
+                .await
+                .map_err(|error| assembly(error, "endpoint startup comparison"))?;
+            if state != rtk_sdk::StartupState::Normal {
+                return Err(Error::refused(
+                    Outcome::PolicyInputStale,
+                    "endpoint requires safe rejoin",
+                ));
+            }
+        }
+        self.ensure_solo().await?;
+        for space in self.endpoint.spaces().await.map_err(domain)? {
+            self.endpoint
+                .publish_space(client, space)
+                .await
+                .map_err(domain)?;
+        }
+        client.register_endpoint_state().await.map_err(domain)?;
         Ok(())
     }
 

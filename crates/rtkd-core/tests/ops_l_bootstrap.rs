@@ -113,6 +113,51 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     assert_eq!(reopened.principal, up.principal);
     assert_eq!(reopened.recovery_proposal, up.recovery_proposal);
     assert_eq!(reopened.solo.space, up.solo.space);
+    let mut after_restart = MessageSendRequest {
+        space: reopened.solo.space,
+        thread: None,
+        text: "fresh broker comparison releases the reopened ratchet".into(),
+        idempotency_key: RequestId::from_bytes([95; 16]),
+        reply_to: Some(delivered.message),
+        quote: None,
+        mentions: vec![],
+        refs: vec![],
+        attachments: vec![],
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: vec![],
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    outcome(
+        daemon.call::<ops::MessageSend>(&after_restart).await,
+        Outcome::DurablyQueued,
+    );
+    let second = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(reopened.solo.space),
+                        query: after_restart.text.clone(),
+                        page: support::page(Some(reopened.solo.space), 10),
+                    })
+                    .await,
+            );
+            if let Some(message) = result.items.into_iter().next() {
+                break message;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a restarted endpoint sends through the embedded broker");
+    assert_eq!(second.reply_to, Some(delivered.message));
+    after_restart.text = "a conflicting idempotency key cannot replace the message".into();
+    outcome(
+        daemon.call::<ops::MessageSend>(&after_restart).await,
+        Outcome::CasConflict,
+    );
     let persisted = completed(
         daemon
             .call::<ops::ProposalGet>(&ProposalRequest {

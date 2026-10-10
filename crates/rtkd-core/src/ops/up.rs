@@ -13,17 +13,6 @@ pub async fn dispatch(
         endpoint.set_display_name(display_name)?;
     }
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let (_space, info) = match endpoint.ensure_solo().await {
-        Ok(value) => value,
-        Err(error) => {
-            return crate::api::reported(
-                operation,
-                error.outcome(),
-                None,
-                error.context().or(Some("solo space bootstrap")),
-            );
-        }
-    };
     let broker = input.broker.as_deref().or(config.broker_endpoint());
     let embedded_broker = if let Some(broker) = broker {
         if let Err(error) = endpoint.start_remote_broker(broker).await {
@@ -46,6 +35,7 @@ pub async fn dispatch(
         }
         true
     };
+    let (_space, info) = endpoint.ensure_solo().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,
         Err(error) => {
