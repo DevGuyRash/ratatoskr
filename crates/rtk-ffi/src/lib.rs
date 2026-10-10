@@ -28,7 +28,7 @@ use rtk_sdk::{Connector, Endpoint, EndpointConfig, SdkError, WssConnector};
 use rtk_store::EndpointStore;
 use rtk_types::{HasOutcome, Outcome};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, Value};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::watch;
 
@@ -129,7 +129,12 @@ fn buffer(slot: handles::Reservation, value: serde_json::Value) -> Result<u64, O
 
 fn sdk_error(slot: handles::Reservation, error: SdkError) -> Result<RtkResult, Outcome> {
     let value = if let SdkError::CeremonyRequired(id) = &error {
-        buffer(slot, json!({"proposal_id": id}))?
+        let mut object = Map::new();
+        object.insert(
+            "proposal_id".into(),
+            serde_json::to_value(id).map_err(|_| Outcome::Failed)?,
+        );
+        buffer(slot, Value::Object(object))?
     } else {
         0
     };
