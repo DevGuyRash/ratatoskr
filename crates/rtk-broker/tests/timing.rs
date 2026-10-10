@@ -119,10 +119,9 @@ async fn measure(env: Env) {
 
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {
-        let mut links = [Vec::new(), Vec::new()];
         for _ in 0..SAMPLES {
             let unknown = format!("/l/{}", data_encoding::HEXLOWER.encode(&random16()));
-            for (class, path) in ["/l/expired", unknown.as_str()].into_iter().enumerate() {
+            for path in ["/l/expired", unknown.as_str()] {
                 let started = tokio::time::Instant::now();
                 let reply = https.request("GET", path, Vec::new(), &[]);
                 tokio::pin!(reply);
@@ -152,13 +151,11 @@ async fn measure(env: Env) {
                 rtk_testkit::assert_pending(&mut reply).await;
                 tokio::time::advance(Duration::from_millis(2)).await;
                 let reply = reply.await;
-                links[class].push(started.elapsed());
                 assert_eq!(reply.status, 404);
                 assert_eq!(reply.body, b"not-found");
                 assert_eq!(started.elapsed(), Duration::from_millis(26));
             }
         }
-        inseparable("a link fetch", &links[0], &links[1]);
     })
     .await;
 
