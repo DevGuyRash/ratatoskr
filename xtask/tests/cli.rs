@@ -44,7 +44,9 @@ fn dco_requires_an_explicit_baseline_and_checks_it() {
 #[test]
 fn supply_commands_are_wired_and_ci_reaches_all_gates_in_order() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir_in("/storage/rashino").unwrap();
+    let target = xtask::workspace::target_dir(&xtask::workspace::root());
+    std::fs::create_dir_all(&target).unwrap();
+    let dir = tempfile::tempdir_in(target).unwrap();
     let cargo = dir.path().join("cargo");
     let log = dir.path().join("cargo.log");
     std::fs::write(
