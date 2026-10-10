@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 rtk-api.workspace = true
+rtk-custodian.workspace = true
 rtk-ipc.workspace = true
 rtk-links.workspace = true
 rtk-net.workspace = true

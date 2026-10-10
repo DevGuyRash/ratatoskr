@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec};
 use rtk_types::{HasOutcome, Outcome, Param};
 use std::{
-    io::Read as _,
+    io::{IsTerminal as _, Read as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -184,7 +184,7 @@ impl SurfaceClient {
                 let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
                 if let Ok(data) = frame.into_data() {
                     if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len()) {
-                        return Err(SurfaceError::Malformed);
+                        return Err(SurfaceError::OutcomeUnknown);
                     }
                     body.extend_from_slice(&data);
                 }
@@ -355,7 +355,6 @@ fn daemon_binary() -> PathBuf {
 
 /// A parsed command invocation. This is public so the MCP adapter can use exactly the same
 /// operation-name and argument validation path without duplicating command semantics.
-#[derive(Clone, Debug, PartialEq)]
 pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
@@ -441,17 +440,40 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
 pub fn response_exit_code(value: &serde_json::Value) -> i32 {
-    value
+    let outcome = value
         .get("reply")
         .and_then(|reply| reply.get("outcome"))
-        .and_then(|outcome| outcome.as_str())
-        .and_then(|text| text.parse::<Outcome>().ok())
-        .map_or(0, |outcome| rtk_api::outcomes::exit_code(&outcome) as i32)
+        .and_then(|outcome| {
+            outcome
+                .as_str()
+                .and_then(|text| text.parse::<Outcome>().ok())
+        });
+    match outcome {
+        Some(outcome) => rtk_api::outcomes::exit_code(&outcome) as i32,
+        None if value
+            .get("reply")
+            .and_then(|reply| reply.get("outcome"))
+            .is_some() =>
+        {
+            6
+        }
+        None => 0,
+    }
 }
 
 /// Read a secret value from a caller-owned file or stdin. It is bounded before allocation grows.
 pub fn read_secret_value(file: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
-    let mut value = Zeroizing::new(Vec::new());
+    read_secret_value_with_capacity(file, None)
+}
+
+pub(crate) fn read_secret_value_with_capacity(
+    file: Option<&Path>,
+    expected_len: Option<usize>,
+) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    if file.is_none() && std::io::stdin().is_terminal() {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut value = Zeroizing::new(Vec::with_capacity(expected_len.unwrap_or_default()));
     if let Some(file) = file {
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
         let limit = 4 * 1024 * 1024;

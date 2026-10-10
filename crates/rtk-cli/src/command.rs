@@ -1,7 +1,7 @@
 use crate::{
     DaemonLease, DriverTask, Invocation, SurfaceClient, SurfaceError,
     authorization_from_environment, expected_uid_from_environment, json_arguments,
-    read_secret_value, render, reported, response_exit_code, socket_from_environment,
+    read_secret_value_with_capacity, render, reported, response_exit_code, socket_from_environment,
 };
 use bytes::Bytes;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 #[cfg(feature = "rehearse")]
 use rtk_api::{Operation, ops};
 use rtk_api::{OperationId, dto::*};
+use rtk_custodian::protocol::IngestAnswer;
 #[cfg(feature = "rehearse")]
 use rtk_types::EvidenceStatus;
 use rtk_types::{EnforcementClass, HasOutcome, Outcome, SecretHandleId};
@@ -357,7 +358,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
-    let value = read_secret_value(args.value_file.as_deref())?;
+    let expected_len =
+        usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
+    let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
     if request.metadata.value_len != value.len() as u64 {
         return Err(SurfaceError::Malformed);
     }
@@ -899,75 +902,100 @@ fn completion(shell: Shell) -> String {
 }
 
 async fn stream_secret_plan(
-    value: &Zeroizing<Vec<u8>>,
+    value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
 ) -> Result<Option<Outcome>, SurfaceError> {
-    let Some(token) = std::env::var_os("RTK_CUSTODIAN_TOKEN") else {
-        return Err(SurfaceError::TargetUnavailable);
-    };
-    let token = token.to_string_lossy().into_owned();
-    let socket = tokio::net::UnixStream::connect(&plan.custodian_socket)
-        .await
-        .map_err(|_| SurfaceError::TargetUnavailable)?;
-    let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
-    if peer.uid != expected_uid_from_environment() {
-        return Err(SurfaceError::Authentication);
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        let Some(token) = std::env::var_os("RTK_CUSTODIAN_TOKEN") else {
+            return Err(SurfaceError::TargetUnavailable);
+        };
+        let trusted_socket = std::env::var_os("RTK_CUSTODIAN_SOCKET")
+            .map(PathBuf::from)
+            .ok_or(SurfaceError::TargetUnavailable)?;
+        if Path::new(&plan.custodian_socket) != trusted_socket {
+            return Err(SurfaceError::Authentication);
+        }
+        let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
+            .ok_or(SurfaceError::TargetUnavailable)?;
+        let token = Zeroizing::new(token.to_string_lossy().into_owned());
+        let socket = tokio::net::UnixStream::connect(&trusted_socket)
+            .await
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+        if peer.uid != custodian_uid {
+            return Err(SurfaceError::Authentication);
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+        let driver_task = DriverTask(Some(tokio::spawn(async move {
+            let _ = driver.await;
+        })));
+        let auth = HeaderValue::from_str(&token).map_err(|_| SurfaceError::Authentication)?;
+        let request = http::Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/imports/{}", plan.request))
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::AUTHORIZATION, auth)
+            .body(Full::new(Bytes::from_owner(value)))
+            .map_err(|_| SurfaceError::Malformed)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut incoming = response.into_body();
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
+            if let Ok(data) = frame.into_data() {
+                if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len()) {
+                    return Err(SurfaceError::OutcomeUnknown);
+                }
+                body.extend_from_slice(&data);
+            }
+        }
+        drop(driver_task);
+        if status != http::StatusCode::OK {
+            return Err(match status.as_u16() {
+                400 | 413 => SurfaceError::Malformed,
+                401 | 403 => SurfaceError::Authentication,
+                _ => SurfaceError::OutcomeUnknown,
+            });
+        }
+        let answer: IngestAnswer =
+            serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+        Ok(ingest_answer_outcome(&answer))
+    })
+    .await
+    .map_err(|_| SurfaceError::TimedOut)?
+}
+
+fn ingest_answer_outcome(answer: &IngestAnswer) -> Option<Outcome> {
+    match answer {
+        IngestAnswer::Refused(outcome) => Some(outcome.clone()),
+        IngestAnswer::PendingActivation { .. } => Some(Outcome::ImportedPendingActivation),
+        IngestAnswer::NeedsPolicy { .. } => Some(Outcome::PolicyDenied),
+        IngestAnswer::Sealed { .. } => None,
     }
-    let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
-        .await
-        .map_err(|_| SurfaceError::OutcomeUnknown)?;
-    let driver_task = DriverTask(Some(tokio::spawn(async move {
-        let _ = driver.await;
-    })));
-    let auth = HeaderValue::from_str(&token).map_err(|_| SurfaceError::Authentication)?;
-    let request = http::Request::builder()
-        .method("PUT")
-        .uri(format!("/v1/imports/{}", plan.request))
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::AUTHORIZATION, auth)
-        .body(Full::new(Bytes::copy_from_slice(value)))
-        .map_err(|_| SurfaceError::Malformed)?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|_| SurfaceError::OutcomeUnknown)?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|_| SurfaceError::OutcomeUnknown)?
-        .to_bytes();
-    drop(driver_task);
-    if status != http::StatusCode::OK {
-        return Err(SurfaceError::OutcomeUnknown);
-    }
-    let parsed: Value = serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
-    let outcome = parsed
-        .get("refused")
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse::<Outcome>().ok())
-        .or_else(|| {
-            parsed
-                .get("pending-activation")
-                .map(|_| Outcome::ImportedPendingActivation)
-        });
-    Ok(outcome)
 }
 
 fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
     let stdin = std::io::stdin();
     let mut stdin = stdin.lock();
-    let mut value = String::new();
+    let mut value = Zeroizing::new(String::new());
     stdin
         .read_line(&mut value)
         .map_err(|_| SurfaceError::Authentication)?;
-    let value = value.trim_end_matches(['\r', '\n']).to_owned();
+    while value.ends_with('\r') || value.ends_with('\n') {
+        value.pop();
+    }
     if value.is_empty() {
         Err(SurfaceError::Authentication)
     } else {
-        Ok(Zeroizing::new(value))
+        Ok(value)
     }
 }
 
@@ -1005,7 +1033,7 @@ where
             }
         };
     }
-    let invocation = match invocation(cli.command) {
+    let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
         Err((operation, error)) => {
@@ -1104,7 +1132,7 @@ where
     };
     if operation == OperationId::SecretPut
         && value["reply"]["status"] == "completed"
-        && let Some(secret_value) = invocation.secret_value.as_ref()
+        && let Some(secret_value) = invocation.secret_value.take()
         && let Ok(plan) =
             serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
     {
@@ -1152,6 +1180,45 @@ mod tests {
                 .arguments
                 .windows(4)
                 .any(|window| window == b"link")
+        );
+    }
+
+    #[test]
+    fn custodian_answers_map_to_typed_secret_outcomes() {
+        assert_eq!(
+            ingest_answer_outcome(&IngestAnswer::Refused(Outcome::PolicyDenied)),
+            Some(Outcome::PolicyDenied)
+        );
+        assert_eq!(
+            ingest_answer_outcome(&IngestAnswer::PendingActivation {
+                exposure: Vec::new()
+            }),
+            Some(Outcome::ImportedPendingActivation)
+        );
+        assert_eq!(
+            ingest_answer_outcome(&IngestAnswer::NeedsPolicy {
+                lineage: rtk_types::LineageId::from_bytes([1; 16]),
+            }),
+            Some(Outcome::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn response_exit_code_rejects_unknown_present_outcomes() {
+        let operation = OperationId::SecretPut;
+        assert_eq!(
+            response_exit_code(&reported(
+                operation,
+                Outcome::ImportedPendingActivation,
+                None
+            )),
+            8
+        );
+        assert_eq!(
+            response_exit_code(&serde_json::json!({
+                "reply": {"status": "reported", "outcome": "future-outcome"}
+            })),
+            6
         );
     }
 }
