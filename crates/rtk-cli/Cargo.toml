@@ -26,7 +26,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-nix = { workspace = true, features = ["user"] }
+nix = { workspace = true, features = ["user", "term"] }
 rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

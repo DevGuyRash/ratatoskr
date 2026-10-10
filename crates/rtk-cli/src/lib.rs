@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec};
 use rtk_types::{HasOutcome, Outcome, Param};
 use std::{
-    io::{IsTerminal as _, Read as _},
+    io::{self, IsTerminal as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -26,6 +26,38 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+struct TerminalEchoGuard {
+    stdin: io::Stdin,
+    original: nix::sys::termios::Termios,
+}
+
+#[cfg(unix)]
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, SurfaceError> {
+        use nix::sys::termios::{self, LocalFlags, SetArg};
+        let stdin = io::stdin();
+        let original = termios::tcgetattr(&stdin).map_err(|_| SurfaceError::Malformed)?;
+        let mut hidden = original.clone();
+        hidden.local_flags.remove(LocalFlags::ECHO);
+        termios::tcsetattr(&stdin, SetArg::TCSANOW, &hidden)
+            .map_err(|_| SurfaceError::Malformed)?;
+        Ok(Self { stdin, original })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        let _ = nix::sys::termios::tcsetattr(
+            &self.stdin,
+            nix::sys::termios::SetArg::TCSANOW,
+            &self.original,
+        );
+    }
+}
 
 pub(crate) struct DriverTask(pub(crate) Option<tokio::task::JoinHandle<()>>);
 
@@ -507,27 +539,74 @@ pub(crate) fn read_secret_value_with_capacity(
     file: Option<&Path>,
     expected_len: Option<usize>,
 ) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
-    if file.is_none() && std::io::stdin().is_terminal() {
+    if expected_len.is_some_and(|length| length > MAX_SECRET_BYTES) {
         return Err(SurfaceError::Malformed);
     }
-    let mut value = Zeroizing::new(Vec::with_capacity(expected_len.unwrap_or_default()));
+    if file.is_none() && io::stdin().is_terminal() {
+        #[cfg(unix)]
+        {
+            let _echo = TerminalEchoGuard::disable()?;
+            let mut stdin = io::stdin().lock();
+            return read_terminal_value(&mut stdin, expected_len);
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(SurfaceError::Malformed);
+        }
+    }
+    let capacity = expected_len.unwrap_or(MAX_SECRET_BYTES);
     if let Some(file) = file {
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
-        let limit = 4 * 1024 * 1024;
-        let mut limited = (&mut input).take((limit + 1) as u64);
-        limited
-            .read_to_end(&mut value)
-            .map_err(|_| SurfaceError::Malformed)?;
+        read_bounded_value(&mut input, capacity)
     } else {
         let mut stdin = std::io::stdin().lock();
-        let limit = 4 * 1024 * 1024;
-        let mut limited = (&mut stdin).take((limit + 1) as u64);
-        limited
-            .read_to_end(&mut value)
-            .map_err(|_| SurfaceError::Malformed)?;
+        read_bounded_value(&mut stdin, capacity)
     }
-    if value.len() > 4 * 1024 * 1024 {
-        return Err(SurfaceError::Malformed);
+}
+
+fn read_bounded_value<R: io::Read>(
+    reader: &mut R,
+    capacity: usize,
+) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    let mut value = Zeroizing::new(Vec::with_capacity(capacity));
+    let mut chunk = Zeroizing::new([0_u8; 8192]);
+    loop {
+        let read = reader
+            .read(&mut *chunk)
+            .map_err(|_| SurfaceError::Malformed)?;
+        if read == 0 {
+            break;
+        }
+        if read > capacity.saturating_sub(value.len()) {
+            return Err(SurfaceError::Malformed);
+        }
+        value.extend_from_slice(&chunk[..read]);
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
+fn read_terminal_value<R: io::Read>(
+    reader: &mut R,
+    capacity: Option<usize>,
+) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    let limit = capacity.unwrap_or(MAX_SECRET_BYTES);
+    let mut value = Zeroizing::new(Vec::with_capacity(limit));
+    let mut byte = Zeroizing::new([0_u8; 1]);
+    loop {
+        let read = reader
+            .read(&mut *byte)
+            .map_err(|_| SurfaceError::Malformed)?;
+        if read == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if value.len() == limit {
+            return Err(SurfaceError::Malformed);
+        }
+        value.push(byte[0]);
+    }
+    if value.last() == Some(&b'\r') {
+        value.pop();
     }
     Ok(value)
 }
@@ -557,5 +636,23 @@ mod tests {
         let error = daemon_state_for_socket(Path::new("/tmp/custom.sock"), None, true)
             .expect_err("custom socket must not be silently ignored");
         assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    }
+
+    #[test]
+    fn secret_reader_rejects_length_overruns_without_accepting_partial_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("value");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            read_secret_value_with_capacity(Some(&path), Some(3))
+                .unwrap()
+                .as_slice(),
+            b"abc"
+        );
+        std::fs::write(&path, b"abcd").unwrap();
+        assert!(matches!(
+            read_secret_value_with_capacity(Some(&path), Some(3)),
+            Err(SurfaceError::Malformed)
+        ));
     }
 }
