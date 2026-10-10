@@ -222,12 +222,12 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
+            outcome: Outcome::CapabilityAbsent,
             result: None,
             proposal_id: None,
             reason: Some(reason),
             ..
-        } if reason == "bridge service assembly"
+        } if reason == "bridge milestone not present in this build"
     ));
 
     let response = daemon
@@ -238,12 +238,12 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
     assert!(matches!(
         response.reply,
         Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
+            outcome: Outcome::CapabilityAbsent,
             result: None,
             proposal_id: None,
             reason: Some(reason),
             ..
-        } if reason == "notification bridge service assembly"
+        } if reason == "notify milestone not present in this build"
     ));
 
     let response = daemon

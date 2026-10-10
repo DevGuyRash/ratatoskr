@@ -61,7 +61,7 @@ async fn notices_and_subscription_offers_queue_and_unknown_principals_are_refuse
     });
     outcome(
         first.call::<NoticePost>(&superseding).await,
-        Outcome::TargetUnavailable,
+        Outcome::NotFound,
     );
     // Unsequenced drafts cannot masquerade as active notices in the SDK projection.
     assert!(

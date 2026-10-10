@@ -54,12 +54,13 @@ pub async fn dispatch(
                 | OperationId::BridgeDetach
                 | OperationId::BridgeList
                 | OperationId::BridgeLink
-                | OperationId::BridgeConfirm => {
-                    (Outcome::TargetUnavailable, "bridge service assembly")
-                }
+                | OperationId::BridgeConfirm => (
+                    Outcome::CapabilityAbsent,
+                    "bridge milestone not present in this build",
+                ),
                 OperationId::NotifyAdd | OperationId::NotifyRemove | OperationId::NotifyList => (
-                    Outcome::TargetUnavailable,
-                    "notification bridge service assembly",
+                    Outcome::CapabilityAbsent,
+                    "notify milestone not present in this build",
                 ),
                 _ => return Err(Error::malformed("integration operation mismatch")),
             };

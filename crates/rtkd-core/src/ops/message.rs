@@ -2,6 +2,67 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
 
+struct BrokerBlobs {
+    client: Arc<rtk_sdk::BrokerClient>,
+}
+
+impl rtk_sdk::BlobTransport for BrokerBlobs {
+    async fn put(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        index: u32,
+        ciphertext: Vec<u8>,
+    ) -> rtk_sdk::Result<()> {
+        self.client
+            .request(
+                &rtk_broker::blob::BlobPut {
+                    space,
+                    blob: hash,
+                    index,
+                    chunk: ciphertext,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map(|_: rtk_broker::wire::Accepted| ())
+    }
+
+    async fn get(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        index: u32,
+    ) -> rtk_sdk::Result<Vec<u8>> {
+        self.client
+            .request(
+                &rtk_broker::blob::BlobGet {
+                    space,
+                    blob: hash,
+                    index,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map(|chunk: rtk_broker::blob::BlobChunk| chunk.chunk)
+    }
+
+    async fn delete(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        _message: rtk_types::MessageRef,
+    ) -> rtk_sdk::Result<()> {
+        self.client
+            .request(
+                &rtk_broker::blob::BlobDelete { space, blob: hash },
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map(|_: rtk_broker::wire::Accepted| ())
+    }
+}
+
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -93,6 +154,34 @@ pub async fn dispatch(
                 &context,
             )
         }
+        (OperationId::MessageCrossPost, Request::MessageCrossPost(_)) => {
+            unavailable(operation, "journaled derivative effect runner assembly")
+        }
+        (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
+            let blobs = BrokerBlobs {
+                client: endpoint.sequencer().await?,
+            };
+            let bytes = endpoint
+                .endpoint()
+                .read_attachment(input.message, input.index as usize, u64::MAX, &blobs)
+                .await
+                .map_err(domain)?;
+            let end = input
+                .offset
+                .checked_add(input.length as u64)
+                .ok_or_else(|| Error::malformed("attachment range"))?;
+            if end > bytes.len() as u64 {
+                return Err(Error::refused(Outcome::NotFound, "attachment range"));
+            }
+            crate::api::completed(
+                operation,
+                rtk_api::dto::AttachmentChunk {
+                    offset: input.offset,
+                    data: bytes[input.offset as usize..end as usize].to_vec(),
+                    complete: end == bytes.len() as u64,
+                },
+            )
+        }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
             search(operation, &endpoint, input).await
         }
@@ -143,6 +232,25 @@ pub async fn dispatch(
                 &context,
             )
         }
+        (OperationId::ProgressSend, Request::ProgressSend(input)) => queued(
+            operation,
+            endpoint
+                .endpoint()
+                .progress_for_request(input.space, input.progress.request, input.progress.note)
+                .await,
+            &context,
+        ),
+        (OperationId::IntroductionSend, Request::IntroductionSend(_)) => unavailable(
+            operation,
+            "recipient airlock and contact-consent transport assembly",
+        ),
+        (OperationId::ApprovalRevoke, Request::ApprovalRevoke(_)) => unavailable(
+            operation,
+            "approval consumption and revocation journal assembly",
+        ),
+        (OperationId::Report, Request::Report(_)) => {
+            unavailable(operation, "journaled franked-report effect runner assembly")
+        }
         (OperationId::Checkpoint, Request::Checkpoint(input)) => {
             let checkpoint = endpoint
                 .endpoint()
@@ -177,9 +285,6 @@ pub async fn dispatch(
                 },
             )
         }
-        // These require assembled broker control, effect journaling, blob I/O or admission.
-        // In particular, a signed burn request is not a submitted authoritative burn, and a
-        // franked abuse report must never be replaced with a defect-report message.
         _ => unavailable(
             operation,
             "message broker control, admission and effect assembly",

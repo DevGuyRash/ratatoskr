@@ -1571,6 +1571,26 @@ impl Endpoint {
             .await
     }
 
+    /// Report progress using the request's currently held claim. The daemon surface must not
+    /// accept a caller supplied fencing generation: it is read from the authenticated request
+    /// record immediately before the sealed progress message is queued.
+    pub async fn progress_for_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        note: String,
+    ) -> Result<OutboxId> {
+        let (thread, generation) = self
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                Ok((held.header.statement.thread, claim.generation))
+            })
+            .await?;
+        self.progress(space, thread, request, note, generation)
+            .await
+    }
+
     async fn progress_change(
         &self,
         space: SpaceId,
@@ -1798,6 +1818,51 @@ impl Endpoint {
                         scope,
                         expiry,
                         supersedes: None,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Post a new notice that explicitly supersedes an existing notice. The pin and the
+    /// superseding message are created in one endpoint transaction, preserving the notice
+    /// operation's author/admin gate.
+    pub async fn post_notice_superseding(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        scope: String,
+        expiry: Timestamp,
+        supersedes: MessageRef,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            if !record.policy.holds(me, "notice:post") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let pinned = ctx
+                .tx
+                .get::<NoticeRecord>(kind::NOTICE, &seq_key(supersedes.space, supersedes.seq))?
+                .filter(|pinned| pinned.message == supersedes)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if supersedes.space != space
+                || (pinned.author != me && !record.policy.holds(me, "space:admin"))
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text,
+                        scope,
+                        expiry,
+                        supersedes: Some(supersedes),
                     }),
                 ),
             )

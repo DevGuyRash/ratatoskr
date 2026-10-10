@@ -33,12 +33,6 @@ pub async fn dispatch(
                     .space
                     .is_none_or(|space| view.signal.evidence.space == space)
             }) {
-                if view.signal.response.is_some() {
-                    return unavailable(
-                        operation,
-                        "SDK reputation responses have no sequenced message reference",
-                    );
-                }
                 let observation = match view.signal.kind {
                     rtk_sdk::SignalKind::ObservedMessage => "observed-message",
                     rtk_sdk::SignalKind::DefectReport => "defect-report",
@@ -49,15 +43,15 @@ pub async fn dispatch(
                     evidence: view.signal.evidence,
                     observation: observation.into(),
                     evidence_available: !view.evidence_unavailable,
+                    // The SDK keeps the subject's signed response as local authenticated
+                    // metadata. The surface DTO predates that representation and can carry only
+                    // a message reference; omit it rather than inventing one.
                     response: None,
                 });
             }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::NoticePost, Request::NoticePost(input)) => {
-            if input.notice.supersedes.is_some() {
-                return unavailable(operation, "SDK notice supersession is not assembled");
-            }
             let info = endpoint
                 .endpoint()
                 .space_info(input.space)
@@ -65,16 +59,33 @@ pub async fn dispatch(
                 .map_err(domain)?;
             super::message::queued(
                 operation,
-                endpoint
-                    .endpoint()
-                    .post_notice(
-                        input.space,
-                        info.main_thread,
-                        input.notice.text,
-                        input.notice.scope,
-                        input.notice.expiry,
-                    )
-                    .await,
+                match input.notice.supersedes {
+                    Some(supersedes) => {
+                        endpoint
+                            .endpoint()
+                            .post_notice_superseding(
+                                input.space,
+                                info.main_thread,
+                                input.notice.text,
+                                input.notice.scope,
+                                input.notice.expiry,
+                                supersedes,
+                            )
+                            .await
+                    }
+                    None => {
+                        endpoint
+                            .endpoint()
+                            .post_notice(
+                                input.space,
+                                info.main_thread,
+                                input.notice.text,
+                                input.notice.scope,
+                                input.notice.expiry,
+                            )
+                            .await
+                    }
+                },
                 &context,
             )
         }
@@ -96,9 +107,10 @@ pub async fn dispatch(
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
-        _ => unavailable(
+        (OperationId::ReputationRespond, Request::ReputationRespond(_)) => unavailable(
             operation,
             "sequenced reputation response transport is not assembled",
         ),
+        _ => Err(Error::malformed("notification operation mismatch")),
     }
 }

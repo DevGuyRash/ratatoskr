@@ -35,6 +35,7 @@ rtk-policy.workspace = true
 rtk-mls.workspace = true
 rtk-store.workspace = true
 rtk-sdk.workspace = true
+rtk-broker.workspace = true
 rtk-kt.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }

@@ -28,12 +28,14 @@ pub async fn dispatch(
                 rtk_labels::EvidenceManifest::new(rtk_crypto::sha256(&identity), configuration);
             crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
         }
-        (OperationId::Explain, Request::Explain(_))
-        | (OperationId::Preflight, Request::Preflight(_)) => {
-            diagnostics_unavailable(operation, "diagnostic executor assembly")
+        (OperationId::Explain, Request::Explain(input)) => {
+            explain(operation, input, &context).await
+        }
+        (OperationId::Preflight, Request::Preflight(_)) => {
+            diagnostics_unavailable(operation, "preflight policy snapshot assembly")
         }
         (OperationId::Rehearse, Request::Rehearse(_)) => {
-            diagnostics_unavailable(operation, "rehearsal harness is not linked into rtkd")
+            diagnostics_unavailable(operation, "rehearsal harness is linked by the CLI surface")
         }
         (OperationId::StateRead, Request::StateRead(input))
         | (OperationId::StateWatch, Request::StateWatch(input)) => {
@@ -85,6 +87,99 @@ pub async fn dispatch(
         }
         _ => unavailable(operation, "diagnostic operation mismatch"),
     }
+}
+
+async fn explain(
+    operation: OperationId,
+    input: rtk_api::dto::ExplainRequest,
+    context: &Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let rtk_api::dto::ExplainTarget::Message(message) = input.target.clone() else {
+        return diagnostics_unavailable(operation, "explain target assembler");
+    };
+    let Some(entry) = endpoint
+        .endpoint()
+        .history_entry(message)
+        .await
+        .map_err(domain)?
+    else {
+        return Err(Error::refused(Outcome::NotFound, "explain message"));
+    };
+    let mut lifecycle = vec![
+        rtk_api::dto::TraceStep {
+            stage: rtk_api::dto::TraceStage::Accepted,
+            at: entry.at,
+            outcome: None,
+        },
+        rtk_api::dto::TraceStep {
+            stage: rtk_api::dto::TraceStage::Sequenced,
+            at: entry.at,
+            outcome: None,
+        },
+        rtk_api::dto::TraceStep {
+            stage: rtk_api::dto::TraceStage::Delivered,
+            at: entry.at,
+            outcome: None,
+        },
+    ];
+    let mut denials = Vec::new();
+    match entry.status {
+        HistoryStatus::Validated | HistoryStatus::Own => lifecycle.push(rtk_api::dto::TraceStep {
+            stage: rtk_api::dto::TraceStage::Validated,
+            at: entry.at,
+            outcome: None,
+        }),
+        HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
+            outcome,
+            published_reason: None,
+        }),
+        HistoryStatus::Burned => lifecycle.push(rtk_api::dto::TraceStep {
+            stage: rtk_api::dto::TraceStage::Validated,
+            at: entry.at,
+            outcome: Some(Outcome::TargetBurned),
+        }),
+        HistoryStatus::Commit
+        | HistoryStatus::HistoryOnly
+        | HistoryStatus::NotAddressed
+        | HistoryStatus::Withheld => {}
+    }
+    let mermaid = input.diagram.then(|| {
+        let mut diagram = String::from("flowchart TD\n");
+        for (index, step) in lifecycle.iter().enumerate() {
+            let next = index + 1;
+            diagram.push_str(&format!("s{index}[\"{:?}\"]", step.stage));
+            if next < lifecycle.len() {
+                diagram.push_str(&format!(" --> s{next}"));
+            }
+            diagram.push('\n');
+        }
+        diagram
+    });
+    crate::api::completed(
+        operation,
+        rtk_api::dto::ExplainResult {
+            target: input.target,
+            lifecycle,
+            wake: None,
+            denials,
+            budgets: Vec::new(),
+            attempts: Vec::new(),
+            outcomes: Vec::new(),
+            authority: Vec::new(),
+            burns: Vec::new(),
+            delegations: Vec::new(),
+            generation: None,
+            role_version: None,
+            registration: None,
+            secret: None,
+            controller: None,
+            revocation: None,
+            key: None,
+            bounds: Vec::new(),
+            mermaid,
+        },
+    )
 }
 
 async fn current_value(
