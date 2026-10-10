@@ -224,7 +224,9 @@ impl PgCluster {
     }
 
     /// Stops node `name` at once (`pg_ctl stop -m immediate`, like a crash: no checkpoint, and
-    /// clients are cut off).
+    /// clients are cut off). The stopped port is reserved on a best-effort basis; an active
+    /// client session can leave a TCP `TIME_WAIT` entry that prevents that reservation, in which
+    /// case [`PgCluster::restart`] chooses a fresh port and updates dependent configurations.
     pub async fn stop(&mut self, name: &str) {
         let i = self.index(name);
         self.nodes[i].stop().await;
@@ -590,7 +592,16 @@ impl PgNode {
             self.running = false;
             // Reserve without listening: callers must still see a stopped server as unavailable.
             // If another process won the shutdown/bind race, start chooses a fresh port.
-            self.port_reservation = bind_port(self.port).ok();
+            match bind_port(self.port) {
+                Ok(reservation) => self.port_reservation = Some(reservation),
+                Err(error) => {
+                    self.port_reservation = None;
+                    eprintln!(
+                        "rtk-testkit: could not reserve stopped PostgreSQL node {} port {}: {error}; restart may choose a fresh port",
+                        self.name, self.port
+                    );
+                }
+            }
         }
     }
 
