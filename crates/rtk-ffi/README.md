@@ -65,7 +65,7 @@ Space, thread, principal and device IDs are the SDK's prefixed base32 strings (`
 
 ## Threads, callbacks and shutdown
 
-C calls that drive the SDK are synchronous and run outside Tokio runtime contexts; use a frontend worker thread when necessary. Each client owns a one-worker Tokio runtime and the SDK's bounded broker driver. There is at most one admitted client operation at a time; another call returns `overloaded` without waiting. Operations are completed through the SDK and are not abandoned by an arbitrary local timeout. Dropping a reply is not proof that a send did not commit.
+C calls that drive the SDK are synchronous and run outside Tokio runtime contexts; an attempted call from inside Tokio returns `failed`, so use a frontend worker thread when necessary. Each client owns a one-worker Tokio runtime and the SDK's bounded broker driver. There is at most one admitted client operation at a time; another call returns `overloaded` without waiting. Operations are completed through the SDK and are not abandoned by an arbitrary local timeout. Dropping a reply is not proof that a send did not commit.
 
 A stream watches the SDK's bounded coalescing change signal. Its first poll immediately reports the current revision so the caller can read an initial snapshot. Subsequent polls report inbox/outbox/space changes; events can coalesce, and revisions can wrap. Reload state through `inbox`, `outbox-status` and `open-space`; a revision is not a durable message cursor. A poll waits at most 60 seconds; timeout returns success without a callback. `watch::Receiver::changed` is cancellation-safe, so timing out does not consume a pending change.
 

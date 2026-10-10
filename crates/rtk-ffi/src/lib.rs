@@ -105,7 +105,7 @@ fn boundary(f: impl FnOnce() -> Result<RtkResult, Outcome>) -> RtkResult {
 
 fn outside_runtime() -> Result<(), Outcome> {
     if Handle::try_current().is_ok() {
-        Err(Outcome::Malformed)
+        Err(Outcome::Failed)
     } else {
         Ok(())
     }
@@ -576,7 +576,11 @@ pub extern "C" fn rtk_free(handle: u64) -> RtkResult {
         match &*resource {
             Resource::Client(client) => client.close()?,
             Resource::Stream(stream) => {
-                let _poll = lock(&stream.state)?;
+                let _poll = match stream.state.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => return Err(Outcome::Overloaded),
+                    Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+                };
                 stream.cancelled.send_replace(true);
                 handles::remove(handle)?;
                 return Ok(RtkResult::success(0));

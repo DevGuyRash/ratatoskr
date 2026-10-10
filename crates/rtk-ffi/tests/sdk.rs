@@ -329,7 +329,7 @@ fn abi_calls_inside_a_tokio_context_fail_before_driving_the_client() {
     let client = success(rtk_client_create(configuration));
     success(rtk_free(configuration));
     let result = rt.block_on(async { call(client, json!({"op":"device"})) });
-    assert_eq!(outcome(&result), "malformed");
+    assert_eq!(outcome(&result), "failed");
     success(rtk_free(client));
 }
 

@@ -64,7 +64,8 @@ rtk_result rtk_client_connect(rtk_handle client, rtk_handle connector);
  * allowed for len=0 only (empty input is malformed JSON). len>RTK_MAX_BYTES is
  * rejected before access. Returns an owned JSON buffer handle in value.
  * Invalid raw addresses cannot be checked: C must supply valid memory ranges.
- * Calls are synchronous, may block, and must run outside a Tokio runtime.
+ * Calls are synchronous, may block, and must run outside a Tokio runtime;
+ * attempting one inside Tokio returns failed.
  * One client operation at a time: concurrent operations return overloaded.
  * A send returns durably-queued, code 8, and its outbox ID; do not resend merely
  * because its code is nonzero. Inspect outbox-status/sent-ref instead.
