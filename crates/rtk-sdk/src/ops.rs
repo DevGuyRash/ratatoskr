@@ -77,6 +77,7 @@ pub struct RequestSpec {
 pub struct RequestSnapshot {
     pub space: SpaceId,
     pub request: RequestId,
+    pub thread: ThreadId,
     pub deadline: Timestamp,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
@@ -1347,6 +1348,7 @@ impl Endpoint {
                 crate::request::load(ctx.tx, space, request)?.map(|record| RequestSnapshot {
                     space: record.space,
                     request: record.request_id(),
+                    thread: record.header.statement.thread,
                     deadline: record.deadline,
                     result: record.result,
                     claim: record
