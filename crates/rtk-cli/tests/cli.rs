@@ -24,3 +24,16 @@ fn completion_uses_clap_commands_and_accepts_powershell_spelling() {
     assert!(text.contains("Register-ArgumentCompleter"));
     assert!(text.contains("install"));
 }
+
+#[test]
+fn missing_api_token_matches_mcp_policy_denial() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let output = Command::new(binary)
+        .args(["--json", "daemon", "status"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "policy-denied");
+}

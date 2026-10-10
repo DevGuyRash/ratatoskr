@@ -30,7 +30,12 @@ use std::{
 use zeroize::Zeroizing;
 
 #[derive(Parser, Debug)]
-#[command(name = "rtk", version, about = "Ratatoskr local API client")]
+#[command(
+    name = "rtk",
+    version,
+    about = "Ratatoskr local API client",
+    after_help = "Exit codes: 0 success; 1 failed; 2 malformed; 3 policy denied; 4 unavailable; 5 conflict; 6 unknown; 7 ceremony; 8 pending; 9 not notified; 10 burned; 11 extension budget. The canonical table is rtk_api::outcomes::exit_code_table()."
+)]
 pub struct Cli {
     /// Emit the stable capability-identified response envelope.
     #[arg(long, global = true)]

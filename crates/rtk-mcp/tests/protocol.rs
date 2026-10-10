@@ -38,4 +38,18 @@ async fn stdio_protocol_lists_catalogue_and_preserves_gated_outcomes() {
     .unwrap();
     assert_eq!(structured["reply"]["outcome"], "capability-absent");
     assert_eq!(structured["reply"]["reason"], "no-vetting-record:cpace");
+
+    let status = server
+        .handle(
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"daemon_status","arguments":{}}}"#,
+        )
+        .await
+        .expect("status response");
+    let structured: serde_json::Value = serde_json::from_str(
+        status["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text"),
+    )
+    .unwrap();
+    assert_eq!(structured["reply"]["outcome"], "policy-denied");
 }
