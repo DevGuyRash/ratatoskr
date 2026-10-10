@@ -39,6 +39,21 @@ where
     })
     .await;
     let first = alice.endpoint.admission_public_key(space).await.unwrap();
+    let prepared = alice
+        .endpoint
+        .prepare_join_request(
+            space,
+            rtk_types::RequestId::from_bytes([9; 16]),
+            "sealed note that must not reach the broker".into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !prepared
+            .windows(b"sealed note that must not reach the broker".len())
+            .any(|window| window == b"sealed note that must not reach the broker"),
+        "join notes are sealed to the admission key"
+    );
     let request = carol
         .endpoint
         .seal_join_request(
