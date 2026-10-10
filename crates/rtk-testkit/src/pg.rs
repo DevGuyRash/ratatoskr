@@ -756,3 +756,58 @@ fn describe(e: &tokio_postgres::Error) -> String {
         None => e.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn replicated_restart_repoints_standbys_after_a_port_collision() {
+        let mut cluster = match PgCluster::start_replicated().await {
+            Ok(cluster) => cluster,
+            Err(skip) => {
+                skip.report();
+                return;
+            }
+        };
+        let old_port = cluster.primary().port();
+        cluster.stop("primary").await;
+        cluster.nodes[0].port_reservation = None;
+        let blocker = TcpListener::bind(("127.0.0.1", old_port))
+            .expect("the stopped primary port can be occupied");
+
+        cluster.restart("primary").await;
+        let new_port = cluster.primary().port();
+        assert_ne!(new_port, old_port, "the occupied port forced a fresh port");
+        drop(blocker);
+
+        let db = cluster.create_database().await;
+        let primary = cluster.connect(&db).await;
+        primary
+            .batch_execute(
+                "CREATE TABLE restart_probe (value integer); INSERT INTO restart_probe VALUES (7)",
+            )
+            .await
+            .expect("write on the restarted primary");
+        for name in STANDBYS {
+            let standby = cluster.node(name).connect(&db).await;
+            let deadline = Instant::now() + READY_TIMEOUT;
+            loop {
+                match standby
+                    .query_one("SELECT value FROM restart_probe", &[])
+                    .await
+                {
+                    Ok(row) => {
+                        assert_eq!(row.get::<_, i32>(0), 7, "standby {name}");
+                        break;
+                    }
+                    Err(_error) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("standby {name} did not replay the write: {error}"),
+                }
+            }
+        }
+    }
+}
