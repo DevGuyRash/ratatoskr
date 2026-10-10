@@ -393,6 +393,9 @@ fn content(
 ) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
     let held =
         crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
+    if held.reference() != message {
+        return Err(Outcome::NotFound.into());
+    }
     let operation = OperationRequest {
         space: Some(message.space),
         thread: Some(held.header.statement.thread),
@@ -430,13 +433,13 @@ fn content(
         rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
     )?;
     if held.header.statement.burn_class.is_per_principal() {
-        return Err(Outcome::PolicyDenied.into());
+        return Ok(Err(Outcome::NotVisible));
     }
     let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
         .ok_or(Outcome::NotVisible)?;
     let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
     if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
-        return Err(Outcome::PolicyDenied.into());
+        return Ok(Err(Outcome::NotVisible));
     }
     crate::derivation::author_consent(
         ctx,

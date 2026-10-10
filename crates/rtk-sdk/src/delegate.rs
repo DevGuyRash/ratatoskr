@@ -210,6 +210,10 @@ impl DelegatedEndpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
+        let info = self.request_info(space, request).await?;
+        if info.thread != thread {
+            return Err(Outcome::TargetMismatch.into());
+        }
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
@@ -228,6 +232,10 @@ impl DelegatedEndpoint {
         status: rtk_proto::ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
+        let info = self.request_info(space, request).await?;
+        if info.thread != thread {
+            return Err(Outcome::TargetMismatch.into());
+        }
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),

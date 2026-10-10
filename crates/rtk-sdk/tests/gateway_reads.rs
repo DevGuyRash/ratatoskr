@@ -6,7 +6,7 @@ use common::{Member, Pki, WAIT};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, DelegateContext, GatewayRecipients, SpaceKind};
-use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId};
+use rtk_types::{DurationMs, HasOutcome, HeaderDigest, Outcome, PrincipalId, RequestId};
 use std::collections::BTreeSet;
 
 async fn reads<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
@@ -108,6 +108,18 @@ where
     assert_eq!(prepared.author, member.principal);
     assert_eq!(prepared.thread, thread);
     assert_eq!(prepared.reply_to, None);
+    let wrong_reference = rtk_types::MessageRef {
+        header_digest: HeaderDigest::from_bytes([91; 32]),
+        ..message
+    };
+    let wrong_error = match delegate
+        .prepare_read(wrong_reference, recipients.clone())
+        .await
+    {
+        Ok(_) => panic!("a mismatched authenticated reference was disclosed"),
+        Err(error) => error,
+    };
+    assert_eq!(wrong_error.outcome(), Outcome::NotFound);
     let ledger = member
         .endpoint
         .gateway_disclosures(space, 10)

@@ -309,6 +309,17 @@ impl Gateway {
         }
         match request {
             api::Request::MessageRead(args) => {
+                let entry = self
+                    .endpoint
+                    .history_entry(args.message)
+                    .await?
+                    .ok_or(Outcome::NotFound)?;
+                if entry.message != args.message
+                    || entry.message.space != registration.space
+                    || entry.thread != registration.thread
+                {
+                    return Err(Outcome::NotFound.into());
+                }
                 let context = auth.context(random_request())?;
                 let read = self
                     .endpoint
@@ -319,9 +330,6 @@ impl Gateway {
                     )
                     .await
                     .map_err(private_error)?;
-                if read.message.space != registration.space || read.thread != registration.thread {
-                    return Err(Outcome::NotFound.into());
-                }
                 value(message_view(read)?)
             }
             api::Request::MessageSend(args) => {
