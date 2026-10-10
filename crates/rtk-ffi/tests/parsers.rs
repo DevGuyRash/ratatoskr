@@ -66,18 +66,15 @@ fn structure_aware_requests_reach_a_provisioned_client_without_panics_or_leaks()
         Just(json!({"op":"spaces"})),
         Just(json!({"op":"inbox"})),
         Just(json!({"op":"pair"})),
-        any::<u64>().prop_map({
-            let space = space;
-            move |seq| {
-                json!({
-                    "op":"receive",
-                    "message": MessageRef {
-                        space,
-                        seq: Seq(seq),
-                        header_digest: HeaderDigest::from_bytes([0; 32]),
-                    }
-                })
-            }
+        any::<u64>().prop_map(move |seq| {
+            json!({
+                "op":"receive",
+                "message": MessageRef {
+                    space,
+                    seq: Seq(seq),
+                    header_digest: HeaderDigest::from_bytes([0; 32]),
+                }
+            })
         }),
         any::<[u8; 16]>().prop_map(|id| json!({"op":"sent-ref", "id":id})),
         any::<[u8; 16]>().prop_map(|id| json!({"op":"proposal", "id":id})),

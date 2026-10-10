@@ -264,6 +264,11 @@ fn provisioned_connector(_config: WssProvision) -> Result<WssConnector, Outcome>
 /// The path is public configuration only; endpoint keys, the local store and enrollment
 /// material are generated and kept by the SDK/daemon assembly. On targets without the daemon's
 /// platform keystore construction this returns `capability-absent`.
+///
+/// # Safety
+/// When `len` is nonzero, `data` must point to `len` initialized, readable bytes that remain
+/// unchanged for the duration of this call. A null pointer is valid only when `len` is zero; no
+/// pointer is retained after return. Lengths above [`MAX_BYTES`] are rejected before access.
 // SAFETY: Unique symbol; declaration matches include/rtk.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rtk_endpoint_open(data: *const u8, len: usize) -> RtkResult {
@@ -286,6 +291,11 @@ pub unsafe extern "C" fn rtk_endpoint_open(data: *const u8, len: usize) -> RtkRe
 /// Build a pinned outbound WSS connector from public remote-broker configuration and return its
 /// handle. The document contains an exact `wss://…/v1/ws` endpoint, a DER private CA root and a
 /// bounded address allowlist; it never contains endpoint keys or credentials.
+///
+/// # Safety
+/// When `len` is nonzero, `data` must point to `len` initialized, readable bytes that remain
+/// unchanged for the duration of this call. A null pointer is valid only when `len` is zero; no
+/// pointer is retained after return. Lengths above [`MAX_BYTES`] are rejected before access.
 // SAFETY: Unique symbol; declaration matches include/rtk.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rtk_connector_wss(data: *const u8, len: usize) -> RtkResult {

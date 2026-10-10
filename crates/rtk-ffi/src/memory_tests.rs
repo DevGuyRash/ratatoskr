@@ -70,6 +70,7 @@ fn real_oversize_inputs_and_results_are_rejected_before_access_or_commit() {
     let bytes = vec![b' '; MAX_BYTES + 1];
     // SAFETY: `bytes` owns the initialized range for this synchronous call.
     assert_eq!(
+        // SAFETY: The oversized length is rejected before the pointer is accessed.
         unsafe { rtk_client_call(0, bytes.as_ptr(), bytes.len()) }.code,
         2
     );

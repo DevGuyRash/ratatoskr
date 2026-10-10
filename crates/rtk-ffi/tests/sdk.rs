@@ -60,12 +60,14 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
     let empty = [];
     // SAFETY: An empty initialized path is live for the synchronous call.
     assert_eq!(
+        // SAFETY: The zero-length range is never accessed by the ABI.
         outcome(&unsafe { rtk_endpoint_open(empty.as_ptr(), 0) }),
         "malformed"
     );
     let nul = [b'x', 0, b'y'];
     // SAFETY: `nul` is initialized, immutable and live for the synchronous call.
     assert_eq!(
+        // SAFETY: `nul` remains readable for the synchronous call.
         outcome(&unsafe { rtk_endpoint_open(nul.as_ptr(), nul.len()) }),
         "malformed"
     );
