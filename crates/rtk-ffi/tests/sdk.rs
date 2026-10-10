@@ -484,13 +484,13 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
     use common::{Member, WAIT, eventually};
     use rtk_crypto::X25519Secret;
     use rtk_policy::SpaceTemplate;
-    use rtk_proto::{Payload, SecretEnvelope, SecretPayload};
+    use rtk_proto::{ControlPayload, Payload, SecretEnvelope, SecretPayload};
     use rtk_sdk::{BrokerClient, Compose, SpaceKind};
     use rtk_types::{SecretHandle, SecretHandleId, SecretKind};
     let rt = runtime();
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let (alice, bob, a, b, space, message) = rt.block_on(async {
+    let (alice, bob, a, b, space, message, control_message) = rt.block_on(async {
         let alice = Member::enroll(&pki, 840, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, 841, PrincipalKind::Human).await;
         common::introduce(&alice, &bob).await;
@@ -542,7 +542,31 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
             bob.endpoint.inbox_entry(message).await.unwrap().is_some()
         })
         .await;
-        (alice, bob, a, b, space, message)
+        let control_id = alice
+            .endpoint
+            .send(Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: "ffi.control.canary".into(),
+                    body: b"control canary material".to_vec(),
+                }),
+            ))
+            .await
+            .unwrap();
+        a.wait_accepted(control_id, WAIT).await.unwrap();
+        let control_message = alice.endpoint.sent_ref(control_id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint
+                .body(control_message)
+                .await
+                .unwrap()
+                .payload
+                .kind()
+                == rtk_types::Kind::Control
+        })
+        .await;
+        (alice, bob, a, b, space, message, control_message)
     });
     let config = prepare_existing(bob.endpoint.clone()).unwrap();
     let client = success(rtk_client_create(config));
@@ -561,6 +585,11 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
     ] {
         assert!(!bytes.contains(absent));
     }
+    let control = value(client, json!({"op":"receive", "message":control_message}));
+    assert_eq!(control["payload"]["control"]["kind"], "domain");
+    assert_eq!(control["payload"]["control"]["name"], "ffi.control.canary");
+    let control_json = serde_json::to_string(&control).unwrap();
+    assert!(!control_json.contains("control canary material"));
     let invalid = rtk_types::MessageRef {
         space,
         seq: rtk_types::Seq(u64::MAX),

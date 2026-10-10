@@ -180,7 +180,7 @@ pub(crate) async fn execute(
             // Opaque domain controls can contain key-distribution artifacts. A frontend
             // sees their kind, never their internal bytes.
             let payload = match body.payload {
-                rtk_proto::Payload::Control(_) => json!({"control":null}),
+                rtk_proto::Payload::Control(control) => render_control(control)?,
                 rtk_proto::Payload::Secret(secret) => json!({"secret":{"handle":secret.handle}}),
                 other => json!(other),
             };
@@ -213,6 +213,43 @@ pub(crate) async fn execute(
         }
     };
     Ok((result, None))
+}
+
+fn render_control(control: rtk_proto::ControlPayload) -> Result<Value, SdkError> {
+    let value = match control {
+        rtk_proto::ControlPayload::Cancel { request } => {
+            json!({"control":{"kind":"cancel", "request":request}})
+        }
+        rtk_proto::ControlPayload::Andon {
+            scope,
+            control,
+            raised,
+        } => json!({
+            "control": {
+                "kind":"andon",
+                "scope":scope,
+                "control":control,
+                "raised":raised
+            }
+        }),
+        rtk_proto::ControlPayload::Attempt(record) => {
+            json!({"control":{"kind":"attempt", "record":record}})
+        }
+        rtk_proto::ControlPayload::OutcomeDetails {
+            attempt_id,
+            details,
+        } => json!({
+            "control": {
+                "kind":"outcome-details",
+                "attempt_id":attempt_id,
+                "details":details
+            }
+        }),
+        rtk_proto::ControlPayload::Domain { name, .. } => {
+            json!({"control":{"kind":"domain", "name":name}})
+        }
+    };
+    Ok(value)
 }
 
 fn render_quote(quote: rtk_sdk::Quoted) -> Value {
