@@ -10,7 +10,8 @@
 //! `tiers`, `unsafe`, `deps`, `secrets`, `license`, `sans-io`, `src`, `minimal`, `vendor`,
 //! `vet`, `inventory`, and `auditable` run individual gates. `evidence` signs a manifest
 //! from explicit build-bound result artifacts; `release-archive` packages sources and
-//! verified license inputs. `dco <baseline>` is standalone pending the owner's DCO decision.
+//! verified license inputs. `dco <baseline>` checks an explicit baseline; `cargo xtask ci` uses
+//! the committed `xtask/dco-baseline` revision.
 //! Missing capability evidence stays unproven, including PostgreSQL backend skips recorded
 //! under `RTK_ALLOW_SKIP_PG=1`; see [`results::unproven`] and the crate README.
 #![forbid(unsafe_code)]

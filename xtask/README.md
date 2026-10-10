@@ -6,7 +6,7 @@
 
 `cargo xtask license` requires the exact first-party expression `Apache-2.0 OR MIT` chosen by PRD §25 B1, either written explicitly in a member manifest or inherited from the workspace. Both `LICENSE-APACHE` and `LICENSE-MIT` must be regular, non-symlink files and nonempty, and release staging copies both.
 
-`cargo xtask dco <baseline>` checks author-matching `Signed-off-by` trailers in the explicit, exclusive range `<baseline>..HEAD`, including merges. The baseline must be an ancestor of HEAD. No baseline is selected by repository policy, and CI does not run this gate while the owner's legal decision on agent sign-offs is pending. Only an author who agrees to the DCO should use `git commit --amend --signoff` or `git rebase --signoff` for affected commits. SSH signing is separate and remains required.
+`cargo xtask dco <baseline>` checks author-matching `Signed-off-by` trailers in the explicit, exclusive range `<baseline>..HEAD`, including merges. The baseline must be an ancestor of HEAD. CI reads the committed revision in `xtask/dco-baseline`, so history before that revision is grandfathered and every later contribution must carry its author's trailer. Only an author who agrees to the DCO should use `git commit --amend --signoff` or `git rebase --signoff` for affected commits. SSH signing is separate and remains required.
 
 ## Decision source
 

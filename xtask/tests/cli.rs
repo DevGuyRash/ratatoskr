@@ -42,7 +42,7 @@ fn dco_requires_an_explicit_baseline_and_checks_it() {
 
 #[cfg(unix)]
 #[test]
-fn supply_commands_are_wired_and_ci_reaches_vet_without_dco_policy() {
+fn supply_commands_are_wired_and_ci_reaches_vet_with_dco_policy() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let cargo = dir.path().join("cargo");
@@ -98,6 +98,12 @@ esac
                 .contains(&format!("{expected} command reached")),
             "{command}: {output:?}"
         );
+        if command == "ci" {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("xtask dco: ok"),
+                "CI must enforce the recorded DCO baseline: {output:?}"
+            );
+        }
     }
 }
 

@@ -26,7 +26,7 @@ commands:
   sans-io  tier-1 dependencies/source and service machines have no ambient effects
   license  exact Apache-2.0 OR MIT license and both release license files
   dco <baseline>  check author Signed-off-by trailers after an explicit baseline
-  ci       workspace gates (DCO policy pending), fmt --check, clippy -D warnings, tests, and
+  ci       workspace gates, DCO, fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
@@ -107,8 +107,7 @@ fn ci() -> Step {
     check_deps()?;
     check_secrets()?;
     check_license()?;
-    // DCO enforcement in CI awaits the owner's decision on agent sign-offs.
-    // No history baseline is selected until that decision is made.
+    check_dco_ci()?;
     check_sans_io()?;
     check_src()?;
     supply::tools(&supply::cargo_path(), &workspace::root())?;
@@ -216,6 +215,20 @@ fn release_archive(staging: &str, output: &str) -> Step {
 
 fn check_dco(baseline: &str) -> Step {
     report("dco", license::dco(&workspace::root(), baseline)?)
+}
+
+fn check_dco_ci() -> Step {
+    let path = workspace::root().join("xtask/dco-baseline");
+    let baseline = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let baseline = baseline.trim();
+    if baseline.is_empty() || baseline.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{} must contain one nonempty Git baseline revision",
+            path.display()
+        ));
+    }
+    check_dco(baseline)
 }
 
 fn check_sans_io() -> Step {
