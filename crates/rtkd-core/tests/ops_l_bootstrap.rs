@@ -210,3 +210,23 @@ async fn solo_bootstrap_does_not_reuse_an_unrelated_direct_space() {
     assert_eq!(info.kind, rtk_sdk::SpaceKind::Solo);
     assert_eq!(runtime.ensure_solo().await.unwrap().0, solo);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_reads_are_typed_and_missing_requests_do_not_fabricate_success() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let request = RequestId::from_bytes([137; 16]);
+    let response = daemon
+        .call::<ops::RequestGet>(&RequestRef {
+            space: up.solo.space,
+            request,
+        })
+        .await;
+    assert!(matches!(
+        response.reply,
+        Reply::Reported {
+            outcome: Outcome::NotFound,
+            ..
+        }
+    ));
+}
