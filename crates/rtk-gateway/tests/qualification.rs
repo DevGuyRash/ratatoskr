@@ -172,6 +172,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         thread,
         assistant: Some(Assistant::Muse),
         services: vec!["synthetic test client".into()],
+        expires: None,
     };
     let token = member
         .endpoint
@@ -232,7 +233,7 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         )
         .unwrap();
     let (trust, update) = release(&classification, clock.now(), 2);
-    auth.record_classification(classification, trust, update, 1)
+    auth.record_classification(classification.clone(), trust, update, 1)
         .await
         .unwrap();
     let replacement = member
@@ -263,6 +264,80 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         .await
         .err()
         .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+
+    let operator_revoked = PrincipalId::from_bytes([98; 16]);
+    let operator_registration = DelegateRegistration {
+        principal: operator_revoked,
+        holder: member.endpoint.device_key(),
+        signature_key: None,
+        space,
+        thread,
+        assistant: Some(Assistant::Muse),
+        services: vec!["operator revocation test client".into()],
+        expires: None,
+    };
+    let operator_token = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    auth.register(
+        operator_registration,
+        CapabilityToken::from_bytes(operator_token.0).unwrap(),
+    )
+    .await
+    .unwrap();
+    auth.revoke(operator_revoked).await.unwrap();
+    clock.advance(DurationMs::from_secs(1));
+    classification
+        .record(
+            ReachClass::R1,
+            clock.now(),
+            [1; 32],
+            "synthetic envelope".into(),
+            "synthetic operator-revocation suite result".into(),
+            "synthetic wake probe".into(),
+            true,
+        )
+        .unwrap();
+    let (trust, update) = release(&classification, clock.now(), 3);
+    auth.record_classification(classification, trust, update, 1)
+        .await
+        .unwrap();
+    let replacement = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.register(
+            DelegateRegistration {
+                principal: operator_revoked,
+                holder: member.endpoint.device_key(),
+                signature_key: None,
+                space,
+                thread,
+                assistant: Some(Assistant::Muse),
+                services: vec!["replacement".into()],
+                expires: None,
+            },
+            CapabilityToken::from_bytes(replacement.0).unwrap(),
+        )
+        .await
+        .unwrap_err()
         .outcome(),
         Outcome::PolicyDenied
     );

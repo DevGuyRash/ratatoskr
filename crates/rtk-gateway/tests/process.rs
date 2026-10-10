@@ -474,6 +474,7 @@ async fn scenario(mut env: Env) {
                 thread,
                 assistant: None,
                 services: vec!["scripted fetch client".into()],
+                expires: None,
             },
             token_file: path("delegate.token"),
         }],
@@ -488,6 +489,7 @@ async fn scenario(mut env: Env) {
             thread,
             assistant: None,
             services: vec!["scripted R1 fetch client".into()],
+            expires: None,
         },
         token_file: path("bearer.token"),
     });

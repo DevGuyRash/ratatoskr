@@ -10,7 +10,7 @@ use rtk_sdk::services::{
     http_signatures,
     policy::{CapabilityToken, OperationRequest},
     store::{EndpointStore, StoreError},
-    types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId},
+    types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp},
 };
 use rtk_sdk::{DelegateContext, Endpoint};
 use rusqlite::OptionalExtension;
@@ -28,11 +28,21 @@ pub struct DelegateRegistration {
     pub thread: ThreadId,
     pub assistant: Option<Assistant>,
     pub services: Vec<String>,
+    /// The credential expiry when the trusted provisioner knows it. Legacy file-configured
+    /// delegates may omit it; action-time Biscuit verification still enforces their token.
+    #[serde(default)]
+    pub expires: Option<Timestamp>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     registration: DelegateRegistration,
     revoked: bool,
+    /// Operator revocation is permanent and must not be cleared by a later assistant
+    /// requalification. Older records predate this distinction and default to a demotion hold.
+    #[serde(default)]
+    operator_revoked: bool,
+    #[serde(default)]
+    revoked_at: Option<Timestamp>,
 }
 #[derive(Clone)]
 pub struct AuthStore {
@@ -81,6 +91,38 @@ fn put<T: Serialize>(
 ) -> std::result::Result<(), StoreError> {
     let bytes = codec::to_vec(value).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
     tx.execute("INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,bytes]).map_err(store_error)?;
+    Ok(())
+}
+fn sweep_records(
+    tx: &rusqlite::Transaction<'_>,
+    now: Timestamp,
+) -> std::result::Result<(), StoreError> {
+    let records = {
+        let mut statement = tx
+            .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(store_error)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(store_error)?
+    };
+    for (key, bytes) in records {
+        let record: Record =
+            codec::from_slice(&bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+        if (record.revoked && !record.operator_revoked)
+            || record
+                .registration
+                .expires
+                .is_some_and(|expires| expires <= now)
+        {
+            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [&key])
+                .map_err(store_error)?;
+        }
+    }
     Ok(())
 }
 fn credential_key(bytes: &[u8]) -> Vec<u8> {
@@ -182,6 +224,7 @@ impl AuthStore {
         self.compute
             .submit(move || {
                 private.with_txn(|tx| {
+                    sweep_records(tx, now)?;
                     if let Some(assistant) = &registration.assistant
                         && !classification(tx, assistant)?.permits_delegate(now)
                     {
@@ -194,13 +237,28 @@ impl AuthStore {
                             Err(StoreError::Refused(Outcome::PolicyDenied))
                         };
                     }
-                    let count: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM endpoint_kv WHERE key>=?1 AND key<?2",
+                    let mut statement = tx
+                        .prepare("SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                        .map_err(store_error)?;
+                    let rows = statement
+                        .query_map(
                             rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
-                            |row| row.get(0),
+                            |row| row.get::<_, Vec<u8>>(0),
                         )
                         .map_err(store_error)?;
+                    let mut count = 0usize;
+                    for bytes in rows {
+                        let record: Record = codec::from_slice(&bytes.map_err(store_error)?)
+                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        if !record.revoked
+                            && !record
+                                .registration
+                                .expires
+                                .is_some_and(|expires| expires <= now)
+                        {
+                            count += 1;
+                        }
+                    }
                     if count >= 4096 {
                         return Err(StoreError::Refused(Outcome::Overloaded));
                     }
@@ -210,6 +268,8 @@ impl AuthStore {
                         &Record {
                             registration,
                             revoked: false,
+                            operator_revoked: false,
+                            revoked_at: None,
                         },
                     )
                 })
@@ -279,7 +339,9 @@ impl AuthStore {
                             for bytes in rows {
                                 let registration: Record = codec::from_slice(&bytes.map_err(store_error)?)
                                     .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
-                                if registration.registration.assistant.as_ref() == Some(&record.assistant) {
+                                if registration.registration.assistant.as_ref() == Some(&record.assistant)
+                                    && !registration.operator_revoked
+                                {
                                     qualified.insert(registration.registration.principal);
                                 }
                             }
@@ -342,6 +404,7 @@ impl AuthStore {
                             .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
                         if record.registration.principal == principal {
                             record.revoked = true;
+                            record.revoked_at = Some(now);
                             if let Some(assistant) = &record.registration.assistant {
                                 let mut c = classification(tx, assistant)?;
                                 c.demote(now);
@@ -376,6 +439,13 @@ impl AuthStore {
                     let record: Record =
                         get(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
                     if record.revoked {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    if record
+                        .registration
+                        .expires
+                        .is_some_and(|expires| expires <= now)
+                    {
                         return Err(StoreError::Refused(Outcome::PolicyDenied));
                     }
                     if let Some(assistant) = &record.registration.assistant
@@ -438,8 +508,11 @@ pub fn parse_authorization(headers: &http::HeaderMap) -> Result<Zeroizing<Vec<u8
     let value = headers
         .get(http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(Outcome::PolicyDenied)?;
+    let (scheme, value) = value.split_once(' ').ok_or(Outcome::PolicyDenied)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || value.is_empty() {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if value.len() > rtk_sdk::services::policy::MAX_TOKEN_BYTES * 2 {
         return Err(Outcome::Malformed.into());
     }
@@ -458,13 +531,15 @@ impl AuthStore {
         let _transition = self.transitions.lock().await;
         self.endpoint.set_delegate_revoked(principal, true).await?;
         let private = self.private.clone();
+        let now = self.endpoint.now();
         self.compute
             .submit(move || {
                 private.with_txn(|tx| {
+                    sweep_records(tx, now)?;
                     let records = {
-                        let mut statement = tx.prepare(
-                    "SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2 LIMIT 4097"
-                ).map_err(store_error)?;
+                        let mut statement = tx
+                            .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                            .map_err(store_error)?;
                         let rows = statement
                             .query_map(
                                 rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
@@ -474,14 +549,13 @@ impl AuthStore {
                         rows.collect::<std::result::Result<Vec<_>, _>>()
                             .map_err(store_error)?
                     };
-                    if records.len() > 4096 {
-                        return Err(StoreError::Refused(Outcome::Overloaded));
-                    }
                     for (key, bytes) in records {
                         let mut record: Record = codec::from_slice(&bytes)
                             .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
                         if record.registration.principal == principal {
                             record.revoked = true;
+                            record.operator_revoked = true;
+                            record.revoked_at = Some(now);
                             put(tx, &key, &record)?;
                         }
                     }
@@ -494,13 +568,15 @@ impl AuthStore {
 
     pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {
         let private = self.private.clone();
+        let now = self.endpoint.now();
         Ok(self
             .compute
             .submit(move || {
                 private.with_txn(|tx| {
+                    sweep_records(tx, now)?;
                     let mut statement = tx
                         .prepare(
-                            "SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2 ORDER BY key LIMIT 4097",
+                            "SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2 ORDER BY key",
                         )
                         .map_err(store_error)?;
                     let rows = statement
@@ -511,9 +587,6 @@ impl AuthStore {
                         .map_err(store_error)?;
                     let mut result = Vec::new();
                     for bytes in rows {
-                        if result.len() >= 4096 {
-                            return Err(StoreError::Refused(Outcome::Overloaded));
-                        }
                         let record: Record = codec::from_slice(&bytes.map_err(store_error)?)
                             .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
                         if !record.revoked {

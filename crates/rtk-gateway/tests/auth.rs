@@ -32,6 +32,7 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
         thread,
         assistant: None,
         services: Vec::new(),
+        expires: None,
     };
     let token = member
         .endpoint
@@ -64,6 +65,25 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
         .registration,
         registration
     );
+    headers.insert(
+        "authorization",
+        format!("bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0))
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        auth.authenticate(
+            http::Method::POST,
+            "https://gateway.invalid/mcp".parse().unwrap(),
+            headers.clone(),
+            Zeroizing::new(Vec::new())
+        )
+        .await
+        .unwrap()
+        .registration,
+        registration
+    );
+    headers.insert("authorization", header.parse().unwrap());
     let elevated = member
         .endpoint
         .grant_capability(
@@ -212,6 +232,7 @@ async fn a_signature_expiring_in_the_worker_queue_never_authenticates() {
             thread,
             assistant: None,
             services: Vec::new(),
+            expires: None,
         },
         CapabilityToken::from_bytes(token.0.clone()).unwrap(),
     )

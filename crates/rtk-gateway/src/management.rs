@@ -4,7 +4,7 @@ use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
     ipc, policy,
-    types::{DelegateClass, HasOutcome, Outcome, ProposalId},
+    types::{DelegateClass, HasOutcome, Outcome, ProposalId, Timestamp},
 };
 use std::{path::Path, sync::Arc};
 
@@ -67,6 +67,7 @@ impl Parent {
                 Err(error) => return Err(Error::from(error.outcome())),
             };
             let request = Request::from_json(&bytes).map_err(|e| Error::from(e.outcome()))?;
+            sweep_handoffs(&state.join("delegate-handoffs"), gateway.endpoint.now())?;
             let operation = request.operation();
             let result = match request {
                 Request::GatewayStart(input) => {
@@ -152,6 +153,7 @@ async fn create(
         thread: space.main_thread,
         assistant: None,
         services: Vec::new(),
+        expires: Some(input.expiry),
     };
     // AuthStore enforces the entire bearer ceiling, against the gateway's current authority.
     let bytes = zeroize::Zeroizing::new(token.to_bytes());
@@ -176,6 +178,18 @@ async fn create(
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Error::from(Outcome::Failed))?;
+            let mut expiry_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(format!("{proposal}.expires")))
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            let expiry_bytes = rtk_sdk::services::codec::to_vec(&input.expiry)
+                .map_err(|_| Error::from(Outcome::Malformed))?;
+            expiry_file
+                .write_all(&expiry_bytes)
+                .and_then(|()| expiry_file.sync_all())
+                .map_err(|_| Error::from(Outcome::Failed))?;
             std::fs::File::open(directory)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| Error::from(Outcome::Failed))?;
@@ -188,4 +202,36 @@ async fn create(
         credential_proposal: proposal,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Outcome::Failed.into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| Error::from(Outcome::Failed))?;
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("expires") {
+            continue;
+        }
+        let expiry: Timestamp = match std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| rtk_sdk::services::codec::from_slice(&bytes).ok())
+        {
+            Some(expiry) => expiry,
+            None => continue,
+        };
+        if expiry > now {
+            continue;
+        }
+        let Some(token) = path.file_stem() else {
+            continue;
+        };
+        let token = directory.join(token);
+        std::fs::remove_file(token).map_err(|_| Error::from(Outcome::Failed))?;
+        std::fs::remove_file(path).map_err(|_| Error::from(Outcome::Failed))?;
+    }
+    Ok(())
 }
