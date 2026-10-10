@@ -565,6 +565,25 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
         })
         .await
         .unwrap();
+        if smtp {
+            let spoofed = Request::Mail {
+                from: "spoof@example.test".into(),
+                to: "human@example.test".into(),
+                mime: b"Subject: spoofed\r\n\r\nhello".to_vec(),
+            };
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &spoofed,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            assert!(matches!(answer.result, UseResult::Refused(_)));
+        }
         gate.close().await;
     }
 }
