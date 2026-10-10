@@ -1015,7 +1015,7 @@ fn operation_hint(command: &Command) -> OperationId {
             DaemonCommand::Status(_) => OperationId::DaemonStatus,
         },
         Command::Run(_) => OperationId::Run,
-        Command::Completion(_) => unreachable!(),
+        Command::Completion(_) => unreachable!("completion is handled before operation lookup"),
     }
 }
 
