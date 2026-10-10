@@ -333,15 +333,27 @@ pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
 #[unsafe(no_mangle)]
 pub extern "C" fn rtk_client_connect(client: u64, connector: u64) -> RtkResult {
     boundary(|| {
-        outside_runtime()?;
-        let resource = handles::get(connector)?;
-        let Resource::Connector(connector) = &*resource else {
-            return Err(Outcome::Malformed);
-        };
-        let connector = lock(connector)?.take().ok_or(Outcome::Malformed)?;
-        connect(client, connector)?;
+        connect_handle(client, connector)?;
         Ok(RtkResult::success(0))
     })
+}
+
+fn connect_handle(client_id: u64, connector_id: u64) -> Result<(), Outcome> {
+    outside_runtime()?;
+    let client = handles::client(client_id)?;
+    let resource = handles::get(connector_id)?;
+    let Resource::Connector(connector) = &*resource else {
+        return Err(Outcome::Malformed);
+    };
+    let mut session = lock(&client.session)?;
+    let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
+    if session.broker.is_some() {
+        return Err(Outcome::CasConflict);
+    }
+    let connector = lock(connector)?.take().ok_or(Outcome::Malformed)?;
+    let _enter = client.runtime.enter();
+    session.broker = Some(driver::Driver::start(session.endpoint.clone(), connector));
+    Ok(())
 }
 
 /// Execute a UTF-8 JSON frontend operation. `value`, when nonzero, is an owned JSON buffer.

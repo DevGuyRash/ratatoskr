@@ -277,6 +277,30 @@ fn grammar_operations_are_exercised_through_the_c_abi() {
 }
 
 #[test]
+fn failed_connect_validation_keeps_the_connector_handle_available() {
+    use rtk_net::{Destination, Limits};
+    use rtk_testkit::TestCa;
+    let rt = runtime();
+    let pki = common::system_pki();
+    let member = rt.block_on(common::Member::enroll(&pki, 872, PrincipalKind::Human));
+    let configuration = prepare_existing(member.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+    let ca = TestCa::new();
+    let connector = prepare_connector(rtk_sdk::WssConnector::new(
+        common::loopback_network(&ca, pki.clock.clone(), &[443]),
+        Destination::parse("wss://127.0.0.1:443/").unwrap(),
+        Limits::default(),
+    ))
+    .unwrap();
+
+    assert_eq!(outcome(&rtk_client_connect(0, connector)), "malformed");
+    success(rtk_client_connect(client, connector));
+    success(rtk_free(connector));
+    success(rtk_free(client));
+}
+
+#[test]
 fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
     let pki = common::system_pki();
     let dir = tempfile::tempdir().unwrap();
