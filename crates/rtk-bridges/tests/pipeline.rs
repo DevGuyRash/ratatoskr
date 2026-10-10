@@ -1463,7 +1463,7 @@ where
     assert_eq!(failed.text, "text survives attachment failures");
     assert_eq!(failed.attachment_refusals.len(), 2);
     assert_eq!(failed.attachment_refusals[0].index, 0);
-    assert_eq!(failed.attachment_refusals[0].reason, Outcome::Malformed);
+    assert_eq!(failed.attachment_refusals[0].reason, Outcome::PolicyDenied);
     assert_eq!(failed.attachment_refusals[1].index, 1);
     assert_eq!(failed.attachment_refusals[1].reason, Outcome::NotFound);
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
