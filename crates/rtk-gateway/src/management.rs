@@ -235,3 +235,25 @@ fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sweep_handoffs;
+    use rtk_sdk::services::types::Timestamp;
+
+    #[test]
+    fn expired_handoff_and_expiry_marker_are_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let proposal = directory.path().join("proposal");
+        let marker = directory.path().join("proposal.expires");
+        std::fs::write(&proposal, [1, 2, 3]).unwrap();
+        std::fs::write(
+            &marker,
+            rtk_sdk::services::codec::to_vec(&Timestamp::UNIX_EPOCH).unwrap(),
+        )
+        .unwrap();
+        sweep_handoffs(directory.path(), Timestamp::from_millis(1)).unwrap();
+        assert!(!proposal.exists());
+        assert!(!marker.exists());
+    }
+}
