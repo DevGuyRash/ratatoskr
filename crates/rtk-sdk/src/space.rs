@@ -1562,22 +1562,28 @@ fn earned_label(
             ),
         })
         .collect();
-    let inventories = crate::gateway_inventory::records(ctx, record.space)?;
-    let plaintext_services = inventories
-        .iter()
-        .flat_map(|i| {
-            i.statement
-                .declaration
-                .statement
-                .destinations
-                .iter()
-                .cloned()
-        })
-        .collect();
-    let host_parties = inventories
-        .iter()
-        .flat_map(|i| i.statement.host_parties.iter().cloned())
-        .collect();
+    #[cfg(feature = "gateway")]
+    let (plaintext_services, host_parties) = {
+        let inventories = crate::gateway_inventory::records(ctx, record.space)?;
+        let plaintext_services = inventories
+            .iter()
+            .flat_map(|i| {
+                i.statement
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .cloned()
+            })
+            .collect();
+        let host_parties = inventories
+            .iter()
+            .flat_map(|i| i.statement.host_parties.iter().cloned())
+            .collect();
+        (plaintext_services, host_parties)
+    };
+    #[cfg(not(feature = "gateway"))]
+    let (plaintext_services, host_parties) = (Vec::new(), BTreeSet::new());
     let inputs = rtk_labels::LabelInputs {
         broker_readable: record.policy.policy.confidentiality == Confidentiality::Transparent,
         admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,

@@ -316,6 +316,7 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            #[cfg(feature = "gateway")]
             crate::gateway_inventory::CONTROL => {
                 crate::gateway_inventory::apply(
                     ctx,
