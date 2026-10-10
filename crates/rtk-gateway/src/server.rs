@@ -14,7 +14,7 @@ use rtk_sdk::services::{
     types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -129,7 +129,14 @@ impl Gateway {
                 _=shutdown.cancelled()=>break,
                 Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
-                    let (socket,_)=match accepted {Ok(value)=>value,Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}};
+                    let (socket,_)=match accepted {
+                        Ok(value)=>value,
+                        Err(error) if retryable_accept(error.kind()) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}
+                    };
                     let acceptor=acceptor.clone();let gateway=self.clone();
                     tasks.spawn(async move {
                         let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(socket)).await else{return;};
@@ -734,8 +741,38 @@ impl Gateway {
         ))
     }
 }
+fn retryable_accept(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+    )
+}
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retryable_accept;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn transient_accept_failures_are_retried() {
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(retryable_accept(kind));
+        }
+        assert!(!retryable_accept(ErrorKind::InvalidInput));
+    }
 }
 fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
     let kind = read.payload.kind();
