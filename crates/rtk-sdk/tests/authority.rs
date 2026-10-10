@@ -357,6 +357,59 @@ async fn prose_never_unlocks_a_tool_and_only_a_typed_request_with_its_token_does
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_governance_grant_revoke_reaches_every_member_authority_check() {
+    let s = setup(Arc::new(SystemClock), 3651).await;
+    let mut grant_rules = s
+        .alice
+        .endpoint
+        .authority_view(s.space, s.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    grant_rules.insert(Right::new("grant:issue").unwrap());
+    let authority = s
+        .alice
+        .endpoint
+        .publish_authority(
+            s.space,
+            s.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(grant_rules),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(authority, WAIT).await.unwrap();
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, typed) = request(&s, CHARGE_E2, capability.clone(), args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+
+    s.alice
+        .endpoint
+        .revoke_grant(s.space, capability)
+        .await
+        .unwrap();
+    eventually(&s.bob.endpoint, || async {
+        matches!(
+            s.bob
+                .endpoint
+                .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+                .await,
+            Err(SdkError::Outcome(Outcome::PolicyDenied))
+        )
+    })
+    .await;
+    s.a.close().await;
+    s.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_authority_is_refused_before_any_byte_reaches_the_external_system() {
     let s = setup(Arc::new(SystemClock), 143).await;
     let ca = TestCa::new();
