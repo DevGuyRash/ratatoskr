@@ -633,7 +633,7 @@ async fn join_approve(
                 info.space,
                 info.request,
                 Vec::new(),
-                Some(rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Declined).map_err(domain)?),
+                Some(b"ratatoskr.join.declined".to_vec()),
                 Some(info.requester),
                 Duration::from_secs(15),
             )

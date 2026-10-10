@@ -2785,7 +2785,11 @@ where
                     // The response is opaque to the broker. A decline is still durable in the
                     // requester slot; the requester stops at that terminal handoff, and the
                     // approver cannot overwrite it because the phase has advanced.
-                    value.phase = JoinPhase::AwaitOffer;
+                    value.phase = if response == b"ratatoskr.join.declined" {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::AwaitOffer
+                    };
                     value.responses.insert(recipient, response);
                 }
                 JoinPhase::AwaitOffer => {
