@@ -1184,21 +1184,31 @@ fn emit_line(value: impl AsRef<str>) {
 async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
-) -> Result<Option<Outcome>, SurfaceError> {
+) -> Result<IngestAnswer, SurfaceError> {
+    let token = std::env::var("RTK_CUSTODIAN_TOKEN")
+        .map(Zeroizing::new)
+        .map_err(|_| SurfaceError::TargetUnavailable)?;
+    let trusted_socket = std::env::var_os("RTK_CUSTODIAN_SOCKET")
+        .map(PathBuf::from)
+        .ok_or(SurfaceError::TargetUnavailable)?;
+    let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
+        .ok_or(SurfaceError::TargetUnavailable)?;
+    stream_secret_plan_to(value, plan, &token, &trusted_socket, custodian_uid).await
+}
+
+async fn stream_secret_plan_to(
+    value: Zeroizing<Vec<u8>>,
+    plan: &SecretIngestPlan,
+    token: &Zeroizing<String>,
+    trusted_socket: &Path,
+    custodian_uid: u32,
+) -> Result<IngestAnswer, SurfaceError> {
     tokio::time::timeout(Duration::from_secs(60), async move {
-        let token = std::env::var("RTK_CUSTODIAN_TOKEN")
-            .map(Zeroizing::new)
-            .map_err(|_| SurfaceError::TargetUnavailable)?;
-        let trusted_socket = std::env::var_os("RTK_CUSTODIAN_SOCKET")
-            .map(PathBuf::from)
-            .ok_or(SurfaceError::TargetUnavailable)?;
         if Path::new(&plan.custodian_socket) != trusted_socket {
             return Err(SurfaceError::Authentication);
         }
-        let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
-            .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
-            .ok_or(SurfaceError::TargetUnavailable)?;
-        let socket = tokio::net::UnixStream::connect(&trusted_socket)
+        let socket = tokio::net::UnixStream::connect(trusted_socket)
             .await
             .map_err(|_| SurfaceError::TargetUnavailable)?;
         let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
@@ -1246,7 +1256,7 @@ async fn stream_secret_plan(
         }
         let answer: IngestAnswer =
             serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
-        Ok(ingest_answer_outcome(&answer))
+        Ok(answer)
     })
     .await
     .map_err(|_| SurfaceError::TimedOut)?
@@ -1259,6 +1269,48 @@ fn ingest_answer_outcome(answer: &IngestAnswer) -> Option<Outcome> {
         IngestAnswer::NeedsPolicy { .. } => Some(Outcome::PolicyDenied),
         IngestAnswer::Sealed { .. } => None,
     }
+}
+
+fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), SurfaceError> {
+    match answer {
+        IngestAnswer::Refused(outcome) => {
+            *value = reported(OperationId::SecretPut, outcome, Some("custodian ingestion"));
+        }
+        IngestAnswer::PendingActivation { exposure } => {
+            *value = reported(
+                OperationId::SecretPut,
+                Outcome::ImportedPendingActivation,
+                Some(&format!(
+                    "custodian ingestion pending activation: {}",
+                    exposure.join("; ")
+                )),
+            );
+        }
+        IngestAnswer::NeedsPolicy { lineage } => {
+            *value = reported(
+                OperationId::SecretPut,
+                Outcome::PolicyDenied,
+                Some(&format!(
+                    "custodian requires a re-signed policy for lineage {lineage}"
+                )),
+            );
+        }
+        IngestAnswer::Sealed {
+            payload, exposure, ..
+        } => {
+            let result = value
+                .get_mut("reply")
+                .and_then(Value::as_object_mut)
+                .and_then(|reply| reply.get_mut("result"))
+                .and_then(Value::as_object_mut)
+                .ok_or(SurfaceError::OutcomeUnknown)?;
+            let handle =
+                serde_json::to_value(payload.handle).map_err(|_| SurfaceError::OutcomeUnknown)?;
+            result.insert("handle".to_owned(), handle);
+            result.insert("exposure".to_owned(), serde_json::json!(exposure));
+        }
+    }
+    Ok(())
 }
 
 fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
@@ -1450,8 +1502,11 @@ where
             serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
     {
         match stream_secret_plan(secret_value, &plan).await {
-            Ok(Some(outcome)) => value = reported(operation, outcome, Some("custodian ingestion")),
-            Ok(None) => {}
+            Ok(answer) => {
+                if let Err(error) = apply_ingest_answer(&mut value, answer) {
+                    value = reported(operation, error.outcome(), Some("custodian ingestion"));
+                }
+            }
             Err(error) => value = reported(operation, error.outcome(), Some("custodian ingestion")),
         }
     }
@@ -1465,6 +1520,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custodian_answers_are_not_discarded_after_the_plan() {
+        let mut pending = serde_json::json!({
+            "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        });
+        apply_ingest_answer(
+            &mut pending,
+            IngestAnswer::PendingActivation {
+                exposure: vec!["the rtk process".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(pending["reply"]["outcome"], "imported, pending-activation");
+        assert!(
+            pending["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the rtk process")
+        );
+
+        let handle = rtk_types::SecretHandle::new(
+            SecretHandleId::from_bytes([8; 16]),
+            "imported".to_owned(),
+            rtk_types::SecretKind::Token,
+            Vec::new(),
+            None,
+            rtk_types::Timestamp::from_millis(1),
+            Vec::new(),
+        );
+        let handle_id = handle.id().to_string();
+        let mut sealed = serde_json::json!({
+            "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        });
+        apply_ingest_answer(
+            &mut sealed,
+            IngestAnswer::Sealed {
+                payload: rtk_proto::SecretPayload {
+                    handle,
+                    envelopes: Vec::new(),
+                    policy: Vec::new(),
+                },
+                exposure: vec!["the rtk process".to_owned()],
+                public: None,
+                twin: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sealed["reply"]["result"]["handle"]["id"], handle_id);
+        assert_eq!(sealed["reply"]["result"]["exposure"][0], "the rtk process");
+    }
 
     #[test]
     fn typed_install_defaults_to_user_install() {
@@ -1605,5 +1711,90 @@ mod tests {
             })),
             6
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_stream_uses_the_trusted_custodian_socket_and_preserves_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("custodian.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let request = rtk_types::RequestId::from_bytes([9; 16]);
+        let expected_path = format!("PUT /v1/imports/{request} HTTP/1.1");
+        let plan = SecretIngestPlan {
+            custodian_socket: socket_path.display().to_string(),
+            request,
+            proposal: None,
+        };
+        let answer = IngestAnswer::PendingActivation {
+            exposure: vec!["the rtk process".to_owned()],
+        };
+        let expected = b"value-from-stdin".to_vec();
+        let expected_body = expected.clone();
+        let expected_answer = answer.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request_bytes.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request_bytes
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    break end + 4;
+                }
+            };
+            let header = std::str::from_utf8(&request_bytes[..header_end]).unwrap();
+            assert!(header.contains(&expected_path));
+            assert!(
+                header
+                    .lines()
+                    .any(|line| { line.eq_ignore_ascii_case("authorization: Bearer test-token") })
+            );
+            let length = header
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .or_else(|| {
+                    header
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                })
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            while request_bytes.len() < header_end + length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request_bytes.extend_from_slice(&chunk[..read]);
+            }
+            assert_eq!(
+                &request_bytes[header_end..header_end + length],
+                expected_body
+            );
+            let body = serde_json::to_vec(&answer).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let token = Zeroizing::new("Bearer test-token".to_owned());
+        let received = stream_secret_plan_to(
+            Zeroizing::new(expected),
+            &plan,
+            &token,
+            &socket_path,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, expected_answer);
+        server.await.unwrap();
     }
 }
