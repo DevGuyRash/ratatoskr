@@ -113,11 +113,18 @@ fn sweep_records(
     for (key, bytes) in records {
         let record: Record =
             codec::from_slice(&bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
-        if (record.revoked && !record.operator_revoked)
-            || record
-                .registration
-                .expires
-                .is_some_and(|expires| expires <= now)
+        let demotion_tombstone_expired = record.revoked
+            && !record.operator_revoked
+            && record.revoked_at.is_some_and(|at| {
+                now.saturating_since(at)
+                    >= rtk_sdk::services::types::defaults::LEDGER_DETAIL_RETENTION
+            });
+        if demotion_tombstone_expired
+            || (!record.revoked
+                && record
+                    .registration
+                    .expires
+                    .is_some_and(|expires| expires <= now))
         {
             tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [&key])
                 .map_err(store_error)?;
