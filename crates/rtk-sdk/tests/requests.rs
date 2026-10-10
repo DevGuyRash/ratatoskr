@@ -124,34 +124,56 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
         )
         .await
         .unwrap();
+    let selected = RequestId::from_bytes([54; 16]);
     let (sent, request) = alice
         .endpoint
-        .request(RequestSpec {
-            space: one,
-            thread: info.main_thread,
-            op: CHARGE_E2.into(),
-            args: rtk_codec::to_vec(&1u32).unwrap(),
-            capability,
-            deadline: alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
-            parent: None,
-            audience: Audience::ThreadSubscribers,
-            wake: WakeLevel::Normal,
-            wake_targets: BTreeSet::from([bob.principal]),
-        })
+        .request_with_id(
+            RequestSpec {
+                space: one,
+                thread: info.main_thread,
+                op: CHARGE_E2.into(),
+                args: rtk_codec::to_vec(&1u32).unwrap(),
+                capability,
+                deadline: alice
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_hours(1)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::Normal,
+                wake_targets: BTreeSet::from([bob.principal]),
+            },
+            selected,
+        )
         .await
         .unwrap();
+    assert_eq!(request, selected);
     let seq = a.wait_accepted(sent, WAIT).await.unwrap();
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(one).await.unwrap().cursor >= seq
     })
     .await;
+    let snapshot = alice
+        .endpoint
+        .request_snapshot(one, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.request, selected);
     EffectRunner::new(bob.endpoint.clone())
         .claim(&b, one, request, Generation(1))
         .await
         .unwrap();
+    assert_eq!(
+        bob.endpoint
+            .request_snapshot(one, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .claim
+            .map(|claim| claim.1),
+        Some(Generation(1))
+    );
 
     // The raw device does not hold the claim: its result is refused at step 4.
     let forged = forged_result(&mut raw, pki, one, info.main_thread, request, 61);
