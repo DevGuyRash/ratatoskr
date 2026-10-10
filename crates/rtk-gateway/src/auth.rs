@@ -535,7 +535,6 @@ impl AuthStore {
         self.compute
             .submit(move || {
                 private.with_txn(|tx| {
-                    sweep_records(tx, now)?;
                     let records = {
                         let mut statement = tx
                             .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
