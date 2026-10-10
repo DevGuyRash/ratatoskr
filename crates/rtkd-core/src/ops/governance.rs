@@ -377,7 +377,7 @@ pub async fn dispatch(
                     None,
                 ),
                 rtk_sdk::ControllerWrite::Vetoed => {
-                    crate::api::reported(operation, Outcome::DeclinedByRecipientPolicy, None, None)
+                    crate::api::reported(operation, Outcome::PolicyDenied, None, None)
                 }
             }
         }
