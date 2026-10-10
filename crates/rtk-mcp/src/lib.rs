@@ -466,7 +466,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = serve_http_connection(
                         stream,
-                        McpServer::new(None),
+                        McpServer::new(None).for_http(),
                         Some(Zeroizing::new("Bearer test".to_owned())),
                         address.to_string(),
                     )
@@ -586,6 +586,22 @@ mod tests {
         )
         .await;
         assert_eq!(valid.status(), StatusCode::OK);
+        let call = http_request(
+            address,
+            Method::POST,
+            "/mcp",
+            &host,
+            Some("Bearer test"),
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"daemon_status","arguments":{}}}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(call.status(), StatusCode::OK);
+        let call_body = call.into_body().collect().await.unwrap().to_bytes();
+        let call: Value = serde_json::from_slice(&call_body).unwrap();
+        assert_eq!(
+            call["result"]["structuredContent"]["reply"]["outcome"],
+            "capability-absent"
+        );
         task.abort();
     }
 
