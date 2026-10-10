@@ -589,4 +589,28 @@ mod tests {
         }
         assert!(relevant_claims(claims, space, executor).is_empty());
     }
+
+    #[test]
+    fn active_claim_history_is_filtered_to_the_calling_executor_without_a_count_cap() {
+        let space = SpaceId::from_bytes([3; 16]);
+        let executor = DeviceId::from_bytes([4; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let claims = (0..4097u64).map(|index| {
+            let mut request = [0; 16];
+            request[..8].copy_from_slice(&index.to_be_bytes());
+            (
+                space,
+                SeqClaim {
+                    request: RequestId::from_bytes(request),
+                    generation: Generation(1),
+                    executor,
+                    executor_key: key,
+                    effect_class: EffectClass::E1,
+                    claimable_at: Timestamp::UNIX_EPOCH,
+                    closed_at: None,
+                },
+            )
+        });
+        assert_eq!(relevant_claims(claims, space, executor).len(), 4097);
+    }
 }
