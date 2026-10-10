@@ -138,3 +138,28 @@ async fn bundle_export_and_import_use_staged_caller_owned_transfers() {
     );
     assert_eq!(imported.rejected, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_bundle_parts_reassemble_before_import() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let exported = completed(
+        daemon
+            .call::<ops::BundleExport>(&BundleExportRequest {
+                spaces: vec![up.solo.space],
+                after: None,
+                include_outbox: false,
+                qr: true,
+            })
+            .await,
+    );
+    assert!(!exported.is_empty());
+    let imported = completed(
+        daemon
+            .call::<ops::BundleImport>(&BundleImportRequest {
+                uploads: exported.into_iter().map(|part| part.upload).collect(),
+            })
+            .await,
+    );
+    assert_eq!(imported.rejected, 0);
+}

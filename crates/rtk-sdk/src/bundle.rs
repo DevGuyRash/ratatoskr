@@ -97,6 +97,7 @@ fn export(
     after: Seq,
     max_len: usize,
     max_items: usize,
+    include_outbox: bool,
 ) -> Result<Vec<Vec<u8>>> {
     let stamp = stamp(ctx, space)?;
     let mut items = Vec::new();
@@ -142,7 +143,7 @@ fn export(
         }
     }
     // Sends written while offline travel as outbound items addressed to the sequencer.
-    let outbound = if crate::recovery_evidence::require_ready(ctx).is_ok() {
+    let outbound = if include_outbox && crate::recovery_evidence::require_ready(ctx).is_ok() {
         outbox::prepare_queued(ctx, space)?;
         outbox::entries(ctx.tx, space)?
     } else {
@@ -316,7 +317,22 @@ impl Endpoint {
         max_len: usize,
         max_items: usize,
     ) -> Result<Vec<Vec<u8>>> {
-        self.run(move |ctx| export(ctx, space, after, max_len, max_items))
+        self.export_bundle_with_options(space, after, max_len, max_items, true)
+            .await
+    }
+
+    /// Export a bounded bundle with an explicit decision about whether this endpoint's queued
+    /// outbound messages are included. The daemon transfer operation exposes this as
+    /// `include_outbox`; the default API above retains the historical include-outbox behavior.
+    pub async fn export_bundle_with_options(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        max_len: usize,
+        max_items: usize,
+        include_outbox: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.run(move |ctx| export(ctx, space, after, max_len, max_items, include_outbox))
             .await
     }
 

@@ -222,16 +222,32 @@ async fn export(
     let endpoint = context.endpoint()?;
     let mut completed = Vec::new();
     for (space_index, space) in input.spaces.into_iter().enumerate() {
-        let files = endpoint
-            .endpoint()
-            .export_bundle(
-                space,
-                input.after.unwrap_or(rtk_types::Seq(0)),
-                rtk_proto::MAX_BUNDLE_LEN,
-                rtk_proto::MAX_BUNDLE_ITEMS,
-            )
-            .await
-            .map_err(domain)?;
+        let files: Vec<Vec<u8>> = if input.qr {
+            endpoint
+                .endpoint()
+                .export_qr_with_options(
+                    space,
+                    input.after.unwrap_or(rtk_types::Seq(0)),
+                    input.include_outbox,
+                )
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            endpoint
+                .endpoint()
+                .export_bundle_with_options(
+                    space,
+                    input.after.unwrap_or(rtk_types::Seq(0)),
+                    rtk_proto::MAX_BUNDLE_LEN,
+                    rtk_proto::MAX_BUNDLE_ITEMS,
+                    input.include_outbox,
+                )
+                .await
+                .map_err(domain)?
+        };
         for (file_index, bytes) in files.into_iter().enumerate() {
             let digest = rtk_crypto::sha256(
                 &[
@@ -279,6 +295,7 @@ async fn import(
     context: &DispatchContext,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
+    let mut qr = rtk_sdk::QrReceiver::new(endpoint.endpoint().clone());
     let mut result = rtk_api::dto::BundleResult {
         accepted: 0,
         history: 0,
@@ -298,7 +315,7 @@ async fn import(
         }
         let (data, _) = paths(context, upload);
         let bytes = tokio::fs::read(data).await?;
-        match endpoint.endpoint().import_bundle(bytes).await {
+        match endpoint.endpoint().import_bundle(bytes.clone()).await {
             Ok(report) => {
                 result.accepted += report
                     .items
@@ -323,6 +340,36 @@ async fn import(
                 result
                     .outcomes
                     .extend(report.items.into_iter().filter_map(|item| item.outcome));
+            }
+            Err(error) if error.outcome() == Outcome::Malformed => {
+                match qr.scan(&bytes).await.map_err(domain)? {
+                    Some(report) => {
+                        result.accepted += report
+                            .items
+                            .iter()
+                            .filter(|item| item.outcome.is_none())
+                            .count() as u64;
+                        result.rejected += report
+                            .items
+                            .iter()
+                            .filter(|item| item.outcome.is_some())
+                            .count() as u64;
+                        result.history += report
+                            .items
+                            .iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.outcome,
+                                    Some(Outcome::BundleStale | Outcome::OfflineStale)
+                                )
+                            })
+                            .count() as u64;
+                        result
+                            .outcomes
+                            .extend(report.items.into_iter().filter_map(|item| item.outcome));
+                    }
+                    None => {}
+                }
             }
             Err(error) => {
                 result.rejected += 1;
