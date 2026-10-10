@@ -42,21 +42,54 @@ fn dco_requires_an_explicit_baseline_and_checks_it() {
 
 #[cfg(unix)]
 #[test]
-fn supply_commands_are_wired_and_ci_reaches_vet_with_dco_policy() {
+fn supply_commands_are_wired_and_ci_reaches_all_gates_in_order() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/storage/rashino").unwrap();
     let cargo = dir.path().join("cargo");
+    let log = dir.path().join("cargo.log");
     std::fs::write(
         &cargo,
         r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$FAKE_CARGO_LOG"
 case "$*" in
-  'fmt --all -- --check'|'auditable --version'|'audit bin --help'|'vet --version') exit 0 ;;
+  'fmt --all -- --check'|'auditable --version'|'audit bin --help') exit 0 ;;
   'test --locked -p rtk-identity --no-default-features --test minimal') echo 'minimal identity test reached' >&2; exit 0 ;;
   'clippy --locked -p rtk-identity --no-default-features --test minimal -- -D warnings') echo 'minimal identity clippy reached' >&2; exit 0 ;;
   metadata*) exec "$REAL_CARGO" "$@" ;;
-  vet*) echo 'vet command reached'; exit 23 ;;
-  vendor*) echo 'vendor command reached'; exit 23 ;;
-  'auditable build'*) echo 'auditable command reached'; exit 23 ;;
+  vet*)
+    echo 'vet command reached' >&2
+    [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
+    exit 0
+    ;;
+  vendor*)
+    echo 'vendor command reached' >&2
+    [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
+    exec "$REAL_CARGO" "$@"
+    ;;
+  'auditable build'*)
+    echo 'auditable command reached' >&2
+    [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
+    previous=''
+    target=''
+    for argument in "$@"; do
+      [ "$previous" = '--target-dir' ] && target="$argument"
+      previous="$argument"
+    done
+    binary="$target/release/rtk-fake"
+    mkdir -p "$(dirname "$binary")"
+    : > "$binary"
+    printf '{"reason":"compiler-artifact","profile":{"test":false},"executable":"%s"}\n' "$binary"
+    ;;
+  'audit --no-fetch'*)
+    [ "${FAKE_CI_MODE:-0}" = 1 ] || exit 23
+    binary=''
+    for argument in "$@"; do binary="$argument"; done
+    printf "Found 'cargo auditable' data in %s (fake)\n" "$binary" >&2
+    ;;
+  'deny '*|'clippy '*|'build --locked --package rtkd --no-default-features'|'tree '*|'test --locked --workspace'|'test --locked -p '* )
+    [ "${FAKE_CI_MODE:-0}" = 1 ] || { echo 'unexpected invocation' >&2; exit 99; }
+    ;;
   *) echo 'unexpected invocation' >&2; exit 99 ;;
 esac
 "#,
@@ -69,17 +102,28 @@ esac
         ("auditable", "auditable"),
         ("ci", "vet"),
     ] {
+        if command == "ci" {
+            std::fs::write(&log, "").unwrap();
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .arg(command)
             .env("CARGO", &cargo)
             .env("CARGO_TARGET_DIR", dir.path().join("outputs"))
+            .env("FAKE_CARGO_LOG", &log)
+            .env("FAKE_CI_MODE", if command == "ci" { "1" } else { "0" })
+            .env("RTK_ALLOW_SKIP_PG", "1")
+            .env("RTK_PG_BIN", dir.path().join("missing-pg"))
             .env(
                 "REAL_CARGO",
                 std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
             )
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            output.status.success(),
+            command == "ci",
+            "{command}: {output:?}"
+        );
         if matches!(command, "vendor" | "auditable") {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
@@ -95,11 +139,13 @@ esac
                 "temporary vendor tree must be cleaned on failure"
             );
         }
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains(&format!("{expected} command reached")),
-            "{command}: {output:?}"
-        );
+        if command != "ci" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{expected} command reached")),
+                "{command}: {output:?}"
+            );
+        }
         if command == "ci" {
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("xtask dco: ok"),
@@ -116,6 +162,51 @@ esac
             );
         }
     }
+    let invocations = std::fs::read_to_string(&log).unwrap();
+    let lines = invocations.lines().collect::<Vec<_>>();
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line == &needle)
+            .unwrap_or_else(|| panic!("missing cargo invocation {needle:?}: {invocations}"))
+    };
+    let position_start = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.starts_with(needle))
+            .unwrap_or_else(|| {
+                panic!("missing cargo invocation starting {needle:?}: {invocations}")
+            })
+    };
+    let vendor = position_start("vendor --offline --locked --versioned-dirs");
+    let deny = lines
+        .iter()
+        .position(|line| line.starts_with("deny --locked check licenses bans advisories sources"))
+        .expect("CI must reach cargo deny");
+    let auditable = position_start(
+        "auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir ",
+    );
+    let workspace_tests = position("test --locked --workspace");
+    assert!(vendor < deny, "vendor must precede deny: {invocations}");
+    assert!(
+        deny < auditable,
+        "deny must precede auditable: {invocations}"
+    );
+    assert!(
+        auditable < workspace_tests,
+        "auditable must precede tests: {invocations}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("clippy --locked --workspace --all-targets"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line
+                .starts_with("clippy --locked -p rtkd-core --all-targets --all-features"))
+    );
 }
 
 #[test]
