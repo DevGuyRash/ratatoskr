@@ -332,6 +332,7 @@ fn unlinked_accounts_have_no_operation_or_approval_authority() {
             workspace: "team".into(),
             user: "guest".into(),
         },
+        channel: "channel".into(),
         thread: "thread".into(),
         text: "data".into(),
         operation: None,

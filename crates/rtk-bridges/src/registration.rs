@@ -276,14 +276,6 @@ impl Registration {
         self.require_live(*lock, now).await?;
         Ok(lock)
     }
-    pub(crate) async fn admit_ingest(
-        &self,
-        now: Timestamp,
-    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<bool>> {
-        let lock = self.lock.clone().write_owned().await;
-        self.require_live(*lock, now).await?;
-        Ok(lock)
-    }
     async fn require_live(&self, removed: bool, now: Timestamp) -> Result<()> {
         let stored: Stored = self
             .store

@@ -314,7 +314,7 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     );
     let mut headers = http::HeaderMap::new();
     headers.insert("authorization", signed.parse().unwrap());
-    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}}]}"#;
+    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
     let pool = pool();
     let verified = verifier
         .verify(
@@ -329,11 +329,18 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
         .unwrap();
     assert_eq!(verified.message().unwrap().text, "human text");
     let files = verified.files().unwrap();
-    assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .into_iter()
-            .all(|file| file.err().unwrap().outcome() == Outcome::CapabilityAbsent)
+    assert_eq!(files.len(), 3);
+    assert!(matches!(
+        &files[0],
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent
+    ));
+    assert!(matches!(
+        &files[1],
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent
+    ));
+    assert_eq!(
+        files[2].as_ref().unwrap().url,
+        "https://sharepoint.example.test/sites/team/notes.txt"
     );
     assert!(
         verifier

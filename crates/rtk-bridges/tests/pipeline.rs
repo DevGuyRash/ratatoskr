@@ -1171,6 +1171,26 @@ where
         .await
         .unwrap();
     a.wait_accepted(first, sdk::WAIT).await.unwrap();
+    let other_channel = br#"{"event_id":"other-channel","team_id":"team","event":{"user":"human","channel":"other-channel","ts":"other-post","text":"must stay out"}}"#;
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(other_channel, pki.now()),
+            zeroize::Zeroizing::new(other_channel.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ingest
+            .accept(&alice.endpoint, event, "team", pki.now())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
     let mut link_rng = rtk_crypto::SeededRng::from_u64(99);
     let link_key = rtk_crypto::SigningKey::generate(&mut link_rng, rtk_crypto::KeyClass::Device);
     let linked_account = rtk_bridges::identity::Account {
@@ -1216,6 +1236,49 @@ where
         )
         .await
         .unwrap();
+    let linked_body = br#"{"event_id":"linked-message","team_id":"team","event":{"user":"U123","channel":"channel","ts":"linked-post","text":"linked sender"}}"#;
+    let linked_event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(linked_body, pki.now()),
+            zeroize::Zeroizing::new(linked_body.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        linked_event.message().unwrap().trust,
+        rtk_bridges::ingest::Trust::BridgeAsserted
+    ));
+    let linked_receipt = ingest
+        .accept(&alice.endpoint, linked_event, "team", pki.now())
+        .await
+        .unwrap();
+    a.wait_accepted(linked_receipt, sdk::WAIT).await.unwrap();
+    let linked_message = alice.endpoint.sent_ref(linked_receipt).await.unwrap();
+    let rtk_proto::Payload::External(external) =
+        alice.endpoint.body(linked_message).await.unwrap().payload
+    else {
+        panic!("linked inbound message is not external data");
+    };
+    let linked: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(
+        linked.trust,
+        rtk_bridges::ingest::Trust::Linked {
+            principal: bob.principal,
+            via: "bridge".into(),
+            on_behalf_of: bob.principal,
+        }
+    );
+    assert_eq!(
+        linked.rights(),
+        rtk_policy::guest_rights(),
+        "linked bridge users stay at the guest ceiling"
+    );
+    assert!(!linked.can_approve());
     let presence = bob
         .endpoint
         .send_text(
@@ -1350,6 +1413,59 @@ where
     assert!(!blobs.has_plaintext(b"attachment plaintext"));
     assert_eq!(source.calls.load(Ordering::SeqCst), 2);
     tasks.join_next().await.unwrap().unwrap();
+    let failed_attachment = serde_json::to_vec(&serde_json::json!({
+        "event_id":"attachment-failure",
+        "team_id":"team",
+        "event":{
+            "user":"human",
+            "channel":"channel",
+            "ts":"failed-post",
+            "text":"text survives attachment failures",
+            "files":[
+                {"name":"malformed","mimetype":"text/plain","url":"https://[bad"},
+                {"name":"gone","mimetype":"text/plain","url":"https://files.example.test/gone"}
+            ]
+        }
+    }))
+    .unwrap();
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(&failed_attachment, pki.now()),
+            zeroize::Zeroizing::new(failed_attachment),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let failed_id = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            event,
+            "team",
+            pki.now(),
+            group,
+            &RefusalSource,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(failed_id, sdk::WAIT).await.unwrap();
+    let failed_message = alice.endpoint.sent_ref(failed_id).await.unwrap();
+    let rtk_proto::Payload::External(external) =
+        alice.endpoint.body(failed_message).await.unwrap().payload
+    else {
+        panic!("attachment failure message is not external data");
+    };
+    let failed: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(failed.text, "text survives attachment failures");
+    assert_eq!(failed.attachment_refusals.len(), 2);
+    assert_eq!(failed.attachment_refusals[0].index, 0);
+    assert_eq!(failed.attachment_refusals[0].reason, Outcome::Malformed);
+    assert_eq!(failed.attachment_refusals[1].index, 1);
+    assert_eq!(failed.attachment_refusals[1].reason, Outcome::NotFound);
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier
         .verify(
@@ -1491,6 +1607,126 @@ where
     a.close().await;
     b.close().await;
 }
+#[tokio::test]
+async fn registration_creation_rejects_each_policy_and_evidence_guard() {
+    let pki = sdk::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([31; 16]);
+    let principal = PrincipalId::from_bytes([32; 16]);
+    let device = DeviceId::from_bytes([33; 16]);
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let journal = Journal::new(dir.path(), space).await;
+    let now = pki.now();
+    let assert_refused = |result: Result<Registration, rtk_bridges::Error>, expected| {
+        assert_eq!(result.err().unwrap().outcome(), expected);
+    };
+
+    let mut caller = checks(principal, false);
+    caller.caller = PrincipalId::from_bytes([34; 16]);
+    assert_refused(
+        Registration::create(
+            config(31, space, principal, device, Mode::Mirror, now),
+            caller,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::PolicyDenied,
+    );
+
+    let mut authority = checks(principal, false);
+    authority.authority = Err(Outcome::PolicyInputStale);
+    assert_refused(
+        Registration::create(
+            config(32, space, principal, device, Mode::Mirror, now),
+            authority,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::PolicyInputStale,
+    );
+
+    let mut policy = checks(principal, false);
+    policy.space_policy = Err(Outcome::PolicyDenied);
+    assert_refused(
+        Registration::create(
+            config(33, space, principal, device, Mode::Mirror, now),
+            policy,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::PolicyDenied,
+    );
+
+    let mut approval = checks(principal, false);
+    approval.approval = Err(Outcome::CeremonyRequired);
+    assert_refused(
+        Registration::create(
+            config(34, space, principal, device, Mode::Mirror, now),
+            approval,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::CeremonyRequired,
+    );
+
+    let mut wrong_text = checks(principal, false);
+    wrong_text.approved_text = Some("wrong approval".into());
+    assert_refused(
+        Registration::create(
+            config(35, space, principal, device, Mode::Mirror, now),
+            wrong_text,
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::CeremonyRequired,
+    );
+
+    let mut expired = config(36, space, principal, device, Mode::Mirror, now);
+    expired.expires = now;
+    assert_refused(
+        Registration::create(
+            expired,
+            checks(principal, false),
+            &milestones(),
+            store.clone(),
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::PolicyInputStale,
+    );
+
+    assert_refused(
+        Registration::create(
+            config(37, space, principal, device, Mode::Mirror, now),
+            checks(principal, false),
+            &Milestones::default(),
+            store,
+            &journal,
+            now,
+        )
+        .await,
+        Outcome::CapabilityAbsent,
+    );
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notify_through_effect_runner_tls_and_sqlite() {
     let pki = sdk::system_pki();
@@ -1508,6 +1744,15 @@ async fn notify_through_effect_runner_tls_and_postgres() {
 struct FileSource {
     network: rtk_net::Network,
     calls: std::sync::atomic::AtomicUsize,
+}
+struct RefusalSource;
+impl rtk_bridges::ingest::AttachmentSource for RefusalSource {
+    async fn fetch(
+        &self,
+        _: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        Err(Outcome::NotFound.into())
+    }
 }
 impl rtk_bridges::ingest::AttachmentSource for FileSource {
     async fn fetch(

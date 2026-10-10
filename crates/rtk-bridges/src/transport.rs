@@ -262,7 +262,7 @@ impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFil
             return Err(Outcome::Overloaded.into());
         }
         if status != 200 {
-            return Err(Outcome::TargetUnavailable.into());
+            return Err(Outcome::NotFound.into());
         }
         Ok(bytes)
     }
