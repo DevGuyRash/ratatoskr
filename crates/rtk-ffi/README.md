@@ -38,7 +38,7 @@ Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The
 | `send` | `space`, `thread`, `text` | Outbox ID; **`durably-queued`, code 8**, until broker acceptance |
 | `outbox-status` | `id` | SDK `OutboxStatus` |
 | `sent-ref` | `id` | Accepted message reference |
-| `inbox` | none | SDK inbox metadata entries |
+| `inbox` | optional `limit` (1–256), optional `after` message reference | At most one bounded page of SDK inbox metadata entries, oldest first |
 | `receive` | `message` | SDK public body projection, after its retention gate |
 | `acknowledge` | `message` | `null` |
 | `proposal` | `id` | SDK `proposal`, rendered `text`, `digest` |

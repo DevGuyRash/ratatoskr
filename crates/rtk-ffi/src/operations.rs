@@ -74,7 +74,12 @@ pub(crate) enum Request {
     SentRef {
         id: OutboxId,
     },
-    Inbox {},
+    Inbox {
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        after: Option<MessageRef>,
+    },
     Receive {
         message: MessageRef,
     },
@@ -173,7 +178,24 @@ pub(crate) async fn execute(
         }
         Request::OutboxStatus { id } => json!(endpoint.outbox_status(id).await?),
         Request::SentRef { id } => json!(endpoint.sent_ref(id).await?),
-        Request::Inbox {} => json!(endpoint.inbox().await?),
+        Request::Inbox { limit, after } => {
+            let limit = limit.unwrap_or(rtk_api::dto::MAX_PAGE_ITEMS);
+            if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&limit) {
+                return Err(Outcome::Malformed.into());
+            }
+            let entries = endpoint
+                .inbox()
+                .await?
+                .into_iter()
+                .filter(|entry| {
+                    after.is_none_or(|cursor| {
+                        (entry.message.space, entry.message.seq) > (cursor.space, cursor.seq)
+                    })
+                })
+                .take(limit as usize)
+                .collect::<Vec<_>>();
+            json!(entries)
+        }
         Request::Receive { message } => {
             // body() enforces retention and removes secret envelopes, policy and attachment keys.
             let body = endpoint.body(message).await?;

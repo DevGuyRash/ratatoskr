@@ -178,6 +178,15 @@ fn grammar_operations_are_exercised_through_the_c_abi() {
     let received = value(bob_client, json!({"op":"receive", "message":message}));
     assert_eq!(received["payload"]["text"]["text"], "ABI grammar");
     assert!(value(bob_client, json!({"op":"acknowledge", "message":message}),).is_null());
+    let page = value(bob_client, json!({"op":"inbox", "limit":1}));
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    let after = page[0]["message"].clone();
+    let next_page = value(bob_client, json!({"op":"inbox", "limit":1, "after":after}));
+    assert!(next_page.as_array().unwrap().is_empty());
+    assert_eq!(
+        outcome(&call(bob_client, json!({"op":"inbox", "limit":0}))),
+        "malformed"
+    );
 
     let set_contact = |mut manifest: ConsentManifest, decision: ConsentDecision| {
         manifest.version += 1;
