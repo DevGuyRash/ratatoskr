@@ -40,11 +40,14 @@ struct PendingJoinRequest {
     pub space: SpaceId,
     pub requester: PrincipalId,
     pub device: DeviceId,
-    #[serde(with = "serde_bytes")]
-    pub key_package: Vec<u8>,
-    pub certificate: Signed<DeviceCertificate>,
     pub note: String,
     pub expires: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SealedJoinRequest {
+    pub request: RequestId,
+    pub sealed: crate::EncryptedJoinRequest,
 }
 
 /// Public metadata exposed to the admission controller.
@@ -78,58 +81,41 @@ impl Endpoint {
         if note.len() > 4096 {
             return Err(Outcome::Malformed.into());
         }
-        self.run_changed(move |ctx| {
-            let identity = ctx.identity()?;
-            let cert = identity.certificate.clone();
-            let key_package = with_mls(ctx, |p, v| {
-                let kp = KeyPackage::generate(
-                    p,
-                    ctx.inner.keys.mls(),
-                    &cert.statement,
-                    rtk_types::DurationMs::from_days(1),
-                    v,
-                )?;
-                kp.encode().map_err(Into::into)
-            })?;
-            let envelope = JoinRequestEnvelope {
-                request,
-                space,
-                requester: identity.certificate.statement.principal,
-                device: identity.certificate.statement.device,
-                key_package,
-                certificate: cert,
-                note,
-                expires: ctx.now.saturating_add(rtk_types::DurationMs::from_days(14)),
-            };
-            Ok(rtk_codec::to_vec(&Signed::sign(
-                envelope,
-                ctx.inner.keys.signing(),
-            )?)?)
-        })
-        .await
+        let key = self.admission_public_key(space).await?;
+        let sealed = self
+            .run_changed(move |ctx| {
+                let identity = ctx.identity()?;
+                let certificate = identity.certificate.statement.clone();
+                let key_package = with_mls(ctx, |provider, validation| {
+                    let key_package = KeyPackage::generate(
+                        provider,
+                        ctx.inner.keys.mls(),
+                        &certificate,
+                        rtk_types::DurationMs::from_days(1),
+                        validation,
+                    )?;
+                    Ok(key_package.reference())
+                })?;
+                crate::admission_key::seal_join_request_ctx(ctx, key, key_package, note)
+            })
+            .await?;
+        Ok(rtk_codec::to_vec(&SealedJoinRequest { request, sealed })?)
     }
 
     /// Store one broker-delivered request in the admission airlock.
     pub async fn receive_join_request(&self, bytes: Vec<u8>) -> Result<JoinRequestInfo> {
         self.run_changed(move |ctx| {
-            let signed: Signed<JoinRequestEnvelope> = rtk_codec::from_slice(&bytes)?;
-            let envelope = signed.statement.clone();
-            if envelope.request == RequestId::from_bytes([0; 16])
-                || envelope.note.len() > 4096
-                || envelope.expires <= ctx.now
-                || envelope.space == SpaceId::from_bytes([0; 16])
-                || envelope.requester != envelope.certificate.statement.principal
-                || envelope.device != envelope.certificate.statement.device
-            {
+            let request: SealedJoinRequest = rtk_codec::from_slice(&bytes)?;
+            if request.request == RequestId::from_bytes([0; 16]) {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
-            signed.verify(&envelope.certificate.statement.device_key)?;
-            store_join_request(ctx, envelope.clone())?;
+            let data = crate::admission_key::open_join_request_ctx(ctx, request.sealed)?;
+            store_join_request(ctx, request.request, data.clone())?;
             Ok(JoinRequestInfo {
-                request: envelope.request,
-                space: envelope.space,
-                requester: envelope.requester,
-                note: envelope.note,
+                request: request.request,
+                space: data.space,
+                requester: data.requester,
+                note: data.note,
                 proposal: None,
             })
         })
@@ -167,6 +153,15 @@ impl Endpoint {
             if pending.expires <= ctx.now {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
+            if !crate::space::load(ctx.tx, pending.space)?
+                .policy
+                .holds(ctx.principal()?, "admit")
+                && !crate::space::load(ctx.tx, pending.space)?
+                    .policy
+                    .holds(ctx.principal()?, "invite")
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
             Ok(JoinRequestInfo {
                 request: pending.request,
                 space: pending.space,
@@ -185,6 +180,15 @@ impl Endpoint {
                 .tx
                 .get(kind::JOIN_REQUEST, request.as_bytes())?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let record = crate::space::load(ctx.tx, pending.space)?;
+            if !record.policy.holds(ctx.principal()?, "admit")
+                && !record.policy.holds(ctx.principal()?, "invite")
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            if pending.expires <= ctx.now {
+                return Err(SdkError::Outcome(Outcome::NotAdmitted));
+            }
             let invitation = crate::space::invite(ctx, pending.space, pending.requester)?;
             Ok(JoinHandoff::Invitation(invitation))
         })
@@ -214,8 +218,12 @@ impl Endpoint {
     }
 }
 
-pub(crate) fn store_join_request(ctx: &mut Ctx<'_>, envelope: JoinRequestEnvelope) -> Result<()> {
-    let record = crate::space::load(ctx.tx, envelope.space)?;
+pub(crate) fn store_join_request(
+    ctx: &mut Ctx<'_>,
+    request: RequestId,
+    data: crate::JoinRequestData,
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, data.space)?;
     if !record.policy.holds(ctx.principal()?, "admit")
         && !record.policy.holds(ctx.principal()?, "invite")
     {
@@ -223,16 +231,22 @@ pub(crate) fn store_join_request(ctx: &mut Ctx<'_>, envelope: JoinRequestEnvelop
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,
-        envelope.request.as_bytes(),
+        request.as_bytes(),
         &PendingJoinRequest {
-            request: envelope.request,
-            space: envelope.space,
-            requester: envelope.requester,
-            device: envelope.device,
-            key_package: envelope.key_package,
-            certificate: envelope.certificate,
-            note: envelope.note,
-            expires: envelope.expires,
+            request,
+            space: data.space,
+            requester: data.requester,
+            device: data.device,
+            note: data.note,
+            expires: data.expires,
         },
     )
+}
+
+pub(crate) fn open_and_store_join_request(
+    ctx: &mut Ctx<'_>,
+    request: SealedJoinRequest,
+) -> Result<()> {
+    let data = crate::admission_key::open_join_request_ctx(ctx, request.sealed)?;
+    store_join_request(ctx, request.request, data)
 }

@@ -727,6 +727,46 @@ async fn join_requests(env: Env) {
         4
     );
 
+    // A response handoff is authorized by the approver's admission right and remains available
+    // to the requester after the submitting session has gone away. A plain member cannot inject
+    // or replace the handoff for the same request.
+    let request = rtk_types::RequestId::from_bytes([1; 16]);
+    let response = vec![7; 32];
+    let reply = owner
+        .call(&JoinRequestSubmit {
+            space: open,
+            sealed: Vec::new(),
+            request,
+            response: Some(response.clone()),
+            recipient: Some(requester_id.principal),
+        })
+        .await;
+    open_or_refusal::<Accepted>(&reply).expect("authorized response handoff");
+    let reply = requester
+        .call(&JoinRequestSubmit {
+            space: open,
+            sealed: Vec::new(),
+            request,
+            response: None,
+            recipient: None,
+        })
+        .await;
+    assert_eq!(
+        open_or_refusal::<Accepted>(&reply).unwrap().data,
+        Some(response)
+    );
+    let mut plain = Client::connect(broker.addr, &env.ca, &other_org.identity()).await;
+    let reply = plain
+        .call(&JoinRequestSubmit {
+            space: open,
+            sealed: Vec::new(),
+            request,
+            response: Some(vec![8; 32]),
+            recipient: Some(requester_id.principal),
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+
     let mut first = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut second = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (team, _) = space_with(&mut owner, &mut [&mut newcomer, &mut first, &mut second]).await;

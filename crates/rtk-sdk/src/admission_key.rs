@@ -301,35 +301,8 @@ impl Endpoint {
         if note.len() > 4096 {
             return Err(Outcome::Malformed.into());
         }
-        self.run(move |ctx| {
-            let identity = ctx.identity()?;
-            let request = Signed::sign(
-                JoinRequestData {
-                    space: key.space,
-                    requester: ctx.principal()?,
-                    device: ctx.inner.device,
-                    key_package,
-                    client_class: identity.certificate.statement.client_class,
-                    note,
-                    expires: ctx.now.saturating_add(DurationMs::from_days(14)),
-                },
-                ctx.inner.keys.signing(),
-            )?;
-            let aad = rtk_codec::to_vec(&(key.clone(), ctx.principal()?, ctx.inner.device))?;
-            let envelope = rtk_crypto::hpke_seal(
-                &key.public,
-                b"ratatoskr.join-request",
-                &aad,
-                &rtk_codec::to_vec(&request)?,
-            )?;
-            Ok(EncryptedJoinRequest {
-                key,
-                requester: ctx.principal()?,
-                device: ctx.inner.device,
-                envelope,
-            })
-        })
-        .await
+        self.run(move |ctx| seal_join_request_ctx(ctx, key, key_package, note))
+            .await
     }
     /// Verified data for the admission airlock. This API never queues a model instruction,
     /// creates membership or replaces the requester's subsequent join-consent ceremony.
@@ -338,52 +311,96 @@ impl Endpoint {
         request: EncryptedJoinRequest,
     ) -> Result<JoinRequestData> {
         self.run_changed(move |ctx| {
-            let checked = (|| -> Result<JoinRequestData> {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-                let record = crate::space::load(ctx.tx, request.key.space)?;
-                if !holds(&record, ctx.principal()?) {
-                    return Err(Outcome::NotAdmitted.into());
-                }
-                if current(ctx, request.key.space)? != request.key {
-                    return Err(Outcome::NotAdmitted.into());
-                }
-                let seed = ctx
-                    .tx
-                    .get_secret(KEY, request.key.space.as_bytes())?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let seed = Zeroizing::new(
-                    seed.as_slice()
-                        .try_into()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                );
-                let key = crate::keys::agreement_from_seed(&seed);
-                let bytes = rtk_crypto::hpke_open(
-                    &key,
-                    b"ratatoskr.join-request",
-                    &rtk_codec::to_vec(&(request.key.clone(), request.requester, request.device))?,
-                    &request.envelope,
-                )?;
-                let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
-                value.verify(&crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    request.requester,
-                    request.device,
-                )?)?;
-                let data = value.statement;
-                if data.space != request.key.space
-                    || data.requester != request.requester
-                    || data.device != request.device
-                    || data.note.len() > 4096
-                    || data.expires <= ctx.now
-                    || data.expires > ctx.now.saturating_add(DurationMs::from_days(14))
-                {
-                    return Err(Outcome::NotAdmitted.into());
-                }
-                Ok(data)
-            })();
-            Ok(checked.map_err(|_| SdkError::Outcome(Outcome::NotAdmitted)))
+            Ok(open_join_request_ctx(ctx, request)
+                .map_err(|_| SdkError::Outcome(Outcome::NotAdmitted)))
         })
         .await?
     }
+}
+
+/// Open an admission-sealed join request inside an existing endpoint transaction. The broker
+/// carries only the encrypted artifact; the approver endpoint is the only place that can inspect
+/// the note, client class and KeyPackage reference.
+pub(crate) fn open_join_request_ctx(
+    ctx: &mut Ctx<'_>,
+    request: EncryptedJoinRequest,
+) -> Result<JoinRequestData> {
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, request.key.space)?;
+    if !holds(&record, ctx.principal()?) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if current(ctx, request.key.space)? != request.key {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let seed = ctx
+        .tx
+        .get_secret(KEY, request.key.space.as_bytes())?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let seed = Zeroizing::new(
+        seed.as_slice()
+            .try_into()
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+    );
+    let key = crate::keys::agreement_from_seed(&seed);
+    let bytes = rtk_crypto::hpke_open(
+        &key,
+        b"ratatoskr.join-request",
+        &rtk_codec::to_vec(&(request.key.clone(), request.requester, request.device))?,
+        &request.envelope,
+    )?;
+    let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
+    value.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        request.requester,
+        request.device,
+    )?)?;
+    let data = value.statement;
+    if data.space != request.key.space
+        || data.requester != request.requester
+        || data.device != request.device
+        || data.note.len() > 4096
+        || data.expires <= ctx.now
+        || data.expires > ctx.now.saturating_add(DurationMs::from_days(14))
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(data)
+}
+
+pub(crate) fn seal_join_request_ctx(
+    ctx: &mut Ctx<'_>,
+    key: AdmissionPublicKey,
+    key_package: rtk_proto::KeyPackageRef,
+    note: String,
+) -> Result<EncryptedJoinRequest> {
+    let identity = ctx.identity()?;
+    let requester = ctx.principal()?;
+    let device = ctx.inner.device;
+    let request = Signed::sign(
+        JoinRequestData {
+            space: key.space,
+            requester,
+            device,
+            key_package,
+            client_class: identity.certificate.statement.client_class,
+            note,
+            expires: ctx.now.saturating_add(DurationMs::from_days(14)),
+        },
+        ctx.inner.keys.signing(),
+    )?;
+    let aad = rtk_codec::to_vec(&(key.clone(), requester, device))?;
+    let envelope = rtk_crypto::hpke_seal(
+        &key.public,
+        b"ratatoskr.join-request",
+        &aad,
+        &rtk_codec::to_vec(&request)?,
+    )?;
+    Ok(EncryptedJoinRequest {
+        key,
+        requester,
+        device,
+        envelope,
+    })
 }

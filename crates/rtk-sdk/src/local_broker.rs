@@ -254,29 +254,30 @@ impl Endpoint {
                     request,
                     sealed,
                 } => {
-                    if *requester == record.policy.creator {
-                        return Err(Outcome::NotAdmitted.into());
-                    }
-                    let signed: rtk_proto::Signed<crate::join::JoinRequestEnvelope> =
-                        rtk_codec::from_slice(sealed)?;
-                    if signed.statement.request != *request
-                        || signed.statement.space != annotation.space
-                        || signed.statement.requester != *requester
+                    // Notice contents are untrusted airlock data. A member without an admission
+                    // right, a stale key, or a malformed ciphertext must be skipped while the
+                    // broker cursor still advances; it must never wedge the authenticated session.
+                    if *requester != record.policy.creator
+                        && let Ok(sealed_request) =
+                            rtk_codec::from_slice::<crate::join::SealedJoinRequest>(sealed)
+                        && sealed_request.request == *request
+                        && sealed_request.sealed.key.space == annotation.space
+                        && sealed_request.sealed.requester == *requester
                     {
-                        return Err(Outcome::NotAdmitted.into());
+                        let _ = crate::join::open_and_store_join_request(ctx, sealed_request);
                     }
-                    signed.verify(&signed.statement.certificate.statement.device_key)?;
-                    if !record.policy.holds(ctx.principal()?, "admit")
-                        && !record.policy.holds(ctx.principal()?, "invite")
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    crate::join::store_join_request(ctx, signed.statement.clone())?;
                     record.cursor = record.cursor.max(annotation.seq);
                     crate::space::store(ctx.tx, &record)?;
                     ctx.tx.put("broker-notice", &key, &delivery)
                 }
-                _ => Err(Outcome::TargetUnavailable.into()),
+                _ => {
+                    // Burn, budget and later policy notices belong to their normal feed/control
+                    // paths. Recording and advancing them here keeps an ordinary daemon session
+                    // live when this bootstrap helper does not own the notice.
+                    record.cursor = record.cursor.max(annotation.seq);
+                    crate::space::store(ctx.tx, &record)?;
+                    ctx.tx.put("broker-notice", &key, &delivery)
+                }
             }
         })
         .await
