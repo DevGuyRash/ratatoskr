@@ -11,7 +11,9 @@ use std::time::Duration;
 #[tokio::test]
 async fn owned_daemon_lease_bootstraps_and_calls_up() {
     let state = tempfile::tempdir().unwrap();
-    let lease = DaemonLease::start(state.path()).await.unwrap();
+    let lease = DaemonLease::start_with_binary(state.path(), rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
     let response = lease
         .client()
         .call(

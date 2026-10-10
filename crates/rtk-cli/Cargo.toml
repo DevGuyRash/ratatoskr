@@ -17,7 +17,7 @@ rtk-api.workspace = true
 rtk-custodian.workspace = true
 rtk-ipc.workspace = true
 rtk-links.workspace = true
-rtk-net.workspace = true
+rtk-proto.workspace = true
 rtk-types.workspace = true
 rtkd-core.workspace = true
 clap.workspace = true
@@ -46,4 +46,6 @@ optional = true
 workspace = true
 
 [dev-dependencies]
+rtk-net.workspace = true
+rtk-testkit.workspace = true
 tempfile.workspace = true

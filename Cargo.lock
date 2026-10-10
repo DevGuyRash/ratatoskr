@@ -5987,6 +5987,8 @@ dependencies = [
  "rtk-ipc",
  "rtk-links",
  "rtk-net",
+ "rtk-proto",
+ "rtk-testkit",
  "rtk-types",
  "rtkd-core",
  "serde",

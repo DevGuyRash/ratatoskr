@@ -45,6 +45,8 @@ pub mod command;
 pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
+    #[error("capability is unavailable in this build")]
+    CapabilityAbsent,
     #[error("local API bound violated")]
     BoundViolated(Param),
     #[error("local API target unavailable")]
@@ -63,6 +65,7 @@ impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Malformed => Outcome::Malformed,
+            Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
@@ -206,9 +209,7 @@ impl SurfaceClient {
 /// token is intentionally accepted only as an already encoded bearer header, never as a CLI
 /// argument or a value printed by this crate.
 pub fn socket_from_environment(state_dir: Option<&Path>) -> PathBuf {
-    if let Some(socket) =
-        std::env::var_os("RTK_API_SOCKET").or_else(|| std::env::var_os("RTK_SOCKET"))
-    {
+    if let Some(socket) = std::env::var_os("RTK_API_SOCKET") {
         return PathBuf::from(socket);
     }
     let state = state_dir
@@ -220,21 +221,13 @@ pub fn socket_from_environment(state_dir: Option<&Path>) -> PathBuf {
 
 /// Read a short-lived bearer value from the environment without ever including it in an error.
 pub fn authorization_from_environment() -> Option<Zeroizing<String>> {
-    ["RTK_API_TOKEN", "RTK_CLIENT_TOKEN", "RTK_TOKEN"]
-        .into_iter()
-        .find_map(|name| {
-            std::env::var_os(name).map(|value| Zeroizing::new(value.to_string_lossy().into_owned()))
-        })
+    std::env::var_os("RTK_API_TOKEN")
+        .map(|value| Zeroizing::new(value.to_string_lossy().into_owned()))
 }
 
 /// The expected daemon UID is configuration, not a principal assertion. It defaults to the
 /// current account on Unix and to zero on targets without Unix peer credentials.
 pub fn expected_uid_from_environment() -> u32 {
-    if let Some(value) = std::env::var_os("RTK_SERVER_UID")
-        .and_then(|value| value.to_str().and_then(|text| text.parse().ok()))
-    {
-        return value;
-    }
     #[cfg(unix)]
     {
         nix::unistd::geteuid().as_raw()
@@ -245,7 +238,7 @@ pub fn expected_uid_from_environment() -> u32 {
     }
 }
 
-fn default_state_dir() -> PathBuf {
+pub(crate) fn default_state_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("ratatoskr");
     }
@@ -258,6 +251,36 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(".ratatoskr")
 }
 
+/// Resolve the state directory used by an owned daemon. Arbitrary socket paths are not supported
+/// because the daemon lease always publishes its API at `<state>/api/rtkd.sock`.
+pub fn daemon_state_for_socket(
+    socket: &Path,
+    state_dir: Option<&Path>,
+    explicit_socket: bool,
+) -> Result<PathBuf, SurfaceError> {
+    if let Some(state_dir) = state_dir {
+        let expected = state_dir.join("api").join("rtkd.sock");
+        return (socket == expected)
+            .then(|| state_dir.to_owned())
+            .ok_or(SurfaceError::CapabilityAbsent);
+    }
+    let layout_state = socket
+        .file_name()
+        .filter(|name| *name == "rtkd.sock")
+        .and_then(|_| socket.parent())
+        .filter(|api| api.file_name().is_some_and(|name| name == "api"))
+        .and_then(Path::parent)
+        .map(Path::to_owned);
+    if let Some(state) = layout_state {
+        return Ok(state);
+    }
+    if explicit_socket {
+        Err(SurfaceError::CapabilityAbsent)
+    } else {
+        Ok(default_state_dir())
+    }
+}
+
 /// An owned daemon started by a surface for an isolated user install or test session.
 pub struct DaemonLease {
     child: Child,
@@ -268,6 +291,14 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
+        Self::start_with_binary(state_dir, daemon_binary()).await
+    }
+
+    /// Start an owned daemon using an explicit executable path.
+    pub async fn start_with_binary(
+        state_dir: impl AsRef<Path>,
+        binary: impl AsRef<Path>,
+    ) -> Result<Self, SurfaceError> {
         let state_dir = state_dir.as_ref().to_owned();
         std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
         let mut seed = Zeroizing::new([0_u8; 32]);
@@ -276,8 +307,7 @@ impl DaemonLease {
         let (_, token) =
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
-        let binary = daemon_binary();
-        let mut child = Command::new(binary)
+        let mut child = Command::new(binary.as_ref())
             .args(["run", "--state-dir"])
             .arg(&state_dir)
             .arg("--token-stdin")
@@ -427,10 +457,17 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("outcome-unknown");
         let reason = reply.get("reason").and_then(serde_json::Value::as_str);
-        return match reason {
+        let mut rendered = match reason {
             Some(reason) => format!("{outcome}: {reason}"),
             None => outcome.to_owned(),
         };
+        if let Some(proposal_id) = reply.get("proposal_id").filter(|value| !value.is_null()) {
+            rendered.push_str(&format!(" proposal_id={proposal_id}"));
+        }
+        if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
+            rendered.push_str(&format!(" retry_after={retry_after}"));
+        }
+        return rendered;
     }
     reply.get("result").map_or_else(
         || "completed".to_owned(),
@@ -493,4 +530,32 @@ pub(crate) fn read_secret_value_with_capacity(
         return Err(SurfaceError::Malformed);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_report_keeps_proposal_and_retry_fields() {
+        let value = serde_json::json!({
+            "reply": {
+                "status": "reported",
+                "outcome": "ceremony-required",
+                "proposal_id": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "retry_after": 30,
+                "reason": "approval"
+            }
+        });
+        let text = render(&value, false);
+        assert!(text.contains("proposal_id=\"proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa\""));
+        assert!(text.contains("retry_after=30"));
+    }
+
+    #[test]
+    fn owned_daemon_rejects_arbitrary_socket_layout() {
+        let error = daemon_state_for_socket(Path::new("/tmp/custom.sock"), None, true)
+            .expect_err("custom socket must not be silently ignored");
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    }
 }

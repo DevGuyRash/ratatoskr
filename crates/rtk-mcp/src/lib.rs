@@ -13,7 +13,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_api::operation_for_tool;
 use rtk_cli::{
     DaemonLease, SurfaceClient, SurfaceError, authorization_from_environment,
-    expected_uid_from_environment, reported, socket_from_environment,
+    daemon_state_for_socket, expected_uid_from_environment, reported, socket_from_environment,
 };
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::{Value, json};
@@ -112,7 +112,7 @@ impl McpServer {
                 Some(client) => match client.call(spec, &bytes, Duration::from_secs(60)).await {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|_| (-32_700, "invalid daemon response".to_owned()))?,
-                    Err(error) => reported(spec.id, error.outcome(), Some("local API exchange")),
+                    Err(error) => reported(spec.id, error.outcome(), Some("local client")),
                 },
                 None => reported(
                     spec.id,
@@ -536,13 +536,8 @@ pub async fn configured_server(
         ));
     }
     if start_daemon {
-        let state = state_dir.map(Path::to_owned).unwrap_or_else(|| {
-            socket
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_owned)
-                .unwrap_or_else(|| Path::new(".ratatoskr").to_owned())
-        });
+        let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
+        let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
         let lease = DaemonLease::start(state).await?;
         let client = lease.client().clone();
         return Ok((McpServer::new(Some(client)), Some(lease)));
