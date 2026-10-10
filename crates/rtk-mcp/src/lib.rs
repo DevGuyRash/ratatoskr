@@ -536,6 +536,10 @@ mod tests {
         let method = http_request(address, Method::GET, "/mcp", &host, None, Vec::new()).await;
         assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(method.headers().get(header::ALLOW).unwrap(), "POST");
+        let missing =
+            http_request(address, Method::POST, "/missing", &host, None, Vec::new()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let _ = missing.into_body().collect().await;
         let wrong_host = http_request(
             address,
             Method::POST,

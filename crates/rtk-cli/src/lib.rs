@@ -441,7 +441,7 @@ impl DaemonLease {
             .arg("--token-stdin")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| SurfaceError::Startup)?;

@@ -23,6 +23,8 @@ fn completion_uses_clap_commands_and_accepts_powershell_spelling() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Register-ArgumentCompleter"));
     assert!(text.contains("install"));
+    assert!(text.contains("watch"));
+    assert!(text.contains("--reply-to"));
 }
 
 #[test]

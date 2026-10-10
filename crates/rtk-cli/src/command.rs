@@ -23,6 +23,7 @@ use rtk_types::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -1158,11 +1159,9 @@ fn rehearse(_args: &RehearseArgs, json_mode: bool) -> i32 {
 
 fn completion(shell: Shell) -> String {
     let command = Cli::command();
-    let words = command
-        .get_subcommands()
-        .map(|subcommand| subcommand.get_name())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut words = BTreeSet::new();
+    collect_completion_words(&command, &mut words);
+    let words = words.into_iter().collect::<Vec<_>>().join(" ");
     match shell {
         Shell::Bash => format!(
             "_rtk_complete() {{ local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"; COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ); }}\ncomplete -F _rtk_complete rtk\n"
@@ -1173,6 +1172,21 @@ fn completion(shell: Shell) -> String {
             "Register-ArgumentCompleter -Native -CommandName rtk -ScriptBlock {{ param($wordToComplete) '{words}'.Split(' ') | Where-Object {{ $_ -like \"$wordToComplete*\" }} }}\n"
         ),
         Shell::Elvish => format!("set edit:completion:arg-completers[rtk] = {{ put {words} }}\n"),
+    }
+}
+
+fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String>) {
+    for argument in command.get_arguments() {
+        if let Some(long) = argument.get_long() {
+            words.insert(format!("--{long}"));
+        }
+        if let Some(short) = argument.get_short() {
+            words.insert(format!("-{short}"));
+        }
+    }
+    for subcommand in command.get_subcommands() {
+        words.insert(subcommand.get_name().to_owned());
+        collect_completion_words(subcommand, words);
     }
 }
 
