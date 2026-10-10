@@ -1221,7 +1221,7 @@ async fn stream_secret_plan_to(
         let driver_task = DriverTask(Some(tokio::spawn(async move {
             let _ = driver.await;
         })));
-        let auth = HeaderValue::from_str(&token).map_err(|_| SurfaceError::Authentication)?;
+        let auth = HeaderValue::from_str(token).map_err(|_| SurfaceError::Authentication)?;
         let request = http::Request::builder()
             .method("PUT")
             .uri(format!("/v1/imports/{}", plan.request))
