@@ -95,7 +95,7 @@ where
             request.frame.op.as_str(),
             "gateway.register" | "gateway.startup"
         ) {
-            return endpoint_state(&shared, request).await;
+            return crate::endpoint_state::handle(&shared, &request.caller, &request.frame).await;
         }
         if request.frame.op == "gateway.evidence" {
             return sync_evidence(&shared, request).await;
@@ -378,141 +378,7 @@ where
 // SDK-owned wire statements. The broker is earlier in tier 3, so it consumes their
 // canonical schema here without linking the SDK. The SDK's process integration verifies
 // these signatures as its public DeviceState/StartupEvidence types.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct DeviceState {
-    pub device: rtk_types::DeviceId,
-    pub generation: u64,
-    pub epochs: Vec<(SpaceId, u64)>,
-}
-impl Statement for DeviceState {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.device-state", KeyClass::Device)
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub struct StartupQuery {
-    pub nonce: [u8; 32],
-    pub local: Signed<DeviceState>,
-}
-impl Statement for StartupQuery {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.startup-query", KeyClass::Device)
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub struct EpochObservation {
-    pub space: SpaceId,
-    pub epoch: u64,
-    pub queued_handshakes: u64,
-}
-#[derive(Serialize, Deserialize)]
-pub struct StartupEvidence {
-    pub device: rtk_types::DeviceId,
-    pub nonce: [u8; 32],
-    pub generation: u64,
-    pub at: rtk_types::Timestamp,
-    pub epochs: Vec<EpochObservation>,
-}
-impl Statement for StartupEvidence {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.startup-evidence", KeyClass::Broker)
-    }
-}
-
-async fn endpoint_state<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    request: &ServiceRequest,
-) -> BrokerResult<Frame>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let state_key = crate::wire::state_key("sdk-device-state", request.caller.device.as_bytes());
-    let scope = Scope::Principal(request.caller.principal);
-    let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
-    let body = if request.frame.op == "gateway.register" {
-        let signed: Signed<DeviceState> = crate::wire::decode(&request.frame.body)?;
-        let state = signed.verify(&request.caller.key)?;
-        if state.device != request.caller.device || state.epochs.len() > 1024 {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, scope, None)
-            .await?;
-        let prior = tx
-            .get(state_key)
-            .await?
-            .map(|b| crate::wire::decode::<Signed<DeviceState>>(&b))
-            .transpose()?;
-        if prior
-            .as_ref()
-            .is_some_and(|p| p.statement.generation > state.generation)
-        {
-            return Ok(Frame {
-                cap: request.frame.cap.clone(),
-                op: request.frame.op.clone(),
-                corr: request.frame.corr,
-                body: rtk_codec::to_vec(&())?,
-            });
-        }
-        tx.put(state_key, rtk_codec::to_vec(&signed)?).await?;
-        tx.commit().await?;
-        rtk_codec::to_vec(&())?
-    } else {
-        let signed: Signed<StartupQuery> = crate::wire::decode(&request.frame.body)?;
-        let query = signed.verify(&request.caller.key)?;
-        let local = query.local.verify(&request.caller.key)?;
-        if local.device != request.caller.device || local.epochs.len() > 1024 {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, scope, None)
-            .await?;
-        let prior: Signed<DeviceState> = crate::wire::decode(
-            &tx.get(state_key)
-                .await?
-                .ok_or(BrokerError::refused(Outcome::PolicyInputStale))?,
-        )?;
-        drop(tx);
-        let mut epochs = Vec::new();
-        for (space, _) in &local.epochs {
-            let roster = roster(shared, *space).await?;
-            if !roster.members.contains_key(&request.caller.device) {
-                return Err(BrokerError::not_found());
-            }
-            epochs.push(EpochObservation {
-                space: *space,
-                epoch: roster.epoch,
-                queued_handshakes: 0,
-            });
-        }
-        let evidence = StartupEvidence {
-            device: local.device,
-            nonce: query.nonce,
-            generation: prior.statement.generation,
-            at: shared.now(),
-            epochs,
-        };
-        let key = shared.keys.signing().clone();
-        let signed = shared
-            .journals
-            .compute()
-            .submit(move || Signed::sign(evidence, &key))?
-            .await??;
-        rtk_codec::to_vec(&signed)?
-    };
-    Ok(Frame {
-        cap: request.frame.cap.clone(),
-        op: request.frame.op.clone(),
-        corr: request.frame.corr,
-        body,
-    })
-}
+pub use crate::endpoint_state::{DeviceState, EpochObservation, StartupEvidence, StartupQuery};
 
 /// A bounded sync request, authenticated by the member's session and device signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]

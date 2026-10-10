@@ -58,6 +58,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SESSION_RESUME
                 | core_ops::SESSION_CLOSE
                 | core_ops::SEND
+                | "endpoint.register"
+                | "endpoint.startup"
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
@@ -1509,6 +1511,9 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
+            crate::endpoint_state::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
             let settle: wire::BudgetSettle = frame.open()?;
             let space = handle(shared, settle.space);
@@ -1536,6 +1541,7 @@ where
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
             let message: SendMessage = frame.open()?;
             let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             if !matches!(
                 envelope.content_type,
                 ContentType::Application | ContentType::Proposal
@@ -1557,6 +1563,7 @@ where
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
             let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             if !matches!(
                 envelope.content_type,
                 ContentType::Application | ContentType::Proposal
@@ -1622,6 +1629,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
             let space = handle(shared, commit.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Commit {
                 caller,

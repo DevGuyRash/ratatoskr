@@ -1383,3 +1383,86 @@ async fn credential_namespaces(env: Env) {
     assert_eq!(unpinned.establish(&id).await, Err(Outcome::NotAdmitted));
     broker.stop().await;
 }
+
+on_both! {
+    native_startup_compares_generation_before_overwriting_it => native_startup;
+}
+
+async fn native_startup(env: Env) {
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    use rtk_proto::{Signed, caps};
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut client).await;
+    let register = |generation| Frame {
+        cap: caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.register".into(),
+        corr: generation + 100,
+        body: rtk_codec::to_vec(
+            &Signed::sign(
+                DeviceState {
+                    device: id.device,
+                    generation,
+                    epochs: vec![(space, 0)],
+                },
+                &id.key,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let query = || Frame {
+        cap: caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.startup".into(),
+        corr: 300,
+        body: rtk_codec::to_vec(
+            &Signed::sign(
+                StartupQuery {
+                    nonce: [27; 32],
+                    local: Signed::sign(
+                        DeviceState {
+                            device: id.device,
+                            generation: 0,
+                            epochs: vec![(space, 0)],
+                        },
+                        &id.key,
+                    )
+                    .unwrap(),
+                },
+                &id.key,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let absent = client.call_frame(query()).await;
+    assert_eq!(
+        absent.open::<rtk_proto::Refused>().unwrap().outcome,
+        Outcome::PolicyInputStale
+    );
+    let reply = client.call_frame(register(7)).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    let mut sent = message(&id, space, 0, &Spec::text(), b"monotonic startup evidence");
+    sent.device_generation = 9;
+    open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    let reply = client.call_frame(register(2)).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    let response = client.call_frame(query()).await;
+    let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&response.body).unwrap();
+    let evidence = evidence.verify(&broker.key).unwrap();
+    assert_eq!(evidence.generation, 9);
+    assert_eq!(evidence.nonce, [27; 32]);
+    assert_eq!(evidence.epochs.len(), 1);
+    assert_eq!(evidence.epochs[0].space, space);
+    assert_eq!(evidence.epochs[0].epoch, 0);
+    client.close().await;
+    broker.stop().await;
+    let restarted = env.start(Start::default()).await;
+    let mut client = Client::connect(restarted.addr, &env.ca, &id).await;
+    let response = client.call_frame(query()).await;
+    let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&response.body).unwrap();
+    assert_eq!(evidence.verify(&restarted.key).unwrap().generation, 9);
+    client.close().await;
+    restarted.stop().await;
+}
