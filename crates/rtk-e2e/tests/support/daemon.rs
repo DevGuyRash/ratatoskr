@@ -191,18 +191,6 @@ async fn canonical(backend: super::common::Backend) {
     let mut a = Daemon::start().await;
     let mut b = Daemon::start().await;
     let mut human = Daemon::start().await;
-    for daemon in [&a, &b, &human] {
-        let response = daemon
-            .call::<ops::Up>(&UpRequest {
-                broker: None,
-                display_name: None,
-            })
-            .await;
-        assert!(
-            matches!(response.reply, Reply::Completed { .. }),
-            "local bootstrap: {response:?}"
-        );
-    }
     let bootstraps = [
         a.public_bootstrap(),
         b.public_bootstrap(),
@@ -304,7 +292,7 @@ async fn canonical(backend: super::common::Backend) {
         String::from_utf8_lossy(&broker_process.stderr())
     );
     let space = up_results[0].solo.space;
-    let sent_response = a
+    let sent = a
         .call::<ops::MessageSend>(&MessageSendRequest {
             space,
             thread: None,
@@ -323,12 +311,32 @@ async fn canonical(backend: super::common::Backend) {
         })
         .await;
     assert!(matches!(
-        sent_response.reply,
+        sent.reply,
         Reply::Reported {
             outcome: Outcome::DurablyQueued,
             ..
         }
     ));
+    let message = wait_message(&a, space, "canonical remote message").await;
+    assert_eq!(message.text.as_deref(), Some("canonical remote message"));
+    a.restart().await;
+    completed(
+        a.call::<ops::Up>(&UpRequest {
+            broker: Some(endpoint.clone()),
+            display_name: None,
+        })
+        .await,
+    );
+    assert_eq!(
+        completed(
+            a.call::<ops::MessageRead>(&MessageRequest {
+                message: message.message
+            })
+            .await
+        )
+        .text,
+        message.text
+    );
     let reply = super::common::Https::new(address, &env.ca)
         .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
         .await;
@@ -337,6 +345,36 @@ async fn canonical(backend: super::common::Backend) {
         rtk_codec::from_slice(&reply.body).unwrap();
     assert!(cards.iter().any(|card| card.statement.name == "agent A"));
 }
+async fn wait_message(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> MessageView {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let page = completed(
+                daemon
+                    .call::<ops::MessageSearch>(&SearchRequest {
+                        space: Some(space),
+                        query: query.into(),
+                        page: PageRequest {
+                            space: Some(space),
+                            cursor: None,
+                            limit: 32,
+                        },
+                    })
+                    .await,
+            );
+            if let Some(message) = page
+                .items
+                .into_iter()
+                .find(|item| item.text.as_deref() == Some(query))
+            {
+                return message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("message must be delivered through the standalone broker")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn canonical_sqlite_requires_enrollment_and_shared_broker() {
     canonical(super::common::Backend::Sqlite).await;
