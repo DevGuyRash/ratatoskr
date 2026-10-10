@@ -1,6 +1,15 @@
 //! Untrusted UTF-8/JSON and integer handles through the public ABI.
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod common;
+#[path = "support/surface.rs"]
+mod surface;
+
 use proptest::prelude::*;
 use rtk_ffi::*;
+use rtk_proto::PrincipalKind;
+use rtk_types::{HeaderDigest, MessageRef, Seq};
+use serde_json::{Value, json};
+use surface::{outcome, success};
 
 proptest! {
     #[test]
@@ -27,4 +36,75 @@ fn pointer_bounds_are_checked_before_access_and_headers_match_constants() {
     for outcome in rtk_api::outcomes::samples() {
         assert!(outcome.to_string().len() <= OUTCOME_BYTES);
     }
+}
+
+#[test]
+fn structure_aware_requests_reach_a_provisioned_client_without_panics_or_leaks() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let pki = common::system_pki();
+    let member = runtime.block_on(common::Member::enroll(&pki, 880, PrincipalKind::Human));
+    let space = runtime
+        .block_on(member.endpoint.create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        ))
+        .unwrap();
+    let configuration = prepare_existing(member.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+
+    let strategy = prop_oneof![
+        Just(json!({"op":"device"})),
+        Just(json!({"op":"identity"})),
+        Just(json!({"op":"spaces"})),
+        Just(json!({"op":"inbox"})),
+        Just(json!({"op":"pair"})),
+        any::<u64>().prop_map({
+            let space = space;
+            move |seq| {
+                json!({
+                    "op":"receive",
+                    "message": MessageRef {
+                        space,
+                        seq: Seq(seq),
+                        header_digest: HeaderDigest::from_bytes([0; 32]),
+                    }
+                })
+            }
+        }),
+        any::<[u8; 16]>().prop_map(|id| json!({"op":"sent-ref", "id":id})),
+        any::<[u8; 16]>().prop_map(|id| json!({"op":"proposal", "id":id})),
+    ];
+    let mut runner = proptest::test_runner::TestRunner::default();
+    runner
+        .run(&strategy, |request| {
+            let result = surface::call(client, request);
+            prop_assert_ne!(outcome(&result), "outcome-unknown");
+            if result.value != 0 {
+                prop_assert_eq!(rtk_free(result.value).code, 0);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut deep = Value::Null;
+    for _ in 0..128 {
+        deep = Value::Array(vec![deep]);
+    }
+    let deep_result = surface::call(client, json!({"op":"device", "nested":deep}));
+    assert_eq!(outcome(&deep_result), "malformed");
+    let wrong_type = surface::call(client, json!({"op":"open-space", "space":42}));
+    assert_eq!(outcome(&wrong_type), "malformed");
+    let oversized = vec![b' '; MAX_BYTES + 1];
+    // SAFETY: `oversized` owns initialized immutable bytes for the synchronous call.
+    let oversized_result = unsafe { rtk_client_call(client, oversized.as_ptr(), oversized.len()) };
+    assert_eq!(outcome(&oversized_result), "malformed");
+
+    let probe = prepare_existing(member.endpoint.clone()).unwrap();
+    success(rtk_free(probe));
+    success(rtk_free(client));
 }
