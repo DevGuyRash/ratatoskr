@@ -298,13 +298,10 @@ async fn canonical(backend: super::common::Backend) {
     }
     assert!(
         failures.is_empty(),
-        "canonical prerequisites failed:\n{}",
-        format!(
-            "{}\nbroker stdout: {}\nbroker stderr: {}",
-            failures.join("\n"),
-            String::from_utf8_lossy(&broker_process.stdout()),
-            String::from_utf8_lossy(&broker_process.stderr())
-        )
+        "canonical prerequisites failed:\n{}\nbroker stdout: {}\nbroker stderr: {}",
+        failures.join("\n"),
+        String::from_utf8_lossy(&broker_process.stdout()),
+        String::from_utf8_lossy(&broker_process.stderr())
     );
     let space = up_results[0].solo.space;
     let sent_response = a
