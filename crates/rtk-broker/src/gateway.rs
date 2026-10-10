@@ -450,6 +450,26 @@ where
     }
     Ok(())
 }
+
+fn relevant_claims(
+    claims: impl IntoIterator<Item = (SpaceId, rtk_store::SeqClaim)>,
+    space: SpaceId,
+    executor: rtk_types::DeviceId,
+) -> std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation> {
+    let mut relevant = std::collections::BTreeMap::new();
+    for (claim_space, claim) in claims {
+        if claim_space == space && claim.closed_at.is_none() && claim.executor == executor {
+            relevant
+                .entry(claim.request)
+                .and_modify(|generation: &mut rtk_types::Generation| {
+                    *generation = (*generation).max(claim.generation)
+                })
+                .or_insert(claim.generation);
+        }
+    }
+    relevant
+}
+
 async fn sync_evidence<P, J>(
     shared: &Arc<Shared<P, J>>,
     request: &ServiceRequest,
@@ -474,7 +494,7 @@ where
     if query.after > head.position {
         return Err(BrokerError::refused(Outcome::JournalUnavailable));
     }
-    let entries = shared
+    let entries: Vec<rtk_proto::JournalEntry> = shared
         .journals
         .evidence
         .read_from(
@@ -486,25 +506,26 @@ where
         .into_iter()
         .take_while(|e| e.position() <= head.position)
         .collect();
-    let mut claims = std::collections::BTreeMap::new();
-    for (space, claim) in shared
-        .journals
-        .primary
-        .claims_since(rtk_types::Timestamp::UNIX_EPOCH)
-        .await?
-    {
-        if space == query.space {
-            claims
-                .entry(claim.request)
-                .and_modify(|generation: &mut rtk_types::Generation| {
-                    *generation = (*generation).max(claim.generation)
-                })
-                .or_insert(claim.generation);
-        }
-    }
-    if claims.len() > 4096 {
-        return Err(BrokerError::refused(Outcome::Overloaded));
-    }
+    // Claim evidence is needed only for work that can still resume on this endpoint. Closed
+    // claims are already represented by their terminal evidence, and claims held by another
+    // device cannot authorize this caller after a restore. Compute the bounded final-page
+    // summary only once; intermediate journal pages carry no duplicate claim inventory.
+    let final_page = entries
+        .last()
+        .is_none_or(|entry| entry.position() >= head.position);
+    let claims = if final_page {
+        relevant_claims(
+            shared
+                .journals
+                .primary
+                .claims_since(rtk_types::Timestamp::UNIX_EPOCH)
+                .await?,
+            query.space,
+            request.caller.device,
+        )
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let head = EvidenceHead {
         space: query.space,
         nonce: query.nonce,
@@ -534,5 +555,38 @@ pub struct LinkLookup {
 impl Statement for LinkLookup {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.gateway.link-lookup/1", KeyClass::Device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relevant_claims;
+    use rtk_crypto::{KeyClass, OsRng, SigningKey};
+    use rtk_store::SeqClaim;
+    use rtk_types::{DeviceId, EffectClass, Generation, RequestId, SpaceId, Timestamp};
+
+    #[test]
+    fn closed_claim_history_does_not_overload_evidence_summary() {
+        let space = SpaceId::from_bytes([1; 16]);
+        let executor = DeviceId::from_bytes([2; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let mut claims = Vec::with_capacity(4098);
+        for index in 0..4097u64 {
+            let mut request = [0; 16];
+            request[..8].copy_from_slice(&index.to_be_bytes());
+            claims.push((
+                space,
+                SeqClaim {
+                    request: RequestId::from_bytes(request),
+                    generation: Generation(1),
+                    executor,
+                    executor_key: key,
+                    effect_class: EffectClass::E1,
+                    claimable_at: Timestamp::UNIX_EPOCH,
+                    closed_at: Some(Timestamp::from_millis(1)),
+                },
+            ));
+        }
+        assert!(relevant_claims(claims, space, executor).is_empty());
     }
 }
