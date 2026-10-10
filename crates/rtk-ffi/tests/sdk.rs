@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
-use surface::{call, outcome, success, value};
+use surface::{call, outcome, read, success, value};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -56,6 +56,224 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
         outcome(&unsafe { rtk_endpoint_open(nul.as_ptr(), nul.len()) }),
         "malformed"
     );
+}
+
+#[test]
+fn grammar_operations_are_exercised_through_the_c_abi() {
+    use rtk_policy::SpaceTemplate;
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    };
+    use rtk_sdk::{BrokerClient, OutboxId, SpaceKind};
+    use rtk_types::{MessageRef, SpaceId, ThreadId};
+
+    let rt = runtime();
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let (alice, bob, alice_driver, bob_driver, direct) = rt.block_on(async {
+        let alice = common::Member::enroll(&pki, 870, PrincipalKind::Human).await;
+        let bob = common::Member::enroll(&pki, 871, PrincipalKind::Human).await;
+        common::introduce(&alice, &bob).await;
+        let alice_driver = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let bob_driver = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        alice_driver.connected(common::WAIT).await.unwrap();
+        bob_driver.connected(common::WAIT).await.unwrap();
+        let direct = common::direct_space(&pki, &alice, &alice_driver, &bob).await;
+        (alice, bob, alice_driver, bob_driver, direct)
+    });
+
+    let alice_config = prepare_existing(alice.endpoint.clone()).unwrap();
+    let bob_config = prepare_existing(bob.endpoint.clone()).unwrap();
+    let alice_client = success(rtk_client_create(alice_config));
+    let bob_client = success(rtk_client_create(bob_config));
+    success(rtk_free(alice_config));
+    success(rtk_free(bob_config));
+
+    let existing = value(
+        alice_client,
+        json!({
+            "op":"open-direct",
+            "template":pki.template(SpaceTemplate::Direct),
+            "peer":bob.principal,
+            "new":false,
+            "note":null
+        }),
+    );
+    assert_eq!(existing["state"], "existing");
+    assert_eq!(existing["space"], serde_json::to_value(direct).unwrap());
+
+    let proposed = value(
+        alice_client,
+        json!({
+            "op":"open-direct",
+            "template":pki.template(SpaceTemplate::Direct),
+            "peer":bob.principal,
+            "new":true,
+            "note":"new topic"
+        }),
+    );
+    assert_eq!(proposed["state"], "proposed");
+    let proposed_space: SpaceId = serde_json::from_value(proposed["space"].clone()).unwrap();
+    let proposed_invitation = proposed["invitation"].clone();
+
+    let group: SpaceId = serde_json::from_value(value(
+        alice_client,
+        json!({
+            "op":"create-space",
+            "template":pki.template(SpaceTemplate::Team),
+            "kind":SpaceKind::Group
+        }),
+    ))
+    .unwrap();
+    let invitation = value(
+        alice_client,
+        json!({"op":"invite", "space":group, "invitee":bob.principal}),
+    );
+    let offer = value(
+        bob_client,
+        json!({"op":"consider-invitation", "invitation":invitation}),
+    );
+    assert_eq!(offer["state"], "offer");
+    let pending = value(alice_client, json!({"op":"admit", "offer":offer["offer"]}));
+    let commit: OutboxId = serde_json::from_value(pending["commit"].clone()).unwrap();
+    rt.block_on(alice_driver.wait_accepted(commit, common::WAIT))
+        .unwrap();
+    let welcome = value(
+        alice_client,
+        json!({
+            "op":"welcome",
+            "space":pending["space"],
+            "admission_data":pending["admission_data"],
+            "commit":pending["commit"]
+        }),
+    );
+    let accepted: SpaceId = serde_json::from_value(value(
+        bob_client,
+        json!({"op":"accept-welcome", "welcome":welcome}),
+    ))
+    .unwrap();
+    assert_eq!(accepted, group);
+    rt.block_on(common::eventually(&bob.endpoint, || async {
+        bob.endpoint.create_space_locator(group).await.is_ok()
+    }));
+
+    let thread: ThreadId = serde_json::from_value(value(
+        alice_client,
+        json!({"op":"create-thread", "space":group, "title":"ABI thread"}),
+    ))
+    .unwrap();
+    let queued = call(
+        alice_client,
+        json!({"op":"send", "space":group, "thread":thread, "text":"ABI grammar"}),
+    );
+    assert_eq!(outcome(&queued), "durably-queued");
+    let outbox: OutboxId = serde_json::from_value(read(queued.value)).unwrap();
+    rt.block_on(alice_driver.wait_accepted(outbox, common::WAIT))
+        .unwrap();
+    let message: MessageRef =
+        serde_json::from_value(value(alice_client, json!({"op":"sent-ref", "id":outbox}))).unwrap();
+    rt.block_on(common::eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    }));
+    let received = value(bob_client, json!({"op":"receive", "message":message}));
+    assert_eq!(received["payload"]["text"]["text"], "ABI grammar");
+    assert!(value(bob_client, json!({"op":"acknowledge", "message":message}),).is_null());
+
+    let set_contact = |mut manifest: ConsentManifest, decision: ConsentDecision| {
+        manifest.version += 1;
+        manifest.base_version = Some(manifest.version - 1);
+        manifest.rules = manifest
+            .rules
+            .into_iter()
+            .map(|rule| {
+                if rule.action() == ConsentAction::Contact
+                    && *rule.subject() == ConsentSubject::Anyone
+                    && rule.scope() == ConsentScope::Global
+                {
+                    ConsentRule::new(
+                        rule.subject().clone(),
+                        rule.action(),
+                        decision,
+                        rule.ceiling(),
+                        rule.scope(),
+                        rule.expiry(),
+                        rule.reveal(),
+                        rule.bridge().cloned(),
+                        rule.derivative().cloned(),
+                    )
+                    .unwrap()
+                } else {
+                    rule
+                }
+            })
+            .collect();
+        manifest
+    };
+    let manifest = rt
+        .block_on(bob.endpoint.consent_manifest(bob.principal))
+        .unwrap()
+        .unwrap()
+        .statement;
+    let manifest = set_contact(manifest, ConsentDecision::Ask);
+    rt.block_on(bob.endpoint.configure_consent(Some(manifest), None))
+        .unwrap();
+    let held = value(
+        bob_client,
+        json!({"op":"consider-invitation", "invitation":proposed_invitation}),
+    );
+    assert_eq!(held["state"], "held");
+    let proposal = rt
+        .block_on(bob.endpoint.airlock())
+        .unwrap()
+        .into_iter()
+        .find(|item| item.space == proposed_space)
+        .unwrap()
+        .proposal;
+    let rendered = rt.block_on(bob.endpoint.proposal(proposal)).unwrap();
+    let projection = value(bob_client, json!({"op":"proposal", "id":proposal}));
+    assert_eq!(projection["text"], rendered.text);
+    assert_eq!(
+        projection["digest"],
+        serde_json::to_value(rendered.digest).unwrap()
+    );
+
+    let manifest = rt
+        .block_on(bob.endpoint.consent_manifest(bob.principal))
+        .unwrap()
+        .unwrap()
+        .statement;
+    let manifest = set_contact(manifest, ConsentDecision::Deny);
+    rt.block_on(bob.endpoint.configure_consent(Some(manifest), None))
+        .unwrap();
+    let denied = value(
+        alice_client,
+        json!({
+            "op":"open-direct",
+            "template":pki.template(SpaceTemplate::Direct),
+            "peer":bob.principal,
+            "new":true,
+            "note":null
+        }),
+    );
+    let declined = call(
+        bob_client,
+        json!({"op":"consider-invitation", "invitation":denied["invitation"]}),
+    );
+    let expected = rtk_types::Outcome::DeclinedByRecipientPolicy;
+    assert_eq!(outcome(&declined), expected.to_string());
+    assert_eq!(
+        declined.code,
+        u32::from(rtk_api::outcomes::exit_code(&expected))
+    );
+
+    success(rtk_free(alice_client));
+    success(rtk_free(bob_client));
+    rt.block_on(async {
+        alice_driver.close().await;
+        bob_driver.close().await;
+    });
+    drop(alice);
+    drop(bob);
 }
 
 #[test]
