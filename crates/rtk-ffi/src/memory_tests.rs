@@ -2,6 +2,8 @@
 //! These tests need no OS, crypto, SQLite, TLS or runtime and can run under Miri.
 use super::*;
 
+unsafe extern "C" fn noop(_: *mut c_void, _: u64) {}
+
 #[test]
 fn output_copy_checks_sizes_preserves_sentinels_and_rejects_stale_handles() {
     for data in [Vec::new(), b"a\0b".to_vec(), "UTF-8 ☃".as_bytes().to_vec()] {
@@ -61,4 +63,26 @@ fn null_oversize_utf8_and_json_inputs_never_form_invalid_references() {
         unsafe { rtk_stream_poll(0, 0, None, std::ptr::null_mut()) }.code,
         2
     );
+}
+
+#[test]
+fn real_oversize_inputs_and_results_are_rejected_before_access_or_commit() {
+    let bytes = vec![b' '; MAX_BYTES + 1];
+    // SAFETY: `bytes` owns the initialized range for this synchronous call.
+    assert_eq!(
+        unsafe { rtk_client_call(0, bytes.as_ptr(), bytes.len()) }.code,
+        2
+    );
+
+    let slot = handles::Reservation::new().unwrap();
+    let value = serde_json::Value::String("x".repeat(MAX_BYTES + 1));
+    assert_eq!(buffer(slot, value), Err(Outcome::Overloaded));
+}
+
+#[test]
+fn poll_wait_bounds_are_checked_before_handle_lookup() {
+    // SAFETY: The callback is a valid no-op and no context is dereferenced.
+    let result = unsafe { rtk_stream_poll(0, MAX_WAIT_MS + 1, Some(noop), std::ptr::null_mut()) };
+    assert_eq!(result.code, 2);
+    assert_eq!(&result.outcome[..result.outcome_len as usize], b"malformed");
 }

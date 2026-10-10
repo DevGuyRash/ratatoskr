@@ -14,7 +14,7 @@ use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, PrincipalId};
 use serde_json::json;
 use std::ffi::c_void;
 use std::sync::{
-    Arc,
+    Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -297,6 +297,89 @@ fn failed_connect_validation_keeps_the_connector_handle_available() {
     assert_eq!(outcome(&rtk_client_connect(0, connector)), "malformed");
     success(rtk_client_connect(client, connector));
     success(rtk_free(connector));
+    let duplicate = prepare_connector(rtk_sdk::WssConnector::new(
+        common::loopback_network(&ca, pki.clock.clone(), &[443]),
+        Destination::parse("wss://127.0.0.1:443/").unwrap(),
+        Limits::default(),
+    ))
+    .unwrap();
+    assert_eq!(
+        outcome(&rtk_client_connect(client, duplicate)),
+        "cas-conflict"
+    );
+    success(rtk_free(duplicate));
+    success(rtk_free(client));
+}
+
+#[test]
+fn abi_calls_inside_a_tokio_context_fail_before_driving_the_client() {
+    let rt = runtime();
+    let pki = common::system_pki();
+    let member = rt.block_on(common::Member::enroll(&pki, 873, PrincipalKind::Human));
+    let configuration = prepare_existing(member.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+    let result = rt.block_on(async { call(client, json!({"op":"device"})) });
+    assert_eq!(outcome(&result), "malformed");
+    success(rtk_free(client));
+}
+
+#[test]
+fn concurrent_client_calls_report_overloaded_while_one_operation_is_admitted() {
+    let rt = runtime();
+    let pki = common::system_pki();
+    let member = rt.block_on(common::Member::enroll(&pki, 874, PrincipalKind::Human));
+    let space = rt.block_on(member.endpoint.create_space(
+        pki.template(rtk_policy::SpaceTemplate::Solo),
+        rtk_sdk::SpaceKind::Solo,
+    ));
+    let space = space.unwrap();
+    let thread = rt
+        .block_on(member.endpoint.space_info(space))
+        .unwrap()
+        .main_thread;
+    let configuration = prepare_existing(member.endpoint.clone()).unwrap();
+    let client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+    let request = Arc::new(
+        serde_json::to_vec(&json!({
+            "op":"send",
+            "space":space,
+            "thread":thread,
+            "text":"x".repeat(MAX_BYTES - 2048)
+        }))
+        .unwrap(),
+    );
+    let mut saw_overloaded = false;
+    for _ in 0..8 {
+        let barrier = Arc::new(Barrier::new(3));
+        let first_barrier = barrier.clone();
+        let first_request = request.clone();
+        let first = std::thread::spawn(move || {
+            first_barrier.wait();
+            // SAFETY: The shared request owns initialized immutable bytes through this call.
+            unsafe { rtk_client_call(client, first_request.as_ptr(), first_request.len()) }
+        });
+        let second_barrier = barrier.clone();
+        let second_request = request.clone();
+        let second = std::thread::spawn(move || {
+            second_barrier.wait();
+            // SAFETY: The shared request owns initialized immutable bytes through this call.
+            unsafe { rtk_client_call(client, second_request.as_ptr(), second_request.len()) }
+        });
+        barrier.wait();
+        for result in [first.join().unwrap(), second.join().unwrap()] {
+            if outcome(&result) == "overloaded" {
+                saw_overloaded = true;
+            } else if result.value != 0 {
+                success(rtk_free(result.value));
+            }
+        }
+        if saw_overloaded {
+            break;
+        }
+    }
+    assert!(saw_overloaded, "the client admitted every concurrent call");
     success(rtk_free(client));
 }
 
