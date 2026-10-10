@@ -109,6 +109,25 @@ impl McpServer {
             reported(spec.id, outcome, spec.build_refusal_reason())
         } else {
             match &self.client {
+                Some(client) if spec.streaming => {
+                    match client
+                        .call_stream(spec, &bytes, Duration::from_secs(60))
+                        .await
+                    {
+                        Ok(responses) => {
+                            let values = responses
+                                .into_iter()
+                                .map(|bytes| {
+                                    serde_json::from_slice(&bytes).map_err(|_| {
+                                        (-32_700, "invalid daemon response".to_owned())
+                                    })
+                                })
+                                .collect::<Result<Vec<Value>, _>>()?;
+                            return Ok(tool_results(values));
+                        }
+                        Err(error) => reported(spec.id, error.outcome(), Some("local client")),
+                    }
+                }
                 Some(client) => match client.call(spec, &bytes, Duration::from_secs(60)).await {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|_| (-32_700, "invalid daemon response".to_owned()))?,
@@ -187,6 +206,34 @@ fn tool_result(value: Value) -> Value {
     json!({
         "content": [{"type": "text", "text": text}],
         "structuredContent": value,
+        "isError": is_error,
+    })
+}
+
+fn tool_results(values: Vec<Value>) -> Value {
+    let is_error = values.last().is_some_and(|value| {
+        value
+            .get("reply")
+            .and_then(|reply| reply.get("outcome"))
+            .and_then(Value::as_str)
+            .and_then(|text| text.parse::<Outcome>().ok())
+            .is_some_and(|outcome| {
+                let code = rtk_api::outcomes::exit_code(&outcome);
+                code != 0 && code != 8
+            })
+    });
+    let content = values
+        .iter()
+        .map(|value| {
+            json!({
+                "type": "text",
+                "text": serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "content": content,
+        "structuredContent": {"responses": values},
         "isError": is_error,
     })
 }
@@ -556,6 +603,32 @@ mod tests {
         let response = request(address, &bytes).await;
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 413"));
         task.abort();
+    }
+
+    #[test]
+    fn streaming_tool_results_keep_each_response_and_pending_is_not_an_error() {
+        let values = vec![
+            reported(
+                rtk_api::OperationId::StateWatch,
+                Outcome::DurablyQueued,
+                None,
+            ),
+            json!({
+                "operation": "state.watch",
+                "schema": "cli.json.state.watch/2",
+                "reply": {"status": "completed", "result": {}}
+            }),
+        ];
+        let result = tool_results(values);
+        assert_eq!(result["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            result["structuredContent"]["responses"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(result["isError"], false);
     }
 }
 

@@ -1262,6 +1262,7 @@ async fn stream_secret_plan_to(
     .map_err(|_| SurfaceError::TimedOut)?
 }
 
+#[cfg(test)]
 fn ingest_answer_outcome(answer: &IngestAnswer) -> Option<Outcome> {
     match answer {
         IngestAnswer::Refused(outcome) => Some(outcome.clone()),
@@ -1462,15 +1463,26 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     };
-    let body = match client
-        .call(
-            operation.spec(),
-            &invocation.arguments,
-            Duration::from_secs(cli.timeout_seconds.max(1)),
-        )
-        .await
-    {
-        Ok(body) => body,
+    let bodies = if operation.spec().streaming {
+        client
+            .call_stream(
+                operation.spec(),
+                &invocation.arguments,
+                Duration::from_secs(cli.timeout_seconds.max(1)),
+            )
+            .await
+    } else {
+        client
+            .call(
+                operation.spec(),
+                &invocation.arguments,
+                Duration::from_secs(cli.timeout_seconds.max(1)),
+            )
+            .await
+            .map(|body| vec![body])
+    };
+    let bodies = match bodies {
+        Ok(bodies) => bodies,
         Err(error) => {
             let value = reported(operation, error.outcome(), Some("local client"));
             emit_line(render(&value, cli.json));
@@ -1480,41 +1492,50 @@ where
             return response_exit_code(&value);
         }
     };
-    let mut value: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            let value = reported(
-                operation,
-                Outcome::OutcomeUnknown { reason: None },
-                Some("response"),
-            );
-            emit_line(render(&value, cli.json));
-            if let Some(lease) = lease {
-                lease.shutdown().await;
+    let mut exit_code = 0;
+    for body in bodies {
+        let mut value: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                let value = reported(
+                    operation,
+                    Outcome::OutcomeUnknown { reason: None },
+                    Some("response"),
+                );
+                emit_line(render(&value, cli.json));
+                if let Some(lease) = lease {
+                    lease.shutdown().await;
+                }
+                return response_exit_code(&value);
             }
-            return response_exit_code(&value);
-        }
-    };
-    if operation == OperationId::SecretPut
-        && value["reply"]["status"] == "completed"
-        && let Some(secret_value) = invocation.secret_value.take()
-        && let Ok(plan) =
-            serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
-    {
-        match stream_secret_plan(secret_value, &plan).await {
-            Ok(answer) => {
-                if let Err(error) = apply_ingest_answer(&mut value, answer) {
-                    value = reported(operation, error.outcome(), Some("custodian ingestion"));
+        };
+        if operation == OperationId::SecretPut
+            && value["reply"]["status"] == "completed"
+            && let Some(secret_value) = invocation.secret_value.take()
+            && let Ok(plan) =
+                serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+        {
+            match stream_secret_plan(secret_value, &plan).await {
+                Ok(answer) => {
+                    if let Err(error) = apply_ingest_answer(&mut value, answer) {
+                        value = reported(operation, error.outcome(), Some("custodian ingestion"));
+                    }
+                }
+                Err(error) => {
+                    value = reported(operation, error.outcome(), Some("custodian ingestion"))
                 }
             }
-            Err(error) => value = reported(operation, error.outcome(), Some("custodian ingestion")),
+        }
+        emit_line(render(&value, cli.json));
+        let code = response_exit_code(&value);
+        if code != 0 {
+            exit_code = code;
         }
     }
-    emit_line(render(&value, cli.json));
     if let Some(lease) = lease {
         lease.shutdown().await;
     }
-    response_exit_code(&value)
+    exit_code
 }
 
 #[cfg(test)]

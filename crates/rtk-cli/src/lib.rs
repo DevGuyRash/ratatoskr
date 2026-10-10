@@ -11,7 +11,7 @@ use http::{HeaderValue, Request as HttpRequest, header};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use rtk_api::{Operation, OperationId, OperationSpec};
+use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
 use std::{
     io::{self, IsTerminal as _},
@@ -230,6 +230,102 @@ impl SurfaceClient {
             // owned driver task aborts the connection cleanly; it must not wait for peer close.
             drop(driver_task);
             Ok(body)
+        };
+        tokio::time::timeout(deadline, exchange)
+            .await
+            .map_err(|_| SurfaceError::TimedOut)?
+    }
+
+    /// Execute a streaming catalogue operation and collect each validated response envelope.
+    /// The stream ends only on the catalogue's explicit `end` event; EOF before that is unknown.
+    pub async fn call_stream(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<Vec<u8>>, SurfaceError> {
+        if !spec.streaming {
+            return self
+                .call(spec, arguments, deadline)
+                .await
+                .map(|body| vec![body]);
+        }
+        spec.decode_request(arguments)
+            .map_err(|error| match error.outcome() {
+                Outcome::BoundViolated { parameter } => SurfaceError::BoundViolated(parameter),
+                _ => SurfaceError::Malformed,
+            })?;
+        let exchange = async {
+            let socket = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|_| SurfaceError::TargetUnavailable)?;
+            let peer =
+                rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+            if peer.uid != self.expected_uid {
+                return Err(SurfaceError::Authentication);
+            }
+            let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
+                .await
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            let authorization = HeaderValue::from_str(&self.authorization)
+                .map_err(|_| SurfaceError::Authentication)?;
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri(spec.path())
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, authorization)
+                .body(Full::new(Bytes::copy_from_slice(arguments)))
+                .map_err(|_| SurfaceError::Malformed)?;
+            let driver_task = DriverTask(Some(tokio::spawn(async move {
+                let _ = driver.await;
+            })));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            if response.status() != http::StatusCode::OK {
+                return Err(match response.status().as_u16() {
+                    400 | 413 => SurfaceError::Malformed,
+                    401 | 403 => SurfaceError::Authentication,
+                    _ => SurfaceError::OutcomeUnknown,
+                });
+            }
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            if !content_type.starts_with("text/event-stream") {
+                return Err(SurfaceError::OutcomeUnknown);
+            }
+            let mut decoder = SseDecoder::new();
+            let mut responses = Vec::new();
+            let mut incoming = response.into_body();
+            while let Some(frame) = incoming.frame().await {
+                let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
+                if let Ok(data) = frame.into_data() {
+                    for event in decoder
+                        .push(&data)
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?
+                    {
+                        match event.event.as_str() {
+                            "response" => {
+                                spec.validate_response(event.data.as_bytes())
+                                    .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                                responses.push(event.data.into_bytes());
+                            }
+                            "end" if event.data.trim() == "{}" => {
+                                drop(driver_task);
+                                return Ok(responses);
+                            }
+                            _ => return Err(SurfaceError::OutcomeUnknown),
+                        }
+                    }
+                }
+            }
+            Err(SurfaceError::OutcomeUnknown)
         };
         tokio::time::timeout(deadline, exchange)
             .await
@@ -654,5 +750,58 @@ mod tests {
             read_secret_value_with_capacity(Some(&path), Some(3)),
             Err(SurfaceError::Malformed)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_surface_client_reads_each_sse_response_until_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let response = rtk_api::ops::StateWatch::response(rtk_api::dto::Reply::Completed {
+            result: rtk_api::dto::StateValue {
+                space: rtk_types::SpaceId::from_bytes([1; 16]),
+                register: "status".to_owned(),
+                seq: rtk_types::Seq(1),
+                author: rtk_types::PrincipalId::from_bytes([2; 16]),
+                value: b"ready".to_vec(),
+            },
+        })
+        .unwrap();
+        let json = serde_json::to_string(&response).unwrap();
+        let body = format!("event: response\ndata: {json}\n\nevent: end\ndata: {{}}\n\n");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+        let client =
+            SurfaceClient::new(&socket_path, nix::unistd::geteuid().as_raw(), "Bearer test");
+        let request = rtk_api::dto::StateReadRequest {
+            space: rtk_types::SpaceId::from_bytes([1; 16]),
+            register: "status".to_owned(),
+            after: None,
+            limit: 1,
+        };
+        let responses = client
+            .call_stream(
+                rtk_api::ops::StateWatch::spec(),
+                &serde_json::to_vec(&request).unwrap(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let _: rtk_api::dto::Response<rtk_api::dto::StateValue> =
+            serde_json::from_slice(&responses[0]).unwrap();
+        server.await.unwrap();
     }
 }
