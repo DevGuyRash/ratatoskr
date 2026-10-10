@@ -2,13 +2,12 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use tokio::net::TcpSocket;
 
 use tempfile::TempDir;
+use tokio::net::TcpSocket;
 use tokio::process::Command;
 use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::{Client, Config, NoTls};
