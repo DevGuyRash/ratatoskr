@@ -530,6 +530,75 @@ async fn scenario(mut env: Env) {
     config.declaration = declaration;
     json(&path("config.json"), &config);
     let child = start(&path("config.json")).await;
+    stop(child).await;
+    let inventory_reader = state.path().join("inventory-reader");
+    std::fs::create_dir(&inventory_reader).unwrap();
+    std::fs::copy(
+        state.path().join("endpoint.db"),
+        inventory_reader.join("endpoint.db"),
+    )
+    .unwrap();
+    std::fs::copy(state.path().join("now"), inventory_reader.join("now")).unwrap();
+    std::fs::copy(
+        state.path().join("endpoint-keys/machine.key"),
+        inventory_reader.join("machine-key"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        state.path().join("endpoint-keys/keys"),
+        inventory_reader.join("keys"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        state.path().join("endpoint-keys/keys.params"),
+        inventory_reader.join("keys.params"),
+    )
+    .unwrap();
+    let (gateway_endpoint, _) = sdk::process::open(&inventory_reader).await;
+    let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
+    assert_eq!(inventories.len(), 1);
+    let inventory = &inventories[0];
+    let destinations = &inventory.declaration.statement.destinations;
+    assert_eq!(destinations.len(), 7);
+    assert!(destinations.iter().any(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Gateway
+        )
+    }));
+    assert!(destinations.iter().any(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::SecretCustodian {
+                class: rtk_types::CustodianClass::Sc3
+            }
+        )
+    }));
+    assert!(destinations.iter().any(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Bridge {
+                mode: rtk_proto::BridgeMode::Mirror,
+                ref platform
+            } if platform == "A2A"
+        )
+    }));
+    assert!(destinations.iter().any(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Delegate {
+                class: rtk_types::DelegateClass::Gd
+            }
+        )
+    }));
+    assert!(destinations.iter().any(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::FetchService
+        )
+    }));
+    assert!(inventory.host_parties.is_empty());
+    let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
     let root = http(&network, format!("{origin}/"), None, None, None).await;
     assert_eq!(root.status, 200);

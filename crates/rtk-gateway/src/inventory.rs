@@ -1,5 +1,5 @@
 //! Publish the gateway, its custodian, A2A adapter, delegates and known services to each space.
-use crate::{Error, Gateway, Result};
+use crate::{Declaration, Error, Gateway, Result};
 use rtk_sdk::services::{
     labels::inventory::{Destination, DestinationId, DestinationKind, Placement},
     proto::BridgeMode,
@@ -15,6 +15,13 @@ fn destination(name: String, kind: DestinationKind, placement: Placement) -> Res
     };
     value.id = value.expected_id().map_err(|e| Error::from(e.outcome()))?;
     Ok(value)
+}
+fn host_parties(declaration: &Declaration) -> BTreeSet<OperatingParty> {
+    if declaration.gateway().independent() {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from([declaration.operator.clone()])
+    }
 }
 impl Gateway {
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
@@ -82,11 +89,7 @@ impl Gateway {
                     destinations.insert(value.id, value);
                 }
             }
-            let host_parties = if self.declaration.gateway().independent() {
-                BTreeSet::new()
-            } else {
-                BTreeSet::from([self.declaration.operator.clone()])
-            };
+            let host_parties = host_parties(&self.declaration);
             let id = self
                 .endpoint
                 .publish_gateway_inventory(
@@ -101,5 +104,61 @@ impl Gateway {
         }
         self.broker.register_gateway_state().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_parties;
+    use crate::Declaration;
+    use rtk_types::{OperatingParty, PrincipalId, Timestamp};
+    use std::collections::BTreeSet;
+
+    fn declaration(
+        operator: &str,
+        infrastructure: &str,
+        host_operator: &str,
+        host_infrastructure: &str,
+    ) -> Declaration {
+        Declaration {
+            principal: PrincipalId::from_bytes([1; 16]),
+            operator: operator.parse::<OperatingParty>().unwrap(),
+            infrastructure: infrastructure.into(),
+            host_operator: host_operator.parse::<OperatingParty>().unwrap(),
+            host_infrastructure: host_infrastructure.into(),
+            custodian_operator: operator.parse().unwrap(),
+            at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn host_operated_declarations_name_the_host_party() {
+        assert!(
+            host_parties(&declaration(
+                "gateway",
+                "gateway account",
+                "host",
+                "host account"
+            ))
+            .is_empty()
+        );
+        assert_eq!(
+            host_parties(&declaration(
+                "host",
+                "gateway account",
+                "host",
+                "host account"
+            )),
+            BTreeSet::from(["host".parse::<OperatingParty>().unwrap()])
+        );
+        assert_eq!(
+            host_parties(&declaration(
+                "gateway",
+                "host account",
+                "host",
+                "host account"
+            )),
+            BTreeSet::from(["gateway".parse::<OperatingParty>().unwrap()])
+        );
     }
 }

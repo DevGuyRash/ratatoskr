@@ -108,6 +108,19 @@ where
     assert_eq!(prepared.author, member.principal);
     assert_eq!(prepared.thread, thread);
     assert_eq!(prepared.reply_to, None);
+    let host_recipients = GatewayRecipients {
+        gateway: rtk_policy::GatewayDeclaration {
+            operator: Some("host operator".into()),
+            infrastructure: Some("host infrastructure".into()),
+            host_independent: false,
+        },
+        services: recipients.services.clone(),
+    };
+    let host_error = match delegate.prepare_read(message, host_recipients).await {
+        Ok(_) => panic!("host-operated gateway read escaped the host export gate"),
+        Err(error) => error,
+    };
+    assert_eq!(host_error.outcome(), Outcome::PolicyDenied);
     let wrong_reference = rtk_types::MessageRef {
         header_digest: HeaderDigest::from_bytes([91; 32]),
         ..message
