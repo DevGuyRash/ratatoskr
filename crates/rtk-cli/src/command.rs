@@ -1030,6 +1030,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         return response_exit_code(&value);
     }
     let mut scenarios = Vec::new();
+    let mut failures = Vec::new();
     let seeds = args.seed.map_or_else(
         || (0..args.seeds).map(u64::from).collect(),
         |seed| vec![seed],
@@ -1053,13 +1054,30 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 && report.evidence == EvidenceStatus::Rehearsed
                 && report.checks.iter().all(|(_, ok)| *ok)
                 && !report.checks.is_empty();
+            let scenario_id = report.id.clone();
             scenarios.push(rtk_api::dto::ScenarioResult {
-                scenario: report.id,
+                scenario: scenario_id.clone(),
                 seed,
                 passed,
                 trace: None,
                 outcome: (!passed).then_some(Outcome::Failed),
             });
+            if !passed {
+                let failed_checks = report
+                    .checks
+                    .iter()
+                    .filter(|(_, ok)| !*ok)
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                let detail = if !report.missing.is_empty() {
+                    report.missing.join("; ")
+                } else if !failed_checks.is_empty() {
+                    format!("failed checks: {}", failed_checks.join(", "))
+                } else {
+                    "no rehearsed checks".to_owned()
+                };
+                failures.push(format!("{} seed {}: {}", scenario_id, seed, detail));
+            }
         }
     }
     if scenarios.is_empty() {
@@ -1081,7 +1099,10 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             result: Some(result),
             proposal_id: None,
             retry_after: None,
-            reason: Some("rehearsal did not fully pass".to_owned()),
+            reason: Some(format!(
+                "rehearsal did not fully pass: {}",
+                failures.join(" | ")
+            )),
         })
     }
     .ok()

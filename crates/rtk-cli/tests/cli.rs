@@ -37,3 +37,18 @@ fn missing_api_token_matches_mcp_policy_denial() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["reply"]["outcome"], "policy-denied");
 }
+
+#[test]
+fn rehearsal_failure_reports_seed_and_missing_prerequisite() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let output = Command::new(binary)
+        .args(["--json", "rehearse", "--scenario", "H-CNT-2", "--seed", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "failed");
+    let reason = value["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("H-CNT-2 seed 1"));
+    assert!(reason.contains("Federation coordinator"));
+}
