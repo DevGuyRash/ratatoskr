@@ -56,11 +56,14 @@ fn pending_server_ports_are_distinct_across_processes() {
         }
     }
     let mut children = Vec::new();
+    let mut tempdirs = Vec::new();
     let mut ports: Vec<_> = (0..32).map(|_| free_port()).collect();
     for _ in 0..4 {
+        let tempdir = tempfile::tempdir().unwrap();
         let mut child = Probe(
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "lease_probe", "--ignored", "--nocapture"])
+                .env("TMPDIR", tempdir.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -85,6 +88,7 @@ fn pending_server_ports_are_distinct_across_processes() {
             }
         }
         children.push((child, output));
+        tempdirs.push(tempdir);
     }
     // Every child is still alive and none of its future servers is listening yet.
     assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), ports.len());

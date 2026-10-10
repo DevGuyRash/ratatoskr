@@ -1,6 +1,5 @@
 //! Free loopback TCP ports for servers that must be told their port up front.
 
-#[cfg(not(target_os = "linux"))]
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::{Mutex, PoisonError};
@@ -23,7 +22,7 @@ use std::sync::{Mutex, PoisonError};
 pub fn free_port() -> u16 {
     #[cfg(target_os = "linux")]
     {
-        leased_port()
+        leased_port().unwrap_or_else(unleased_port)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -31,7 +30,6 @@ pub fn free_port() -> u16 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 fn unleased_port() -> u16 {
     static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
@@ -54,43 +52,63 @@ fn unleased_port() -> u16 {
 /// Linux subprocess fixtures cannot inherit a listener, so lease a server port outside the
 /// automatic client-port range. Keep the lease through restarts as well as initial startup.
 #[cfg(target_os = "linux")]
-fn leased_port() -> u16 {
+fn leased_port() -> Option<u16> {
+    use rand_core::{OsRng, RngCore};
     use std::collections::BTreeMap;
     use std::fs::{File, OpenOptions, TryLockError};
+    use std::os::unix::fs::MetadataExt;
+
     static LEASES: Mutex<BTreeMap<u16, File>> = Mutex::new(BTreeMap::new());
 
     let mut leases = LEASES.lock().unwrap_or_else(PoisonError::into_inner);
-    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .expect("read Linux automatic client-port range");
-    let bounds: Vec<u16> = range
-        .split_whitespace()
-        .map(|value| value.parse().expect("port bound"))
-        .collect();
-    let [first, last] = bounds.as_slice() else {
-        panic!("invalid Linux client-port range")
-    };
-    let directory = std::env::temp_dir().join("rtk-testkit-port-leases");
-    std::fs::create_dir_all(&directory).expect("create test port lease directory");
-    for port in 10_000..=u16::MAX {
-        if (*first..=*last).contains(&port) || leases.contains_key(&port) {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+    let mut bounds = range.split_whitespace();
+    let first = bounds.next()?.parse::<u16>().ok()?;
+    let last = bounds.next()?.parse::<u16>().ok()?;
+    if bounds.next().is_some() || first > last {
+        return None;
+    }
+
+    // Do not key coordination to TMPDIR: concurrent test runners commonly use distinct
+    // temporary roots while sharing the loopback network namespace.
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let directory = std::path::Path::new("/tmp").join(format!("rtk-testkit-port-leases-{uid}"));
+    std::fs::create_dir_all(&directory).ok()?;
+
+    const FIRST_SERVER_PORT: u32 = 10_000;
+    const LAST_SERVER_PORT: u32 = u16::MAX as u32;
+    let span = LAST_SERVER_PORT - FIRST_SERVER_PORT + 1;
+    let mut rng = OsRng;
+    let mut random = [0u8; 4];
+    let offset = if rng.try_fill_bytes(&mut random).is_ok() {
+        u32::from_ne_bytes(random)
+    } else {
+        std::process::id()
+    } % span;
+    for step in 0..span {
+        let port = (FIRST_SERVER_PORT + (offset + step) % span) as u16;
+        if (first..=last).contains(&port) || leases.contains_key(&port) {
             continue;
         }
-        let lease = OpenOptions::new()
+        let lease = match OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(directory.join(port.to_string()))
-            .expect("open test port lease");
+        {
+            Ok(lease) => lease,
+            Err(_) => continue,
+        };
         match lease.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => continue,
-            Err(TryLockError::Error(error)) => panic!("lock test port {port}: {error}"),
+            Err(TryLockError::Error(_)) => continue,
         }
         if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
             leases.insert(port, lease);
-            return port;
+            return Some(port);
         }
     }
-    panic!("no unused loopback server port outside the client-port range");
+    None
 }
