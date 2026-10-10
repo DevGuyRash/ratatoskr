@@ -1165,9 +1165,9 @@ async fn stream_secret_plan(
     plan: &SecretIngestPlan,
 ) -> Result<Option<Outcome>, SurfaceError> {
     tokio::time::timeout(Duration::from_secs(60), async move {
-        let Some(token) = std::env::var_os("RTK_CUSTODIAN_TOKEN") else {
-            return Err(SurfaceError::TargetUnavailable);
-        };
+        let token = std::env::var("RTK_CUSTODIAN_TOKEN")
+            .map(Zeroizing::new)
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
         let trusted_socket = std::env::var_os("RTK_CUSTODIAN_SOCKET")
             .map(PathBuf::from)
             .ok_or(SurfaceError::TargetUnavailable)?;
@@ -1177,7 +1177,6 @@ async fn stream_secret_plan(
         let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
             .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
             .ok_or(SurfaceError::TargetUnavailable)?;
-        let token = Zeroizing::new(token.to_string_lossy().into_owned());
         let socket = tokio::net::UnixStream::connect(&trusted_socket)
             .await
             .map_err(|_| SurfaceError::TargetUnavailable)?;
