@@ -6,6 +6,38 @@ fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value>
     crate::api::reported(operation, outcome, None, None)
 }
 
+fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
+    use rtk_proto::ControllerStatementBody;
+    matches!(
+        (operation, body),
+        (
+            OperationId::ConsentLoosen,
+            ControllerStatementBody::ConsentLoosen(_)
+        ) | (
+            OperationId::ConsentReplace,
+            ControllerStatementBody::ConsentReplace(_)
+        ) | (
+            OperationId::ConsentBridgeOptIn,
+            ControllerStatementBody::BridgeOptIn { .. }
+        ) | (
+            OperationId::ConsentAnswer,
+            ControllerStatementBody::AskAnswer { .. }
+        ) | (
+            OperationId::ConsentDerivativeRelax,
+            ControllerStatementBody::DerivativeRelax { .. }
+        ) | (
+            OperationId::ControllerChange,
+            ControllerStatementBody::ControllerChange { .. }
+        ) | (
+            OperationId::ControllerVeto,
+            ControllerStatementBody::Veto { .. }
+        ) | (
+            OperationId::ControllerRevert,
+            ControllerStatementBody::ControllerChange { .. }
+        )
+    )
+}
+
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -61,24 +93,33 @@ pub async fn dispatch(
                     rtk_sdk::AndonScope::Principal(principal)
                 }
                 rtk_proto::AndonScope::Thread(_) => {
-                    return governance_refused(operation, Outcome::PolicyDenied);
+                    return governance_refused(operation, Outcome::TargetUnavailable);
                 }
             };
-            let andon = match input.control {
-                rtk_proto::AndonControl::PauseDispatch => rtk_sdk::Andon {
-                    pause_dispatch: input.raised,
-                    stop_execution: false,
-                },
-                rtk_proto::AndonControl::StopExecution => rtk_sdk::Andon {
-                    pause_dispatch: false,
-                    stop_execution: input.raised,
-                },
-            };
+            // The two controls are independent. Read the current record and change only the
+            // addressed bit so releasing dispatch does not release an execution stop (or vice
+            // versa).
+            let mut andon = endpoint
+                .endpoint()
+                .andons(input.space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .find(|(held, _)| *held == scope)
+                .map(|(_, value)| value)
+                .unwrap_or_default();
+            match input.control {
+                rtk_proto::AndonControl::PauseDispatch => andon.pause_dispatch = input.raised,
+                rtk_proto::AndonControl::StopExecution => andon.stop_execution = input.raised,
+            }
             endpoint
                 .endpoint()
                 .andon(input.space, scope, andon)
                 .await
                 .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::Interrupt, Request::Interrupt(input)) => {
@@ -152,22 +193,24 @@ pub async fn dispatch(
             };
             let mut roles = Vec::new();
             for space in spaces {
-                let view = endpoint
+                for role in endpoint
                     .endpoint()
-                    .authority_view(space, endpoint.principal())
+                    .role_records(space)
                     .await
-                    .map_err(domain)?;
-                roles.push(role_view(space, "default", view));
+                    .map_err(domain)?
+                {
+                    roles.push(role_view(role));
+                }
             }
             crate::api::completed(operation, super::thread::page(roles, &input)?)
         }
         (OperationId::RoleGet, Request::RoleGet(input)) => {
-            let view = endpoint
+            let role = endpoint
                 .endpoint()
-                .authority_view(input.space, endpoint.principal())
+                .role_record(input.space, input.role)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(operation, role_view(input.space, &input.role, view))
+            crate::api::completed(operation, role_view(role))
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
             let holder = if input.principal == endpoint.principal() {
@@ -223,10 +266,30 @@ pub async fn dispatch(
                 },
             )
         }
-        (OperationId::GrantList, Request::GrantList(input)) => crate::api::completed(
-            operation,
-            super::thread::page(Vec::<rtk_api::dto::GrantView>::new(), &input)?,
-        ),
+        (OperationId::GrantList, Request::GrantList(input)) => {
+            let spaces = match input.space {
+                Some(space) => vec![space],
+                None => endpoint.endpoint().spaces().await.map_err(domain)?,
+            };
+            let mut views = Vec::new();
+            for space in spaces {
+                for record in endpoint
+                    .endpoint()
+                    .grant_records(space)
+                    .await
+                    .map_err(domain)?
+                {
+                    views.push(rtk_api::dto::GrantView {
+                        principal: record.principal,
+                        rights: record.rights.into_iter().collect(),
+                        expiry: record.expiry,
+                        capability_ref: rtk_api::dto::Rce::new(&record.capability)
+                            .map_err(|_| Error::malformed("capability reference"))?,
+                    });
+                }
+            }
+            crate::api::completed(operation, super::thread::page(views, &input)?)
+        }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, input).await,
         (OperationId::JoinApprove, Request::JoinApprove(input)) => {
             join_approve(&endpoint, input).await
@@ -288,6 +351,9 @@ pub async fn dispatch(
                 .statement
                 .decode()
                 .map_err(|_| Error::malformed("controller statement"))?;
+            if !statement_matches(operation, &statement.statement.body) {
+                return crate::api::reported(operation, Outcome::Malformed, None, None);
+            }
             let result = endpoint
                 .endpoint()
                 .apply_controller_statement(statement)
@@ -319,17 +385,13 @@ pub async fn dispatch(
     }
 }
 
-fn role_view(
-    space: rtk_types::SpaceId,
-    role: &str,
-    view: rtk_sdk::AuthorityView,
-) -> rtk_api::dto::RoleView {
+fn role_view(role: rtk_sdk::RoleRecord) -> rtk_api::dto::RoleView {
     rtk_api::dto::RoleView {
-        space,
-        role: role.to_owned(),
-        version: view.generation,
-        rights: view.rights.into_iter().collect(),
-        parents: Vec::new(),
+        space: role.space,
+        role: role.role,
+        version: role.version,
+        rights: role.rights.into_iter().collect(),
+        parents: role.parents,
     }
 }
 
@@ -339,7 +401,7 @@ async fn role_write(
     input: rtk_api::dto::RoleWriteRequest,
     mutation: rtk_sdk::RoleMutation,
 ) -> Result<Value> {
-    let result = endpoint
+    endpoint
         .endpoint()
         .write_role(
             input.space,
@@ -352,16 +414,12 @@ async fn role_write(
         )
         .await
         .map_err(domain)?;
-    crate::api::completed(
-        operation,
-        rtk_api::dto::RoleView {
-            space: input.space,
-            role: input.role,
-            version: result.generation,
-            rights: result.rights.into_iter().collect(),
-            parents: Vec::new(),
-        },
-    )
+    let role = endpoint
+        .endpoint()
+        .role_record(input.space, input.role)
+        .await
+        .map_err(domain)?;
+    crate::api::completed(operation, role_view(role))
 }
 
 async fn narrow_manifest(
@@ -621,7 +679,7 @@ async fn join_requester_flow(
     space: rtk_types::SpaceId,
     request: rtk_types::RequestId,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(14 * 24 * 60 * 60);
     let mut offer_sent = false;
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(bytes)) = client
@@ -684,7 +742,7 @@ async fn join_approver_flow(
     request: rtk_types::RequestId,
     requester: rtk_types::PrincipalId,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(14 * 24 * 60 * 60);
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(bytes)) = client
             .join_request(

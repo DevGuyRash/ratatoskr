@@ -353,6 +353,12 @@ pub(crate) fn apply_sequenced(
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
+            crate::governance::ROLE_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
             space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
                 ctx,

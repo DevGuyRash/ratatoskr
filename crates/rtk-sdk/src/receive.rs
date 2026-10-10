@@ -520,18 +520,46 @@ pub(crate) fn operation_authority(
     let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
-    let verification = verify_capability(
-        registry,
-        &token,
-        record.policy.capability_root,
-        ctx.now,
-        operation,
-        &audience,
-        holder.to_bytes(),
-        &revoked,
-        revocation_as_of,
-    )
-    .map_err(|e| e.outcome())?;
+    // Grants are issued to a principal but remain holder-bound. A principal may have more than
+    // one active device, so accept the token when its concrete holder is any current device of
+    // that principal. No principal-level authority is inferred from a failed candidate.
+    let mut holders = vec![holder];
+    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal).map_err(|e| e.outcome())? {
+        let device_set = principal_facts
+            .device_set(ctx.now)
+            .map_err(|e| e.outcome())?;
+        for key in device_set.active_device_keys() {
+            if !holders.contains(&key) {
+                holders.push(key);
+            }
+        }
+    }
+    let mut verification = None;
+    let mut last_error = None;
+    for candidate in holders {
+        match verify_capability(
+            registry,
+            &token,
+            record.policy.capability_root,
+            ctx.now,
+            operation,
+            &audience,
+            candidate.to_bytes(),
+            &revoked,
+            revocation_as_of,
+        ) {
+            Ok(value) => {
+                verification = Some(value);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let verification = verification.ok_or_else(|| {
+        last_error
+            .map(|error| error.outcome())
+            .unwrap_or(Outcome::PolicyDenied)
+    })?;
     let role_rights = record.policy.rights_of(sender.principal);
     let defaults = crate::authority::AuthorityRules::default();
     let rules = record
@@ -1350,7 +1378,7 @@ fn foreign_delivery(
         message,
     )?];
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
         Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),

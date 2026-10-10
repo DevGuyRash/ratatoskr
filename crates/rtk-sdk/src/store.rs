@@ -96,6 +96,12 @@ pub(crate) mod kind {
     pub const CONTROLLER_STATEMENT: &str = "controller-statement";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
+    /// Metadata for capabilities issued through the governance surface.
+    pub const GRANT: &str = "grant";
+    /// Committed role documents, keyed by space and role name.
+    pub const ROLE: &str = "role";
+    /// Role documents queued locally before their control message is sequenced.
+    pub const ROLE_PENDING: &str = "role-pending";
     /// Controller-approved derivative relaxations.
     pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";

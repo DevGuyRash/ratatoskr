@@ -4,23 +4,23 @@
 //! capability and controller checks in the SDK transaction that owns the endpoint state.  The
 //! daemon maps its DTOs to these typed methods and never edits governance records itself.
 
-use crate::authority::AuthorityRules;
 use crate::endpoint::Ctx;
 use crate::space::{self, SpaceRecord};
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
-use rtk_crypto::VerifyingKey;
+use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_identity::{ControllerEvaluation, PendingChange};
 use rtk_policy::{GrantTarget, Right, ScopedGrant};
 use rtk_proto::{
     CapabilityRef, ConsentManifest, ControllerSet, ControllerStatementBody,
     SignedControllerStatement,
 };
-use rtk_types::{DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Which role mutation the caller requested.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoleMutation {
     /// Add a role at the next authority generation.
     Create,
@@ -30,6 +30,41 @@ pub enum RoleMutation {
     ReplaceAuthority,
 }
 
+/// The durable role projection used by the governance API. Role rights are separate from every
+/// member's authority snapshot: editing a named role never rewrites the editor's own rights.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRecord {
+    pub space: SpaceId,
+    pub role: String,
+    pub version: Generation,
+    pub rights: BTreeSet<Right>,
+    pub parents: Vec<String>,
+    pub expires: Option<Timestamp>,
+    pub editor: PrincipalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RoleUpdate {
+    space: SpaceId,
+    editor: PrincipalId,
+    issuer: DeviceId,
+    generation: Generation,
+    role: String,
+    version: Generation,
+    rights: BTreeSet<Right>,
+    parents: Vec<String>,
+    expires: Option<Timestamp>,
+    mutation: RoleMutation,
+}
+
+impl rtk_proto::Statement for RoleUpdate {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.role-update", KeyClass::Device)
+    }
+}
+
+pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role";
+
 /// The result of an authority write.  The returned projection is metadata only; the signed
 /// authority snapshot is carried by the normal SDK outbox and becomes effective when sequenced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +73,20 @@ pub struct AuthorityWrite {
     pub generation: Generation,
     /// The effective rights in the new snapshot.
     pub rights: BTreeSet<Right>,
+}
+
+/// Endpoint-local metadata for one issued grant. The credential remains a typed capability
+/// reference; this record is the durable index used by `grant.list` and revocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub space: SpaceId,
+    pub principal: PrincipalId,
+    pub rights: BTreeSet<Right>,
+    pub expiry: Timestamp,
+    pub capability: CapabilityRef,
+    pub thread: Option<rtk_types::ThreadId>,
+    pub request: Option<rtk_types::RequestId>,
+    pub revoked: bool,
 }
 
 /// The result of a controller statement.
@@ -105,8 +154,8 @@ impl Endpoint {
         role: String,
         expected: Generation,
         rights: BTreeSet<Right>,
-        _parents: Vec<String>,
-        _expires: Option<Timestamp>,
+        parents: Vec<String>,
+        expires: Option<Timestamp>,
         mutation: RoleMutation,
     ) -> Result<AuthorityWrite> {
         self.run_changed(move |ctx| {
@@ -115,6 +164,7 @@ impl Endpoint {
             }
             let record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let required = match mutation {
                 RoleMutation::Create => "role:create",
                 RoleMutation::Edit => "role:edit",
@@ -124,18 +174,73 @@ impl Endpoint {
             if record.policy.generation != expected {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
-            let old = record.policy.rights_of(principal);
-            let rules = AuthorityRules {
-                rights: Some(rights.clone()),
-                ..AuthorityRules::default()
+            validate_role_fields(ctx, space, &role, &parents, expires)?;
+            let prior = role_record(ctx, space, &role)?;
+            let version = match mutation {
+                RoleMutation::Create if prior.is_some() => {
+                    return Err(SdkError::Outcome(Outcome::CasConflict));
+                }
+                RoleMutation::Create => Generation(1),
+                RoleMutation::Edit | RoleMutation::ReplaceAuthority => prior
+                    .as_ref()
+                    .map(|record| Generation(record.version.0.saturating_add(1)))
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?,
             };
-            let generation = queue_authority(ctx, record, principal, rules)?;
-            // A replacement authority is an explicit policy decision, never a silent mutation
-            // of an existing delegation chain.  The generation check above is the CAS boundary;
-            // the signed snapshot carries the new generation to every member.
-            let _ = mutation;
-            let _ = old;
-            Ok(AuthorityWrite { generation, rights })
+            if ctx.tx.exists(kind::ROLE_PENDING, &role_key(space, &role))? {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            let generation = Generation(
+                record
+                    .policy
+                    .generation
+                    .0
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            );
+            let update = RoleUpdate {
+                space,
+                editor: principal,
+                issuer: ctx.inner.device,
+                generation,
+                role: role.clone(),
+                version,
+                rights: rights.clone(),
+                parents: parents.clone(),
+                expires,
+                mutation,
+            };
+            let signed = rtk_proto::Signed::sign(update, ctx.inner.keys.signing())?;
+            Ok(AuthorityWrite {
+                generation,
+                rights: rights.clone(),
+            })
+            .and_then(|result| {
+                ctx.tx.put(
+                    kind::ROLE_PENDING,
+                    &role_key(space, &role),
+                    &RoleRecord {
+                        space,
+                        role,
+                        version,
+                        rights,
+                        parents,
+                        expires,
+                        editor: principal,
+                    },
+                )?;
+                crate::outbox::queue(
+                    ctx,
+                    crate::Compose::new(
+                        space,
+                        record.main_thread,
+                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                            name: ROLE_CONTROL.into(),
+                            body: rtk_codec::to_vec(&signed)?,
+                        }),
+                    ),
+                )?;
+                Ok(result)
+            })
         })
         .await
     }
@@ -193,7 +298,7 @@ impl Endpoint {
                 format!("space:{space}"),
                 format!("principal:{principal}"),
                 holder.to_bytes(),
-                rights,
+                rights.clone(),
                 ctx.now,
                 expiry,
             );
@@ -205,7 +310,23 @@ impl Endpoint {
                 claims.scopes.insert(format!("request:{request}"));
             }
             let token = issuer_key.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
-            Ok(CapabilityRef(token.to_bytes()))
+            let capability = CapabilityRef(token.to_bytes());
+            let key = grant_key(space, &capability)?;
+            ctx.tx.put(
+                kind::GRANT,
+                &key,
+                &GrantRecord {
+                    space,
+                    principal,
+                    rights,
+                    expiry,
+                    capability: capability.clone(),
+                    thread,
+                    request,
+                    revoked: false,
+                },
+            )?;
+            Ok(capability)
         })
         .await
     }
@@ -214,7 +335,7 @@ impl Endpoint {
     /// Every later authority check consults this endpoint-local set before accepting the token.
     pub async fn revoke_grant(&self, space: SpaceId, capability: CapabilityRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let token = rtk_policy::CapabilityToken::from_bytes(capability.0)
+            let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
             let record = space::load(ctx.tx, space)?;
             require_right(&record, ctx.principal()?, "grant:issue")?;
@@ -226,7 +347,60 @@ impl Endpoint {
             for id in ids {
                 ctx.tx.put(kind::GRANT_REVOKED, &id, &())?;
             }
+            let key = grant_key(space, &capability)?;
+            if let Some(mut record) = ctx.tx.get::<GrantRecord>(kind::GRANT, &key)? {
+                record.revoked = true;
+                ctx.tx.put(kind::GRANT, &key, &record)?;
+            }
             Ok(())
+        })
+        .await
+    }
+
+    /// Return the durable grant metadata for one space. The capability bytes are references, not
+    /// an authority shortcut; every use still verifies the token and the revocation feed.
+    pub async fn grant_records(&self, space: SpaceId) -> Result<Vec<GrantRecord>> {
+        self.run(move |ctx| {
+            let mut records = Vec::new();
+            for (_key, record) in ctx.tx.scan::<GrantRecord>(kind::GRANT, space.as_bytes())? {
+                if record.space == space {
+                    records.push(record);
+                }
+            }
+            records.sort_by_key(|record| (record.expiry, record.principal));
+            Ok(records)
+        })
+        .await
+    }
+
+    /// Read the committed and locally pending role documents for a space.
+    pub async fn role_records(&self, space: SpaceId) -> Result<Vec<RoleRecord>> {
+        self.run(move |ctx| {
+            let mut records = Vec::new();
+            for (_key, record) in ctx.tx.scan::<RoleRecord>(kind::ROLE, space.as_bytes())? {
+                if record.space == space {
+                    records.push(record);
+                }
+            }
+            for (_key, record) in ctx
+                .tx
+                .scan::<RoleRecord>(kind::ROLE_PENDING, space.as_bytes())?
+            {
+                if record.space == space {
+                    records.retain(|current| current.role != record.role);
+                    records.push(record);
+                }
+            }
+            records.sort_by(|left, right| left.role.cmp(&right.role));
+            Ok(records)
+        })
+        .await
+    }
+
+    /// Read one committed or pending role document.
+    pub async fn role_record(&self, space: SpaceId, role: String) -> Result<RoleRecord> {
+        self.run(move |ctx| {
+            role_record(ctx, space, &role)?.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
     }
@@ -330,42 +504,124 @@ impl Endpoint {
     }
 }
 
-fn queue_authority(
+fn grant_key(space: SpaceId, capability: &CapabilityRef) -> Result<Vec<u8>> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.grant", capability)?;
+    Ok([space.as_bytes().as_slice(), digest.as_slice()].concat())
+}
+
+fn role_key(space: SpaceId, role: &str) -> Vec<u8> {
+    [space.as_bytes().as_slice(), role.as_bytes()].concat()
+}
+
+fn role_record(ctx: &Ctx<'_>, space: SpaceId, role: &str) -> Result<Option<RoleRecord>> {
+    Ok(ctx
+        .tx
+        .get(kind::ROLE_PENDING, &role_key(space, role))?
+        .or(ctx.tx.get(kind::ROLE, &role_key(space, role))?))
+}
+
+fn validate_role_fields(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    role: &str,
+    parents: &[String],
+    expires: Option<Timestamp>,
+) -> Result<()> {
+    let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
+    if parents.len() > 32
+        || parents
+            .iter()
+            .any(|parent| parent.is_empty() || parent.len() > 128 || parent == role)
+        || unique_parents.len() != parents.len()
+    {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    if expires.is_some_and(|expires| expires <= ctx.now) {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    for parent in parents {
+        if role_record(ctx, space, parent)?.is_none() {
+            return Err(SdkError::Outcome(Outcome::NotFound));
+        }
+    }
+    Ok(())
+}
+
+/// Apply one signed, sequenced role document. This is called from the normal MLS control path,
+/// so every member validates the same editor, generation, parent and expiry constraints.
+pub(crate) fn apply_role_update(
     ctx: &mut Ctx<'_>,
-    record: SpaceRecord,
-    principal: PrincipalId,
-    rules: AuthorityRules,
-) -> Result<Generation> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-    let generation = Generation(
-        record
-            .policy
-            .generation
-            .0
-            .checked_add(1)
-            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-    );
-    let snapshot = crate::authority::AuthoritySnapshot {
-        space: record.space,
-        principal,
-        issuer: ctx.inner.device,
-        generation,
-        at: ctx.now,
-        rules,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let signed: rtk_proto::Signed<RoleUpdate> = rtk_codec::from_slice(bytes)?;
+    let update = &signed.statement;
+    if update.space != record.space || update.editor != sender {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, update.issuer)?;
+    signed.verify(&key)?;
+    let required = match update.mutation {
+        RoleMutation::Create => "role:create",
+        RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",
     };
-    let signed = rtk_proto::Signed::sign(snapshot, ctx.inner.keys.signing())?;
-    crate::outbox::queue(
+    require_right(record, sender, required)?;
+    if update.generation
+        != Generation(
+            record
+                .policy
+                .generation
+                .0
+                .checked_add(1)
+                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+        )
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    validate_role_fields(
         ctx,
-        crate::Compose::new(
-            record.space,
-            record.main_thread,
-            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: crate::authority::CONTROL.into(),
-                body: rtk_codec::to_vec(&signed)?,
-            }),
-        ),
+        record.space,
+        &update.role,
+        &update.parents,
+        update.expires,
     )?;
-    Ok(generation)
+    let prior = ctx
+        .tx
+        .get::<RoleRecord>(kind::ROLE, &role_key(record.space, &update.role))?;
+    match update.mutation {
+        RoleMutation::Create if prior.is_some() => {
+            return Err(SdkError::Outcome(Outcome::CasConflict));
+        }
+        RoleMutation::Edit | RoleMutation::ReplaceAuthority if prior.is_none() => {
+            return Err(SdkError::Outcome(Outcome::NotFound));
+        }
+        _ => {}
+    }
+    let expected_version = prior.map_or(Generation(1), |prior| {
+        Generation(prior.version.0.saturating_add(1))
+    });
+    if update.version != expected_version {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    let mut next = record.clone();
+    next.policy.generation = update.generation;
+    ctx.tx.put(
+        kind::ROLE,
+        &role_key(record.space, &update.role),
+        &RoleRecord {
+            space: record.space,
+            role: update.role.clone(),
+            version: update.version,
+            rights: update.rights.clone(),
+            parents: update.parents.clone(),
+            expires: update.expires,
+            editor: update.editor,
+        },
+    )?;
+    ctx.tx
+        .delete(kind::ROLE_PENDING, &role_key(record.space, &update.role))?;
+    crate::space::store(ctx.tx, &next)
 }
 
 fn apply_controller_statement(

@@ -164,7 +164,7 @@ pub use facts::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation};
+pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation, RoleRecord};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };

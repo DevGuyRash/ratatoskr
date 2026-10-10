@@ -173,10 +173,9 @@ async fn register_and_governance_reads_cross_the_local_api() {
         .await
         .expect("role list response");
     let Reply::Completed { result } = roles.reply else {
-        panic!("role listing should use the endpoint authority projection");
+        panic!("role listing should return the durable role catalogue");
     };
-    assert_eq!(result.items.len(), 1);
-    assert_eq!(result.items[0].space, space);
+    assert!(result.items.is_empty(), "a fresh space has no named roles");
 
     let consent = client
         .call::<ops::ConsentList>(
