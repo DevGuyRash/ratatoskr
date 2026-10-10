@@ -229,11 +229,21 @@ pub async fn run_http(
     loop {
         tokio::select! {
             Some(_result) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept(), if tasks.len() < 64 => {
+            accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                if tasks.len() >= 64 {
+                    // Keep accepting at the listener while the bounded connection set is full.
+                    // Dropping the newest socket avoids turning 64 slow peers into listener-wide
+                    // backpressure; each accepted connection is still subject to its own header
+                    // and absolute deadlines below.
+                    continue;
+                }
                 let server = server.clone();
                 let token = oauth_token.clone();
-                tasks.spawn(async move { serve_http_connection(stream, server.for_http(), token).await });
+                let host = listen.to_string();
+                tasks.spawn(async move {
+                    serve_http_connection(stream, server.for_http(), token, host).await
+                });
             }
             _ = tokio::signal::ctrl_c() => break,
         }
@@ -246,11 +256,13 @@ async fn serve_http_connection(
     stream: TcpStream,
     server: McpServer,
     oauth_token: Option<Zeroizing<String>>,
+    expected_host: String,
 ) -> std::io::Result<()> {
     let service = service_fn(move |request: Request<Incoming>| {
         let server = server.clone();
         let token = oauth_token.clone();
-        async move { Ok::<_, Infallible>(http_request(request, server, token).await) }
+        let expected_host = expected_host.clone();
+        async move { Ok::<_, Infallible>(http_request(request, server, token, &expected_host).await) }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -272,10 +284,22 @@ async fn http_request(
     request: Request<Incoming>,
     server: McpServer,
     oauth_token: Option<Zeroizing<String>>,
+    expected_host: &str,
 ) -> http::Response<Full<Bytes>> {
     if !matches!(request.uri().path(), "/" | "/mcp") {
         return http::Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))
+            .expect("static HTTP response");
+    }
+    let host_ok = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == expected_host);
+    if !host_ok || request.headers().contains_key(header::ORIGIN) {
+        return http::Response::builder()
+            .status(StatusCode::FORBIDDEN)
             .body(Full::new(Bytes::new()))
             .expect("static HTTP response");
     }
@@ -397,6 +421,7 @@ mod tests {
                         stream,
                         McpServer::new(None),
                         Some(Zeroizing::new("Bearer test".to_owned())),
+                        address.to_string(),
                     )
                     .await;
                 });
@@ -423,6 +448,7 @@ mod tests {
         address: std::net::SocketAddr,
         method: Method,
         path: &str,
+        host: &str,
         authorization: Option<&str>,
         body: Vec<u8>,
     ) -> hyper::Response<Incoming> {
@@ -436,7 +462,7 @@ mod tests {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("Host", "localhost");
+            .header("Host", host);
         if let Some(authorization) = authorization {
             builder = builder.header(header::AUTHORIZATION, authorization);
         }
@@ -455,18 +481,59 @@ mod tests {
         assert!(constant_time_equal(b"Bearer test", b"Bearer test"));
         assert!(!constant_time_equal(b"Bearer test", b"Bearer other"));
         let (address, task) = start_http().await;
-        let unauthorized = http_request(address, Method::POST, "/mcp", None, b"{}".to_vec()).await;
+        let host = address.to_string();
+        let unauthorized =
+            http_request(address, Method::POST, "/mcp", &host, None, b"{}".to_vec()).await;
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
         let _ = unauthorized.into_body().collect().await;
-        let method = http_request(address, Method::GET, "/mcp", None, Vec::new()).await;
+        let method = http_request(address, Method::GET, "/mcp", &host, None, Vec::new()).await;
         assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(method.headers().get(header::ALLOW).unwrap(), "POST");
+        let wrong_host = http_request(
+            address,
+            Method::POST,
+            "/mcp",
+            "localhost",
+            Some("Bearer test"),
+            b"{}".to_vec(),
+        )
+        .await;
+        assert!(
+            wrong_host.status() == StatusCode::FORBIDDEN,
+            "wrong-host response: {}",
+            wrong_host.status()
+        );
+        let origin = {
+            let stream = TcpStream::connect(address).await.expect("HTTP connection");
+            let (mut sender, driver) = http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("HTTP handshake");
+            tokio::spawn(async move {
+                let _ = driver.await;
+            });
+            sender
+                .send_request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header("Host", &host)
+                        .header(header::ORIGIN, "https://example.invalid")
+                        .header(header::AUTHORIZATION, "Bearer test")
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .expect("HTTP request"),
+                )
+                .await
+                .expect("HTTP response")
+        };
+        assert_eq!(origin.status(), StatusCode::FORBIDDEN);
+        let _ = origin.into_body().collect().await;
         let garbage = request(address, b"GARBAGE\r\n\r\n").await;
         assert!(String::from_utf8_lossy(&garbage).starts_with("HTTP/1.1 400"));
         let valid = http_request(
             address,
             Method::POST,
             "/mcp",
+            &host,
             Some("Bearer test"),
             br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#.to_vec(),
         )
@@ -480,7 +547,8 @@ mod tests {
         let (address, task) = start_http().await;
         let body = vec![b'x'; MAX_RPC_BYTES + 1];
         let head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
+            address,
             body.len()
         );
         let mut bytes = head.into_bytes();
