@@ -31,7 +31,10 @@ fn pointer_bounds_are_checked_before_access_and_headers_match_constants() {
         assert_eq!(unsafe { rtk_client_call(0, std::ptr::null(), len) }.code, 2);
     }
     let header = include_str!("../include/rtk.h");
+    assert_eq!(rtk_abi_version(), ABI_VERSION);
+    assert!(header.contains(&format!("#define RTK_ABI_VERSION {ABI_VERSION}u")));
     assert!(header.contains(&format!("#define RTK_OUTCOME_BYTES {OUTCOME_BYTES}")));
+    assert!(header.contains(&format!("#define RTK_MAX_BYTES {MAX_BYTES}u")));
     assert!(header.contains(&format!("#define RTK_MAX_WAIT_MS {MAX_WAIT_MS}u")));
     for outcome in rtk_api::outcomes::samples() {
         assert!(outcome.to_string().len() <= OUTCOME_BYTES);

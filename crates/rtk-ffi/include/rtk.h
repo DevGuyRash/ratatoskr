@@ -14,7 +14,7 @@ extern "C" {
 
 #define RTK_ABI_VERSION 1u
 #define RTK_OUTCOME_BYTES 192
-#define RTK_MAX_BYTES (8u * 1024u * 1024u)
+#define RTK_MAX_BYTES 8388608u
 #define RTK_MAX_WAIT_MS 60000u
 
 /* Opaque, process-local IDs, never addresses; zero is invalid. Never forge, reuse
