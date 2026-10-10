@@ -64,6 +64,20 @@ impl rtk_proto::Statement for RoleUpdate {
 }
 
 pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role";
+pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GrantRevocation {
+    space: SpaceId,
+    issuer: DeviceId,
+    ids: Vec<Vec<u8>>,
+}
+
+impl rtk_proto::Statement for GrantRevocation {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.grant-revocation", KeyClass::Device)
+    }
+}
 
 /// The result of an authority write.  The returned projection is metadata only; the signed
 /// authority snapshot is carried by the normal SDK outbox and becomes effective when sequenced.
@@ -344,9 +358,28 @@ impl Endpoint {
             if ids.is_empty() {
                 return Err(SdkError::Outcome(Outcome::Malformed));
             }
-            for id in ids {
-                ctx.tx.put(kind::GRANT_REVOKED, &id, &())?;
+            for id in &ids {
+                ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
             }
+            let signed = rtk_proto::Signed::sign(
+                GrantRevocation {
+                    space,
+                    issuer: ctx.inner.device,
+                    ids,
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: GRANT_REVOKE_CONTROL.into(),
+                        body: rtk_codec::to_vec(&signed)?,
+                    }),
+                ),
+            )?;
             let key = grant_key(space, &capability)?;
             if let Some(mut record) = ctx.tx.get::<GrantRecord>(kind::GRANT, &key)? {
                 record.revoked = true;
@@ -502,6 +535,29 @@ impl Endpoint {
         })
         .await
     }
+}
+
+pub(crate) fn apply_grant_revocation(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let signed: rtk_proto::Signed<GrantRevocation> = rtk_codec::from_slice(bytes)?;
+    let value = &signed.statement;
+    if value.space != record.space || value.ids.is_empty() || value.ids.len() > 1024 {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, value.issuer)?;
+    signed.verify(&key)?;
+    require_right(record, sender, "grant:issue")?;
+    for id in &value.ids {
+        if id.is_empty() || id.len() > 128 {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
+        ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
+    }
+    Ok(())
 }
 
 fn grant_key(space: SpaceId, capability: &CapabilityRef) -> Result<Vec<u8>> {
