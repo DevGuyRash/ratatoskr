@@ -1710,6 +1710,21 @@ mod tests {
     }
 
     #[test]
+    fn native_open_accepts_a_shortener_url_before_the_capability_refusal() {
+        let pinned = rtk_net::Origin::parse("https://example.invalid").unwrap();
+        let shortener = rtk_net::Origin::parse("https://short.invalid").unwrap();
+        let fragment = rtk_links::urls::Fragment::generate(pinned);
+        let public =
+            rtk_links::urls::PublicLinkUrl::new(shortener, rtk_types::LinkId::from_bytes([8; 16]))
+                .unwrap();
+        let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
+        assert!(matches!(
+            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen),
+            Err(SurfaceError::CapabilityAbsent)
+        ));
+    }
+
+    #[test]
     fn custodian_answers_map_to_typed_secret_outcomes() {
         assert_eq!(
             ingest_answer_outcome(&IngestAnswer::Refused(Outcome::PolicyDenied)),
