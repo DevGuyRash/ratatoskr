@@ -57,11 +57,13 @@ impl CustodianProcess {
         secure_dir(state)?;
         let mut seed = Zeroizing::new([0u8; 64]);
         crypto::rand_core::RngCore::fill_bytes(&mut crypto::OsRng, &mut *seed);
-        let gate_seed: [u8; 32] = seed[..32]
-            .try_into()
-            .map_err(|_| Error::from(Outcome::Malformed))?;
+        let gate_seed = Zeroizing::new(
+            seed[..32]
+                .try_into()
+                .map_err(|_| Error::from(Outcome::Malformed))?,
+        );
         let token = ipc::TokenRegistry::new()
-            .mint(&mut crypto::SeededRng::from_seed(gate_seed))
+            .mint(&mut crypto::SeededRng::from_seed(*gate_seed))
             .map_err(|e| Error::from(e.outcome()))?;
         let mut child = tokio::process::Command::new(executable)
             .arg("custodian")
@@ -192,20 +194,22 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
         .await
         .map_err(|_| Error::from(Outcome::PolicyDenied))?;
     let gates = ipc::TokenRegistry::new();
+    let gate_seed = Zeroizing::new(
+        seed[..32]
+            .try_into()
+            .map_err(|_| Error::from(Outcome::Malformed))?,
+    );
     gates
-        .mint(&mut crypto::SeededRng::from_seed(
-            seed[..32]
-                .try_into()
-                .map_err(|_| Error::from(Outcome::Malformed))?,
-        ))
+        .mint(&mut crypto::SeededRng::from_seed(*gate_seed))
         .map_err(|e| Error::from(e.outcome()))?;
     let ingests = ipc::TokenRegistry::new();
+    let ingest_seed = Zeroizing::new(
+        seed[32..]
+            .try_into()
+            .map_err(|_| Error::from(Outcome::Malformed))?,
+    );
     let ingest = ingests
-        .mint(&mut crypto::SeededRng::from_seed(
-            seed[32..]
-                .try_into()
-                .map_err(|_| Error::from(Outcome::Malformed))?,
-        ))
+        .mint(&mut crypto::SeededRng::from_seed(*ingest_seed))
         .map_err(|e| Error::from(e.outcome()))?;
     drop(seed);
     let creators = custodian::serve::CreatorTokens::default();
