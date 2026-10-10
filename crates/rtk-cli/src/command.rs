@@ -605,10 +605,8 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
 }
 
 fn open_invocation(args: &OpenArgs, _operation: OperationId) -> Result<Invocation, SurfaceError> {
-    let parsed = rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
-    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
-        .map_err(|_| SurfaceError::Malformed)?;
-    let _ = public;
+    let _parsed =
+        rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
     Err(SurfaceError::CapabilityAbsent)
 }
 
