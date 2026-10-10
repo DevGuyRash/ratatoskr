@@ -178,8 +178,10 @@ pub struct UpArgs {
 pub struct RehearseArgs {
     #[arg(long, default_value = "all")]
     pub scenario: String,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub seeds: u32,
+    #[arg(long)]
+    pub seed: Option<u64>,
     #[arg(long, default_value = "sqlite")]
     pub backend: String,
 }
@@ -756,19 +758,23 @@ fn operation_hint(command: &Command) -> OperationId {
 
 #[cfg(feature = "rehearse")]
 fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
-    let backend = match args.backend.as_str() {
-        "sqlite" => RehearsalBackend::Sqlite,
-        "postgres" => RehearsalBackend::Postgres,
-        "both" => RehearsalBackend::Both,
-        _ => {
-            let value = reported(OperationId::Rehearse, Outcome::Malformed, Some("backend"));
-            println!("{}", render(&value, json_mode));
-            return response_exit_code(&value);
-        }
-    };
+    if args.backend != "sqlite" {
+        let value = reported(
+            OperationId::Rehearse,
+            Outcome::CapabilityAbsent,
+            Some("postgres rehearsal requires rtk-e2e"),
+        );
+        println!("{}", render(&value, json_mode));
+        return response_exit_code(&value);
+    }
     let mut scenarios = Vec::new();
-    for seed in 0..args.seeds {
-        let reports = match rtk_harness::run_scenarios(u64::from(seed)) {
+    let seeds = args.seed.map_or_else(
+        || (0..args.seeds).map(u64::from).collect(),
+        |seed| vec![seed],
+    );
+    let mut evidence = EvidenceStatus::OperationallyTested;
+    for seed in seeds {
+        let reports = match rtk_harness::run_scenarios(seed) {
             Ok(reports) => reports,
             Err(error) => {
                 let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
@@ -780,10 +786,14 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             if args.scenario != "all" && report.id != args.scenario {
                 continue;
             }
-            let passed = report.checks.iter().all(|(_, ok)| *ok) && !report.checks.is_empty();
+            evidence = weakest_evidence(evidence, report.evidence);
+            let passed = report.coverage == rtk_harness::Coverage::Rehearsed
+                && report.evidence == EvidenceStatus::Rehearsed
+                && report.checks.iter().all(|(_, ok)| *ok)
+                && !report.checks.is_empty();
             scenarios.push(rtk_api::dto::ScenarioResult {
                 scenario: report.id,
-                seed: u64::from(seed),
+                seed,
                 passed,
                 trace: None,
                 outcome: (!passed).then_some(Outcome::Failed),
@@ -799,16 +809,21 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     let result = RehearseResult {
         passed,
         scenarios,
-        evidence: if passed {
-            EvidenceStatus::Rehearsed
-        } else {
-            EvidenceStatus::ImplementedUnproven
-        },
+        evidence,
     };
-    let _ = backend;
-    let response = ops::Rehearse::response(Reply::Completed { result })
-        .ok()
-        .and_then(|response| serde_json::to_value(response).ok());
+    let response = if passed {
+        ops::Rehearse::response(Reply::Completed { result })
+    } else {
+        ops::Rehearse::response(Reply::Reported {
+            outcome: Outcome::Failed,
+            result: Some(result),
+            proposal_id: None,
+            retry_after: None,
+            reason: Some("rehearsal did not fully pass".to_owned()),
+        })
+    }
+    .ok()
+    .and_then(|response| serde_json::to_value(response).ok());
     match response {
         Some(value) => {
             println!("{}", render(&value, json_mode));
@@ -823,6 +838,27 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             println!("{}", render(&value, json_mode));
             response_exit_code(&value)
         }
+    }
+}
+
+#[cfg(feature = "rehearse")]
+fn weakest_evidence(left: EvidenceStatus, right: EvidenceStatus) -> EvidenceStatus {
+    fn rank(value: &EvidenceStatus) -> u8 {
+        match value {
+            EvidenceStatus::Unimplemented => 0,
+            EvidenceStatus::ImplementedUnproven => 1,
+            EvidenceStatus::Unreviewed => 2,
+            EvidenceStatus::Rehearsed => 3,
+            EvidenceStatus::ImplementationTested => 4,
+            EvidenceStatus::InteropTested => 5,
+            EvidenceStatus::Reviewed => 6,
+            EvidenceStatus::OperationallyTested => 7,
+        }
+    }
+    if rank(&left) <= rank(&right) {
+        left
+    } else {
+        right
     }
 }
 
