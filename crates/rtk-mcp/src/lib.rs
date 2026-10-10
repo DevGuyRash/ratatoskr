@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_api::operation_for_tool;
 use rtk_cli::{
     DaemonLease, SurfaceClient, SurfaceError, authorization_from_environment,
@@ -17,7 +17,7 @@ use rtk_cli::{
 };
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::{Value, json};
-use std::{convert::Infallible, path::Path, time::Duration};
+use std::{convert::Infallible, path::Path, sync::OnceLock, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -40,11 +40,22 @@ struct RpcRequest {
 #[derive(Clone)]
 pub struct McpServer {
     client: Option<SurfaceClient>,
+    http_edge: bool,
 }
 
 impl McpServer {
     pub fn new(client: Option<SurfaceClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            http_edge: false,
+        }
+    }
+
+    fn for_http(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            http_edge: true,
+        }
     }
 
     /// Handle one JSON-RPC message. Notifications intentionally produce no response.
@@ -88,7 +99,13 @@ impl McpServer {
             let value = reported(spec.id, error.outcome(), Some("tool arguments"));
             return Ok(tool_result(value));
         }
-        let value = if let Some(outcome) = spec.build_refusal() {
+        let value = if self.http_edge {
+            reported(
+                spec.id,
+                Outcome::CapabilityAbsent,
+                Some("MCP capability attenuation is unavailable"),
+            )
+        } else if let Some(outcome) = spec.build_refusal() {
             reported(spec.id, outcome, spec.build_refusal_reason())
         } else {
             match &self.client {
@@ -99,7 +116,7 @@ impl McpServer {
                 },
                 None => reported(
                     spec.id,
-                    Outcome::TargetUnavailable,
+                    Outcome::PolicyDenied,
                     Some("local API token is not configured"),
                 ),
             }
@@ -150,7 +167,10 @@ fn initialize_result() -> Value {
 }
 
 fn tools_result() -> Value {
-    json!({"tools": rtk_api::mcp_tools()})
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| json!({"tools": rtk_api::mcp_tools()}))
+        .clone()
 }
 
 fn tool_result(value: Value) -> Value {
@@ -159,7 +179,10 @@ fn tool_result(value: Value) -> Value {
         .and_then(|reply| reply.get("outcome"))
         .and_then(Value::as_str)
         .and_then(|text| text.parse::<Outcome>().ok())
-        .is_some_and(|outcome| rtk_api::outcomes::exit_code(&outcome) != 0);
+        .is_some_and(|outcome| {
+            let code = rtk_api::outcomes::exit_code(&outcome);
+            code != 0 && code != 8
+        });
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned());
     json!({
         "content": [{"type": "text", "text": text}],
@@ -171,10 +194,14 @@ fn tool_result(value: Value) -> Value {
 /// Run the stdio adapter with one JSON-RPC message per line.
 pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
     let input = BufReader::new(tokio::io::stdin());
-    let mut lines = input.lines();
+    let mut input = input;
     let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
-    while let Some(line) = lines.next_line().await? {
-        if let Some(response) = server.handle(line.as_bytes()).await {
+    while let Some(line) = read_bounded_line(&mut input).await? {
+        let response = match line {
+            Ok(line) => server.handle(&line).await,
+            Err(error) => Some(rpc_error(None, -32_700, error)),
+        };
+        if let Some(response) = response {
             let bytes = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
             output.write_all(&bytes).await?;
             output.write_all(b"\n").await?;
@@ -191,16 +218,22 @@ pub async fn run_http(
     listen: std::net::SocketAddr,
     oauth_token: Option<Zeroizing<String>>,
 ) -> std::io::Result<()> {
+    if !listen.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HTTP MCP must listen on a loopback address",
+        ));
+    }
     let listener = TcpListener::bind(listen).await?;
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => { result.map_err(std::io::Error::other)??; }
+            Some(_result) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept(), if tasks.len() < 64 => {
                 let (stream, _) = accepted?;
                 let server = server.clone();
                 let token = oauth_token.clone();
-                tasks.spawn(async move { serve_http_connection(stream, server, token).await });
+                tasks.spawn(async move { serve_http_connection(stream, server.for_http(), token).await });
             }
             _ = tokio::signal::ctrl_c() => break,
         }
@@ -219,10 +252,20 @@ async fn serve_http_connection(
         let token = oauth_token.clone();
         async move { Ok::<_, Infallible>(http_request(request, server, token).await) }
     });
-    http1::Builder::new()
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-        .map_err(std::io::Error::other)
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .max_buf_size(32 * 1024);
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        builder.serve_connection(TokioIo::new(stream), service),
+    )
+    .await
+    {
+        Ok(Ok(())) | Err(_) => Ok(()),
+        Ok(Err(error)) => Err(std::io::Error::other(error)),
+    }
 }
 
 async fn http_request(
@@ -230,9 +273,16 @@ async fn http_request(
     server: McpServer,
     oauth_token: Option<Zeroizing<String>>,
 ) -> http::Response<Full<Bytes>> {
-    if request.method() != Method::POST || !matches!(request.uri().path(), "/" | "/mcp") {
+    if !matches!(request.uri().path(), "/" | "/mcp") {
         return http::Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))
+            .expect("static HTTP response");
+    }
+    if request.method() != Method::POST {
+        return http::Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "POST")
             .body(Full::new(Bytes::new()))
             .expect("static HTTP response");
     }
@@ -240,10 +290,9 @@ async fn http_request(
         oauth_token.as_ref(),
         request.headers().get(header::AUTHORIZATION),
     ) {
-        (Some(expected), Some(actual)) => actual
-            .to_str()
-            .ok()
-            .is_some_and(|actual| actual == expected.as_str()),
+        (Some(expected), Some(actual)) => {
+            constant_time_equal(actual.as_bytes(), expected.as_bytes())
+        }
         _ => false,
     };
     if !authorized {
@@ -253,25 +302,29 @@ async fn http_request(
             .body(Full::new(Bytes::new()))
             .expect("static HTTP response");
     }
-    let body = match request.into_body().collect().await {
-        Ok(body) => {
-            let body = body.to_bytes();
-            if body.len() <= MAX_RPC_BYTES {
-                body
-            } else {
+    let mut body = Vec::new();
+    let mut incoming = request.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::new(Bytes::new()))
+                    .expect("static HTTP response");
+            }
+        };
+        if let Ok(data) = frame.into_data() {
+            if data.len() > MAX_RPC_BYTES.saturating_sub(body.len()) {
                 return http::Response::builder()
                     .status(StatusCode::PAYLOAD_TOO_LARGE)
                     .body(Full::new(Bytes::new()))
                     .expect("static HTTP response");
             }
+            body.extend_from_slice(&data);
         }
-        _ => {
-            return http::Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(Full::new(Bytes::new()))
-                .expect("static HTTP response");
-        }
-    };
+    }
+    let body = Bytes::from(body);
     let response = server.handle(&body).await;
     match response {
         Some(value) => match serde_json::to_vec(&value) {
@@ -290,6 +343,180 @@ async fn http_request(
             .body(Full::new(Bytes::new()))
             .expect("static HTTP response"),
     }
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= (left.get(index).copied().unwrap_or_default() as usize)
+            ^ right.get(index).copied().unwrap_or_default() as usize;
+    }
+    difference == 0
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_http() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test address");
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await?;
+                tokio::spawn(async move {
+                    let _ = serve_http_connection(
+                        stream,
+                        McpServer::new(None),
+                        Some(Zeroizing::new("Bearer test".to_owned())),
+                    )
+                    .await;
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok(())
+        });
+        (address, task)
+    }
+
+    async fn request(address: std::net::SocketAddr, bytes: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
+        stream.write_all(bytes).await.expect("HTTP request");
+        stream.shutdown().await.expect("HTTP shutdown");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("HTTP response");
+        response
+    }
+
+    async fn http_request(
+        address: std::net::SocketAddr,
+        method: Method,
+        path: &str,
+        authorization: Option<&str>,
+        body: Vec<u8>,
+    ) -> hyper::Response<Incoming> {
+        let stream = TcpStream::connect(address).await.expect("HTTP connection");
+        let (mut sender, driver) = http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP handshake");
+        tokio::spawn(async move {
+            let _ = driver.await;
+        });
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", "localhost");
+        if let Some(authorization) = authorization {
+            builder = builder.header(header::AUTHORIZATION, authorization);
+        }
+        sender
+            .send_request(
+                builder
+                    .body(Full::new(Bytes::from(body)))
+                    .expect("HTTP request"),
+            )
+            .await
+            .expect("HTTP response")
+    }
+
+    #[tokio::test]
+    async fn http_auth_method_and_garbage_connections_are_bounded() {
+        assert!(constant_time_equal(b"Bearer test", b"Bearer test"));
+        assert!(!constant_time_equal(b"Bearer test", b"Bearer other"));
+        let (address, task) = start_http().await;
+        let unauthorized = http_request(address, Method::POST, "/mcp", None, b"{}".to_vec()).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let _ = unauthorized.into_body().collect().await;
+        let method = http_request(address, Method::GET, "/mcp", None, Vec::new()).await;
+        assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(method.headers().get(header::ALLOW).unwrap(), "POST");
+        let garbage = request(address, b"GARBAGE\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&garbage).starts_with("HTTP/1.1 400"));
+        let valid = http_request(
+            address,
+            Method::POST,
+            "/mcp",
+            Some("Bearer test"),
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::OK);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_rejects_oversized_messages_before_dispatch() {
+        let (address, task) = start_http().await;
+        let body = vec![b'x'; MAX_RPC_BYTES + 1];
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(&body);
+        let response = request(address, &bytes).await;
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 413"));
+        task.abort();
+    }
+}
+
+async fn read_bounded_line<R>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8>, String>>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut too_large = false;
+    loop {
+        let buffer = reader.fill_buf().await?;
+        if buffer.is_empty() {
+            if line.is_empty() && !too_large {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            if !too_large {
+                let content_len = line.len().saturating_add(newline);
+                if content_len > MAX_RPC_BYTES {
+                    too_large = true;
+                } else {
+                    line.extend_from_slice(&buffer[..newline]);
+                }
+            }
+            reader.consume(newline + 1);
+            break;
+        }
+        if !too_large {
+            let remaining = MAX_RPC_BYTES.saturating_sub(line.len());
+            if buffer.len() > remaining {
+                too_large = true;
+            } else {
+                line.extend_from_slice(buffer);
+            }
+        }
+        let consumed = buffer.len();
+        reader.consume(consumed);
+    }
+    if too_large {
+        return Ok(Some(Err("message too large".to_owned())));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(Ok(line)))
 }
 
 /// Build the local client used by the binary. Tool discovery remains available without it.

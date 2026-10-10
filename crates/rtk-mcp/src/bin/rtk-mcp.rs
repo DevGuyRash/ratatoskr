@@ -28,6 +28,21 @@ fn main() {
         .build()
         .expect("MCP runtime");
     let code = runtime.block_on(async move {
+        let oauth = if options.http {
+            let Some(value) = std::env::var_os("RTK_MCP_OAUTH_TOKEN") else {
+                eprintln!("RTK_MCP_OAUTH_TOKEN is required for HTTP MCP");
+                return 1;
+            };
+            let value = value.to_string_lossy();
+            let value = if value.starts_with("Bearer ") {
+                value.into_owned()
+            } else {
+                format!("Bearer {value}")
+            };
+            Some(zeroize::Zeroizing::new(value))
+        } else {
+            None
+        };
         let (server, lease) =
             match rtk_mcp::configured_server(options.state_dir.as_deref(), options.start_daemon)
                 .await
@@ -39,15 +54,6 @@ fn main() {
                 }
             };
         let result = if options.http {
-            let oauth = std::env::var_os("RTK_MCP_OAUTH_TOKEN").map(|value| {
-                let value = value.to_string_lossy();
-                let value = if value.starts_with("Bearer ") {
-                    value.into_owned()
-                } else {
-                    format!("Bearer {value}")
-                };
-                zeroize::Zeroizing::new(value)
-            });
             rtk_mcp::run_http(server, options.listen, oauth).await
         } else {
             rtk_mcp::run_stdio(server).await
