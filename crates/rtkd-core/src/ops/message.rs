@@ -63,34 +63,14 @@ pub async fn dispatch(
                 triggers: rtk_types::BurnClass::new(triggers),
                 hide_until_floor: false,
             });
-            let outbox = endpoint
-                .endpoint()
-                .send_idempotent(compose, input.idempotency_key, intent)
-                .await
-                .map_err(domain)?;
-            if let Ok(client) = endpoint.sequencer().await {
-                let _seq = client
-                    .wait_accepted(outbox, std::time::Duration::from_secs(30))
-                    .await
-                    .map_err(domain)?;
-                let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
-                crate::api::completed(
-                    operation,
-                    rtk_api::dto::SendResult {
-                        message,
-                        requested: input.wake,
-                        granted: input.wake,
-                        wake_outcome: None,
-                    },
-                )
-            } else {
-                crate::api::reported(
-                    operation,
-                    Outcome::DurablyQueued,
-                    None,
-                    Some("sequencer unavailable"),
-                )
-            }
+            queued(
+                operation,
+                endpoint
+                    .endpoint()
+                    .send_idempotent(compose, input.idempotency_key, intent)
+                    .await,
+                &context,
+            )
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)

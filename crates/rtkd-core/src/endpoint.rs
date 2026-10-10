@@ -162,7 +162,7 @@ impl EndpointRuntime {
             broker: rtk_sdk::local_broker::key(&state_dir.join("broker")).map_err(domain)?,
             release_signers: vec![release.verifying_key()],
         };
-        let remote = load_remote_provision(&state_dir)?;
+        let remote = load_remote_provision(state_dir)?;
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
@@ -337,10 +337,8 @@ impl EndpointRuntime {
     pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
         let mut broker = self.broker.lock().await;
         if let Some(session) = broker.as_mut()
-            && session
-                .child
-                .as_mut()
-                .is_some_and(|child| child.try_wait().ok().is_none())
+            && let Some(child) = session.child.as_mut()
+            && child.try_wait()?.is_none()
         {
             return Ok(session.port.map(|port| format!("https://127.0.0.1:{port}")));
         }
@@ -357,10 +355,8 @@ impl EndpointRuntime {
                 "sequencer is not running",
             )
         })?;
-        if session
-            .child
-            .as_mut()
-            .is_some_and(|child| child.try_wait().ok().is_some())
+        if let Some(child) = session.child.as_mut()
+            && child.try_wait()?.is_some()
         {
             return Err(Error::refused(
                 rtk_types::Outcome::TargetUnavailable,
@@ -381,11 +377,11 @@ impl EndpointRuntime {
     pub async fn start_embedded_broker(&self) -> Result<()> {
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
-            if session
-                .child
-                .as_mut()
-                .is_some_and(|child| child.try_wait().ok().is_none())
-            {
+            let running = match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => false,
+            };
+            if running {
                 return session
                     .client
                     .connected(std::time::Duration::from_secs(10))
@@ -481,11 +477,11 @@ impl EndpointRuntime {
         }
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
-            if session
-                .child
-                .as_mut()
-                .is_none_or(|child| child.try_wait().ok().is_none())
-            {
+            let running = match session.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => true,
+            };
+            if running {
                 return session
                     .client
                     .connected(std::time::Duration::from_secs(15))
