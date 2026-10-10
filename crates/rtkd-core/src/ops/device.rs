@@ -43,8 +43,42 @@ pub async fn dispatch(
         (OperationId::DeviceGet, Request::DeviceGet(_)) => {
             unavailable(operation, "device-set service assembly")
         }
-        (OperationId::Enroll, Request::Enroll(_)) | (OperationId::Recover, Request::Recover(_)) => {
-            unavailable(operation, "enrollment and recovery ceremony channel")
+        (OperationId::Enroll, Request::Enroll(input)) => {
+            if input.new_device
+                || input
+                    .principal
+                    .is_some_and(|principal| principal != endpoint.principal())
+                || input
+                    .org
+                    .is_some_and(|org| org != identity.credential.statement.org)
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some("device admission ceremony channel"),
+                );
+            }
+            endpoint.set_display_name(input.display_name)?;
+            let proposal = endpoint
+                .endpoint()
+                .prepare_recovery_handoff()
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::EnrollmentResult {
+                    proposal,
+                    device: endpoint.device(),
+                    credential: Some(
+                        rtk_api::dto::Rce::new(&identity.credential)
+                            .map_err(|_| Error::malformed("principal credential"))?,
+                    ),
+                },
+            )
+        }
+        (OperationId::Recover, Request::Recover(_)) => {
+            unavailable(operation, "recovery ceremony channel")
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(_))
         | (OperationId::DeviceRotate, Request::DeviceRotate(_)) => {

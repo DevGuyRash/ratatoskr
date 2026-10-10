@@ -63,14 +63,34 @@ pub async fn dispatch(
                 triggers: rtk_types::BurnClass::new(triggers),
                 hide_until_floor: false,
             });
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .send_idempotent(compose, input.idempotency_key, intent)
-                    .await,
-                &context,
-            )
+            let outbox = endpoint
+                .endpoint()
+                .send_idempotent(compose, input.idempotency_key, intent)
+                .await
+                .map_err(domain)?;
+            if let Ok(client) = endpoint.sequencer().await {
+                let _seq = client
+                    .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                    .await
+                    .map_err(domain)?;
+                let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
+                crate::api::completed(
+                    operation,
+                    rtk_api::dto::SendResult {
+                        message,
+                        requested: input.wake,
+                        granted: input.wake,
+                        wake_outcome: None,
+                    },
+                )
+            } else {
+                crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some("sequencer unavailable"),
+                )
+            }
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)
@@ -154,6 +174,26 @@ pub async fn dispatch(
                 rtk_api::dto::CheckpointResult {
                     checkpoint: rtk_api::dto::Rce::new(&checkpoint)
                         .map_err(|_| Error::malformed("checkpoint"))?,
+                },
+            )
+        }
+        (OperationId::Burn, Request::Burn(input)) => {
+            let signed = endpoint
+                .endpoint()
+                .request_burn(input.message)
+                .await
+                .map_err(domain)?;
+            let client = endpoint.sequencer().await?;
+            let accepted = client.burn(signed).await.map_err(domain)?;
+            let seq = accepted.seq.ok_or_else(|| {
+                Error::refused(Outcome::OutcomeUnknown { reason: None }, "burn sequence")
+            })?;
+            let state = endpoint.endpoint().device_state().await.map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: rtk_types::Generation(state.statement.generation),
+                    seq,
                 },
             )
         }

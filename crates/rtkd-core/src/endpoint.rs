@@ -20,12 +20,22 @@ use rtk_kt::{
 use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
 use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
-use rtk_sdk::{Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors};
+use rtk_sdk::{
+    DEVICE_KEY, Endpoint, EndpointConfig, Identity, KtTrust, SpaceInfo, SpaceKind, TrustAnchors,
+};
 use rtk_store::EndpointStore;
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, OrgId, Outcome, PrincipalId,
+    Timestamp,
+};
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
+    future::Future,
+    net::IpAddr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 use tokio::sync::Mutex;
@@ -49,17 +59,43 @@ pub struct EndpointRuntime {
     broker: Arc<Mutex<Option<BrokerSession>>>,
 }
 
+/// Public, non-secret identity material used to provision a pinned standalone broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBootstrap {
+    /// The endpoint's signed certificate and principal credential.
+    pub identity: Identity,
+    /// The org root and authority certificate that validate the identity.
+    pub anchor: rtk_sdk::local_broker::TrustAnchor,
+}
+
+/// Operator-provisioned remote broker trust. It contains no private key or credential value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBrokerProvision {
+    /// Exact WSS endpoint, including `/v1/ws`.
+    pub endpoint: String,
+    /// DER-encoded private-CA certificate for the broker listener.
+    pub ca: Vec<u8>,
+    /// Pinned broker signing key.
+    pub broker: rtk_crypto::VerifyingKey,
+    /// The org anchor that authenticates this endpoint.
+    pub anchor: rtk_sdk::local_broker::TrustAnchor,
+    /// Operator-approved addresses for the exact origin.
+    pub addresses: Vec<IpAddr>,
+}
+
 /// The session and child have the same owner. A failed startup, cancelled `up`, or the last
 /// endpoint handle going away closes the driver and reaps the separate broker process.
 struct BrokerSession {
     client: Arc<rtk_sdk::BrokerClient>,
-    child: std::process::Child,
-    port: u16,
+    child: Option<std::process::Child>,
+    port: Option<u16>,
 }
 impl Drop for BrokerSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -120,32 +156,67 @@ impl EndpointRuntime {
             &root,
         )
         .map_err(domain)?;
-        let trust = TrustAnchors {
+        let local_trust = TrustAnchors {
             kt: local_kt_trust(),
             org_roots: vec![OrgRoot::new(org, root.verifying_key())],
             broker: rtk_sdk::local_broker::key(&state_dir.join("broker")).map_err(domain)?,
             release_signers: vec![release.verifying_key()],
         };
-        let profiles = approved_profiles(&release)?;
-        let config = EndpointConfig {
-            keystore: keystore.clone(),
-            clock,
-            rng: Box::new(OsRng),
-            pool,
-            profiles,
-            trust,
-            operations: OperationRegistry::core(),
-            wake: rtk_sdk::WakeLimits::default(),
+        let remote = load_remote_provision(&state_dir)?;
+        let trust = remote.as_ref().map_or_else(
+            || local_trust.clone(),
+            |provision| TrustAnchors {
+                kt: local_trust.kt.clone(),
+                org_roots: vec![OrgRoot::new(provision.anchor.org, provision.anchor.root)],
+                broker: provision.broker,
+                release_signers: local_trust.release_signers.clone(),
+            },
+        );
+        let endpoint_config = || -> Result<EndpointConfig> {
+            Ok(EndpointConfig {
+                keystore: keystore.clone(),
+                clock: clock.clone(),
+                rng: Box::new(OsRng),
+                pool: pool.clone(),
+                profiles: approved_profiles(&release)?,
+                trust: trust.clone(),
+                operations: OperationRegistry::core(),
+                wake: rtk_sdk::WakeLimits::default(),
+            })
         };
         let db_path = state_dir.join("endpoint.db");
         let endpoint = if db_path.exists() {
-            Endpoint::open(EndpointStore::open(&db_path).map_err(domain)?, config)
-                .await
-                .map_err(domain)?
+            match Endpoint::open(
+                EndpointStore::open(&db_path).map_err(domain)?,
+                endpoint_config()?,
+            )
+            .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    // A crash before the first endpoint transaction commits can leave the
+                    // freshly generated device key beside a database with no LOCAL record.
+                    // Remove only that unpublished key and replay creation; a database that
+                    // already has LOCAL still fails closed with CasConflict below.
+                    if keystore.signing_key(DEVICE_KEY).map_err(domain)?.is_some() {
+                        keystore.remove(DEVICE_KEY).map_err(domain)?;
+                    }
+                    Endpoint::create(
+                        EndpointStore::open(&db_path).map_err(domain)?,
+                        endpoint_config()?,
+                    )
+                    .await
+                    .map_err(domain)?
+                }
+                Err(error) => return Err(domain(error)),
+            }
         } else {
-            Endpoint::create(EndpointStore::open(&db_path).map_err(domain)?, config)
-                .await
-                .map_err(domain)?
+            Endpoint::create(
+                EndpointStore::open(&db_path).map_err(domain)?,
+                endpoint_config()?,
+            )
+            .await
+            .map_err(domain)?
         };
         if endpoint.identity().await.is_err() {
             let principal = PrincipalId::from_bytes(
@@ -215,6 +286,20 @@ impl EndpointRuntime {
                 .map_err(domain)?;
         }
         let identity = endpoint.identity().await.map_err(domain)?;
+        let bootstrap = PublicBootstrap {
+            identity: identity.clone(),
+            anchor: rtk_sdk::local_broker::TrustAnchor {
+                org: identity.credential.statement.org,
+                root: root.verifying_key(),
+                authorities: vec![identity.authority.clone()],
+                namespace: None,
+                probationary: false,
+            },
+        };
+        std::fs::write(
+            state_dir.join("endpoint-bootstrap.rce"),
+            rtk_codec::to_vec(&bootstrap).map_err(|_| Error::malformed("endpoint bootstrap"))?,
+        )?;
         Ok(Self {
             principal: identity.certificate.statement.principal,
             device: identity.certificate.statement.device,
@@ -252,9 +337,12 @@ impl EndpointRuntime {
     pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
         let mut broker = self.broker.lock().await;
         if let Some(session) = broker.as_mut()
-            && session.child.try_wait()?.is_none()
+            && session
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().is_none())
         {
-            return Ok(Some(format!("https://127.0.0.1:{}", session.port)));
+            return Ok(session.port.map(|port| format!("https://127.0.0.1:{port}")));
         }
         Ok(None)
     }
@@ -269,7 +357,11 @@ impl EndpointRuntime {
                 "sequencer is not running",
             )
         })?;
-        if session.child.try_wait()?.is_some() {
+        if session
+            .child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().ok().is_some())
+        {
             return Err(Error::refused(
                 rtk_types::Outcome::TargetUnavailable,
                 "sequencer exited",
@@ -289,7 +381,11 @@ impl EndpointRuntime {
     pub async fn start_embedded_broker(&self) -> Result<()> {
         let mut slot = self.broker.lock().await;
         if let Some(session) = slot.as_mut() {
-            if session.child.try_wait()?.is_none() {
+            if session
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().is_none())
+            {
                 return session
                     .client
                     .connected(std::time::Duration::from_secs(10))
@@ -314,13 +410,13 @@ impl EndpointRuntime {
             },
             port,
         )
-        .map_err(domain)?;
+        .map_err(|error| assembly(error, "embedded broker provisioning"))?;
         rtk_sdk::local_broker::provision_identity(&directory, &identity)
             .await
-            .map_err(domain)?;
+            .map_err(|error| assembly(error, "embedded broker identity"))?;
         let connector =
             rtk_sdk::local_broker::connector(&directory, port, Arc::new(rtk_env::SystemClock))
-                .map_err(domain)?;
+                .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg("broker");
@@ -337,8 +433,8 @@ impl EndpointRuntime {
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
         let mut session = BrokerSession {
-            child,
-            port,
+            child: Some(child),
+            port: Some(port),
             client: Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
                 self.endpoint.clone(),
                 connector,
@@ -348,8 +444,14 @@ impl EndpointRuntime {
             .client
             .connected(std::time::Duration::from_secs(15))
             .await
-            .map_err(domain)?;
-        if session.child.try_wait()?.is_some() {
+            .map_err(|error| assembly(error, "embedded broker session"))?;
+        if session
+            .child
+            .as_mut()
+            .expect("embedded broker child")
+            .try_wait()?
+            .is_some()
+        {
             return Err(Error::refused(
                 rtk_types::Outcome::TargetUnavailable,
                 "embedded broker exited",
@@ -359,18 +461,133 @@ impl EndpointRuntime {
             self.endpoint
                 .publish_space(&session.client, space)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| assembly(error, "embedded broker space publication"))?;
         }
         session.client.flush();
         *slot = Some(session);
         Ok(())
     }
 
+    /// Attach to an operator-provisioned standalone broker over pinned TLS and publish every
+    /// locally known space before the caller is told that `up` completed.
+    pub async fn start_remote_broker(&self, endpoint: &str) -> Result<()> {
+        let provision = load_remote_provision(&self.state_dir)?
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
+        if provision.endpoint != endpoint {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "remote broker endpoint is not provisioned",
+            ));
+        }
+        let mut slot = self.broker.lock().await;
+        if let Some(session) = slot.as_mut() {
+            if session
+                .child
+                .as_mut()
+                .is_none_or(|child| child.try_wait().ok().is_none())
+            {
+                return session
+                    .client
+                    .connected(std::time::Duration::from_secs(15))
+                    .await
+                    .map_err(domain);
+            }
+            *slot = None;
+        }
+        let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
+        let path = url::Url::parse(endpoint)
+            .map_err(|_| Error::malformed("remote broker endpoint"))?
+            .path()
+            .to_owned();
+        if destination.protocol() != rtk_net::Protocol::Wss
+            || path != "/v1/ws"
+            || provision.addresses.is_empty()
+        {
+            return Err(Error::malformed("remote broker endpoint"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy.allowed_ports.clear();
+        policy
+            .allowed_ports
+            .insert((rtk_net::Protocol::Wss, destination.port()));
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin: destination.origin().clone(),
+                addresses: provision.addresses.iter().copied().collect::<BTreeSet<_>>(),
+            });
+        let tls = rtk_net::tls::ClientTls::new(
+            rtk_net::tls::TrustRoots::Private(vec![provision.ca.clone().into()]),
+            None,
+            None,
+            Arc::new(rtk_env::SystemClock),
+        )
+        .map_err(domain)?;
+        let network = rtk_net::Network::new(
+            policy,
+            Arc::new(PinnedDns {
+                host: destination.host().to_owned(),
+                addresses: provision.addresses.clone(),
+            }),
+            tls,
+        );
+        let connector =
+            rtk_sdk::WssConnector::new(network, destination, rtk_net::Limits::default());
+        let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
+            self.endpoint.clone(),
+            connector,
+        ));
+        client
+            .connected(std::time::Duration::from_secs(15))
+            .await
+            .map_err(|error| assembly(error, "remote broker session"))?;
+        for space in self.endpoint.spaces().await.map_err(domain)? {
+            self.endpoint
+                .publish_space(&client, space)
+                .await
+                .map_err(|error| assembly(error, "remote broker space publication"))?;
+        }
+        if let Some(display_name) = load_display_name(&self.state_dir)? {
+            client
+                .publish_display_name(display_name)
+                .await
+                .map_err(|error| assembly(error, "remote broker display publication"))?;
+        }
+        client.flush();
+        *slot = Some(BrokerSession {
+            client,
+            child: None,
+            port: None,
+        });
+        Ok(())
+    }
+
+    /// Persist a display name until the next authenticated broker attachment publishes it.
+    pub fn set_display_name(&self, display_name: String) -> Result<()> {
+        if display_name.trim().is_empty()
+            || display_name.len() > 256
+            || display_name.chars().any(char::is_control)
+        {
+            return Err(Error::malformed("display name"));
+        }
+        std::fs::write(self.state_dir.join("display-name"), display_name)?;
+        Ok(())
+    }
+
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
     /// first successful bootstrap.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
-        for space in self.endpoint.spaces().await.map_err(domain)? {
-            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+        for space in self
+            .endpoint
+            .spaces()
+            .await
+            .map_err(|error| assembly(error, "solo space listing"))?
+        {
+            let info = self
+                .endpoint
+                .space_info(space)
+                .await
+                .map_err(|error| assembly(error, "solo space read"))?;
             if info.kind == SpaceKind::Solo {
                 return Ok((space, info));
             }
@@ -379,14 +596,84 @@ impl EndpointRuntime {
             .endpoint
             .create_space(self.release_template(SpaceTemplate::Solo)?, SpaceKind::Solo)
             .await
-            .map_err(domain)?;
-        let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            .map_err(|error| assembly(error, "solo space creation"))?;
+        let info = self
+            .endpoint
+            .space_info(space)
+            .await
+            .map_err(|error| assembly(error, "solo space read"))?;
         Ok((space, info))
     }
 }
 
+fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
+    let path = state_dir.join("remote-broker.rce");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let provision: RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
+        .map_err(|_| Error::malformed("remote broker provisioning"))?;
+    if provision.endpoint.len() > 2048
+        || provision.ca.is_empty()
+        || provision.addresses.is_empty()
+        || provision.addresses.len() > 16
+    {
+        return Err(Error::malformed("remote broker provisioning"));
+    }
+    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
+    let path = url::Url::parse(&provision.endpoint)
+        .map_err(|_| Error::malformed("remote broker endpoint"))?;
+    if destination.protocol() != rtk_net::Protocol::Wss || path.path() != "/v1/ws" {
+        return Err(Error::malformed("remote broker endpoint"));
+    }
+    Ok(Some(provision))
+}
+
+fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
+    let path = state_dir.join("display-name");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let display_name = String::from_utf8(bytes).map_err(|_| Error::malformed("display name"))?;
+    if display_name.trim().is_empty()
+        || display_name.len() > 256
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(Error::malformed("display name"));
+    }
+    Ok(Some(display_name))
+}
+
 fn domain(error: impl rtk_types::HasOutcome) -> Error {
     Error::refused(error.outcome(), "endpoint assembly")
+}
+
+pub(crate) fn assembly(error: impl rtk_types::HasOutcome, context: &'static str) -> Error {
+    Error::refused(error.outcome(), context)
+}
+
+struct PinnedDns {
+    host: String,
+    addresses: Vec<IpAddr>,
+}
+
+impl rtk_net::Dns for PinnedDns {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
+    {
+        let result = if host == self.host {
+            Ok(self.addresses.clone())
+        } else {
+            Err(rtk_net::Error::new(rtk_net::ErrorKind::Dns))
+        };
+        Box::pin(std::future::ready(result))
+    }
 }
 
 fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {

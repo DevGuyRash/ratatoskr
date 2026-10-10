@@ -8,39 +8,58 @@ pub async fn dispatch(
     let (OperationId::Up, Request::Up(input)) = (operation, request) else {
         return Err(Error::malformed("up operation mismatch"));
     };
-    if input.display_name.is_some() {
-        return unavailable(
-            operation,
-            "principal display-name publication is not connected",
-        );
+    let endpoint = context.endpoint()?;
+    if let Some(display_name) = input.display_name {
+        endpoint.set_display_name(display_name)?;
     }
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    if input
-        .broker
-        .as_deref()
-        .or(config.broker_endpoint())
-        .is_some()
-    {
-        return unavailable(
-            operation,
-            "remote broker enrollment and pinned trust are required",
-        );
-    }
-    let endpoint = context.endpoint()?;
-    let (_space, info) = endpoint.ensure_solo().await?;
-    endpoint.start_embedded_broker().await?;
-    let proposal = endpoint
-        .endpoint()
-        .prepare_recovery_handoff()
-        .await
-        .map_err(domain)?;
+    let (_space, info) = match endpoint.ensure_solo().await {
+        Ok(value) => value,
+        Err(error) => {
+            return crate::api::reported(
+                operation,
+                error.outcome(),
+                None,
+                error.context().or(Some("solo space bootstrap")),
+            );
+        }
+    };
+    let broker = input.broker.as_deref().or(config.broker_endpoint());
+    let embedded_broker = if let Some(broker) = broker {
+        if let Err(error) = endpoint.start_remote_broker(broker).await {
+            return crate::api::reported(
+                operation,
+                error.outcome(),
+                None,
+                error.context().or(Some("remote broker attachment")),
+            );
+        }
+        false
+    } else {
+        if let Err(error) = endpoint.start_embedded_broker().await {
+            return crate::api::reported(
+                operation,
+                error.outcome(),
+                None,
+                error.context().or(Some("embedded broker attachment")),
+            );
+        }
+        true
+    };
+    let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
+        Ok(proposal) => proposal,
+        Err(error) => {
+            let error = super::super::endpoint::assembly(error, "recovery proposal");
+            return crate::api::reported(operation, error.outcome(), None, error.context());
+        }
+    };
     crate::api::completed(
         operation,
         rtk_api::dto::UpResult {
             principal: endpoint.principal(),
             device: endpoint.device(),
             solo: super::space_view(&info),
-            embedded_broker: true,
+            embedded_broker,
             recovery_proposal: proposal,
             classes: context.classes.clone(),
         },
