@@ -7,6 +7,57 @@
 mod common;
 
 #[tokio::test]
+async fn legacy_stored_thread_titles_survive_restart() {
+    let pki = common::system_pki();
+    let mut member = common::Member::enroll(&pki, 7921, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    #[derive(serde::Serialize)]
+    struct LegacyAnnouncement {
+        thread: ThreadId,
+        title: String,
+    }
+    let thread = ThreadId::from_bytes([24; 16]);
+    let old = LegacyAnnouncement {
+        thread,
+        title: "stored before retention support".into(),
+    };
+    let key = [space.as_bytes().as_slice(), thread.as_bytes().as_slice()].concat();
+    rusqlite::Connection::open(&member.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO sdk_records(kind,key,value) VALUES('thread',?1,?2)",
+            rusqlite::params![key, rtk_codec::to_vec(&old).unwrap()],
+        )
+        .unwrap();
+    member.reopen(&pki).await;
+    assert_eq!(
+        member
+            .endpoint
+            .thread_title(space, thread)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(old.title.as_str())
+    );
+    assert!(
+        member
+            .endpoint
+            .threads(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, title)| *id == thread && title == &old.title)
+    );
+}
+
+#[tokio::test]
 async fn thread_title_burn_process_child() {
     let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
         return;
