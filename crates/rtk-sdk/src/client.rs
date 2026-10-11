@@ -443,6 +443,14 @@ impl BrokerClient {
     }
 
     /// Close the session and stop the driver.
+    pub async fn stop(&self) -> Result<()> {
+        self.commands
+            .send(Command::Close)
+            .await
+            .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))
+    }
+
+    /// Close the session and observe the driver ending.
     pub async fn close(mut self) {
         let _ = self.commands.send(Command::Close).await;
         while self.tasks.join_next().await.is_some() {}
