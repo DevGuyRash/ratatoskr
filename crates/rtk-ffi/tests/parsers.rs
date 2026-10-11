@@ -9,7 +9,10 @@ use rtk_ffi::*;
 use rtk_proto::PrincipalKind;
 use rtk_types::{HeaderDigest, MessageRef, Seq};
 use serde_json::{Value, json};
+use std::ffi::c_void;
 use surface::{outcome, success};
+
+unsafe extern "C" fn noop(_: *mut c_void, _: u64) {}
 
 proptest! {
     #[test]
@@ -99,10 +102,31 @@ fn structure_aware_requests_reach_a_provisioned_client_without_panics_or_leaks()
     assert_eq!(outcome(&deep_result), "malformed");
     let wrong_type = surface::call(client, json!({"op":"open-space", "space":42}));
     assert_eq!(outcome(&wrong_type), "malformed");
-    let oversized = vec![b' '; MAX_BYTES + 1];
+    let valid = serde_json::to_vec(&json!({"op":"device"})).unwrap();
+    // SAFETY: `valid` owns initialized immutable JSON bytes for this synchronous call.
+    let valid_result = unsafe { rtk_client_call(client, valid.as_ptr(), valid.len()) };
+    let valid_buffer = success(valid_result);
+    success(rtk_free(valid_buffer));
+    let mut oversized = valid;
+    oversized.resize(MAX_BYTES + 1, b' ');
     // SAFETY: `oversized` owns initialized immutable bytes for the synchronous call.
     let oversized_result = unsafe { rtk_client_call(client, oversized.as_ptr(), oversized.len()) };
     assert_eq!(outcome(&oversized_result), "malformed");
+    assert_eq!(oversized_result.code, 2);
+    assert_eq!(oversized_result.value, 0);
+
+    let stream = success(rtk_stream_create(client));
+    // SAFETY: The callback is valid and the stream remains live throughout each synchronous call.
+    let out_of_bounds =
+        unsafe { rtk_stream_poll(stream, MAX_WAIT_MS + 1, Some(noop), std::ptr::null_mut()) };
+    assert_eq!(outcome(&out_of_bounds), "malformed");
+    assert_eq!(out_of_bounds.code, 2);
+    assert_eq!(out_of_bounds.value, 0);
+    // SAFETY: The same valid callback proves the stream remains usable after the refusal.
+    let initial = unsafe { rtk_stream_poll(stream, 0, Some(noop), std::ptr::null_mut()) };
+    assert_eq!(initial.code, 0);
+    assert_eq!(initial.value, 1);
+    success(rtk_free(stream));
 
     let probe = prepare_existing(member.endpoint.clone()).unwrap();
     success(rtk_free(probe));
