@@ -76,6 +76,11 @@ pub struct AttachmentRefusal {
     pub reason: Outcome,
 }
 impl InboundMessage {
+    /// Guest rights are the only rights an external bridge identity may expose. The SDK
+    /// enforces them at dispatch; this accessor is for sealed provenance projections.
+    pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
+        rtk_policy::guest_rights()
+    }
     fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
         let content = serde_json::to_vec(self).map_err(malformed)?;
         let marker = b"\"text\":\"";
@@ -104,15 +109,6 @@ impl InboundMessage {
         }
         Ok((content, mentions))
     }
-    pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
-        rtk_policy::guest_rights()
-    }
-    pub fn wake(&self) -> rtk_types::WakeLevel {
-        rtk_types::WakeLevel::None
-    }
-    pub fn can_approve(&self) -> bool {
-        false
-    }
 }
 /// Construction is private: neither an HTTP route nor a test can mark unsigned bytes valid.
 pub struct VerifiedEvent {
@@ -133,12 +129,11 @@ impl VerifiedEvent {
         };
         #[cfg(feature = "github")]
         if self.platform == Platform::Github {
-            return github_files(
+            return github_file_results(
                 json.pointer("/comment/body")
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
-            )
-            .map(|files| files.into_iter().map(Ok).collect());
+            );
         }
         let files = json
             .pointer("/event/files")
@@ -433,7 +428,7 @@ impl Ingest {
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
             crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _admit = registration.admit(now).await?;
+        let _admit = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -442,7 +437,8 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let mut message = event.message()?;
-        if namespace != registration.config().namespace
+        if event.platform != registration.config().platform
+            || namespace != registration.config().namespace
             || message.account.workspace != registration.config().namespace
             || message.channel != registration.config().target
         {
@@ -518,19 +514,31 @@ impl Ingest {
                 }
             };
             total += bytes.len();
-            prepared.push(
-                endpoint
-                    .prepare_attachment(
-                        space,
-                        std::io::Cursor::new(bytes),
-                        file.name,
-                        file.media_type,
-                        512 * 1024,
-                        blobs,
-                    )
-                    .await
-                    .map_err(mapped)?,
-            );
+            let attachment = match endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(bytes),
+                    file.name,
+                    file.media_type,
+                    512 * 1024,
+                    blobs,
+                )
+                .await
+            {
+                Ok(attachment) => attachment,
+                Err(error) => {
+                    let error = mapped(error);
+                    if error.0 == Outcome::JournalUnavailable {
+                        return Err(error);
+                    }
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                    continue;
+                }
+            };
+            prepared.push(attachment);
         }
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
@@ -550,6 +558,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, prepared)
             .await
@@ -564,7 +573,7 @@ impl Ingest {
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
             crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _admit = registration.admit(now).await?;
+        let _admit = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -573,7 +582,8 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let mut message = event.message()?;
-        if namespace != registration.config().namespace
+        if event.platform != registration.config().platform
+            || namespace != registration.config().namespace
             || message.account.workspace != registration.config().namespace
             || message.channel != registration.config().target
         {
@@ -625,6 +635,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        registration.admit(now).await?;
         endpoint
             .ingest_attachments(event, vec![])
             .await
@@ -977,16 +988,17 @@ impl TeamsKeys {
         let claims: serde_json::Value =
             serde_json::from_slice(&decode(pieces[1])?).map_err(malformed)?;
         let sec = now.as_millis() / 1000;
+        let skew = rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis() / 1000;
         if claims.get("iss").and_then(|v| v.as_str()) != Some(&self.issuer)
             || claims.get("aud").and_then(|v| v.as_str()) != Some(&self.audience)
             || claims
                 .get("exp")
                 .and_then(|v| v.as_u64())
-                .is_none_or(|t| t <= sec)
+                .is_none_or(|t| t.saturating_add(skew) <= sec)
             || claims
                 .get("nbf")
                 .and_then(|v| v.as_u64())
-                .is_some_and(|t| t > sec)
+                .is_some_and(|t| t > sec.saturating_add(skew))
         {
             return Err(Outcome::SignatureInvalid.into());
         }
@@ -1204,7 +1216,7 @@ impl Ingest {
         if event.namespace != registration.config().namespace {
             return Err(Outcome::TargetMismatch.into());
         }
-        let _admit = registration.admit(now).await?;
+        let _admit = registration.admit_ingest(now).await?;
         // The mailbox UID and outer headers are unsigned. Permanently deduplicate verified
         // mail by its signed entity; the UID remains only a mailbox progress cursor.
         let (event_id, digest) = match mail.signed_digest {
@@ -1222,7 +1234,7 @@ impl Ingest {
         {
             return Ok(receipt);
         }
-        let message = InboundMessage {
+        let mut message = InboundMessage {
             account: Account {
                 platform: Platform::Email,
                 workspace: event.namespace,
@@ -1239,20 +1251,43 @@ impl Ingest {
         };
         message.account.validate()?;
         let mut files = vec![];
-        for file in mail.files {
-            files.push(
-                endpoint
-                    .prepare_attachment(
-                        space,
-                        std::io::Cursor::new(file.bytes),
-                        file.name,
-                        file.media_type,
-                        512 * 1024,
-                        blobs,
-                    )
-                    .await
-                    .map_err(mapped)?,
-            );
+        let mut total = 0usize;
+        for (index, file) in mail.files.into_iter().enumerate() {
+            let fits = file.bytes.len() <= 512 * 1024
+                && total
+                    .checked_add(file.bytes.len())
+                    .is_some_and(|size| size <= 512 * 1024);
+            if !fits {
+                message.attachment_refusals.push(AttachmentRefusal {
+                    index,
+                    reason: Outcome::Overloaded,
+                });
+                continue;
+            }
+            total += file.bytes.len();
+            match endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(file.bytes),
+                    file.name,
+                    file.media_type,
+                    512 * 1024,
+                    blobs,
+                )
+                .await
+            {
+                Ok(attachment) => files.push(attachment),
+                Err(error) => {
+                    let error = mapped(error);
+                    if error.0 == Outcome::JournalUnavailable {
+                        return Err(error);
+                    }
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                }
+            }
         }
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
@@ -1272,6 +1307,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, files)
             .await
@@ -1298,9 +1334,14 @@ pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<Veri
 /// array. Only the forge's attachment paths qualify; ordinary prose links are not fetched.
 #[cfg(feature = "github")]
 pub fn github_files(markdown: &str) -> Result<Vec<IncomingFile>> {
+    github_file_results(markdown)?.into_iter().collect()
+}
+
+#[cfg(feature = "github")]
+fn github_file_results(markdown: &str) -> Result<Vec<Result<IncomingFile>>> {
     use pulldown_cmark::{Event, Parser, Tag};
     if markdown.len() > 32768 {
-        return Err(Outcome::Malformed.into());
+        return Ok(vec![Err(Outcome::Malformed.into())]);
     }
     let mut files = vec![];
     let mut seen = std::collections::BTreeSet::new();
@@ -1322,18 +1363,19 @@ pub fn github_files(markdown: &str) -> Result<Vec<IncomingFile>> {
             continue;
         }
         if files.len() == 16 {
-            return Err(Outcome::Overloaded.into());
+            files.push(Err(Outcome::Overloaded.into()));
+            break;
         }
         let name = url
             .path_segments()
             .and_then(|mut s| s.next_back())
             .filter(|s| !s.is_empty() && s.len() <= 255)
             .unwrap_or("attachment");
-        files.push(IncomingFile {
+        files.push(Ok(IncomingFile {
             url: dest.to_string(),
             name: name.into(),
             media_type: "application/octet-stream".into(),
-        });
+        }));
     }
     Ok(files)
 }

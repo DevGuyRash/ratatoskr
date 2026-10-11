@@ -67,6 +67,10 @@ pub struct Config {
     pub platform: Platform,
     pub mode: Mode,
     pub credential: Option<SecretHandleId>,
+    /// Human-readable workspace/repository name for the plaintext-destination declaration.
+    #[serde(default)]
+    pub destination_name: String,
+    /// Stable provider workspace/repository ID used to scope authenticated events.
     pub namespace: String,
     pub target: String,
     pub placement: Placement,
@@ -124,6 +128,7 @@ pub struct Registration {
     pub(crate) config: Config,
     pub(crate) store: BridgeStore,
     lock: Arc<RwLock<bool>>,
+    ingest: Arc<tokio::sync::Mutex<()>>,
 }
 impl Registration {
     pub async fn create(
@@ -139,6 +144,7 @@ impl Registration {
         checks.space_policy.map_err(Error)?;
         check_id(&config.namespace)?;
         check_id(&config.target)?;
+        check_id(&config.destination_name)?;
         if config.expires <= now {
             return Err(Outcome::PolicyInputStale.into());
         }
@@ -172,10 +178,12 @@ impl Registration {
             return Err(Outcome::CapabilityAbsent.into());
         }
         let lock = store.gate(config.id, false)?;
+        let ingest = store.ingest_gate(config.id)?;
         let reg = Self {
             config,
             store,
             lock,
+            ingest,
         };
         if reg.store.get::<Stored>(reg.key()?).await?.is_some() {
             return Err(Outcome::CasConflict.into());
@@ -210,10 +218,12 @@ impl Registration {
             .await?
             .ok_or(Error(Outcome::NotFound))?;
         let lock = store.gate(s.config.id, s.removed)?;
+        let ingest = store.ingest_gate(s.config.id)?;
         Ok(Self {
             config: s.config,
             store,
             lock,
+            ingest,
         })
     }
     pub fn config(&self) -> &Config {
@@ -262,7 +272,11 @@ impl Registration {
         };
         let mut d = Destination {
             id: DestinationId([0; 16]),
-            name: self.config.namespace.clone(),
+            name: if self.config.destination_name.is_empty() {
+                self.config.namespace.clone()
+            } else {
+                self.config.destination_name.clone()
+            },
             kind,
             placement: self.config.placement.clone(),
         };
@@ -275,6 +289,19 @@ impl Registration {
         let lock = self.lock.clone().read_owned().await;
         self.require_live(*lock, now).await?;
         Ok(lock)
+    }
+    /// Serialize receipt creation without excluding outbound calls. Attachment metadata is
+    /// randomized, so a retry must observe the first SDK receipt before preparing it again.
+    pub(crate) async fn admit_ingest(
+        &self,
+        now: Timestamp,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let ingest = self.ingest.clone().lock_owned().await;
+        // Validate liveness while holding the read lock, then release it before any
+        // attachment/network work. A concurrent authority removal must not be blocked;
+        // callers re-check immediately before committing the SDK handoff.
+        self.admit(now).await?;
+        Ok(ingest)
     }
     async fn require_live(&self, removed: bool, now: Timestamp) -> Result<()> {
         let stored: Stored = self

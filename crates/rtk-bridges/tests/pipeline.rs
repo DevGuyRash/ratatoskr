@@ -109,6 +109,7 @@ fn config(
         platform: Platform::Slack,
         mode,
         credential: Some(SecretHandleId::from_bytes([8; 16])),
+        destination_name: "Team workspace".into(),
         namespace: "team".into(),
         target: "channel".into(),
         placement: rtk_labels::inventory::Placement::EndpointLocal,
@@ -345,7 +346,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             Platform::Slack,
             Timestamp::from_millis((14 * 60 + 2) * 60_000)
         ),
-        "copied to Slack at 14:02; deletion requested, not guaranteed."
+        "copied to Slack at 14:02; deletion requested, not guaranteed. The request covers the message; attachments may remain."
     );
 
     let mut public_repository = c.clone();
@@ -395,6 +396,11 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        mirror.declaration().unwrap().destination.name,
+        "Team workspace"
+    );
+    assert_eq!(mirror.config().namespace, "team");
     let message = MessageRef {
         space,
         seq: Seq(1),
@@ -470,8 +476,9 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         "original-post"
     );
     assert!(
-        Delivery::deletion_notice(Platform::Slack, now)
-            .ends_with("deletion requested, not guaranteed.")
+        Delivery::deletion_notice(Platform::Slack, now).ends_with(
+            "deletion requested, not guaranteed. The request covers the message; attachments may remain."
+        )
     );
     assert!(
         String::from_utf8(slack_request(&visible, &mirror).unwrap().body)
@@ -1183,7 +1190,6 @@ where
         parsed.trust,
         rtk_bridges::ingest::Trust::BridgeAsserted
     ));
-    assert!(!parsed.can_approve());
     let first = ingest
         .accept(&alice.endpoint, event, "team", pki.now())
         .await
@@ -1208,6 +1214,14 @@ where
             .unwrap_err()
             .outcome(),
         Outcome::TargetMismatch
+    );
+    assert!(
+        alice
+            .endpoint
+            .ingest_receipt(route, "other-channel".into())
+            .await
+            .unwrap()
+            .is_none()
     );
     let mut link_rng = rtk_crypto::SeededRng::from_u64(99);
     let link_key = rtk_crypto::SigningKey::generate(&mut link_rng, rtk_crypto::KeyClass::Device);
@@ -1291,12 +1305,6 @@ where
             on_behalf_of: bob.principal,
         }
     );
-    assert_eq!(
-        linked.rights(),
-        rtk_policy::guest_rights(),
-        "linked bridge users stay at the guest ceiling"
-    );
-    assert!(!linked.can_approve());
     let presence = bob
         .endpoint
         .send_text(
@@ -1337,6 +1345,49 @@ where
         first
     );
     let blobs = sdk::blobs::Blobs::start(pki).await;
+    let reply = br#"{"event_id":"linked-reply","team_id":"team","event":{"user":"U123","channel":"channel","thread_ts":"parent-post","ts":"reply-post","text":"reply stays in its channel"}}"#;
+    let reply = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(reply, pki.now()),
+            zeroize::Zeroizing::new(reply.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let reply_id = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            reply,
+            "team",
+            pki.now(),
+            group,
+            &PlainSource,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(reply_id, sdk::WAIT).await.unwrap();
+    let reply_ref = alice.endpoint.sent_ref(reply_id).await.unwrap();
+    let rtk_proto::Payload::External(reply) = alice.endpoint.body(reply_ref).await.unwrap().payload
+    else {
+        panic!("reply is not external data")
+    };
+    let reply: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&reply.content).unwrap();
+    assert_eq!(reply.channel, "channel");
+    assert_eq!(reply.thread, "parent-post");
+    assert_eq!(
+        reply.trust,
+        rtk_bridges::ingest::Trust::Linked {
+            principal: bob.principal,
+            via: "bridge".into(),
+            on_behalf_of: bob.principal
+        }
+    );
+    assert_eq!(reply.rights(), rtk_policy::guest_rights());
     let ca = rtk_testkit::TestCa::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1484,6 +1535,49 @@ where
     assert_eq!(failed.attachment_refusals[0].reason, Outcome::PolicyDenied);
     assert_eq!(failed.attachment_refusals[1].index, 1);
     assert_eq!(failed.attachment_refusals[1].reason, Outcome::NotFound);
+    let blob_failure = br#"{"event_id":"attachment-blob-failure","team_id":"team","event":{"user":"human","channel":"channel","ts":"blob-failure-post","text":"text survives blob failures","files":[{"name":"plan.txt","mimetype":"text/plain","url":"https://files.example.test/plan"}]}}"#;
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(blob_failure, pki.now()),
+            zeroize::Zeroizing::new(blob_failure.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let blob_failure_id = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            event,
+            "team",
+            pki.now(),
+            group,
+            &PlainSource,
+            &FailingBlobs,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(blob_failure_id, sdk::WAIT).await.unwrap();
+    let blob_failure_message = alice.endpoint.sent_ref(blob_failure_id).await.unwrap();
+    let rtk_proto::Payload::External(external) = alice
+        .endpoint
+        .body(blob_failure_message)
+        .await
+        .unwrap()
+        .payload
+    else {
+        panic!("blob failure message is not external data");
+    };
+    let blob_failure: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(blob_failure.text, "text survives blob failures");
+    assert_eq!(blob_failure.attachment_refusals.len(), 1);
+    assert_eq!(
+        blob_failure.attachment_refusals[0].reason,
+        Outcome::TargetUnavailable
+    );
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier
         .verify(
@@ -1737,13 +1831,238 @@ async fn registration_creation_rejects_each_policy_and_evidence_guard() {
             config(37, space, principal, device, Mode::Mirror, now),
             checks(principal, false),
             &Milestones::default(),
-            store,
+            store.clone(),
             &journal,
             now,
         )
         .await,
         Outcome::CapabilityAbsent,
     );
+    for (index, expected) in [
+        Outcome::PolicyDenied,
+        Outcome::PolicyDenied,
+        Outcome::PolicyInputStale,
+        Outcome::PolicyInputStale,
+        Outcome::CapabilityAbsent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cfg = config(
+            60 + index as u8,
+            space,
+            principal,
+            device,
+            notify_mode(),
+            now,
+        );
+        let id = cfg.id;
+        let mut guards = checks(principal, false);
+        let mut evidence = milestones();
+        match index {
+            0 => guards.caller = PrincipalId::from_bytes([99; 16]),
+            1 => guards.space_policy = Err(Outcome::PolicyDenied),
+            2 => guards.authority = Err(Outcome::PolicyInputStale),
+            3 => cfg.expires = now,
+            _ => evidence = Milestones::default(),
+        }
+        assert_refused(
+            Registration::create(cfg, guards, &evidence, store.clone(), &journal, now).await,
+            expected,
+        );
+        assert_eq!(
+            Registration::open(store.clone(), id)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotFound
+        );
+    }
+    assert_eq!(
+        journal
+            .store
+            .head(rtk_proto::Scope::Space(space))
+            .await
+            .unwrap()
+            .position,
+        0,
+        "refused registrations publish no declaration"
+    );
+}
+
+#[tokio::test]
+async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
+    use rtk_bridges::ingest::{Ingest, Verifier};
+    use rtk_webhooks::{
+        ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
+        signing::TrustedKey,
+    };
+    let pki = sdk::system_pki();
+    let member = enrollment::enroll(&pki, 8850, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([50; 16]);
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let journal = Journal::new(dir.path(), space).await;
+    let now = pki.now();
+    let provider_config = IngestConfig {
+        id: RegistrationId::from_bytes([50; 16]),
+        registrant: member.principal,
+        device: member.device,
+        space,
+        capability: rtk_proto::CapabilityRef(vec![5; 32]),
+        origin: "https://member.example.test".into(),
+    };
+    let github = IngestRegistration::new(
+        provider_config.clone(),
+        VerifiedProfile::github("github/owner/repo".into()).unwrap(),
+        Placement::Host,
+        false,
+        Ok(()),
+        DurationMs::from_days(30),
+        vec![TrustedKey::CompatHmac(SecretHandleId::from_bytes([6; 16]))],
+    )
+    .unwrap();
+    let body = br#"{"action":"created","repository":{"full_name":"owner/repo"},"comment":{"id":12,"user":{"id":7},"body":"other issue"},"issue":{"number":4}}"#.to_vec();
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "x-hub-signature-256",
+        format!(
+            "sha256={}",
+            data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &body))
+        )
+        .parse()
+        .unwrap(),
+    );
+    let mut cases = vec![(
+        Platform::Github,
+        "owner/repo",
+        "3",
+        "github/owner/repo",
+        Verifier::Github {
+            registration: github,
+        },
+        headers,
+        body,
+    )];
+    #[cfg(feature = "sms")]
+    {
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let telnyx = IngestRegistration::new(
+            provider_config,
+            VerifiedProfile::telnyx("telnyx/profile".into()).unwrap(),
+            Placement::Host,
+            false,
+            Ok(()),
+            DurationMs::from_days(30),
+            vec![TrustedKey::Ed25519(
+                rtk_webhooks::signing::Ed25519VerifyingKey::from_bytes(
+                    &key.verifying_key().to_bytes(),
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let occurred = time::OffsetDateTime::from_unix_timestamp((now.as_millis() / 1000) as i64)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"data":{"id":"other-sender","event_type":"message.received","occurred_at":occurred,"payload":{"direction":"inbound","id":"sms-1","messaging_profile_id":"profile","from":{"phone_number":"+12025550101"},"text":"other sender"}}})).unwrap();
+        let timestamp = (now.as_millis() / 1000).to_string();
+        let signed = [format!("{timestamp}|").as_bytes(), &body].concat();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("telnyx-timestamp", timestamp.parse().unwrap());
+        headers.insert(
+            "telnyx-signature-ed25519",
+            data_encoding::BASE64
+                .encode(&key.sign(&signed).to_bytes())
+                .parse()
+                .unwrap(),
+        );
+        cases.push((
+            Platform::Sms,
+            "profile",
+            "+12025550100",
+            "telnyx/profile",
+            Verifier::Telnyx {
+                registration: telnyx,
+            },
+            headers,
+            body,
+        ));
+    }
+    for (index, (platform, namespace, target, source, verifier, headers, body)) in
+        cases.into_iter().enumerate()
+    {
+        let mut cfg = config(
+            50 + index as u8,
+            space,
+            member.principal,
+            member.device,
+            Mode::Mirror,
+            now,
+        );
+        cfg.platform = platform;
+        cfg.namespace = namespace.into();
+        cfg.target = target.into();
+        let mut guards = checks(member.principal, false);
+        guards.approved_text = Some(cfg.approval_text());
+        let registration =
+            Registration::create(cfg, guards, &milestones(), store.clone(), &journal, now)
+                .await
+                .unwrap();
+        let ingest = Ingest {
+            store: store.clone(),
+            identities: rtk_bridges::identity::Identities::new(store.clone()),
+            registration: registration.config().id,
+            signer: Arc::new(rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(50),
+                rtk_crypto::KeyClass::Device,
+            )),
+        };
+        for attachments in [false, true] {
+            let event = verifier
+                .verify(
+                    source,
+                    &headers,
+                    zeroize::Zeroizing::new(body.clone()),
+                    now,
+                    &ProviderMac,
+                    &pki.pool,
+                )
+                .await
+                .unwrap();
+            let event_id = event.event_id().to_owned();
+            let result = if attachments {
+                ingest
+                    .accept_with_attachments(
+                        &member.endpoint,
+                        event,
+                        namespace,
+                        now,
+                        space,
+                        &PlainSource,
+                        &FailingBlobs,
+                    )
+                    .await
+            } else {
+                ingest.accept(&member.endpoint, event, namespace, now).await
+            };
+            assert_eq!(result.unwrap_err().outcome(), Outcome::TargetMismatch);
+            assert!(
+                member
+                    .endpoint
+                    .ingest_receipt(ingest.registration, event_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notify_through_effect_runner_tls_and_sqlite() {
@@ -1770,6 +2089,27 @@ impl rtk_bridges::ingest::AttachmentSource for RefusalSource {
         _: &rtk_bridges::ingest::IncomingFile,
     ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
         Err(Outcome::NotFound.into())
+    }
+}
+struct PlainSource;
+impl rtk_bridges::ingest::AttachmentSource for PlainSource {
+    async fn fetch(
+        &self,
+        _: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        Ok(zeroize::Zeroizing::new(b"attachment".to_vec()))
+    }
+}
+struct FailingBlobs;
+impl rtk_sdk::BlobTransport for FailingBlobs {
+    async fn put(&self, _: SpaceId, _: [u8; 32], _: u32, _: Vec<u8>) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
     }
 }
 impl rtk_bridges::ingest::AttachmentSource for FileSource {
