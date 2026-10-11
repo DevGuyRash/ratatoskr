@@ -116,11 +116,17 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
     bob.endpoint.acknowledge_membership(one, None).await.ok();
     let capability = alice
         .endpoint
-        .grant_capability(
+        .issue_grant(
             one,
+            alice.principal,
             alice.endpoint.device_key(),
             BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
-            DurationMs::from_mins(30),
+            alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(30)),
+            None,
+            None,
         )
         .await
         .unwrap();
