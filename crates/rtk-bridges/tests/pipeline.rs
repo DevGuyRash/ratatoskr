@@ -2137,7 +2137,7 @@ async fn teams_files(
         .unwrap(),
     );
     for rejected in [false, true] {
-        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel;messageid=parent"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
         let event = verifier
             .verify(
                 "teams/team",
@@ -2179,6 +2179,8 @@ async fn teams_files(
         let parsed: rtk_bridges::ingest::InboundMessage =
             serde_json::from_slice(&external.content).unwrap();
         assert_eq!(parsed.text, "Teams human text");
+        assert_eq!(parsed.channel, "channel");
+        assert_eq!(parsed.thread, "channel;messageid=parent");
         if rejected {
             assert!(body.attachments.is_empty());
             assert_eq!(parsed.attachment_refusals.len(), 1);
@@ -2748,6 +2750,94 @@ async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
                     .await
             } else {
                 ingest.accept(&member.endpoint, event, namespace, now).await
+            };
+            assert_eq!(result.unwrap_err().outcome(), Outcome::TargetMismatch);
+            assert!(
+                member
+                    .endpoint
+                    .ingest_receipt(ingest.registration, event_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    let scope_cases = [
+        (Platform::Github, "team", "team"),
+        (Platform::Slack, "team", "wrong-namespace"),
+        (Platform::Slack, "other-team", "other-team"),
+    ];
+    for (index, (platform, namespace, caller_namespace)) in scope_cases.into_iter().enumerate() {
+        let mut cfg = config(
+            70 + index as u8,
+            space,
+            member.principal,
+            member.device,
+            Mode::Mirror,
+            now,
+        );
+        cfg.platform = platform;
+        cfg.namespace = namespace.into();
+        cfg.target = "channel".into();
+        let mut guards = checks(member.principal, false);
+        guards.approved_text = Some(cfg.approval_text());
+        let registration =
+            Registration::create(cfg, guards, &milestones(), store.clone(), &journal, now)
+                .await
+                .unwrap();
+        let ingest = Ingest {
+            store: store.clone(),
+            identities: rtk_bridges::identity::Identities::new(store.clone()),
+            registration: registration.config().id,
+            signer: Arc::new(rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(150 + index as u64),
+                rtk_crypto::KeyClass::Device,
+            )),
+        };
+        for attachments in [false, true] {
+            let event_id = format!("scope-{index}-{attachments}");
+            let body = serde_json::to_vec(&serde_json::json!({
+                "event_id": event_id,
+                "team_id": "team",
+                "event": {
+                    "user": "human",
+                    "channel": "channel",
+                    "ts": format!("post-{index}-{attachments}"),
+                    "text": "scope mismatch"
+                }
+            }))
+            .unwrap();
+            let event = Verifier::Slack {
+                signing_secret: SecretHandleId::from_bytes([21; 16]),
+            }
+            .verify(
+                "slack/team",
+                &slack_headers(&body, now),
+                zeroize::Zeroizing::new(body),
+                now,
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+            let event_id = event.event_id().to_owned();
+            let result = if attachments {
+                ingest
+                    .accept_with_attachments(
+                        &member.endpoint,
+                        event,
+                        caller_namespace,
+                        now,
+                        space,
+                        &PlainSource,
+                        &FailingBlobs,
+                    )
+                    .await
+            } else {
+                ingest
+                    .accept(&member.endpoint, event, caller_namespace, now)
+                    .await
             };
             assert_eq!(result.unwrap_err().outcome(), Outcome::TargetMismatch);
             assert!(

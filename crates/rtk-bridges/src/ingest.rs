@@ -767,20 +767,30 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 .into(),
             None,
         ),
-        Platform::Teams => (
-            id_at(json, "/channelData/tenant/id")?,
-            id_at(json, "/from/id")?,
-            id_at(json, "/conversation/id")?,
-            id_at(json, "/conversation/id")?,
-            json.get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .into(),
-            json.get("value").map(|args| Operation {
-                name: "teams.action".into(),
-                args: args.clone(),
-            }),
-        ),
+        Platform::Teams => {
+            let conversation = id_at(json, "/conversation/id")?;
+            let channel = match conversation.split_once(";messageid=") {
+                Some((channel, message_id)) if !channel.is_empty() && !message_id.is_empty() => {
+                    channel.to_owned()
+                }
+                Some(_) => return Err(Outcome::Malformed.into()),
+                None => conversation.clone(),
+            };
+            (
+                id_at(json, "/channelData/tenant/id")?,
+                id_at(json, "/from/id")?,
+                channel,
+                conversation,
+                json.get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                json.get("value").map(|args| Operation {
+                    name: "teams.action".into(),
+                    args: args.clone(),
+                }),
+            )
+        }
         Platform::Matrix => (
             id_at(json, "/bridge_workspace")?,
             id_at(json, "/sender")?,

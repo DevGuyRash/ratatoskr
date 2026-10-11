@@ -582,9 +582,34 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         locked: false,
         private_repository: true,
     };
+    let mut wrong_config = config.clone();
+    wrong_config.id = RegistrationId::from_bytes([95; 16]);
+    wrong_config.namespace = "other@example.test".into();
     let registration = Registration::create(
         config,
         checks,
+        &evidence,
+        store.clone(),
+        &MailJournal(EndpointPublisher {
+            endpoint: &member.endpoint,
+            client: &client,
+        }),
+        pki.now(),
+    )
+    .await
+    .unwrap();
+    let wrong_checks = RegistrationChecks {
+        caller: member.principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some(wrong_config.approval_text()),
+        locked: false,
+        private_repository: true,
+    };
+    let wrong_registration = Registration::create(
+        wrong_config,
+        wrong_checks,
         &evidence,
         store.clone(),
         &MailJournal(EndpointPublisher {
@@ -609,8 +634,14 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         .unwrap();
     let ingest = rtk_bridges::ingest::Ingest {
         store: store.clone(),
-        identities: rtk_bridges::identity::Identities::new(store),
+        identities: rtk_bridges::identity::Identities::new(store.clone()),
         registration: registration.config().id,
+        signer: signer.clone(),
+    };
+    let wrong_ingest = rtk_bridges::ingest::Ingest {
+        store: store.clone(),
+        identities: rtk_bridges::identity::Identities::new(store.clone()),
+        registration: wrong_registration.config().id,
         signer,
     };
     let mime = b"From: human@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n--parts\r\nContent-Type: text/plain\r\n\r\nmail text survives\r\n--parts\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=plan.txt\r\n\r\nfile bytes\r\n--parts--\r\n";
@@ -620,7 +651,54 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         uid_validity: Some(42),
         idle: false,
     };
-    let (_fixture, transport, server) = bound_fixture("email", vec![(request, serde_json::json!({"uid":1,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}))]).await;
+    let (_fixture, transport, server) = bound_fixture(
+        "email",
+        vec![
+            (
+                request.clone(),
+                serde_json::json!({"uid":1,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}),
+            ),
+            (
+                request,
+                serde_json::json!({"uid":2,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}),
+            ),
+        ],
+    )
+    .await;
+    let event = transport
+        .receive_mail(
+            SecretHandleId::from_bytes([9; 16]),
+            "INBOX".into(),
+            0,
+            Some(42),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let event_id = "42/1".to_owned();
+    assert_eq!(
+        wrong_ingest
+            .accept_mail(
+                &member.endpoint,
+                event,
+                space,
+                pki.now(),
+                &UnavailableMailBlobs
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert!(
+        member
+            .endpoint
+            .ingest_receipt(wrong_ingest.registration, event_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let event = transport
         .receive_mail(
             SecretHandleId::from_bytes([9; 16]),
