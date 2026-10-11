@@ -120,10 +120,10 @@ pub(crate) fn apply_published(
         return Err(Outcome::PolicyDenied.into());
     }
     let key = rtk_codec::to_vec(&(space, sender))?;
-    if let Some(old) = ctx.tx.get::<ContactProjection>(PUBLISHED, &key)? {
-        if old.version >= projection.version {
-            return Err(Outcome::PolicyInputStale.into());
-        }
+    if let Some(old) = ctx.tx.get::<ContactProjection>(PUBLISHED, &key)?
+        && old.version >= projection.version
+    {
+        return Err(Outcome::PolicyInputStale.into());
     }
     ctx.tx.put(PUBLISHED, &key, &projection)
 }
