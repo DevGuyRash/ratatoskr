@@ -1546,6 +1546,17 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
+    Ok(rtk_labels::labels::evaluate(
+        &label_inputs(ctx, record, roster, epoch)?,
+        ctx.now,
+    ))
+}
+pub(crate) fn label_inputs(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    roster: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<rtk_labels::LabelInputs> {
     let marks = facts::marks(ctx.tx)?;
     let roster = roster
         .iter()
@@ -1579,7 +1590,7 @@ pub(crate) fn earned_label(
         .iter()
         .flat_map(|i| i.statement.host_parties.iter().cloned())
         .collect();
-    let inputs = rtk_labels::LabelInputs {
+    Ok(rtk_labels::LabelInputs {
         broker_readable: record.policy.policy.confidentiality == Confidentiality::Transparent,
         admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,
         join_links: Vec::new(),
@@ -1602,8 +1613,7 @@ pub(crate) fn earned_label(
         member_embedded_sequencer: false,
         operator: rtk_labels::labels::OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
-    };
-    Ok(rtk_labels::labels::evaluate(&inputs, ctx.now))
+    })
 }
 
 pub(crate) fn invite(

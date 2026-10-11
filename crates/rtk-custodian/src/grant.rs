@@ -120,6 +120,7 @@ impl Custodian {
                 &self.inner.keys,
                 UseLedgerEntry {
                     seq: 0,
+                    use_class: None,
                     handle: request.handle,
                     event: LedgerEvent::Grant,
                     use_name: request.use_name.clone(),

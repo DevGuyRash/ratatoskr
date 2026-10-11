@@ -14,7 +14,7 @@ pub async fn dispatch(
 }
 
 /// The endpoint-owned notification operations used by the local API driver.
-pub(super) async fn dispatch_endpoint(
+async fn dispatch_endpoint(
     operation: OperationId,
     request: Request,
     endpoint: &rtk_sdk::Endpoint,

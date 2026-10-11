@@ -73,7 +73,7 @@ pub async fn dispatch(
     }
 }
 
-fn template_for(
+pub(super) fn template_for(
     endpoint: &EndpointRuntime,
     id: &rtk_types::CapabilityId,
 ) -> Result<rtk_policy::TemplateDocument> {

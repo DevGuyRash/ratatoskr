@@ -323,6 +323,7 @@ impl Custodian {
                                 keys,
                                 UseLedgerEntry {
                                     seq: 0,
+                                    use_class: None,
                                     handle: policy.handle,
                                     event: LedgerEvent::Rotation,
                                     use_name: String::new(),

@@ -213,6 +213,11 @@ pub(crate) fn apply(
     SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
         .map_err(|e| SdkError::from(e.outcome()))?;
     ctx.tx.put(
+        "egress-sequenced",
+        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+        &(seq, &value.declaration),
+    )?;
+    ctx.tx.put(
         RECORD,
         &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
         &signed,

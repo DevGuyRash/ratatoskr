@@ -24,6 +24,11 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// Owner-signed metadata; the capability token and secret envelope are absent.
+    pub policy: rtk_secrets::policy::UsePolicy,
+    pub mode: CarryMode,
+    pub creation: rtk_proto::IngestOrigin,
+    pub importer: rtk_types::PrincipalId,
     /// The handle with its labels.
     pub handle: SecretHandle,
     /// This custodian's class.
@@ -85,6 +90,7 @@ impl Custodian {
                 keys,
                 UseLedgerEntry {
                     seq: 0,
+                    use_class: None,
                     handle,
                     event: event.clone(),
                     use_name: String::new(),
@@ -225,6 +231,20 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            policy: record.bundle.policy.clone(),
+            mode: if record
+                .bundle
+                .policy
+                .uses
+                .iter()
+                .any(|use_clause| matches!(use_clause.form, UseForm::Contained { .. }))
+            {
+                CarryMode::S2Contained
+            } else {
+                CarryMode::S2Bound
+            },
+            creation: record.origin,
+            importer: record.importer,
             handle: panel.handle,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,

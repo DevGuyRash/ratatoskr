@@ -1,12 +1,10 @@
 //! Additive native broker frame binding for the gateway. Domain wire shapes stay in their
 //! owning service; this small adapter is interoperability-tested against rtk-broker.
-#[cfg(feature = "gateway")]
 use crate::SdkError;
 use crate::{Endpoint, OutboxId, Result};
 #[cfg(feature = "gateway")]
 use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
-#[cfg(feature = "gateway")]
 use rtk_types::Outcome;
 
 #[cfg(not(feature = "gateway"))]
@@ -71,7 +69,6 @@ pub(crate) async fn outbox_frame(
         .await
 }
 
-#[cfg(feature = "gateway")]
 pub(crate) fn apply_notice(
     ctx: &crate::endpoint::Ctx<'_>,
     notice: rtk_broker::wire::NoticeDeliver,
@@ -120,8 +117,14 @@ pub(crate) fn apply_notice(
                 burn,
             )?;
         }
-        rtk_broker::wire::Notice::BudgetSettled { .. }
-        | rtk_broker::wire::Notice::JoinRequest { .. } => {}
+        rtk_broker::wire::Notice::BudgetSettled { request, .. } => {
+            ctx.tx.put(
+                "budget-settlement",
+                &crate::request::key(annotation.space, *request),
+                &notice,
+            )?;
+        }
+        rtk_broker::wire::Notice::JoinRequest { .. } => {}
     }
     ctx.tx.put("native-broker-notice", &key, &notice)
 }

@@ -670,3 +670,49 @@ impl Statement for LinkLookup {
         StatementClass::new("ratatoskr.gateway.link-lookup/1", KeyClass::Device)
     }
 }
+
+/// Metadata-only inspection after the session has checked the caller's current read right.
+pub(crate) async fn diagnostic<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    link: rtk_types::LinkId,
+) -> BrokerResult<crate::wire::LinkDiagnostic>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let lease = shared
+        .leases
+        .held(Scope::Space(space))
+        .ok_or(BrokerError::refused(Outcome::Fenced))?;
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    let pending = PendingDeposits::default();
+    let restore = rtk_store::RestoreDecision::Serve;
+    let store = LinkStore {
+        primary: &shared.journals.primary,
+        authority: &shared.journals.authority,
+        space,
+        lease,
+        restore: &restore,
+        clock: shared.clock.as_ref(),
+        pending_deposits: &pending,
+        apply: crate::journal::apply_authority::<P::ApplyTxn>,
+    };
+    let row = store
+        .inspect(link)
+        .await
+        .map_err(|error| BrokerError::from_outcome(&error))?;
+    Ok(crate::wire::LinkDiagnostic {
+        declaration: rtk_codec::to_vec(row.declaration())?,
+        revoked: row.state(shared.clock.now()) == rtk_links::machine::State::Revoked,
+        fetches: row.fetches(),
+        redemptions: row.redemptions() as u64,
+        ip_classes: row
+            .ip_classes()
+            .iter()
+            .map(|(class, count)| (class.as_str().into(), *count))
+            .collect(),
+    })
+}

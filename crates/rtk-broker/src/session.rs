@@ -97,11 +97,38 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
     }
 }
 
+fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::AuthorityHeads {
+    let heads = entries.iter().map(|entry| entry.head).collect();
+    let events = entries
+        .into_iter()
+        .filter_map(|entry| match entry.change {
+            // These statements may carry private tokens or consent manifests. A head is enough
+            // to expose their commit position without disclosing the statement body.
+            crate::AuthorityChange::Core(
+                rtk_proto::AuthorityEvent::PolicyGeneration { .. }
+                | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
+                | rtk_proto::AuthorityEvent::ControllerSetChange(_)
+                | rtk_proto::AuthorityEvent::ControllerVeto(_),
+            ) => None,
+            crate::AuthorityChange::Core(event) => Some((entry.head, event)),
+            _ => None,
+        })
+        .collect();
+    wire::AuthorityHeads { heads, events }
+}
+
 /// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
 /// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
 /// read, and ending the session.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
-    if cap == AUTHORITY_CAP && op == wire::ops::AUTHORITY_HEADS {
+    if cap == AUTHORITY_CAP
+        && matches!(
+            op,
+            wire::ops::AUTHORITY_HEADS
+                | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::LINK_DIAGNOSTIC
+        )
+    {
         return true;
     }
     if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
@@ -1904,6 +1931,9 @@ where
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             let input: wire::NotifyDeclare = frame.open()?;
+            // This mutating RPC reaches only an applied, writable authority scope. Current
+            // session identity and membership are checked here, rather than accepting a
+            // cached endpoint assertion of freshness (PRD §5.1, §17.6).
             let rights = member_of(shared, &caller, input.space).await?;
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -1932,13 +1962,34 @@ where
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::not_found());
             }
-            let heads = crate::context::authority(shared)
+            let entries = crate::context::authority(shared)
                 .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
-                .await?
-                .into_iter()
-                .map(|entry| entry.head)
-                .collect();
-            Ok(vec![Frame::wrap(0, &wire::AuthorityHeads { heads })?])
+                .await?;
+            Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
+        }
+        (AUTHORITY_CAP, wire::ops::PRINCIPAL_AUTHORITY_HEADS) => {
+            let input: wire::PrincipalAuthorityHeadsRead = frame.open()?;
+            if input.principal != caller.principal {
+                return Err(BrokerError::not_found());
+            }
+            let entries = crate::context::authority(shared)
+                .committed(
+                    rtk_proto::Scope::Principal(input.principal),
+                    input.after,
+                    128,
+                )
+                .await?;
+            Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
+        }
+        #[cfg(feature = "gateway-links")]
+        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+            let input: wire::LinkDiagnosticRead = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::not_found());
+            }
+            let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
+            Ok(vec![Frame::wrap(0, &value)?])
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => {
             let input: wire::NotifyRemove = frame.open()?;
@@ -2191,6 +2242,9 @@ where
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => frame.open::<wire::NotifyGet>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
             frame.open::<wire::AuthorityHeadsRead>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+            frame.open::<wire::LinkDiagnosticRead>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             frame

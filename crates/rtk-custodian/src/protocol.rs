@@ -398,6 +398,8 @@ pub enum GateCall {
         /// The secret.
         handle: SecretHandleId,
     },
+    /// Read the installed, reviewed adapter classes without planning or invoking a use.
+    AdapterClasses { operations: Vec<(String, String)> },
     /// The use ledger of a secret from a sequence number on.
     Ledger {
         /// The secret.
@@ -412,6 +414,7 @@ pub enum GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
     /// A cell's attestation bytes for its passports.

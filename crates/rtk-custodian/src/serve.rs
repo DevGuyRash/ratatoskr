@@ -306,6 +306,36 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
             .explain(handle)
             .await
             .map_or_else(refused, GateAnswer::Explained),
+        GateCall::AdapterClasses { operations } => {
+            if operations.len() > 256 {
+                return refused(crate::Error::new(
+                    rtk_types::Outcome::Overloaded,
+                    "adapter metadata count",
+                ));
+            }
+            GateAnswer::AdapterClasses(
+                operations
+                    .iter()
+                    .map(|(adapter, operation)| {
+                        let adapter = custodian.inner.adapters.get(adapter)?;
+                        if !custodian.inner.adapters.reviewed(adapter.manifest()) {
+                            return None;
+                        }
+                        adapter
+                            .manifest()
+                            .operations
+                            .iter()
+                            .find(|candidate| candidate.name == operation)
+                            .map(|candidate| {
+                                (
+                                    rtk_types::UseClass::Mediated(candidate.class),
+                                    candidate.effect,
+                                )
+                            })
+                    })
+                    .collect(),
+            )
+        }
         GateCall::Ledger { handle, after } => custodian
             .ledger(handle, after)
             .await

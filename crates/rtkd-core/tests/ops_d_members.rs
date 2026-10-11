@@ -132,6 +132,35 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         rtk_codec::from_slice(&bytes).unwrap();
     assert_eq!(reason, request.reason);
     assert_eq!(packets.len(), 1);
+    use rtk_types::HasOutcome;
+    let mut wrong_device = packets[0].clone();
+    wrong_device.recipient = team.alice.device;
+    let mut unjournaled = packets[0].clone();
+    unjournaled.expires = unjournaled
+        .expires
+        .saturating_add(DurationMs::from_millis(1));
+    for (ordinal, packet) in [wrong_device, unjournaled].into_iter().enumerate() {
+        assert_eq!(
+            team.alice
+                .endpoint
+                .send_report_packets(
+                    team.space,
+                    team.bob.principal,
+                    vec![packet],
+                    "rejected packet".into(),
+                    RequestId::from_bytes([ordinal as u8 + 19; 16]),
+                    [ordinal as u8 + 19; 32]
+                )
+                .await
+                .unwrap_err()
+                .outcome(),
+            if ordinal == 0 {
+                Outcome::PolicyDenied
+            } else {
+                Outcome::JournalUnavailable
+            }
+        );
+    }
     let report = team
         .bob
         .endpoint
@@ -272,7 +301,9 @@ struct Team {
 
 impl Team {
     async fn new() -> Self {
-        let pki = common::system_pki();
+        Self::with_pki(common::system_pki()).await
+    }
+    async fn with_pki(pki: Pki) -> Self {
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, 6501, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, 6502, PrincipalKind::Human).await;
@@ -740,6 +771,44 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         })
         .await,
     );
+    let repeated = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: true,
+        })
+        .await,
+    );
+    assert_eq!(
+        preview.snapshot, repeated.snapshot,
+        "identical policy has one snapshot ID"
+    );
+    let refreshed = completed(
+        b.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Send(send(team.space, "not submitted")),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert!(
+        !refreshed.cached_only,
+        "a broker authority read is not reported as cache-only"
+    );
+    let device = completed(
+        b.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Device(team.alice.device),
+            diagram: true,
+        })
+        .await,
+    );
+    assert!(device.detail.is_some() && device.mermaid.is_some());
+    let consent = completed(
+        b.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Consent(team.alice.principal),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(consent.detail.is_some());
     assert!(preview.advisory && preview.cached_only);
     assert_ne!(preview.snapshot.0, [0; 32]);
     assert_eq!(preview.recipients.len(), 2);
@@ -1035,6 +1104,217 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     assert_eq!(content.manifest.statement.selection.sources, vec![source]);
     assert!(
         matches!(&content.payloads[0], Payload::Text(text) if text.text == "explicitly selected source")
+    );
+    a.close().await;
+    b.close().await;
+    Arc::try_unwrap(team.a).ok().unwrap().close().await;
+    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening_content() {
+    use rtk_types::{EffectClass, HasOutcome};
+    let team = Team::new().await;
+    let ca = rtk_testkit::TestCa::new();
+    let fake = rtk_testkit::ExternalFake::start(
+        &ca,
+        rtk_testkit::ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 86400),
+        },
+    )
+    .await;
+    let (a, b) = team.sockets().await;
+    for (op, class, uncertain) in [
+        (common::CHARGE_E2, EffectClass::E2, false),
+        (common::NOTIFY_E3, EffectClass::E3, true),
+    ] {
+        let capability = team
+            .alice
+            .endpoint
+            .grant_capability(
+                team.space,
+                team.alice.endpoint.device_key(),
+                [Right::new(op).unwrap()].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .unwrap();
+        let (id, request) = team
+            .alice
+            .endpoint
+            .request(rtk_sdk::RequestSpec {
+                space: team.space,
+                thread: team.thread,
+                op: op.into(),
+                args: rtk_codec::to_vec(&17u32).unwrap(),
+                capability,
+                deadline: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        team.settle().await;
+        let runner = rtk_sdk::EffectRunner::new(team.bob.endpoint.clone());
+        runner
+            .claim(&team.b, team.space, request, Generation(1))
+            .await
+            .unwrap();
+        if uncertain {
+            fake.queue(rtk_testkit::Disposition::DropAfter);
+        }
+        let system = rtk_sdk::HttpSystem::new(
+            common::loopback_network(
+                &ca,
+                team.pki.clock.clone(),
+                &[common::port_of(&fake.effect_url())],
+            ),
+            rtk_net::Limits::default(),
+            rtk_sdk::EffectTarget {
+                effect_url: fake.effect_url(),
+                lookup_url: (!uncertain).then(|| fake.outcome_url("")),
+                declaration: rtk_sdk::ExternalDeclaration {
+                    durable_external_keys: !uncertain,
+                    external_lookup: !uncertain,
+                    external_retention: if uncertain {
+                        DurationMs::ZERO
+                    } else {
+                        DurationMs::from_days(30)
+                    },
+                    duplicate_tolerant: false,
+                },
+            },
+        );
+        let result = runner
+            .run(&team.b, team.space, request, &system)
+            .await
+            .unwrap();
+        if uncertain {
+            assert!(matches!(
+                result,
+                rtk_sdk::EffectOutcome::OutcomeUnknown { .. }
+            ));
+        } else {
+            assert!(matches!(result, rtk_sdk::EffectOutcome::Done { .. }));
+        }
+        let explanation = completed(
+            b.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: true,
+            })
+            .await,
+        );
+        assert_eq!(explanation.attempts.len(), 1);
+        assert_eq!(
+            explanation.attempts[0]
+                .record
+                .decode()
+                .unwrap()
+                .effect_class,
+            class
+        );
+        assert_eq!(explanation.outcomes.len(), 1);
+        assert_eq!(
+            explanation.outcomes[0].decode().unwrap().status,
+            if uncertain {
+                rtk_proto::OutcomeStatus::Unknown
+            } else {
+                rtk_proto::OutcomeStatus::Done
+            }
+        );
+        assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
+        let request_message = team.alice.endpoint.sent_ref(id).await.unwrap();
+        let locator = team
+            .bob
+            .endpoint
+            .create_locator_artifact(rtk_proto::LocatorTarget {
+                space: team.space,
+                kind: rtk_proto::LocatorKind::Request,
+                seq: request_message.seq,
+                header_digest: request_message.header_digest,
+            })
+            .await
+            .unwrap();
+        let located = completed(
+            b.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Locator(Rce::new(&locator).unwrap()),
+                diagram: true,
+            })
+            .await,
+        );
+        assert_eq!(located.generation, Some(Generation(1)));
+        if !uncertain {
+            assert_eq!(
+                team.bob
+                    .endpoint
+                    .progress_for_request(team.space, request, "closed".into())
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::Fenced
+            );
+        }
+    }
+    a.close().await;
+    b.close().await;
+    Arc::try_unwrap(team.a).ok().unwrap().close().await;
+    Arc::try_unwrap(team.b).ok().unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_after_the_observed_claim_lease_expires_is_fenced() {
+    use rtk_env::Clock;
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+    let team = Team::with_pki(Pki::new(clock.clone())).await;
+    let capability = team
+        .alice
+        .endpoint
+        .grant_capability(
+            team.space,
+            team.alice.endpoint.device_key(),
+            [Right::new(common::CHARGE_E2).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (id, request) = team
+        .alice
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space: team.space,
+            thread: team.thread,
+            op: common::CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&1u32).unwrap(),
+            capability,
+            deadline: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    rtk_sdk::EffectRunner::new(team.bob.endpoint.clone())
+        .claim(&team.b, team.space, request, Generation(1))
+        .await
+        .unwrap();
+    let (a, b) = team.sockets().await;
+    clock.advance(DurationMs::from_mins(11));
+    refused(
+        b.call::<ops::ProgressSend>(&ProgressRequest {
+            space: team.space,
+            progress: rtk_proto::ProgressPayload {
+                request,
+                note: "expired".into(),
+            },
+        })
+        .await,
+        Outcome::Fenced,
     );
     a.close().await;
     b.close().await;

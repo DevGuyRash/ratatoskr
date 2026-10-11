@@ -964,7 +964,6 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        #[cfg(feature = "gateway")]
         if native {
             let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
             endpoint

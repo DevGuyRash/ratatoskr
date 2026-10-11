@@ -7834,7 +7834,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.explain/3:request",
+      "$id": "urn:ratatoskr:cli.json.explain/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read-only explanation of any of the seventeen PRD target kinds.",
@@ -10277,7 +10277,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/10:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/11:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

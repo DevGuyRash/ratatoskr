@@ -604,6 +604,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
     put_marks(ctx.tx, &marks)?;
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
+            ctx.tx.put(
+                "burn-tombstone",
+                &seq_key(notice.space, notice.seq),
+                &tombstone,
+            )?;
             crate::receive::apply_burn_notice(ctx, &notice)?;
             ctx.tx
                 .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;

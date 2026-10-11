@@ -218,6 +218,7 @@ impl Custodian {
             let clause = record.bundle.policy.clause(&request.use_name).ok();
             let entry = UseLedgerEntry {
                 seq: 0,
+                use_class: clause.map(|clause| clause.class),
                 handle: request.handle,
                 event: LedgerEvent::Use,
                 use_name: clause.map_or("unknown-use", |c| c.name.as_str()).to_owned(),
@@ -781,6 +782,7 @@ impl Custodian {
                         keys,
                         UseLedgerEntry {
                             seq: 0,
+                            use_class: Some(prepared.clause.class),
                             handle: request.handle,
                             event: LedgerEvent::Use,
                             use_name: request.use_name.clone(),
@@ -979,6 +981,7 @@ impl Custodian {
                 Err(e) => {
                     let entry = UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1497,6 +1500,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1546,6 +1550,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1639,6 +1644,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),

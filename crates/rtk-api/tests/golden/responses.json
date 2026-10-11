@@ -387,6 +387,28 @@
     },
     "schema": "cli.json.claim.renew/2"
   },
+  "config.get": {
+    "operation": "config.get",
+    "reply": {
+      "result": {
+        "restart_required": false,
+        "toml": "[loopback]\nenabled = false\n"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.config.get/1"
+  },
+  "config.set": {
+    "operation": "config.set",
+    "reply": {
+      "result": {
+        "restart_required": false,
+        "toml": "[loopback]\nenabled = false\n"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.config.set/1"
+  },
   "confirm": {
     "operation": "confirm",
     "reply": {
@@ -6923,7 +6945,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/3"
+    "schema": "cli.json.explain/4"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -7833,6 +7855,7 @@
           "min_label": "host-confidential",
           "min_s2_enforcement": null,
           "moderation": false,
+          "notify_allowed": true,
           "probationary_member_limit": null,
           "publishers_only": false,
           "respond_only_when_addressed": false,
@@ -7849,7 +7872,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/10"
+    "schema": "cli.json.preflight/11"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -8604,7 +8627,7 @@
         "confidentiality": "sealed",
         "description": "Team",
         "discoverability": "private",
-        "document": "BQZwb2xpY3kYBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ9hbmRvbl9wcmVfd2lyZWQAD2FwcHJvdmFsc19vbl9lMwAPY29uZmlkZW50aWFsaXR5BnNlYWxlZA9kaXNjb3ZlcmFiaWxpdHkHcHJpdmF0ZQ9wdWJsaXNoZXJzX29ubHkAEGluY2lkZW50X2F1ZGl0b3IAEm1pbl9zMl9lbmZvcmNlbWVudAATY29tbXVuaXR5X3JlcG9ydGluZwAWZm9ydW1fcmVhY3Rpb25fcmFua2luZwAZcHJvYmF0aW9uYXJ5X21lbWJlcl9saW1pdAAbY29udGFpbmVkX3NlY3JldF9uYW1lZF9vbmx5ABtyZXNwb25kX29ubHlfd2hlbl9hZGRyZXNzZWQAHWluY2lkZW50X3JldGVudGlvbl9mbG9vcl9kYXlzAAh0ZW1wbGF0ZQR0ZWFtCWN1c3RvbV9pZAAJcHVibGlzaGVyB1JlbGVhc2UJc2lnbmF0dXJlAA==",
+        "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
         "id": "template.team",
         "required_capabilities": []
       },
@@ -8621,7 +8644,7 @@
             "confidentiality": "sealed",
             "description": "Team",
             "discoverability": "private",
-            "document": "BQZwb2xpY3kYBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ9hbmRvbl9wcmVfd2lyZWQAD2FwcHJvdmFsc19vbl9lMwAPY29uZmlkZW50aWFsaXR5BnNlYWxlZA9kaXNjb3ZlcmFiaWxpdHkHcHJpdmF0ZQ9wdWJsaXNoZXJzX29ubHkAEGluY2lkZW50X2F1ZGl0b3IAEm1pbl9zMl9lbmZvcmNlbWVudAATY29tbXVuaXR5X3JlcG9ydGluZwAWZm9ydW1fcmVhY3Rpb25fcmFua2luZwAZcHJvYmF0aW9uYXJ5X21lbWJlcl9saW1pdAAbY29udGFpbmVkX3NlY3JldF9uYW1lZF9vbmx5ABtyZXNwb25kX29ubHlfd2hlbl9hZGRyZXNzZWQAHWluY2lkZW50X3JldGVudGlvbl9mbG9vcl9kYXlzAAh0ZW1wbGF0ZQR0ZWFtCWN1c3RvbV9pZAAJcHVibGlzaGVyB1JlbGVhc2UJc2lnbmF0dXJlAA==",
+            "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
             "id": "template.team",
             "required_capabilities": []
           }
@@ -8830,27 +8853,5 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/2"
-  },
-  "config.get": {
-    "operation": "config.get",
-    "schema": "cli.json.config.get/1",
-    "reply": {
-      "status": "completed",
-      "result": {
-        "toml": "[loopback]\nenabled = false\n",
-        "restart_required": false
-      }
-    }
-  },
-  "config.set": {
-    "operation": "config.set",
-    "schema": "cli.json.config.set/1",
-    "reply": {
-      "status": "completed",
-      "result": {
-        "toml": "[loopback]\nenabled = false\n",
-        "restart_required": false
-      }
-    }
   }
 }

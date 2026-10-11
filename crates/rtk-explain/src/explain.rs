@@ -639,7 +639,9 @@ impl UseOutcome {
 pub struct SecretUse {
     pub at: Timestamp,
     pub class: UseClass,
-    pub destination: rtk_labels::inventory::DestinationId,
+    pub destination: Option<rtk_labels::inventory::DestinationId>,
+    /// The admitted origin, executable digest or adapter domain from the signed use ledger.
+    pub destination_label: String,
     pub charge: UseCharge,
     pub outcome: UseOutcome,
     pub reveal_equivalent: bool,

@@ -101,6 +101,9 @@ pub mod ops {
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const AUTHORITY_HEADS: &str = "authority.heads";
+    pub const PRINCIPAL_AUTHORITY_HEADS: &str = "authority.principal-heads";
+    pub const LINK_DIAGNOSTIC: &str = "authority.link-diagnostic";
+    pub const LINK_DIAGNOSTIC_RESULT: &str = "authority.link-diagnostic-result";
     pub const AUTHORITY_HEADS_RESULT: &str = "authority.heads-result";
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
@@ -526,7 +529,33 @@ pub struct AuthorityHeadsRead {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityHeads {
     pub heads: Vec<rtk_proto::JournalHead>,
+    pub events: Vec<(rtk_proto::JournalHead, rtk_proto::AuthorityEvent)>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalAuthorityHeadsRead {
+    pub principal: PrincipalId,
+    pub after: u64,
+}
+frame_body!(
+    PrincipalAuthorityHeadsRead,
+    AUTHORITY_CAP,
+    ops::PRINCIPAL_AUTHORITY_HEADS
+);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDiagnosticRead {
+    pub space: SpaceId,
+    pub link: rtk_types::LinkId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDiagnostic {
+    pub declaration: Vec<u8>,
+    pub revoked: bool,
+    pub fetches: u64,
+    pub redemptions: u64,
+    pub ip_classes: Vec<(String, u64)>,
+}
+frame_body!(LinkDiagnosticRead, AUTHORITY_CAP, ops::LINK_DIAGNOSTIC);
+frame_body!(LinkDiagnostic, AUTHORITY_CAP, ops::LINK_DIAGNOSTIC_RESULT);
 frame_body!(AuthorityHeadsRead, AUTHORITY_CAP, ops::AUTHORITY_HEADS);
 frame_body!(AuthorityHeads, AUTHORITY_CAP, ops::AUTHORITY_HEADS_RESULT);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

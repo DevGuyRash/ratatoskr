@@ -210,6 +210,8 @@ impl SpaceTemplate {
 /// The full policy that a template preview displays before creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplatePolicy {
+    /// Whether recipients may register fixed-schema activity notices (§17.6).
+    pub notify_allowed: bool,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
     pub join_mode: rtk_proto::JoinMode,
@@ -250,6 +252,7 @@ pub struct TemplatePolicy {
 impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
+            notify_allowed: true,
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
             join_mode: rtk_proto::JoinMode::InviteOnly,

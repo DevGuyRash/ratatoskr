@@ -227,7 +227,7 @@ pub async fn dispatch(
 }
 
 /// Journal and deliver a franked report only to its declared moderator.
-pub(super) async fn report_endpoint(
+async fn report_endpoint(
     input: rtk_api::dto::ReportRequest,
     endpoint: &rtk_sdk::Endpoint,
     client: Arc<rtk_sdk::BrokerClient>,
@@ -389,7 +389,7 @@ async fn report_impl(
 }
 
 /// Open an attachment range only through the SDK's current read and burn gates.
-pub(super) async fn attachment_read(
+async fn attachment_read(
     input: rtk_api::dto::AttachmentReadRequest,
     endpoint: &rtk_sdk::Endpoint,
     blobs: &impl rtk_sdk::BlobTransport,
@@ -459,7 +459,7 @@ async fn cross_post(
 }
 
 /// Endpoint-owned managed cross-post driver used by the daemon's local API.
-pub(super) async fn cross_post_endpoint(
+async fn cross_post_endpoint(
     operation: OperationId,
     input: rtk_api::dto::MessageCopyRequest,
     endpoint: &rtk_sdk::Endpoint,
@@ -612,7 +612,7 @@ pub(super) async fn cross_post_endpoint(
 }
 
 /// Renew progress only under the endpoint's own currently held claim.
-pub(super) async fn progress_send(
+async fn progress_send(
     input: rtk_api::dto::ProgressRequest,
     endpoint: &rtk_sdk::Endpoint,
     changes: &tokio::sync::watch::Sender<u64>,

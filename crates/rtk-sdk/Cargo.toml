@@ -37,6 +37,7 @@ rtk-store.workspace = true
 rtk-net.workspace = true
 rtk-kt.workspace = true
 rtk-labels.workspace = true
+rtk-explain.workspace = true
 rcgen.workspace = true
 toml = { workspace = true, features = ["display"] }
 serde.workspace = true

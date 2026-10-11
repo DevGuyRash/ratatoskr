@@ -25,11 +25,14 @@ struct ContactProjection {
 }
 
 impl crate::Endpoint {
-    /// Registration uses the recipient's read authority and live space-posture consent.
+    /// Evaluate the recipient's cached read authority and space-posture consent. The daemon
+    /// completes the authority check against its live authenticated sequencer before publication.
     pub async fn check_notify_registration(&self, space: SpaceId, platform: String) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.policy.notify_allowed {
+                return Err(Outcome::PolicyDenied.into());
+            }
             if !record.policy.holds(ctx.principal()?, "read") {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -151,6 +154,19 @@ pub(crate) fn published(
             .as_ref()
             .and_then(|projection| projection.policy.as_ref()),
     ))
+}
+
+pub(crate) fn published_rules(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<Option<rtk_explain::consent::PublishedRules>> {
+    Ok(ctx
+        .tx
+        .get::<ContactProjection>(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?
+        .map(|projection| {
+            rtk_explain::consent::PublishedRules::new(projection.manifest, projection.policy)
+        }))
 }
 
 /// The world a consent rule is matched against for `sender` acting in `record`'s space.

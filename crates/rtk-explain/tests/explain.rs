@@ -120,7 +120,8 @@ fn secret() -> SecretReport {
         uses: vec![SecretUse {
             at: now(),
             class: UseClass::Mediated(MraClass::Mra4),
-            destination: rtk_labels::inventory::DestinationId([1; 16]),
+            destination: Some(rtk_labels::inventory::DestinationId([1; 16])),
+            destination_label: "authorized destination".into(),
             charge: UseCharge::Slice {
                 id: [2; 16],
                 ordinal: 2,

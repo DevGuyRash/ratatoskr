@@ -216,10 +216,15 @@ impl Endpoint {
                         if let Some(event) =
                             rtk_broker::gateway::evidence_event(&entry).map_err(|_| gap())?
                         {
-                            apply_event(ctx, value.space, event)?;
+                            apply_event(ctx, value.space, event, rtk_types::Seq(entry.position()))?;
                         }
                         #[cfg(not(feature = "gateway"))]
-                        apply_event(ctx, value.space, EvidenceEvent::from_body(entry.body())?)?;
+                        apply_event(
+                            ctx,
+                            value.space,
+                            EvidenceEvent::from_body(entry.body())?,
+                            rtk_types::Seq(entry.position()),
+                        )?;
                         last = Some(key);
                     }
                     Ok(last)
@@ -234,7 +239,12 @@ impl Endpoint {
 }
 
 // No event leaves staging until its containing hash chain and signed head have verified.
-fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()> {
+fn apply_event(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    event: EvidenceEvent,
+    position: rtk_types::Seq,
+) -> Result<()> {
     match event {
         EvidenceEvent::Attempt(event) => {
             let record = event.record();
@@ -252,6 +262,11 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
                 crate::effect::record_disclosure(ctx.tx, intent)?;
             }
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
+            ctx.tx.put(
+                "attempt-position",
+                &outcome_key(space, record.statement.attempt_id),
+                &position,
+            )?;
             crate::approval::restore_consumption(
                 ctx.tx,
                 event.approvals(),

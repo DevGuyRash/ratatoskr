@@ -14,33 +14,78 @@ use support::{Api, completed};
 type DirectoryResponse = Arc<Mutex<(http::StatusCode, Vec<u8>)>>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_hide_a_server_failure() {
+async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_hide_a_server_failure()
+ {
     let pki = common::system_pki();
     let alice = Member::enroll(&pki, 8861, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 8862, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let broker = pki.sqlite_broker();
-    let client = Arc::new(rtk_sdk::BrokerClient::start(bob.endpoint.clone(), broker.connector()));
+    let client = Arc::new(rtk_sdk::BrokerClient::start(
+        bob.endpoint.clone(),
+        broker.connector(),
+    ));
     client.connected(WAIT).await.unwrap();
     let state = tempfile::tempdir().unwrap();
-    let runtime = Arc::new(rtkd_core::endpoint::EndpointRuntime::from_endpoint(bob.endpoint.clone(),
-        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner), pki.root.verifying_key(), state.path().to_owned(), Some(client.clone())).await.unwrap());
-    let card = Card { subject: CardSubject::Principal(alice.principal), owner: alice.principal, version: 1,
-        name: "authenticated card".into(), description: String::new(), capabilities: vec![], accepted_operations: vec![],
-        join_mode: None, admission_key: None, label: ConfidentialityLabel::Sealed, label_history: String::new(),
-        egress: Default::default(), availability: None, gateway: None, handle: None, issued_at: pki.now() };
-    let alice_key = alice.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
-    let bob_key = bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+    let runtime = Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            bob.endpoint.clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            pki.root.verifying_key(),
+            state.path().to_owned(),
+            Some(client.clone()),
+        )
+        .await
+        .unwrap(),
+    );
+    let card = Card {
+        subject: CardSubject::Principal(alice.principal),
+        owner: alice.principal,
+        version: 1,
+        name: "authenticated card".into(),
+        description: String::new(),
+        capabilities: vec![],
+        accepted_operations: vec![],
+        join_mode: None,
+        admission_key: None,
+        label: ConfidentialityLabel::Sealed,
+        label_history: String::new(),
+        egress: Default::default(),
+        availability: None,
+        gateway: None,
+        handle: None,
+        issued_at: pki.now(),
+    };
+    let alice_key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let bob_key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
     let valid = Signed::sign(card.clone(), &alice_key).unwrap();
     let mut flipped = valid.clone();
     let mut signature = flipped.signature.to_bytes();
     signature[0] ^= 1;
     flipped.signature = Signature::from_bytes(&signature);
     let wrong_owner = Signed::sign(card.clone(), &bob_key).unwrap();
-    let response: DirectoryResponse = Arc::new(Mutex::new((http::StatusCode::OK, rtk_codec::to_vec(&vec![flipped, wrong_owner]).unwrap())));
-    let router = axum::Router::new().fallback(axum::routing::get(|axum::extract::State(response): axum::extract::State<DirectoryResponse>| async move {
-        response.lock().unwrap().clone()
-    })).with_state(response.clone());
+    let response: DirectoryResponse = Arc::new(Mutex::new((
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![flipped, wrong_owner]).unwrap(),
+    )));
+    let router = axum::Router::new()
+        .fallback(axum::routing::get(
+            |axum::extract::State(response): axum::extract::State<DirectoryResponse>| async move {
+                response.lock().unwrap().clone()
+            },
+        ))
+        .with_state(response.clone());
     let ca = rtk_testkit::TestCa::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -67,18 +112,47 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         }
         connections.shutdown().await;
     });
-    let provision = rtkd_core::endpoint::RemoteBrokerProvision { endpoint: format!("wss://{address}/v1/ws"), ca: ca.cert_der().to_vec(),
-        broker: pki.broker.verifying_key(), anchor: runtime.broker_anchor().await.unwrap(), addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()] };
-    std::fs::write(state.path().join("remote-broker.rce"), rtk_codec::to_vec(&provision).unwrap()).unwrap();
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://{address}/v1/ws"),
+        ca: ca.cert_der().to_vec(),
+        broker: pki.broker.verifying_key(),
+        anchor: runtime.broker_anchor().await.unwrap(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
     let api = Api::start(state.path(), runtime.clone()).await;
-    let search = DirectorySearchRequest { query: "authenticated".into(), page: PageRequest { space: None, cursor: None, limit: 10 } };
-    assert!(completed(api.call::<ops::DirectorySearch>(&search).await).items.is_empty());
-    *response.lock().unwrap() = (http::StatusCode::OK, rtk_codec::to_vec(&vec![valid]).unwrap());
+    let search = DirectorySearchRequest {
+        query: "authenticated".into(),
+        page: PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        },
+    };
+    assert!(
+        completed(api.call::<ops::DirectorySearch>(&search).await)
+            .items
+            .is_empty()
+    );
+    *response.lock().unwrap() = (
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![valid]).unwrap(),
+    );
     let cards = completed(api.call::<ops::DirectorySearch>(&search).await).items;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].card.decode().unwrap(), card);
     *response.lock().unwrap() = (http::StatusCode::INTERNAL_SERVER_ERROR, vec![]);
-    assert!(matches!(api.call::<ops::DirectorySearch>(&search).await.reply, Reply::Reported { outcome: Outcome::TargetUnavailable, .. }));
+    assert!(matches!(
+        api.call::<ops::DirectorySearch>(&search).await.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            ..
+        }
+    ));
     api.close().await;
     drop(runtime);
     Arc::try_unwrap(client).ok().unwrap().close().await;

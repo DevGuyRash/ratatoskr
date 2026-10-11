@@ -2750,7 +2750,7 @@
             "type": "array"
           },
           "burns": {
-            "description": "Canonical RCE artifact: Signed<BurnNotice>. Signatures and authority are verified by the executor.",
+            "description": "Canonical RCE artifact: Signed<Tombstone>. Signatures and burn authorization are verified by the executor.",
             "items": {
               "$ref": "#/components/schemas/Rce"
             },
@@ -2777,6 +2777,9 @@
               "$ref": "#/components/schemas/DenialTrace"
             },
             "type": "array"
+          },
+          "detail": {
+            "description": "Kind-specific, authorized metadata from the explain composer; never sealed content,\nunpublished consent, capability tokens, private keys or secret values."
           },
           "generation": {
             "anyOf": [
@@ -13285,13 +13288,19 @@
             "type": "boolean"
           },
           "use_class": {
-            "$ref": "#/components/schemas/UseClass"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UseClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "principal",
           "mode",
-          "use_class",
           "reveal_equivalent"
         ],
         "type": "object"
@@ -13519,7 +13528,14 @@
             "$ref": "#/components/schemas/Timestamp"
           },
           "attempt": {
-            "$ref": "#/components/schemas/AttemptId"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttemptId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "outcome": {
             "anyOf": [
@@ -13536,7 +13552,6 @@
           }
         },
         "required": [
-          "attempt",
           "use_class",
           "at"
         ],
@@ -23519,7 +23534,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/3"
+                          "const": "cli.json.explain/4"
                         }
                       }
                     }
@@ -23544,7 +23559,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/3",
+        "x-rtk-json-capability": "cli.json.explain/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -29680,7 +29695,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/10"
+                          "const": "cli.json.preflight/11"
                         }
                       }
                     }
@@ -29705,7 +29720,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/10",
+        "x-rtk-json-capability": "cli.json.preflight/11",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

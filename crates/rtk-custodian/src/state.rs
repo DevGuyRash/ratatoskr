@@ -193,6 +193,8 @@ pub struct UseLedgerEntry {
     pub seq: u64,
     /// The secret.
     pub handle: SecretHandleId,
+    /// The class admitted for this use; absent for non-use events or an unknown use name.
+    pub use_class: Option<rtk_types::UseClass>,
     /// What happened.
     pub event: LedgerEvent,
     /// The use or relay as the policy names it.

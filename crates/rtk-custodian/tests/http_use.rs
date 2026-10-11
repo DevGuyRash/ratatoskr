@@ -297,6 +297,7 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
         .verify(&world.custodian.identity().statement_key)
         .unwrap();
     assert_eq!(entry.event, LedgerEvent::Use);
+    assert_eq!(entry.use_class, Some(UseClass::Mediated(MraClass::Mra3)));
     assert_eq!(entry.use_name, "bound:acme-http:create_order");
     assert_eq!(entry.destination, world.fake.origin);
     assert_eq!(entry.attempt, Some(attempt_id));

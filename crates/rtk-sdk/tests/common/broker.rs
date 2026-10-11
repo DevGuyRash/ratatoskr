@@ -827,7 +827,10 @@ where
             return Some(vec![
                 Frame::wrap(
                     frame.corr,
-                    &rtk_broker::wire::AuthorityHeads { heads: vec![] },
+                    &rtk_broker::wire::AuthorityHeads {
+                        heads: vec![],
+                        events: vec![],
+                    },
                 )
                 .ok()?,
             ]);
