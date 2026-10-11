@@ -178,10 +178,10 @@ where
         .await
         .unwrap();
     }
-    // A claim may be replaced by another executor at the same or a higher generation.
-    // Neither row can authenticate stale local work when the caller syncs evidence.
+    // Foreign claims at the same or a higher generation cannot authenticate local work.
+    // Preserve the closed history while adding both live foreign-executor cases.
     let foreign = rtk_types::DeviceId::from_bytes([89; 16]);
-    for (index, generation) in [(4095u64, Generation(1)), (4096u64, Generation(2))] {
+    for (index, generation) in [(4098u64, Generation(1)), (4099u64, Generation(2))] {
         let mut request = [0; 16];
         request[..8].copy_from_slice(&index.to_be_bytes());
         tx.put_claim(rtk_store::SeqClaim {
