@@ -129,11 +129,12 @@ pub(crate) async fn open(
     )
     .await
     .map_err(domain)?;
-    if authority
-        .principal(runtime.principal())
-        .await
-        .is_err_and(|error| rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound)
-    {
+    let needs_adoption = match authority.principal(runtime.principal()).await {
+        Ok(_) => false,
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotAdmitted => true,
+        Err(error) => return Err(domain(error)),
+    };
+    if needs_adoption {
         let facts = runtime
             .endpoint()
             .identity_facts(runtime.principal())
