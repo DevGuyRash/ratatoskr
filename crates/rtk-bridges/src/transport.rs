@@ -180,7 +180,7 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         acknowledge: Option<String>,
         resume: Option<rtk_custodian::adapter::platform::Cursor>,
         now: rtk_types::Timestamp,
-    ) -> Result<SessionEvent> {
+    ) -> Result<Option<SessionEvent>> {
         let (status, bytes) = self
             .use_bound(
                 handle,
@@ -201,6 +201,10 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
             "discord" => Platform::Discord,
             _ => return Err(Outcome::CapabilityAbsent.into()),
         };
+        let empty = json.get("event").is_none_or(serde_json::Value::is_null);
+        if empty {
+            return Ok(None);
+        }
         let event = crate::ingest::connection_event(
             platform,
             source,
@@ -221,11 +225,11 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
             .map(serde_json::from_value)
             .transpose()
             .map_err(crate::error::malformed)?;
-        Ok(SessionEvent {
+        Ok(Some(SessionEvent {
             event,
             acknowledge,
             cursor,
-        })
+        }))
     }
 }
 pub struct AuthenticatedFiles<'a, A> {
@@ -262,7 +266,7 @@ impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFil
             return Err(Outcome::Overloaded.into());
         }
         if status != 200 {
-            return Err(Outcome::TargetUnavailable.into());
+            return Err(Outcome::NotFound.into());
         }
         Ok(bytes)
     }

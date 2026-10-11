@@ -116,10 +116,6 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         verified.trust,
         rtk_bridges::ingest::Trust::MemberVerified { .. }
     ));
-    assert!(matches!(
-        rtk_bridges::email::domain_authenticated_provenance(),
-        rtk_bridges::ingest::Trust::BridgeAsserted
-    ));
     let reply = rtk_bridges::email::protect(
         "bridge@example.test",
         "human@example.test",
@@ -169,12 +165,19 @@ fn mailbox_mime_carries_native_files_and_subject_commands_remain_proposals() {
             .contains("filename*=UTF-8''plan%20%2B%20r%C3%A9sum%C3%A9.txt")
     );
     let parsed = rtk_bridges::email::ReceivedMail::parse(&mime).unwrap();
-    assert_eq!(parsed.from, "sender@example.test");
+    assert_eq!(parsed.from, rtk_bridges::email::UNAUTHENTICATED_SENDER);
     assert_eq!(parsed.text, "hello");
     assert_eq!(parsed.files.len(), 1);
     assert_eq!(parsed.files[0].name, "plan + résumé.txt");
     assert_eq!(parsed.files[0].bytes, b"a file from email");
     assert_eq!(parsed.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
+    let forged_authentication = b"From: sender@example.test\r\nAuthentication-Results: mx.example.test; dkim=pass header.d=example.test\r\n\r\nhello";
+    assert_eq!(
+        rtk_bridges::email::ReceivedMail::parse(forged_authentication)
+            .unwrap()
+            .from,
+        rtk_bridges::email::UNAUTHENTICATED_SENDER
+    );
     let command=b"From: human@example.test\r\nTo: bridge@example.test\r\nSubject: rtk burn request-12\r\n\r\nconfirm this";
     let parsed = rtk_bridges::email::ReceivedMail::parse(command).unwrap();
     assert_eq!(parsed.operation.unwrap().name, "burn");

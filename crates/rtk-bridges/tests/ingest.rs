@@ -6,6 +6,7 @@ use rtk_types::{HasOutcome, Outcome, SecretHandleId, Timestamp};
 use rtk_webhooks::signing::{MacAdapter, MacInput};
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
 fn pool() -> Arc<ComputePool> {
     Arc::new(ComputePool::new(2.try_into().unwrap(), 16.try_into().unwrap()).unwrap())
 }
@@ -305,7 +306,7 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     let jwt = format!(
         "{}.{}",
         b64(br#"{"alg":"RS256","kid":"provider"}"#),
-        b64(br#"{"iss":"https://api.botframework.com","aud":"bot-id","nbf":900,"exp":1100}"#)
+        b64(br#"{"iss":"https://api.botframework.com","aud":"bot-id","nbf":701,"exp":1299}"#)
     );
     let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key);
     let signed = format!(
@@ -314,7 +315,7 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     );
     let mut headers = http::HeaderMap::new();
     headers.insert("authorization", signed.parse().unwrap());
-    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}}]}"#;
+    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
     let pool = pool();
     let verified = verifier
         .verify(
@@ -329,12 +330,49 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
         .unwrap();
     assert_eq!(verified.message().unwrap().text, "human text");
     let files = verified.files().unwrap();
-    assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .into_iter()
-            .all(|file| file.err().unwrap().outcome() == Outcome::CapabilityAbsent)
+    assert_eq!(files.len(), 3);
+    assert!(matches!(
+        &files[0],
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent
+    ));
+    assert!(matches!(
+        &files[1],
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent
+    ));
+    assert_eq!(
+        files[2].as_ref().unwrap().url,
+        "https://sharepoint.example.test/sites/team/notes.txt"
     );
+    for timestamp in [700_000, 1_400_000] {
+        assert!(
+            verifier
+                .verify(
+                    "teams",
+                    &headers,
+                    Zeroizing::new(body.to_vec()),
+                    Timestamp::from_millis(timestamp),
+                    &Mac,
+                    &pool
+                )
+                .await
+                .is_ok()
+        );
+    }
+    for timestamp in [400_000, 1_599_000] {
+        assert!(
+            verifier
+                .verify(
+                    "teams",
+                    &headers,
+                    Zeroizing::new(body.to_vec()),
+                    Timestamp::from_millis(timestamp),
+                    &Mac,
+                    &pool
+                )
+                .await
+                .is_err()
+        );
+    }
     assert!(
         verifier
             .verify(
@@ -354,7 +392,7 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
                 "teams",
                 &headers,
                 Zeroizing::new(body.to_vec()),
-                Timestamp::from_millis(1_200_000),
+                Timestamp::from_millis(1_600_000),
                 &Mac,
                 &pool
             )
@@ -458,7 +496,101 @@ async fn telnyx_provider_signature_produces_bridged_sms_data() {
     let message = event.message().unwrap();
     assert_eq!(message.text, "hello");
     assert!(matches!(message.trust, Trust::BridgeAsserted));
-    assert_eq!(message.wake(), rtk_types::WakeLevel::None);
+}
+
+#[cfg(feature = "voice")]
+#[tokio::test]
+async fn voice_accepts_only_incoming_call_initiation_events() {
+    use ed25519_dalek::Signer;
+    use rtk_webhooks::{
+        ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
+        signing::{Ed25519VerifyingKey, TrustedKey},
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+    let registration = IngestRegistration::new(
+        IngestConfig {
+            id: rtk_types::RegistrationId::from_bytes([6; 16]),
+            registrant: rtk_types::PrincipalId::from_bytes([7; 16]),
+            device: rtk_types::DeviceId::from_bytes([8; 16]),
+            space: rtk_types::SpaceId::from_bytes([9; 16]),
+            capability: rtk_proto::CapabilityRef(vec![6; 32]),
+            origin: "https://member.example.test".into(),
+        },
+        VerifiedProfile::telnyx("telnyx/voice".into()).unwrap(),
+        Placement::Host,
+        false,
+        Ok(()),
+        rtk_types::DurationMs::from_days(30),
+        vec![TrustedKey::Ed25519(
+            Ed25519VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap(),
+        )],
+    )
+    .unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "data": {
+            "id": "call-event",
+            "event_type": "call.initiated",
+            "occurred_at": "1970-01-01T00:16:40Z",
+            "payload": {
+                "call_control_id": "call-1",
+                "from": "+12025550100",
+                "to": "+12025550101",
+                "direction": "incoming"
+            }
+        }
+    }))
+    .unwrap();
+    let verify = |body: &[u8]| {
+        let mut signed = b"1000|".to_vec();
+        signed.extend_from_slice(body);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("telnyx-timestamp", "1000".parse().unwrap());
+        headers.insert(
+            "telnyx-signature-ed25519",
+            data_encoding::BASE64
+                .encode(&key.sign(&signed).to_bytes())
+                .parse()
+                .unwrap(),
+        );
+        (headers, signed)
+    };
+    let (headers, _) = verify(&body);
+    let call = rtk_bridges::voice::VerifiedCall::verify(
+        &registration,
+        &headers,
+        Zeroizing::new(body.clone()),
+        Timestamp::from_millis(1_000_000),
+        &Mac,
+        &pool(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(call.call().call_id, "call-1");
+    for (event_type, direction) in [
+        ("call.answered", "incoming"),
+        ("call.initiated", "outgoing"),
+    ] {
+        let mut rejected = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        rejected["data"]["event_type"] = event_type.into();
+        rejected["data"]["payload"]["direction"] = direction.into();
+        let rejected = serde_json::to_vec(&rejected).unwrap();
+        let (headers, _) = verify(&rejected);
+        assert_eq!(
+            rtk_bridges::voice::VerifiedCall::verify(
+                &registration,
+                &headers,
+                Zeroizing::new(rejected),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool(),
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
 }
 
 #[cfg(feature = "slack")]
@@ -499,7 +631,6 @@ async fn slack_buttons_are_authenticated_proposed_data_not_approval_authority() 
         data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&body))
     );
     let message = event.message().unwrap();
-    assert!(!message.can_approve());
     let op = message.operation.unwrap();
     assert_eq!(op.name, "slack.action");
     assert_eq!(op.args["action_id"], "approve");

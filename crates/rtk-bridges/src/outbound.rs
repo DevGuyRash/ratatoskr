@@ -25,6 +25,8 @@ use std::{future::Future, sync::Arc};
 
 pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
+const MAX_PLATFORM_FILE: usize = 512 * 1024;
+const MAX_PLATFORM_FILES: usize = 16;
 /// Install before endpoint creation/opening so each platform has its declared E3 stance.
 pub fn operation_descriptors(platform: Platform) -> Result<Vec<rtk_policy::OperationDescriptor>> {
     [
@@ -377,7 +379,12 @@ impl Delivery {
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
-                    validate_content(&text, &files)?;
+                    let (text, files) = bounded_content(
+                        registration.config.platform,
+                        &text,
+                        files,
+                        &input.locator,
+                    )?;
                     Body::Post { text, files }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
@@ -465,7 +472,7 @@ impl Delivery {
     pub fn deletion_notice(platform: Platform, at: Timestamp) -> String {
         let minutes = at.as_millis() / 60_000;
         format!(
-            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed.",
+            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed. The request covers the message; attachments may remain.",
             platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
@@ -600,19 +607,63 @@ fn native_request(request: rtk_custodian::adapter::platform::Request) -> Result<
         body: request.encode().map_err(mapped)?,
     })
 }
-fn validate_content(text: &str, files: &[File]) -> Result<()> {
-    if text.len() > 32 * 1024
-        || files.len() > 16
-        || files.iter().any(|f| {
-            f.name.len() > 255
-                || f.media_type.len() > 255
-                || f.bytes.len() > 16 * 1024 * 1024
-                || f.name.chars().any(char::is_control)
-        })
-    {
-        return Err(Outcome::Malformed.into());
+fn bounded_content(
+    platform: Platform,
+    text: &str,
+    files: Vec<File>,
+    locator: &Locator,
+) -> Result<(String, Vec<File>)> {
+    let mut omitted_file = files.len() > MAX_PLATFORM_FILES;
+    let mut total = 0usize;
+    let mut accepted = Vec::with_capacity(files.len().min(MAX_PLATFORM_FILES));
+    for file in files.into_iter().take(MAX_PLATFORM_FILES) {
+        if file.name.is_empty()
+            || file.name.len() > 255
+            || file.media_type.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.media_type.chars().any(char::is_control)
+        {
+            omitted_file = true;
+            continue;
+        }
+        let fits = file.bytes.len() <= MAX_PLATFORM_FILE
+            && total
+                .checked_add(file.bytes.len())
+                .is_some_and(|n| n <= MAX_PLATFORM_FILE);
+        if fits {
+            total += file.bytes.len();
+            accepted.push(file);
+        } else {
+            omitted_file = true;
+        }
     }
-    Ok(())
+    if text.len() > 32 * 1024 {
+        return Ok((locator_placeholder(locator), vec![]));
+    }
+    let mut text = text.to_owned();
+    if omitted_file {
+        let marker = locator_placeholder(locator);
+        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
+            text.push('\n');
+            text.push_str(&marker);
+        } else {
+            text = marker;
+        }
+    }
+    if text.len() > platform_text_limit(platform) {
+        text = locator_placeholder(locator);
+    }
+    Ok((text, accepted))
+}
+fn locator_placeholder(locator: &Locator) -> String {
+    format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
+}
+const fn platform_text_limit(platform: Platform) -> usize {
+    match platform {
+        Platform::Discord => 2_000,
+        Platform::Telegram => 4_096,
+        _ => 32 * 1024,
+    }
 }
 struct System<'a, T, G> {
     delivery: &'a Delivery,
@@ -718,7 +769,18 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         let Some(credential) = self.registration.config.credential else {
             return failed(Outcome::CapabilityAbsent);
         };
-        let result = self.transport.send(credential, request, permit).await;
+        let mut result = self.transport.send(credential, request, permit).await;
+        if let CallResult::Done(response) = &result
+            && self.registration.config.platform == Platform::Slack
+            && let Err(outcome) = slack_response_outcome(&response.body)
+        {
+            result = match outcome {
+                Outcome::TargetUnavailable | Outcome::OutcomeUnknown { .. } => {
+                    CallResult::Ambiguous(response.clone())
+                }
+                _ => CallResult::Refused(response.clone()),
+            };
+        }
         worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
         if let CallResult::Done(response) = &result
             && !matches!(self.delivery.body, Body::Delete { .. })
@@ -757,8 +819,8 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
         return Ok(None);
     }
     let json: serde_json::Value = serde_json::from_slice(body).map_err(malformed)?;
-    if platform == Platform::Slack && json.get("ok") != Some(&serde_json::Value::Bool(true)) {
-        return Err(Outcome::TargetUnavailable.into());
+    if platform == Platform::Slack {
+        slack_response_outcome(body).map_err(Error::from)?;
     }
     let value = match platform {
         Platform::Slack => json.get("ts"),
@@ -777,4 +839,24 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     };
     crate::store::check_id(&id)?;
     Ok(Some(id))
+}
+
+fn slack_response_outcome(body: &[u8]) -> core::result::Result<(), Outcome> {
+    let json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| Outcome::OutcomeUnknown { reason: None })?;
+    if json.get("ok") == Some(&serde_json::Value::Bool(true)) {
+        return Ok(());
+    }
+    if json.get("ok") != Some(&serde_json::Value::Bool(false)) {
+        return Err(Outcome::OutcomeUnknown { reason: None });
+    }
+    let retryable = matches!(
+        json.get("error").and_then(serde_json::Value::as_str),
+        Some("ratelimited" | "fatal_error" | "internal_error" | "service_unavailable")
+    );
+    Err(if retryable {
+        Outcome::TargetUnavailable
+    } else {
+        Outcome::PolicyDenied
+    })
 }

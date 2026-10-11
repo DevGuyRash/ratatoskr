@@ -19,7 +19,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{ExtKey, ExternalClass, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UsePolicy};
-use rtk_types::{AttemptId, EffectClass, MraClass, SecretKind};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind, SecretUseDeniedReason};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -205,8 +205,8 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                     "/api/v10/channels/channel/messages"=>{assert!(seen.body.windows(26).any(|w|w==b"file from a platform human"));Reply::Json(200,json!({"id":"post"}))},
                     "/v2/media"=>Reply::Json(200,json!({"data":{"id":"media","url":"https://media.example/file"}})),
                     "/v2/messages"=>Reply::Json(200,json!({"data":{"id":"post"}})),
-                    path if path.starts_with("/repos/owner/repo/contents/")=>Reply::Json(201,json!({"content":{"html_url":"https://github.example/owner/repo/blob/file","sha":"object"}})),
-                    "/repos/owner/repo/issues/channel/comments"=>Reply::Json(201,json!({"id":17})),
+                    path if path.starts_with("/repos/owner/repo/contents/")=>Reply::Json(201,json!({"content":{"html_url":"https://github.example/owner/repo/blob/icon@2x.png","sha":"object"}})),
+                    "/repos/owner/repo/issues/channel/comments"=>{let body:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();let body=body["body"].as_str().unwrap();assert!(body.contains("@\u{200b}someone"));assert!(body.contains("https://github.example/owner/repo/blob/icon@2x.png"));assert!(!body.contains("icon@\u{200b}2x.png"));Reply::Json(201,json!({"id":17}))},
                     path if path.starts_with("/_matrix/media/v3/upload?")=>Reply::Json(200,json!({"content_uri":"mxc://matrix.example/file"})),
                     path if path.starts_with("/_matrix/client/v3/rooms/channel/send/")=>{assert_eq!(seen.method,"PUT");Reply::Json(200,json!({"event_id":"event"}))},
                     other=>panic!("unexpected provider route {other}"),
@@ -233,6 +233,8 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
             target: "channel".into(),
             text: if platform == "slack" {
                 "<!channel> <!here> <@U123> & prose"
+            } else if platform == "github" {
+                "@someone"
             } else {
                 "hello"
             }
@@ -374,6 +376,94 @@ async fn line(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_definitive_provider_rejections_are_refused() {
+    for error in [
+        "channel_not_found",
+        "msg_too_long",
+        "ratelimited",
+        "fatal_error",
+        "internal_error",
+        "service_unavailable",
+    ] {
+        for request in [
+            Request::Post {
+                target: "channel".into(),
+                text: "hello".into(),
+                files: vec![],
+            },
+            Request::Delete {
+                target: "channel".into(),
+                post: "1.2".into(),
+            },
+            Request::Upload {
+                target: "channel".into(),
+                file: File {
+                    name: "file.txt".into(),
+                    media_type: "text/plain".into(),
+                    bytes: b"file".to_vec(),
+                },
+            },
+        ] {
+            let env = Env::new();
+            let ca = rtk_testkit::TestCa::new();
+            let fake = Fake::start(&ca, move |_| {
+                Reply::Json(200, json!({"ok":false,"error":error}))
+            })
+            .await;
+            let mut config = env.config();
+            config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+            config.reviewed_adapters.insert(reviewed("bridge-platform"));
+            let custodian = Custodian::open(config).await.unwrap();
+            let profile = Profile {
+                platform: "slack".into(),
+                account: "sender".into(),
+                gateway: fake.origin.clone(),
+                gateway_pin: fake.pin,
+            };
+            let value = data_encoding::HEXLOWER.encode(&random32());
+            let (creator, cell, policy) = install(
+                &custodian,
+                &env,
+                &profile,
+                fake.destination(),
+                &request,
+                value.as_bytes(),
+            )
+            .await;
+            let answer = custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &request,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            if matches!(
+                error,
+                "ratelimited" | "fatal_error" | "internal_error" | "service_unavailable"
+            ) {
+                assert!(
+                    matches!(
+                        answer.result,
+                        UseResult::Refused(Outcome::OutcomeUnknown { .. })
+                    ),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    matches!(answer.result, UseResult::Refused(Outcome::Failed)),
+                    "{error}"
+                );
+            }
+            assert_eq!(fake.seen().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
     for smtp in [true, false] {
         let env = Env::new();
@@ -410,7 +500,7 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 mailbox: "INBOX".into(),
                 after_uid: 0,
                 uid_validity: None,
-                idle: false,
+                idle: true,
             }
         };
         let (creator, cell, p) = install(
@@ -504,6 +594,16 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 tls.write_all(b"* OK [UIDVALIDITY 123] stable\r\nselect OK selected\r\n")
                     .await
                     .unwrap();
+                for _ in 0..2 {
+                    assert_eq!(line(&mut tls).await, b"search UID SEARCH UID 1:*\r\n");
+                    tls.write_all(b"* SEARCH\r\nsearch OK empty\r\n")
+                        .await
+                        .unwrap();
+                    assert_eq!(line(&mut tls).await, b"idle IDLE\r\n");
+                    tls.write_all(b"+ waiting\r\n* 1 EX").await.unwrap();
+                    assert_eq!(line(&mut tls).await, b"DONE\r\n");
+                    tls.write_all(b"ISTS\r\nidle OK ended\r\n").await.unwrap();
+                }
                 assert_eq!(line(&mut tls).await, b"search UID SEARCH UID 1:*\r\n");
                 tls.write_all(b"* SEARCH 7\r\nsearch OK found\r\n")
                     .await
@@ -523,6 +623,28 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
             }
         };
         let client = async {
+            if !smtp {
+                for _ in 0..2 {
+                    let start = std::time::Instant::now();
+                    let quiet = gate
+                        .call(call(
+                            &creator,
+                            &cell,
+                            &p,
+                            &profile,
+                            &request,
+                            UseEffect::Internal,
+                            &env,
+                        ))
+                        .await;
+                    assert!(start.elapsed() < std::time::Duration::from_secs(8));
+                    let quiet: serde_json::Value =
+                        serde_json::from_slice(&output(&quiet, password.as_bytes()).1).unwrap();
+                    assert!(quiet["mail"].is_null());
+                    assert_eq!(quiet["uid"], 0);
+                    assert_eq!(quiet["uid_validity"], 123);
+                }
+            }
             let answer = gate
                 .call(call(
                     &creator,
@@ -565,6 +687,35 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
         })
         .await
         .unwrap();
+        if smtp {
+            let spoofed = Request::Mail {
+                from: "spoof@example.test".into(),
+                to: "human@example.test".into(),
+                mime: b"Subject: spoofed\r\n\r\nhello".to_vec(),
+            };
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &p,
+                    &profile,
+                    &spoofed,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            assert!(matches!(
+                answer.result,
+                UseResult::Refused(Outcome::SecretUseDenied {
+                    reason: Some(SecretUseDeniedReason::OutsideAdapter)
+                })
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
         gate.close().await;
     }
 }
@@ -632,6 +783,7 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
         let gate = Gate::start(&env, c.clone()).await;
         let delivered = tokio::sync::Notify::new();
         let heartbeat_observed = tokio::sync::Notify::new();
+        let quiet_poll_complete = tokio::sync::Notify::new();
         let server = async {
             let (tcp, _) = listener.accept().await.unwrap();
             let tls = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()))
@@ -649,6 +801,7 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                 let ack = ws.next().await.unwrap().unwrap();
                 let ack: serde_json::Value = serde_json::from_slice(&ack.into_data()).unwrap();
                 assert_eq!(ack, json!({"envelope_id":"env-1"}));
+                quiet_poll_complete.notified().await;
                 ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"events_api","envelope_id":"env-2","payload":{"event_id":"event-2"}}).to_string().into())).await.unwrap();
                 assert!(
                     matches!(
@@ -782,6 +935,22 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                     acknowledge: Some("env-1".into()),
                     resume: None,
                 };
+                let next = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &ack,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                let quiet: serde_json::Value =
+                    serde_json::from_slice(&output(&next, token.as_bytes()).1).unwrap();
+                assert!(quiet["event"].is_null());
+                assert!(quiet["acknowledge"].is_null());
+                quiet_poll_complete.notify_one();
                 let next = gate
                     .call(call(
                         &creator,

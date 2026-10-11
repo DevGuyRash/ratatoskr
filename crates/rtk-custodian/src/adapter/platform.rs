@@ -341,6 +341,12 @@ impl BoundAdapter for Adapter {
             return Err(outside());
         }
         let platform = field("platform")?;
+        let account = field("account")?;
+        if let Request::Mail { from, .. } = &request
+            && !from.eq_ignore_ascii_case(&account)
+        {
+            return Err(outside());
+        }
         if !enabled(&platform) {
             return Err(Outcome::CapabilityAbsent.into());
         }
@@ -365,7 +371,7 @@ impl BoundAdapter for Adapter {
         }
         Ok(Plan::Platform(PlatformPlan {
             platform,
-            account: field("account")?,
+            account,
             gateway: field("gateway")?,
             gateway_pin: pin.try_into().map_err(|_| outside())?,
             request,

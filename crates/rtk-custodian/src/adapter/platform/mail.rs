@@ -23,7 +23,11 @@ fn limits() -> Limits {
 }
 async fn line(c: &mut Connection) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    for _ in 0..8192 {
+    read_line(c, &mut bytes).await?;
+    Ok(bytes)
+}
+async fn read_line(c: &mut Connection, bytes: &mut Vec<u8>) -> Result<()> {
+    for _ in bytes.len()..8192 {
         let b = c.read_u8().await.map_err(|_| fixed_error())?;
         bytes.push(b);
         if b == b'\n' {
@@ -31,7 +35,7 @@ async fn line(c: &mut Connection) -> Result<Vec<u8>> {
                 return Err(fixed_error());
             }
             bytes.truncate(bytes.len() - 2);
-            return Ok(bytes);
+            return Ok(());
         }
     }
     Err(fixed_error())
@@ -185,11 +189,41 @@ impl Custodian {
             if !line(c).await?.starts_with(b"+") {
                 return Err(fixed_error());
             }
-            // Drop the whole connection on timeout/cancellation; a partial IDLE is never reused.
-            line(c).await?;
-            write(c, b"DONE\r\n").await?;
-            tagged(c, b"idle").await?;
-            uid = search(c, after).await?;
+            c.begin_operation(limits(), SendProgress::default())?;
+            // Bound the long poll below the authenticated IPC deadline. Complete IDLE before
+            // returning the reusable session; a partial IDLE is never reused.
+            let mut pending = Vec::new();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_line(c, &mut pending),
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    bytes?;
+                    write(c, b"DONE\r\n").await?;
+                    tagged(c, b"idle").await?;
+                    uid = search(c, after).await?;
+                }
+                Err(_) => {
+                    write(c, b"DONE\r\n").await?;
+                    // Retain partial notification bytes across the wait timeout. Never
+                    // mistake the tail of a split server line for the tagged IDLE result.
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        if !pending.is_empty() {
+                            read_line(c, &mut pending).await?;
+                        }
+                        tagged(c, b"idle").await
+                    })
+                    .await
+                    .map_err(|_| fixed_error())??;
+                    let body = serde_json::to_vec(
+                        &serde_json::json!({"uid_validity":session.validity,"uid":after_uid,"mail":null}),
+                    )
+                    .map_err(|_| fixed_error())?;
+                    return Ok((super::Session::Mailbox(session), body));
+                }
+            }
         }
         let Some(uid) = uid else {
             let body = serde_json::to_vec(

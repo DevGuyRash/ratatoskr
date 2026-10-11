@@ -52,6 +52,10 @@ pub enum Trust {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InboundMessage {
     pub account: Account,
+    /// Provider conversation identifier. This is the bridged target, separate from the
+    /// thread identifier so Slack replies remain scoped to their channel.
+    #[serde(default)]
+    pub channel: String,
     pub thread: String,
     pub text: String,
     pub operation: Option<Operation>,
@@ -100,15 +104,6 @@ impl InboundMessage {
         }
         Ok((content, mentions))
     }
-    pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
-        rtk_policy::guest_rights()
-    }
-    pub fn wake(&self) -> rtk_types::WakeLevel {
-        rtk_types::WakeLevel::None
-    }
-    pub fn can_approve(&self) -> bool {
-        false
-    }
 }
 /// Construction is private: neither an HTTP route nor a test can mark unsigned bytes valid.
 pub struct VerifiedEvent {
@@ -129,12 +124,11 @@ impl VerifiedEvent {
         };
         #[cfg(feature = "github")]
         if self.platform == Platform::Github {
-            return github_files(
+            return github_file_results(
                 json.pointer("/comment/body")
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
-            )
-            .map(|files| files.into_iter().map(Ok).collect());
+            );
         }
         let files = json
             .pointer("/event/files")
@@ -142,10 +136,7 @@ impl VerifiedEvent {
             .or_else(|| json.pointer("/data/payload/media"));
         let mut result = Vec::new();
         if let Some(files) = files.and_then(|v| v.as_array()) {
-            if files.len() > 16 {
-                return Err(Outcome::Malformed.into());
-            }
-            for f in files {
+            for f in files.iter().take(16) {
                 let content_type = f.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
                 if content_type == "text/html"
                     || content_type.starts_with("application/vnd.microsoft.card.")
@@ -162,9 +153,16 @@ impl VerifiedEvent {
                     result.push(Err(Outcome::CapabilityAbsent.into()));
                     continue;
                 };
-                let destination = rtk_net::Destination::parse(url).map_err(mapped)?;
+                let destination = match rtk_net::Destination::parse(url) {
+                    Ok(destination) => destination,
+                    Err(error) => {
+                        result.push(Err(mapped(error)));
+                        continue;
+                    }
+                };
                 if destination.protocol() != rtk_net::Protocol::Https {
-                    return Err(Outcome::PolicyDenied.into());
+                    result.push(Err(Outcome::PolicyDenied.into()));
+                    continue;
                 }
                 let name = f
                     .get("name")
@@ -182,13 +180,17 @@ impl VerifiedEvent {
                     || name.chars().any(char::is_control)
                     || media_type.chars().any(char::is_control)
                 {
-                    return Err(Outcome::Malformed.into());
+                    result.push(Err(Outcome::Malformed.into()));
+                    continue;
                 }
                 result.push(Ok(IncomingFile {
                     url: url.into(),
                     name: name.into(),
                     media_type: media_type.into(),
                 }));
+            }
+            if files.len() > 16 {
+                result.push(Err(Outcome::Overloaded.into()));
             }
         }
         Ok(result)
@@ -421,7 +423,7 @@ impl Ingest {
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
             crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _ingest = registration.admit_ingest(now).await?;
+        let _admit = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -430,7 +432,11 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let mut message = event.message()?;
-        if message.account.workspace != namespace {
+        if event.platform != registration.config().platform
+            || namespace != registration.config().namespace
+            || message.account.workspace != registration.config().namespace
+            || message.channel != registration.config().target
+        {
             return Err(Outcome::TargetMismatch.into());
         }
         let at = self
@@ -484,22 +490,43 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) if error.0 == Outcome::JournalUnavailable => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                    continue;
+                }
             };
             total += bytes.len();
-            prepared.push(
-                endpoint
-                    .prepare_attachment(
-                        space,
-                        std::io::Cursor::new(bytes),
-                        file.name,
-                        file.media_type,
-                        512 * 1024,
-                        blobs,
-                    )
-                    .await
-                    .map_err(mapped)?,
-            );
+            let attachment = match endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(bytes),
+                    file.name,
+                    file.media_type,
+                    512 * 1024,
+                    blobs,
+                )
+                .await
+            {
+                Ok(attachment) => attachment,
+                Err(error) => {
+                    let error = mapped(error);
+                    if error.0 == Outcome::JournalUnavailable {
+                        return Err(error);
+                    }
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                    continue;
+                }
+            };
+            prepared.push(attachment);
         }
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
@@ -519,6 +546,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, prepared)
             .await
@@ -533,7 +561,7 @@ impl Ingest {
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
             crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _ingest = registration.admit_ingest(now).await?;
+        let _admit = registration.admit_ingest(now).await?;
         if self
             .store
             .is_own_post(event.platform, namespace, &event.post)
@@ -542,7 +570,11 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let mut message = event.message()?;
-        if message.account.workspace != namespace {
+        if event.platform != registration.config().platform
+            || namespace != registration.config().namespace
+            || message.account.workspace != registration.config().namespace
+            || message.channel != registration.config().target
+        {
             return Err(Outcome::TargetMismatch.into());
         }
         if message.account.platform == Platform::Slack {
@@ -591,6 +623,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(event, vec![])
             .await
@@ -663,10 +696,11 @@ fn slack_action(json: &serde_json::Value, signed: &[u8]) -> Result<serde_json::V
     )
 }
 fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<InboundMessage> {
-    let (workspace, user, thread, text, operation) = match platform {
+    let (workspace, user, channel, thread, text, operation) = match platform {
         Platform::Slack => (
             id_at(json, "/team_id")?,
             id_at(json, "/event/user")?,
+            id_at(json, "/event/channel")?,
             json.pointer("/event/thread_ts")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
@@ -684,6 +718,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         Platform::Github => (
             text_at(json, "/repository/full_name")?.into(),
             id_at(json, "/comment/user/id")?,
+            id_at(json, "/issue/number")?,
             id_at(json, "/issue/number")?,
             json.pointer("/comment/body")
                 .and_then(|v| v.as_str())
@@ -713,6 +748,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 id_at(json, "/guild_id")?,
                 user,
                 id_at(json, "/channel_id")?,
+                id_at(json, "/channel_id")?,
                 json.get("content")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
@@ -724,28 +760,41 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             id_at(json, "/data/payload/messaging_profile_id")?,
             id_at(json, "/data/payload/from/phone_number")?,
             id_at(json, "/data/payload/from/phone_number")?,
+            id_at(json, "/data/payload/from/phone_number")?,
             json.pointer("/data/payload/text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .into(),
             None,
         ),
-        Platform::Teams => (
-            id_at(json, "/channelData/tenant/id")?,
-            id_at(json, "/from/id")?,
-            id_at(json, "/conversation/id")?,
-            json.get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .into(),
-            json.get("value").map(|args| Operation {
-                name: "teams.action".into(),
-                args: args.clone(),
-            }),
-        ),
+        Platform::Teams => {
+            let conversation = id_at(json, "/conversation/id")?;
+            let channel = match conversation.split_once(";messageid=") {
+                Some((channel, message_id)) if !channel.is_empty() && !message_id.is_empty() => {
+                    channel.to_owned()
+                }
+                Some(_) => return Err(Outcome::Malformed.into()),
+                None => conversation.clone(),
+            };
+            (
+                id_at(json, "/channelData/tenant/id")?,
+                id_at(json, "/from/id")?,
+                channel,
+                conversation,
+                json.get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                json.get("value").map(|args| Operation {
+                    name: "teams.action".into(),
+                    args: args.clone(),
+                }),
+            )
+        }
         Platform::Matrix => (
             id_at(json, "/bridge_workspace")?,
             id_at(json, "/sender")?,
+            id_at(json, "/room_id")?,
             id_at(json, "/room_id")?,
             json.pointer("/content/body")
                 .and_then(|v| v.as_str())
@@ -770,6 +819,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             (
                 id_at(json, "/bridge_workspace")?,
                 user,
+                id_at(message, "/chat/id")?,
                 id_at(message, "/chat/id")?,
                 message
                     .get("text")
@@ -807,23 +857,20 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         .and_then(|v| v.as_array());
     let mut attachment_urls = Vec::new();
     if let Some(files) = files {
-        if files.len() > 16 {
-            return Err(Outcome::Malformed.into());
-        }
-        for f in files {
+        for f in files.iter().take(16) {
             if let Some(url) = f
                 .get("url_private_download")
                 .or_else(|| f.get("contentUrl"))
                 .or_else(|| f.get("url"))
                 .and_then(|v| v.as_str())
             {
-                rtk_net::Destination::parse(url).map_err(mapped)?;
                 attachment_urls.push(url.to_owned());
             }
         }
     }
     Ok(InboundMessage {
         account,
+        channel,
         thread,
         text,
         operation,
@@ -939,16 +986,17 @@ impl TeamsKeys {
         let claims: serde_json::Value =
             serde_json::from_slice(&decode(pieces[1])?).map_err(malformed)?;
         let sec = now.as_millis() / 1000;
+        let skew = rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis() / 1000;
         if claims.get("iss").and_then(|v| v.as_str()) != Some(&self.issuer)
             || claims.get("aud").and_then(|v| v.as_str()) != Some(&self.audience)
             || claims
                 .get("exp")
                 .and_then(|v| v.as_u64())
-                .is_none_or(|t| t <= sec)
+                .is_none_or(|t| t.saturating_add(skew) <= sec)
             || claims
                 .get("nbf")
                 .and_then(|v| v.as_u64())
-                .is_some_and(|t| t > sec)
+                .is_some_and(|t| t > sec.saturating_add(skew))
         {
             return Err(Outcome::SignatureInvalid.into());
         }
@@ -1158,12 +1206,15 @@ impl Ingest {
         blobs: &B,
         mail: crate::email::ReceivedMail,
     ) -> Result<rtk_sdk::OutboxId> {
-        if mail.bridge_origin || mail.from.eq_ignore_ascii_case(&event.namespace) {
+        if mail.bridge_origin {
             return Err(Outcome::PolicyDenied.into());
         }
         let registration =
             crate::registration::Registration::open(self.store.clone(), self.registration).await?;
-        let _ingest = registration.admit_ingest(now).await?;
+        if event.namespace != registration.config().namespace {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let _admit = registration.admit_ingest(now).await?;
         // The mailbox UID and outer headers are unsigned. Permanently deduplicate verified
         // mail by its signed entity; the UID remains only a mailbox progress cursor.
         let (event_id, digest) = match mail.signed_digest {
@@ -1181,12 +1232,13 @@ impl Ingest {
         {
             return Ok(receipt);
         }
-        let message = InboundMessage {
+        let mut message = InboundMessage {
             account: Account {
                 platform: Platform::Email,
                 workspace: event.namespace,
                 user: mail.from,
             },
+            channel: "mailbox".into(),
             thread: "mailbox".into(),
             text: mail.text,
             operation: mail.operation,
@@ -1197,20 +1249,43 @@ impl Ingest {
         };
         message.account.validate()?;
         let mut files = vec![];
-        for file in mail.files {
-            files.push(
-                endpoint
-                    .prepare_attachment(
-                        space,
-                        std::io::Cursor::new(file.bytes),
-                        file.name,
-                        file.media_type,
-                        512 * 1024,
-                        blobs,
-                    )
-                    .await
-                    .map_err(mapped)?,
-            );
+        let mut total = 0usize;
+        for (index, file) in mail.files.into_iter().enumerate() {
+            let fits = file.bytes.len() <= 512 * 1024
+                && total
+                    .checked_add(file.bytes.len())
+                    .is_some_and(|size| size <= 512 * 1024);
+            if !fits {
+                message.attachment_refusals.push(AttachmentRefusal {
+                    index,
+                    reason: Outcome::Overloaded,
+                });
+                continue;
+            }
+            total += file.bytes.len();
+            match endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(file.bytes),
+                    file.name,
+                    file.media_type,
+                    512 * 1024,
+                    blobs,
+                )
+                .await
+            {
+                Ok(attachment) => files.push(attachment),
+                Err(error) => {
+                    let error = mapped(error);
+                    if error.0 == Outcome::JournalUnavailable {
+                        return Err(error);
+                    }
+                    message.attachment_refusals.push(AttachmentRefusal {
+                        index,
+                        reason: error.0,
+                    });
+                }
+            }
         }
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
@@ -1230,6 +1305,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, files)
             .await
@@ -1256,9 +1332,14 @@ pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<Veri
 /// array. Only the forge's attachment paths qualify; ordinary prose links are not fetched.
 #[cfg(feature = "github")]
 pub fn github_files(markdown: &str) -> Result<Vec<IncomingFile>> {
+    github_file_results(markdown)?.into_iter().collect()
+}
+
+#[cfg(feature = "github")]
+fn github_file_results(markdown: &str) -> Result<Vec<Result<IncomingFile>>> {
     use pulldown_cmark::{Event, Parser, Tag};
     if markdown.len() > 32768 {
-        return Err(Outcome::Malformed.into());
+        return Ok(vec![Err(Outcome::Malformed.into())]);
     }
     let mut files = vec![];
     let mut seen = std::collections::BTreeSet::new();
@@ -1276,23 +1357,23 @@ pub fn github_files(markdown: &str) -> Result<Vec<IncomingFile>> {
         {
             continue;
         }
-        rtk_net::Destination::parse(&dest).map_err(mapped)?;
         if !seen.insert(dest.to_string()) {
             continue;
         }
         if files.len() == 16 {
-            return Err(Outcome::Overloaded.into());
+            files.push(Err(Outcome::Overloaded.into()));
+            break;
         }
         let name = url
             .path_segments()
             .and_then(|mut s| s.next_back())
             .filter(|s| !s.is_empty() && s.len() <= 255)
             .unwrap_or("attachment");
-        files.push(IncomingFile {
+        files.push(Ok(IncomingFile {
             url: dest.to_string(),
             name: name.into(),
             media_type: "application/octet-stream".into(),
-        });
+        }));
     }
     Ok(files)
 }

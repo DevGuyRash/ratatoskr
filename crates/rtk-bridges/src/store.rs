@@ -17,6 +17,11 @@ pub struct BridgeStore {
             std::collections::BTreeMap<RegistrationId, std::sync::Weak<tokio::sync::RwLock<bool>>>,
         >,
     >,
+    ingests: Arc<
+        std::sync::Mutex<
+            std::collections::BTreeMap<RegistrationId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
 }
 impl BridgeStore {
     pub fn new(db: EndpointStore, pool: Arc<ComputePool>) -> Self {
@@ -24,6 +29,7 @@ impl BridgeStore {
             db,
             pool,
             gates: Arc::default(),
+            ingests: Arc::default(),
         }
     }
     pub(crate) fn gate(
@@ -37,6 +43,16 @@ impl BridgeStore {
         }
         gates.retain(|_, v| v.strong_count() > 0);
         let gate = Arc::new(tokio::sync::RwLock::new(removed));
+        gates.insert(id, Arc::downgrade(&gate));
+        Ok(gate)
+    }
+    pub(crate) fn ingest_gate(&self, id: RegistrationId) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut gates = self.ingests.lock().map_err(|_| Error(Outcome::Failed))?;
+        if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
+            return Ok(gate);
+        }
+        gates.retain(|_, v| v.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
         gates.insert(id, Arc::downgrade(&gate));
         Ok(gate)
     }

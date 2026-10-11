@@ -5,12 +5,8 @@ use rtk_types::Outcome;
 
 pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
 pub const OUTER_SUBJECT: &str = "Encrypted message";
+pub const UNAUTHENTICATED_SENDER: &str = "unauthenticated";
 pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
-
-/// DKIM authenticates the domain, never the sender's Ratatoskr principal.
-pub fn domain_authenticated_provenance() -> crate::ingest::Trust {
-    crate::ingest::Trust::BridgeAsserted
-}
 
 #[cfg(feature = "openpgp")]
 pub struct BoundEmailSigner {
@@ -360,7 +356,9 @@ impl ReceivedMail {
                 .headers
                 .get_first_value("Message-ID")
                 .is_some_and(|id| id.trim().ends_with("@ratatoskr.invalid>")),
-            from: from.addr.clone(),
+            // The MIME header is controlled by the sender. A trusted mailbox/MTA attestation
+            // is not part of this interface, so unsigned mail never mints an identity from it.
+            from: UNAUTHENTICATED_SENDER.into(),
             text: String::new(),
             files: Vec::new(),
             operation: None,

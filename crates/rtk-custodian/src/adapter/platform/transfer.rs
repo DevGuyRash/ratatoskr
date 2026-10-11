@@ -88,6 +88,23 @@ fn object(status: u16, body: &[u8]) -> Result<Value> {
     }
     serde_json::from_slice(body).map_err(|_| fixed_error())
 }
+fn slack_response(body: &[u8]) -> Result<()> {
+    let json: Value =
+        serde_json::from_slice(body).map_err(|_| Error::unknown("unreadable Slack response"))?;
+    if json.get("ok") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    if json.get("ok") != Some(&Value::Bool(false)) {
+        return Err(Error::unknown("unclassified Slack response"));
+    }
+    if matches!(
+        json.get("error").and_then(Value::as_str),
+        Some("ratelimited" | "fatal_error" | "internal_error" | "service_unavailable")
+    ) {
+        return Err(Error::unknown("transient Slack response"));
+    }
+    Err(fixed_error())
+}
 fn field(v: &Value, name: &str) -> Result<String> {
     v.pointer(name)
         .and_then(Value::as_str)
@@ -236,7 +253,21 @@ impl Custodian {
                     Error::unknown("platform request may have arrived")
                 }
             })?;
-        Ok((response.status.as_u16(), response.body))
+        let status = response.status.as_u16();
+        if plan.platform == "slack"
+            && matches!(
+                &plan.request,
+                Request::Post { .. } | Request::Delete { .. } | Request::Upload { .. }
+            )
+            && (path == "/api/chat.postMessage"
+                || path == "/api/chat.delete"
+                || path == "/api/files.getUploadURLExternal"
+                || path == "/api/files.completeUploadExternal")
+            && (200..300).contains(&status)
+        {
+            slack_response(&response.body)?;
+        }
+        Ok((status, response.body))
     }
     pub(super) async fn platform_transfer(
         &self,
@@ -512,6 +543,7 @@ impl Custodian {
                         )
                     }
                     "github" => {
+                        text = text.replace('@', "@\u{200b}");
                         for uploaded in &uploads {
                             text.push_str(&format!("\n{}", field(uploaded, "/url")?));
                         }

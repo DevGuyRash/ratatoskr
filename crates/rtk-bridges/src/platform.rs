@@ -125,10 +125,12 @@ impl Milestones {
         if self.records.last().is_some_and(|r| r.at > record.at) {
             return Err(Outcome::PolicyInputStale.into());
         }
-        // Notify never waits on ingest, but both streams follow the published platform order.
+        // Both streams follow the ship order, with unavailable voice excluded from
+        // prerequisites. Matrix still precedes Telegram (PRD E3).
         for platform in Platform::ORDER
             .into_iter()
             .take_while(|p| *p != record.platform)
+            .filter(|p| *p != Platform::Voice)
         {
             if !self.has(platform, record.stage) {
                 return Err(Outcome::CapabilityAbsent.into());

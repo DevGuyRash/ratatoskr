@@ -95,7 +95,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         // Connection authentication is fresh even when the queued event is older than five minutes.
         let now = Timestamp::from_millis(2_000_000);
         let server = async {
-            for event_index in 0..if platform == "slack" { 2 } else { 1 } {
+            for event_index in 0..if platform == "slack" { 3 } else { 1 } {
                 let mut stream = listener
                     .accept()
                     .await
@@ -122,7 +122,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     };
                     assert_eq!(
                         acknowledge.as_deref(),
-                        if event_index == 0 {
+                        if event_index <= 1 {
                             None
                         } else {
                             Some("echo-envelope")
@@ -140,6 +140,9 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         serde_json::json!({"ok":true,"result":[{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
                     }
                     _ if event_index == 0 => {
+                        serde_json::json!({"event":null,"acknowledge":null,"cursor":null})
+                    }
+                    _ if event_index == 1 => {
                         serde_json::json!({"event":{"event":{"bot_id":"our-bot"}},"acknowledge":"echo-envelope","cursor":null})
                     }
                     _ => {
@@ -175,9 +178,17 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 return;
             }
             let event = if platform == "slack" {
+                assert!(
+                    transport
+                        .receive(handle, "slack/team", None, None, now)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 let skipped = transport
                     .receive(handle, "slack/team", None, None, now)
                     .await
+                    .unwrap()
                     .unwrap();
                 assert_eq!(
                     skipped.event.err().unwrap().outcome(),
@@ -192,6 +203,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         now,
                     )
                     .await
+                    .unwrap()
                     .unwrap()
                     .event
                     .unwrap()
@@ -217,8 +229,6 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             };
             let message = event.message().unwrap();
             assert_eq!(message.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
-            assert!(!message.can_approve());
-            assert_eq!(message.wake(), WakeLevel::None);
             if platform == "slack" {
                 assert_eq!(event.event_id(), "envelope-17");
                 assert_eq!(message.operation.unwrap().name, "burn");
@@ -275,6 +285,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         platform: Platform::Email,
         mode: Mode::Mirror,
         credential: Some(SecretHandleId::from_bytes([9; 16])),
+        destination_name: "Bridge mailbox".into(),
         namespace: "bridge@example.test".into(),
         target: "human@example.test".into(),
         placement: rtk_labels::inventory::Placement::EndpointLocal,
@@ -394,8 +405,13 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                 .unwrap();
             let call: GateCall = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
             assert!(matches!(call, GateCall::Use(_)));
+            let message_id = if uid == 5 {
+                "Message-ID: <bridge-echo@ratatoskr.invalid>\r\n"
+            } else {
+                ""
+            };
             let mime = format!(
-                "From: envelope{uid}@example.test\r\nSubject: outer {uid}\r\nContent-Type: multipart/signed; boundary=\"signed\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed\r\n{}\r\n--signed\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed--\r\n",
+                "From: envelope{uid}@example.test\r\n{message_id}Subject: outer {uid}\r\nContent-Type: multipart/signed; boundary=\"signed\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed\r\n{}\r\n--signed\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed--\r\n",
                 std::str::from_utf8(entity).unwrap()
             );
             let body = serde_json::to_vec(&serde_json::json!({"uid":uid,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime.as_bytes())})).unwrap();
@@ -503,6 +519,244 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
 
 #[cfg(feature = "openpgp")]
 struct MailJournal<'a>(rtk_bridges::registration::EndpointPublisher<'a>);
+
+#[cfg(feature = "openpgp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
+    use rtk_bridges::{registration::*, store::BridgeStore};
+    let pki = sdk::system_pki();
+    let member = sdk::Member::enroll(&pki, 9401, rtk_proto::PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let client = rtk_sdk::BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(sdk::WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let mut rng = SeededRng::from_u64(9402);
+    let signer = Arc::new(SigningKey::generate(&mut rng, KeyClass::Device));
+    let config = Config {
+        id: RegistrationId::from_bytes([94; 16]),
+        generation: Generation(1),
+        space,
+        registrant: member.principal,
+        device: member.device,
+        platform: Platform::Email,
+        mode: Mode::Mirror,
+        credential: Some(SecretHandleId::from_bytes([9; 16])),
+        destination_name: "Bridge mailbox".into(),
+        namespace: "bridge@example.test".into(),
+        target: "human@example.test".into(),
+        placement: rtk_labels::inventory::Placement::EndpointLocal,
+        expires: pki.now().saturating_add(DurationMs::from_hours(1)),
+    };
+    let mut evidence = rtk_bridges::platform::Milestones::default();
+    for stage in [
+        rtk_bridges::platform::Stage::NotifyEgress,
+        rtk_bridges::platform::Stage::IngestMirror,
+    ] {
+        evidence
+            .record(rtk_bridges::platform::Milestone {
+                platform: Platform::Email,
+                stage,
+                test_record: "mail native attachment fixture".into(),
+                at: pki.now(),
+            })
+            .unwrap();
+    }
+    let checks = RegistrationChecks {
+        caller: member.principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some(config.approval_text()),
+        locked: false,
+        private_repository: true,
+    };
+    let mut wrong_config = config.clone();
+    wrong_config.id = RegistrationId::from_bytes([95; 16]);
+    wrong_config.namespace = "other@example.test".into();
+    let registration = Registration::create(
+        config,
+        checks,
+        &evidence,
+        store.clone(),
+        &MailJournal(EndpointPublisher {
+            endpoint: &member.endpoint,
+            client: &client,
+        }),
+        pki.now(),
+    )
+    .await
+    .unwrap();
+    let wrong_checks = RegistrationChecks {
+        caller: member.principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some(wrong_config.approval_text()),
+        locked: false,
+        private_repository: true,
+    };
+    let wrong_registration = Registration::create(
+        wrong_config,
+        wrong_checks,
+        &evidence,
+        store.clone(),
+        &MailJournal(EndpointPublisher {
+            endpoint: &member.endpoint,
+            client: &client,
+        }),
+        pki.now(),
+    )
+    .await
+    .unwrap();
+    member
+        .endpoint
+        .register_ingest_route(rtk_sdk::IngestRoute {
+            registration: registration.config().id,
+            space,
+            thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+            verifier: signer.verifying_key(),
+            source: "email/bridge@example.test".into(),
+            host_operated: false,
+        })
+        .await
+        .unwrap();
+    let ingest = rtk_bridges::ingest::Ingest {
+        store: store.clone(),
+        identities: rtk_bridges::identity::Identities::new(store.clone()),
+        registration: registration.config().id,
+        signer: signer.clone(),
+    };
+    let wrong_ingest = rtk_bridges::ingest::Ingest {
+        store: store.clone(),
+        identities: rtk_bridges::identity::Identities::new(store.clone()),
+        registration: wrong_registration.config().id,
+        signer,
+    };
+    let mime = b"From: human@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n--parts\r\nContent-Type: text/plain\r\n\r\nmail text survives\r\n--parts\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=plan.txt\r\n\r\nfile bytes\r\n--parts--\r\n";
+    let request = rtk_custodian::adapter::platform::Request::Mailbox {
+        mailbox: "INBOX".into(),
+        after_uid: 0,
+        uid_validity: Some(42),
+        idle: false,
+    };
+    let (_fixture, transport, server) = bound_fixture(
+        "email",
+        vec![
+            (
+                request.clone(),
+                serde_json::json!({"uid":1,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}),
+            ),
+            (
+                request,
+                serde_json::json!({"uid":2,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}),
+            ),
+        ],
+    )
+    .await;
+    let event = transport
+        .receive_mail(
+            SecretHandleId::from_bytes([9; 16]),
+            "INBOX".into(),
+            0,
+            Some(42),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let event_id = "42/1".to_owned();
+    assert_eq!(
+        wrong_ingest
+            .accept_mail(
+                &member.endpoint,
+                event,
+                space,
+                pki.now(),
+                &UnavailableMailBlobs
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert!(
+        member
+            .endpoint
+            .ingest_receipt(wrong_ingest.registration, event_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let event = transport
+        .receive_mail(
+            SecretHandleId::from_bytes([9; 16]),
+            "INBOX".into(),
+            0,
+            Some(42),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let id = ingest
+        .accept_mail(
+            &member.endpoint,
+            event,
+            space,
+            pki.now(),
+            &UnavailableMailBlobs,
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let message = member.endpoint.sent_ref(id).await.unwrap();
+    let body = member.endpoint.body(message).await.unwrap();
+    assert!(body.attachments.is_empty());
+    let rtk_proto::Payload::External(external) = body.payload else {
+        panic!("mail is not external data")
+    };
+    let parsed: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(parsed.text.trim(), "mail text survives");
+    assert_eq!(parsed.attachment_refusals.len(), 1);
+    assert_eq!(
+        parsed.attachment_refusals[0].reason,
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        parsed.account.user,
+        rtk_bridges::email::UNAUTHENTICATED_SENDER
+    );
+    server.await.unwrap();
+    client.close().await;
+}
+
+#[cfg(feature = "openpgp")]
+struct UnavailableMailBlobs;
+#[cfg(feature = "openpgp")]
+impl rtk_sdk::BlobTransport for UnavailableMailBlobs {
+    async fn put(&self, _: SpaceId, _: [u8; 32], _: u32, _: Vec<u8>) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+}
 #[cfg(feature = "openpgp")]
 impl rtk_webhooks::registration::RegistrationJournal for MailJournal<'_> {
     async fn declare(&self, payload: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
@@ -551,7 +805,12 @@ async fn bound_fixture(
         rtk_net::Origin::parse("https://api.example.test").unwrap(),
         rtk_custodian::adapter::platform::Profile {
             platform: platform.into(),
-            account: "account".into(),
+            account: if platform == "email" {
+                "bridge@example.test"
+            } else {
+                "account"
+            }
+            .into(),
             gateway: "https://github.com".into(),
             gateway_pin: [0; 32],
         },
