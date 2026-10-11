@@ -40,26 +40,24 @@ struct RpcRequest {
 #[derive(Clone)]
 pub struct McpServer {
     client: Option<SurfaceClient>,
-    http_edge: bool,
 }
 
 impl McpServer {
     pub fn new(client: Option<SurfaceClient>) -> Self {
-        Self {
-            client,
-            http_edge: false,
-        }
-    }
-
-    fn for_http(&self) -> Self {
-        Self {
-            client: self.client.clone(),
-            http_edge: true,
-        }
+        Self { client }
     }
 
     /// Handle one JSON-RPC message. Notifications intentionally produce no response.
     pub async fn handle(&self, message: &[u8]) -> Option<Value> {
+        self.handle_with_progress(message, async |_| Ok(())).await
+    }
+
+    /// Deliver MCP progress notifications for a client's explicit progress token. Streaming tool
+    /// responses also remain in the final bounded result, including partial data on timeout.
+    pub async fn handle_with_progress<F>(&self, message: &[u8], mut progress: F) -> Option<Value>
+    where
+        F: AsyncFnMut(Value) -> Result<(), SurfaceError>,
+    {
         let request = match parse_request(message) {
             Ok(request) => request,
             Err(error) => return Some(rpc_error(None, -32_700, error)),
@@ -71,7 +69,7 @@ impl McpServer {
             "notifications/initialized" => return None,
             "ping" => Ok(json!({})),
             "tools/list" => Ok(tools_result()),
-            "tools/call" => self.call_tool(&request.params).await,
+            "tools/call" => self.call_tool(&request.params, &mut progress).await,
             _ => Err((-32_601, "method not found".to_owned())),
         };
         Some(match result {
@@ -80,47 +78,51 @@ impl McpServer {
         })
     }
 
-    async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| (-32_602, "tools/call requires a tool name".to_owned()))?;
-        let spec = operation_for_tool(name).map_err(|_| (-32_602, "unknown tool".to_owned()))?;
-        let arguments = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if !arguments.is_object() {
-            return Err((-32_602, "tool arguments must be an object".to_owned()));
-        }
-        let bytes = serde_json::to_vec(&arguments)
-            .map_err(|_| (-32_602, "invalid tool arguments".to_owned()))?;
+    async fn call_tool<F>(&self, params: &Value, progress: &mut F) -> Result<Value, (i64, String)>
+    where
+        F: AsyncFnMut(Value) -> Result<(), SurfaceError>,
+    {
+        let (spec, bytes) = tool_arguments(params)?;
         if let Err(error) = spec.decode_request(&bytes) {
             let value = reported(spec.id, error.outcome(), Some("tool arguments"));
             return Ok(tool_result(value));
         }
-        let value = if self.http_edge {
-            reported(
-                spec.id,
-                Outcome::CapabilityAbsent,
-                Some("MCP capability attenuation is unavailable"),
-            )
-        } else if let Some(outcome) = spec.build_refusal() {
+        let value = if let Some(outcome) = spec.build_refusal() {
             reported(spec.id, outcome, spec.build_refusal_reason())
         } else {
             match &self.client {
                 Some(client) if spec.streaming => {
                     let mut values = Vec::new();
-                    let result = client
-                        .call_stream_to(spec, &bytes, Duration::from_secs(60), |body| {
-                            if let Ok(value) = serde_json::from_slice(body) {
-                                values.push(value);
+                    let mut size = 0_usize;
+                    let token = params
+                        .get("_meta")
+                        .and_then(|meta| meta.get("progressToken"))
+                        .filter(|token| token.is_string() || token.is_number());
+                    let result = tokio::time::timeout(Duration::from_secs(60), client
+                        .call_stream_to(spec, &bytes, Duration::from_secs(60), async |body| {
+                            if body.len() > MAX_RPC_BYTES.saturating_sub(size) {
+                                return Err(SurfaceError::OutcomeUnknown);
                             }
-                        })
-                        .await;
+                            size += body.len();
+                            let value: Value = serde_json::from_slice(body)
+                                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                            if let Some(token) = token {
+                                progress(json!({
+                                    "jsonrpc": "2.0", "method": "notifications/progress",
+                                    "params": {"progressToken": token, "progress": values.len() + 1,
+                                        "message": serde_json::to_string(&value).map_err(|_| SurfaceError::OutcomeUnknown)?}
+                                })).await?;
+                            }
+                            values.push(value);
+                            Ok(())
+                        }))
+                        .await.unwrap_or(Err(SurfaceError::TimedOut));
                     match result {
                         Ok(()) => return Ok(tool_results(values)),
-                        Err(_error) if !values.is_empty() => return Ok(tool_results(values)),
+                        Err(error) if !values.is_empty() => {
+                            values.push(reported(spec.id, error.outcome(), Some("local stream")));
+                            return Ok(tool_results(values));
+                        }
                         Err(error) => reported(spec.id, error.outcome(), Some("local client")),
                     }
                 }
@@ -138,6 +140,56 @@ impl McpServer {
         };
         Ok(tool_result(value))
     }
+}
+
+fn tool_arguments(
+    params: &Value,
+) -> Result<(&'static rtk_api::OperationSpec, Vec<u8>), (i64, String)> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32_602, "tools/call requires a tool name".to_owned()))?;
+    let spec = operation_for_tool(name).map_err(|_| (-32_602, "unknown tool".to_owned()))?;
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return Err((-32_602, "tool arguments must be an object".to_owned()));
+    }
+    let bytes = serde_json::to_vec(&arguments)
+        .map_err(|_| (-32_602, "invalid tool arguments".to_owned()))?;
+    Ok((spec, bytes))
+}
+
+fn handle_http(message: &[u8]) -> Option<Value> {
+    let request = match parse_request(message) {
+        Ok(request) => request,
+        Err(error) => return Some(rpc_error(None, -32_700, error)),
+    };
+    request.id.as_ref()?;
+    let result = match request.method.as_str() {
+        "initialize" => Ok(initialize_result()),
+        "notifications/initialized" => return None,
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(tools_result()),
+        "tools/call" => tool_arguments(&request.params).map(|(spec, bytes)| {
+            let value = match spec.decode_request(&bytes) {
+                Err(error) => reported(spec.id, error.outcome(), Some("tool arguments")),
+                Ok(_) => reported(
+                    spec.id,
+                    Outcome::CapabilityAbsent,
+                    Some("MCP capability attenuation is unavailable"),
+                ),
+            };
+            tool_result(value)
+        }),
+        _ => Err((-32_601, "method not found".to_owned())),
+    };
+    Some(match result {
+        Ok(result) => rpc_result(request.id, result),
+        Err((code, message)) => rpc_error(request.id, code, message),
+    })
 }
 
 fn parse_request(bytes: &[u8]) -> Result<RpcRequest, String> {
@@ -246,17 +298,32 @@ pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
         };
         let Some(line) = line else { break };
         let response = match line {
-            Ok(line) => server.handle(&line).await,
+            Ok(line) => tokio::select! {
+                response = server.handle_with_progress(&line, async |progress| {
+                    write_stdio_message(&mut output, &progress).await.map_err(|_| SurfaceError::OutcomeUnknown)
+                }) => response,
+                _ = shutdown_signal() => break,
+            },
             Err(error) => Some(rpc_error(None, -32_700, error)),
         };
         if let Some(response) = response {
-            let bytes = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
-            output.write_all(&bytes).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
+            tokio::select! {
+                written = write_stdio_message(&mut output, &response) => written?,
+                _ = shutdown_signal() => break,
+            }
         }
     }
     Ok(())
+}
+
+async fn write_stdio_message(
+    output: &mut tokio::io::BufWriter<tokio::io::Stdout>,
+    value: &Value,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    output.write_all(&body).await?;
+    output.write_all(b"\n").await?;
+    output.flush().await
 }
 
 async fn shutdown_signal() {
@@ -298,7 +365,6 @@ pub async fn bind_http(listen: std::net::SocketAddr) -> std::io::Result<TcpListe
 /// Run the HTTP MCP edge on an already bound listener. Keeping the listener as an input lets the
 /// process boundary and its per-connection failure behavior be exercised without another bind.
 pub async fn run_http(
-    server: McpServer,
     listener: TcpListener,
     oauth_token: Option<Zeroizing<String>>,
 ) -> std::io::Result<()> {
@@ -322,11 +388,10 @@ pub async fn run_http(
                     // and absolute deadlines below.
                     continue;
                 }
-                let server = server.clone();
                 let token = oauth_token.clone();
                 let host = host.clone();
                 tasks.spawn(async move {
-                    serve_http_connection(stream, server.for_http(), token, host).await
+                    serve_http_connection(stream, token, host).await
                 });
             }
             _ = tokio::signal::ctrl_c() => break,
@@ -339,15 +404,13 @@ pub async fn run_http(
 
 async fn serve_http_connection(
     stream: TcpStream,
-    server: McpServer,
     oauth_token: Option<Zeroizing<String>>,
     expected_host: String,
 ) -> std::io::Result<()> {
     let service = service_fn(move |request: Request<Incoming>| {
-        let server = server.clone();
         let token = oauth_token.clone();
         let expected_host = expected_host.clone();
-        async move { Ok::<_, Infallible>(http_request(request, server, token, &expected_host).await) }
+        async move { Ok::<_, Infallible>(http_request(request, token, &expected_host).await) }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -367,7 +430,6 @@ async fn serve_http_connection(
 
 async fn http_request(
     request: Request<Incoming>,
-    server: McpServer,
     oauth_token: Option<Zeroizing<String>>,
     expected_host: &str,
 ) -> http::Response<Full<Bytes>> {
@@ -452,7 +514,7 @@ async fn http_request(
         }
     }
     let body = Bytes::from(body);
-    let response = server.handle(&body).await;
+    let response = handle_http(&body);
     match response {
         Some(value) => match serde_json::to_vec(&value) {
             Ok(bytes) => http::Response::builder()
@@ -575,7 +637,6 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = serve_http_connection(
                         stream,
-                        McpServer::new(None).for_http(),
                         Some(Zeroizing::new("Bearer test".to_owned())),
                         address.to_string(),
                     )
@@ -725,7 +786,6 @@ mod tests {
             .expect("test listener");
         let address = listener.local_addr().expect("test address");
         let task = tokio::spawn(run_http(
-            McpServer::new(None),
             listener,
             Some(Zeroizing::new("Bearer test".to_owned())),
         ));

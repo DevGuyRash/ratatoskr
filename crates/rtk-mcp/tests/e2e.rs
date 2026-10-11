@@ -129,6 +129,14 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
         mcp_status_response["reply"]["status"],
         response["reply"]["status"]
     );
+    assert_eq!(
+        mcp_status_response["reply"]["outcome"],
+        response["reply"]["outcome"]
+    );
+    assert_eq!(
+        mcp_status_response["reply"]["result"],
+        response["reply"]["result"]
+    );
     assert_eq!(mcp_status["result"]["isError"], false);
 
     let message_args = serde_json::json!({
