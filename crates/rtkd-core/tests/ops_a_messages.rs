@@ -26,6 +26,74 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
 }
 
 #[tokio::test]
+async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let request = send(up.solo.space);
+    outcome(
+        daemon.call::<MessageSend>(&request).await,
+        Outcome::DurablyQueued,
+    );
+    let search = SearchRequest {
+        space: Some(up.solo.space),
+        query: request.text.clone(),
+        page: page(Some(up.solo.space), 10),
+    };
+    let message = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(message) = completed(daemon.call::<MessageSearch>(&search).await)
+                .items
+                .into_iter()
+                .next()
+            {
+                break message;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original message is sequenced");
+    let target = MessageRequest {
+        message: message.message,
+    };
+    let committed = completed(
+        daemon
+            .call::<Burn>(&BurnRequest {
+                message: target.message,
+            })
+            .await,
+    );
+    assert!(committed.seq > message.message.seq);
+    assert!(committed.generation >= rtk_types::Generation(1));
+    let repeated = completed(
+        daemon
+            .call::<Burn>(&BurnRequest {
+                message: target.message,
+            })
+            .await,
+    );
+    assert_eq!(
+        repeated, committed,
+        "a later authorized burn preserves the original sequence"
+    );
+    outcome(
+        daemon.call::<MessageRead>(&target).await,
+        Outcome::TargetBurned,
+    );
+    assert!(
+        completed(daemon.call::<MessageSearch>(&search).await)
+            .items
+            .is_empty()
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    outcome(
+        daemon.call::<MessageRead>(&target).await,
+        Outcome::TargetBurned,
+    );
+}
+
+#[tokio::test]
 async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
     let mut daemon = Daemon::start().await;
     // Creating a local space without `up` leaves the broker disconnected deliberately.
