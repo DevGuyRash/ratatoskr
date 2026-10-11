@@ -57,6 +57,7 @@ pub struct EndpointRuntime {
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
     broker: Arc<Mutex<Option<BrokerSession>>>,
+    identity_keys: Arc<FileKeyStore>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -308,11 +309,15 @@ impl EndpointRuntime {
             state_dir: state_dir.to_owned(),
             root: root.verifying_key(),
             broker: Arc::new(Mutex::new(None)),
+            identity_keys: keystore,
         })
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+    pub(super) fn identity_keys(&self) -> Arc<FileKeyStore> {
+        self.identity_keys.clone()
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal

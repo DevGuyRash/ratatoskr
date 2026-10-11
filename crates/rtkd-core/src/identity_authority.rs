@@ -5,7 +5,7 @@ use rtk_authority::{
     Authority, ControllerHandleRequest, HandleAction, OperatorCommand, OrgConfiguration,
     PrincipalRecord,
 };
-use rtk_crypto::{ComputePool, FileKeyStore, KeyStore, MachineId, MachineKey, SigningKey, Unlock};
+use rtk_crypto::{ComputePool, FileKeyStore, KeyStore, SigningKey};
 use rtk_proto::{Signed, Statement};
 use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
@@ -25,17 +25,7 @@ pub(crate) async fn open(
     }
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
-    let key_dir = state_dir.join("endpoint");
-    let machine = MachineId::detect().map_err(domain)?;
-    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key")).map_err(domain)?;
-    let keys = Arc::new(
-        FileKeyStore::open(
-            &key_dir.join("keys.rce"),
-            Unlock::MachineKey(&machine_key),
-            &machine,
-        )
-        .map_err(domain)?,
-    );
+    let keys = runtime.identity_keys();
     let root_key = keys
         .signing_key("daemon-org-root")
         .map_err(domain)?
