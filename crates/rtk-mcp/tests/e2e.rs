@@ -187,6 +187,10 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
         cli_message_value["operation"]
     );
     assert_eq!(
+        mcp_message_response["reply"]["status"],
+        cli_message_value["reply"]["status"]
+    );
+    assert_eq!(
         mcp_message_response["reply"]["outcome"],
         cli_message_value["reply"]["outcome"]
     );
