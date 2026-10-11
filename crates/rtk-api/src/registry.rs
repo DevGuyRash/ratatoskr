@@ -239,6 +239,7 @@ impl OperationSpec {
                 ]);
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            HandleResolve => result.push(F::HandleRetired),
             _ => {}
         }
         if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon | Interrupt) {
