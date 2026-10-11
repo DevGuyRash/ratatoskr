@@ -2,6 +2,10 @@
 
 Minor items left open after opposite-family verification; each names its crate and source review file.
 
+## rtk-cli
+
+- **N7** (`command.rs`, `dm --from-bridged`): the CLI form is named by spec 04 §6.11, but `rtk-api::dto::DmRequest` still requires a `target`; the catalogue owner must make that field optional (or add the bridged-target DTO) before the surface can forward the form. The CLI keeps this as an API dependency rather than returning a silent capability gate.
+
 ## rtk-labels
 
 Source review: `.git/verify-final-c-labels.md`. The completeness branch resolved the previous D8, D9 and D10 entries.

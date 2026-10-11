@@ -10,6 +10,25 @@ fn json_parse_failures_use_the_malformed_envelope() {
     assert_eq!(output.status.code(), Some(2));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["reply"]["outcome"], "malformed");
+    assert_eq!(value["operation"], "message.send");
+}
+
+#[test]
+fn json_help_and_version_keep_clap_output() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let help = Command::new(&binary)
+        .args(["--json", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: rtk"));
+
+    let version = Command::new(binary)
+        .args(["--json", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

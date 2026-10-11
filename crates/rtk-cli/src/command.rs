@@ -1,5 +1,5 @@
 use crate::{
-    DaemonLease, DriverTask, Invocation, SurfaceClient, SurfaceError,
+    DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
     authorization_from_environment, daemon_state_for_socket, expected_uid_from_environment,
     json_arguments, read_secret_value_with_capacity, render, reported, response_exit_code,
     socket_from_environment,
@@ -14,6 +14,9 @@ use rand_core::RngCore;
 use rtk_api::{Operation, ops};
 use rtk_api::{OperationId, dto::*};
 use rtk_custodian::protocol::IngestAnswer;
+use rtk_env::Clock;
+use rtk_kt::{CheckpointNote, LookupIdentifier, LookupResponse};
+use rtk_net::{Destination, HttpRequest, Limits, Network, NetworkPolicy, Protocol, SendProgress};
 #[cfg(feature = "rehearse")]
 use rtk_types::EvidenceStatus;
 use rtk_types::{
@@ -24,8 +27,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -430,12 +434,14 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         .iter()
         .map(|value| parse_value(value))
         .collect::<Result<Vec<Rce<rtk_proto::Locator>>, _>>()?;
+    let generated_idempotency_key = args.idempotency_key.is_none().then(generated_request_id);
     let idempotency_key = args
         .idempotency_key
         .as_deref()
         .map(parse_id)
         .transpose()?
-        .unwrap_or_else(generated_request_id);
+        .or(generated_idempotency_key)
+        .ok_or(SurfaceError::Malformed)?;
     let request = MessageSendRequest {
         space,
         thread,
@@ -452,10 +458,12 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         burn: None,
         derivative_policy: None,
     };
-    Ok(Invocation::new(
+    let mut invocation = Invocation::new(
         OperationId::MessageSend,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
-    ))
+    );
+    invocation.generated_idempotency_key = generated_idempotency_key;
+    Ok(invocation)
 }
 
 fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
@@ -605,10 +613,232 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 
-fn open_invocation(args: &OpenArgs, _operation: OperationId) -> Result<Invocation, SurfaceError> {
-    let _parsed =
-        rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
-    Err(SurfaceError::CapabilityAbsent)
+fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
+    let parsed = rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
+    if parsed
+        .fragment
+        .origin()
+        .as_str()
+        .strip_prefix("https://")
+        .is_none()
+        || parsed.destination().protocol() != Protocol::Https
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let link = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+        .ok()
+        .map(|public| public.id());
+    let mut invocation = Invocation::new(operation, b"{}".to_vec());
+    invocation.native_open = Some(NativeOpen {
+        url: parsed,
+        link,
+        redeem: args.redeem,
+    });
+    Ok(invocation)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct NativeKtTrust {
+    origin: String,
+    log_key: rtk_kt::TransparencyPublicKey,
+    vrf: rtk_kt::VrfPublicKey,
+    witnesses: rtk_kt::WitnessPolicy,
+}
+
+fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outcome> {
+    let path = std::env::var_os("RTK_KT_TRUST")
+        .map(PathBuf::from)
+        .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
+        .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
+    let bytes = std::fs::read(path).map_err(|_| Outcome::PolicyInputStale)?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)
+}
+
+fn native_network(url: &rtk_links::urls::OpenUrl) -> Result<Network, Outcome> {
+    let pinned =
+        Destination::parse(url.fragment.origin().as_str()).map_err(|error| error.outcome())?;
+    let destination = url.destination().clone();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(pinned.origin().clone());
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, pinned.port()));
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    let dns = rtk_net::SystemDns::new().map_err(|error| error.outcome())?;
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Public,
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .map_err(|error| error.outcome())?;
+    Ok(Network::new(policy, Arc::new(dns), tls))
+}
+
+async fn native_kt_lookup(
+    network: &Network,
+    origin: &rtk_net::Origin,
+    creator: PrincipalId,
+) -> Result<LookupResponse, (Outcome, String)> {
+    let destination = Destination::parse(&format!("{}/v1/kt/lookup", origin.as_str()))
+        .map_err(|error| (error.outcome(), "KT lookup destination".to_owned()))?;
+    let body = rtk_codec::to_vec(&LookupIdentifier::Principal(creator)).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT lookup encoding".to_owned(),
+        )
+    })?;
+    let response = network
+        .send(
+            HttpRequest::new(http::Method::POST, destination, Zeroizing::new(body)),
+            Limits::default(),
+            SendProgress::default(),
+        )
+        .await
+        .map_err(|error| (error.outcome(), "KT lookup".to_owned()))?;
+    if response.status != http::StatusCode::OK {
+        return Err((
+            if response.status == http::StatusCode::NOT_FOUND {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            },
+            "KT lookup response".to_owned(),
+        ));
+    }
+    rtk_codec::from_slice(&response.body).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT lookup proof".to_owned(),
+        )
+    })
+}
+
+async fn native_kt_checkpoint(
+    network: &Network,
+    origin: &rtk_net::Origin,
+) -> Result<CheckpointNote, (Outcome, String)> {
+    let destination = Destination::parse(&format!("{}/v1/kt/checkpoint", origin.as_str()))
+        .map_err(|error| (error.outcome(), "KT checkpoint destination".to_owned()))?;
+    let response = network
+        .send(
+            HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
+            Limits::default(),
+            SendProgress::default(),
+        )
+        .await
+        .map_err(|error| (error.outcome(), "KT checkpoint".to_owned()))?;
+    if response.status != http::StatusCode::OK {
+        return Err((
+            Outcome::PolicyInputStale,
+            "KT checkpoint unavailable".to_owned(),
+        ));
+    }
+    CheckpointNote::try_from(response.body.to_vec()).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT checkpoint proof".to_owned(),
+        )
+    })
+}
+
+async fn native_open(
+    native: NativeOpen,
+    state_dir: Option<&Path>,
+) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+    let trust = load_native_kt_trust(state_dir)
+        .map_err(|outcome| (outcome, "KT trust anchors".to_owned()))?;
+    let network = native_network(&native.url)
+        .map_err(|outcome| (outcome, "native link network".to_owned()))?;
+    let mut url = native.url;
+    let ciphertext = rtk_links::client::fetch_box(&network, &mut url, native.redeem)
+        .await
+        .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    let link = native.link.or_else(|| {
+        rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
+            .ok()
+            .map(|public| public.id())
+    });
+    let link = link.ok_or((Outcome::Malformed, "link public URL".to_owned()))?;
+    let fragment = url.fragment;
+    let origin = fragment.origin().clone();
+    let unverified = tokio::task::spawn_blocking(move || {
+        rtk_links::linkbox::decrypt(&ciphertext, &fragment, None)
+    })
+    .await
+    .map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "link box decrypt".to_owned(),
+        )
+    })?
+    .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?;
+    let (creator, _) = unverified.creator_hint();
+    let lookup = native_kt_lookup(&network, &origin, creator).await?;
+    let checkpoint = native_kt_checkpoint(&network, &origin).await?;
+    if checkpoint.head().origin != trust.origin {
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+    }
+    let now = rtk_env::SystemClock.now();
+    let freshness = rtk_kt::evaluate_freshness(
+        &checkpoint,
+        None,
+        &[],
+        &trust.witnesses,
+        now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )
+    .map_err(|error| (error.outcome(), "KT freshness".to_owned()))?;
+    let vrf = trust.vrf;
+    tokio::task::spawn_blocking(move || {
+        unverified.verify_online(&freshness, &lookup, vrf, link, now)
+    })
+    .await
+    .map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "link provenance".to_owned(),
+        )
+    })?
+    .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+}
+
+fn emit_native_open(
+    operation: OperationId,
+    opened: rtk_links::linkbox::OpenedBox,
+    json_mode: bool,
+) -> i32 {
+    if json_mode {
+        let value = serde_json::json!({
+            "operation": operation,
+            "schema": operation.spec().schema_id(),
+            "reply": {
+                "status": "completed",
+                "outcome": null,
+                "result": {
+                    "content": opened.content.as_slice(),
+                    "creator": opened.provenance.statement.creator,
+                    "device": opened.provenance.statement.device,
+                },
+                "proposal_id": null,
+                "retry_after": null,
+                "reason": null,
+            }
+        });
+        emit_line(render(&value, true));
+    } else {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(&opened.content);
+        if !opened.content.ends_with(b"\n") {
+            let _ = stdout.write_all(b"\n");
+        }
+    }
+    0
 }
 
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
@@ -1036,7 +1266,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         || (0..args.seeds).map(u64::from).collect(),
         |seed| vec![seed],
     );
-    let mut evidence = EvidenceStatus::OperationallyTested;
+    let mut evidence = None;
     for seed in seeds {
         let reports = match rtk_harness::run_scenarios(seed) {
             Ok(reports) => reports,
@@ -1050,7 +1280,10 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             if args.scenario != "all" && report.id != args.scenario {
                 continue;
             }
-            evidence = weakest_evidence(evidence, report.evidence);
+            evidence = Some(match evidence {
+                None => report.evidence,
+                Some(previous) => combine_evidence(previous, report.evidence),
+            });
             let passed = report.coverage == rtk_harness::Coverage::Rehearsed
                 && report.evidence == EvidenceStatus::Rehearsed
                 && report.checks.iter().all(|(_, ok)| *ok)
@@ -1090,7 +1323,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     let result = RehearseResult {
         passed,
         scenarios,
-        evidence,
+        evidence: evidence.unwrap_or(EvidenceStatus::Unimplemented),
     };
     let response = if passed {
         ops::Rehearse::response(Reply::Completed { result })
@@ -1126,23 +1359,17 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
 }
 
 #[cfg(feature = "rehearse")]
-fn weakest_evidence(left: EvidenceStatus, right: EvidenceStatus) -> EvidenceStatus {
-    fn rank(value: &EvidenceStatus) -> u8 {
-        match value {
-            EvidenceStatus::Unimplemented => 0,
-            EvidenceStatus::ImplementedUnproven => 1,
-            EvidenceStatus::Unreviewed => 2,
-            EvidenceStatus::Rehearsed => 3,
-            EvidenceStatus::ImplementationTested => 4,
-            EvidenceStatus::InteropTested => 5,
-            EvidenceStatus::Reviewed => 6,
-            EvidenceStatus::OperationallyTested => 7,
-        }
-    }
-    if rank(&left) <= rank(&right) {
-        left
+fn combine_evidence(left: EvidenceStatus, right: EvidenceStatus) -> EvidenceStatus {
+    if matches!(left, EvidenceStatus::Unimplemented)
+        || matches!(right, EvidenceStatus::Unimplemented)
+    {
+        EvidenceStatus::Unimplemented
+    } else if matches!(left, EvidenceStatus::Rehearsed)
+        && matches!(right, EvidenceStatus::Rehearsed)
+    {
+        EvidenceStatus::Rehearsed
     } else {
-        right
+        EvidenceStatus::ImplementedUnproven
     }
 }
 
@@ -1193,6 +1420,87 @@ fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+async fn daemon_start_with_signals(state: PathBuf) -> Result<DaemonLease, SurfaceError> {
+    #[cfg(unix)]
+    {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| SurfaceError::Startup)?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| SurfaceError::Startup)?;
+        tokio::select! {
+            result = DaemonLease::start(state) => result,
+            _ = interrupt.recv() => Err(SurfaceError::Startup),
+            _ = terminate.recv() => Err(SurfaceError::Startup),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        DaemonLease::start(state).await
+    }
+}
+
+async fn await_with_daemon_shutdown<T>(
+    lease: &mut Option<DaemonLease>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, ()> {
+    #[cfg(unix)]
+    if lease.is_some() {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| ())?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| ())?;
+        tokio::select! {
+            result = future => Ok(result),
+            _ = interrupt.recv() => {
+                if let Some(lease) = lease.take() { lease.shutdown().await; }
+                Err(())
+            }
+            _ = terminate.recv() => {
+                if let Some(lease) = lease.take() { lease.shutdown().await; }
+                Err(())
+            }
+        }
+    } else {
+        Ok(future.await)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lease;
+        Ok(future.await)
+    }
+}
+
+fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
+    let words = args
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| !arg.starts_with('-'))
+        .collect::<Vec<_>>();
+    match words.as_slice() {
+        ["daemon", "start", ..] => OperationId::DaemonStart,
+        ["daemon", "stop", ..] => OperationId::DaemonStop,
+        ["daemon", "status", ..] => OperationId::DaemonStatus,
+        ["daemon", ..] => OperationId::DaemonStatus,
+        ["link", "open", ..] | ["open", ..] => OperationId::LinkOpen,
+        ["link", "redeem", ..] => OperationId::LinkRedeem,
+        ["send", ..] => OperationId::MessageSend,
+        ["inbox", ..] => OperationId::Inbox,
+        ["state", "watch", ..] => OperationId::StateWatch,
+        ["state", "read", ..] => OperationId::StateRead,
+        ["state", "write", ..] => OperationId::StateWrite,
+        ["state", "history", ..] => OperationId::StateHistory,
+        ["rehearse", ..] => OperationId::Rehearse,
+        ["install", ..] => OperationId::Install,
+        ["up", ..] => OperationId::Up,
+        _ => OperationId::Up,
+    }
 }
 
 async fn stream_secret_plan(
@@ -1276,16 +1584,6 @@ async fn stream_secret_plan_to(
     .map_err(|_| SurfaceError::TimedOut)?
 }
 
-#[cfg(test)]
-fn ingest_answer_outcome(answer: &IngestAnswer) -> Option<Outcome> {
-    match answer {
-        IngestAnswer::Refused(outcome) => Some(outcome.clone()),
-        IngestAnswer::PendingActivation { .. } => Some(Outcome::ImportedPendingActivation),
-        IngestAnswer::NeedsPolicy { .. } => Some(Outcome::PolicyDenied),
-        IngestAnswer::Sealed { .. } => None,
-    }
-}
-
 fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
@@ -1302,6 +1600,8 @@ fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), Su
             );
         }
         IngestAnswer::NeedsPolicy { lineage } => {
+            // The current policy cannot authorize a newly joined lineage. The import remains
+            // unusable until the creator re-signs it, as required by PRD §7.11.
             *value = reported(
                 OperationId::SecretPut,
                 Outcome::PolicyDenied,
@@ -1329,19 +1629,20 @@ fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), Su
 }
 
 fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
-    let stdin = std::io::stdin();
-    let mut stdin = stdin.lock();
-    let mut value = Zeroizing::new(String::new());
-    stdin
-        .read_line(&mut value)
+    let mut value = read_secret_value_with_capacity(None, Some(crate::MAX_STDIN_TOKEN_BYTES))
         .map_err(|_| SurfaceError::Authentication)?;
-    while value.ends_with('\r') || value.ends_with('\n') {
+    while value
+        .last()
+        .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+    {
         value.pop();
     }
+    let raw = std::mem::take(&mut *value);
+    let value = String::from_utf8(raw).map_err(|_| SurfaceError::Authentication)?;
     if value.is_empty() {
         Err(SurfaceError::Authentication)
     } else {
-        Ok(value)
+        Ok(Zeroizing::new(value))
     }
 }
 
@@ -1353,12 +1654,20 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let json_requested = args.iter().any(|arg| arg == "--json");
-    let cli = match Cli::try_parse_from(args) {
+    let cli = match Cli::try_parse_from(args.clone()) {
         Ok(cli) => cli,
         Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let code = error.exit_code();
+                let _ = error.print();
+                return code;
+            }
             if json_requested {
                 let value = reported(
-                    OperationId::Up,
+                    operation_hint_from_args(&args),
                     Outcome::Malformed,
                     Some("command arguments"),
                 );
@@ -1420,6 +1729,19 @@ where
         }
     };
     let operation = invocation.operation;
+    if let Some(key) = invocation.generated_idempotency_key {
+        eprintln!("idempotency-key={key}");
+    }
+    if let Some(native) = invocation.native_open.take() {
+        return match native_open(native, cli.state_dir.as_deref()).await {
+            Ok(opened) => emit_native_open(operation, opened, cli.json),
+            Err((outcome, reason)) => {
+                let value = reported(operation, outcome, Some(&reason));
+                emit_line(render(&value, cli.json));
+                response_exit_code(&value)
+            }
+        };
+    }
     let socket = cli
         .socket
         .clone()
@@ -1454,7 +1776,7 @@ where
                     return response_exit_code(&value);
                 }
             };
-        match DaemonLease::start(state).await {
+        match daemon_start_with_signals(state).await {
             Ok(started) => {
                 let client = started.client().clone();
                 lease = Some(started);
@@ -1477,23 +1799,63 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     };
-    let bodies = if operation.spec().streaming {
-        client
-            .call_stream(
+    if operation.spec().streaming {
+        let mut exit_code = 0;
+        let mut emitted = false;
+        let mut malformed_response = false;
+        let result = match await_with_daemon_shutdown(
+            &mut lease,
+            client.call_stream_to(
                 operation.spec(),
                 &invocation.arguments,
                 Duration::from_secs(cli.timeout_seconds.max(1)),
-            )
-            .await
-    } else {
-        client
-            .call(
-                operation.spec(),
-                &invocation.arguments,
-                Duration::from_secs(cli.timeout_seconds.max(1)),
-            )
-            .await
-            .map(|body| vec![body])
+                |body| match serde_json::from_slice::<Value>(body) {
+                    Ok(value) => {
+                        emitted = true;
+                        emit_line(render(&value, cli.json));
+                        exit_code = exit_code.max(response_exit_code(&value));
+                    }
+                    Err(_) => malformed_response = true,
+                },
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(()) => return 130,
+        };
+        if malformed_response {
+            let value = reported(
+                operation,
+                Outcome::OutcomeUnknown { reason: None },
+                Some("response"),
+            );
+            emit_line(render(&value, cli.json));
+            exit_code = exit_code.max(response_exit_code(&value));
+        } else if let Err(error) = result {
+            exit_code = exit_code.max(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
+            if !emitted {
+                let value = reported(operation, error.outcome(), Some("local client"));
+                emit_line(render(&value, cli.json));
+            }
+        }
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return exit_code;
+    }
+    let bodies = match await_with_daemon_shutdown(
+        &mut lease,
+        client.call(
+            operation.spec(),
+            &invocation.arguments,
+            Duration::from_secs(cli.timeout_seconds.max(1)),
+        ),
+    )
+    .await
+    {
+        Ok(result) => result.map(|body| vec![body]),
+        Err(()) => return 130,
     };
     let bodies = match bodies {
         Ok(bodies) => bodies,
@@ -1642,6 +2004,10 @@ mod tests {
             request.idempotency_key.to_string().len(),
             "request:".len() + 26
         );
+        assert_eq!(
+            invocation.generated_idempotency_key,
+            Some(request.idempotency_key)
+        );
     }
 
     #[test]
@@ -1696,17 +2062,19 @@ mod tests {
     }
 
     #[test]
-    fn native_open_refuses_until_local_link_pipeline_is_available() {
+    fn native_open_keeps_the_fragment_for_local_opening() {
         let origin = rtk_net::Origin::parse("https://example.invalid").unwrap();
         let fragment = rtk_links::urls::Fragment::generate(origin.clone());
         let public =
             rtk_links::urls::PublicLinkUrl::new(origin, rtk_types::LinkId::from_bytes([7; 16]))
                 .unwrap();
         let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
-        assert!(matches!(
-            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen),
-            Err(SurfaceError::CapabilityAbsent)
-        ));
+        let invocation =
+            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen).unwrap();
+        assert_eq!(
+            invocation.native_open.as_ref().unwrap().link,
+            Some(rtk_types::LinkId::from_bytes([7; 16]))
+        );
     }
 
     #[test]
@@ -1718,30 +2086,37 @@ mod tests {
             rtk_links::urls::PublicLinkUrl::new(shortener, rtk_types::LinkId::from_bytes([8; 16]))
                 .unwrap();
         let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
-        assert!(matches!(
-            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen),
-            Err(SurfaceError::CapabilityAbsent)
-        ));
+        let invocation =
+            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen).unwrap();
+        assert_eq!(
+            invocation.native_open.as_ref().unwrap().link,
+            Some(rtk_types::LinkId::from_bytes([8; 16]))
+        );
     }
 
     #[test]
-    fn custodian_answers_map_to_typed_secret_outcomes() {
-        assert_eq!(
-            ingest_answer_outcome(&IngestAnswer::Refused(Outcome::PolicyDenied)),
-            Some(Outcome::PolicyDenied)
-        );
-        assert_eq!(
-            ingest_answer_outcome(&IngestAnswer::PendingActivation {
-                exposure: Vec::new()
-            }),
-            Some(Outcome::ImportedPendingActivation)
-        );
-        assert_eq!(
-            ingest_answer_outcome(&IngestAnswer::NeedsPolicy {
+    fn custodian_refusal_is_reported_as_the_real_secret_outcome() {
+        let mut value = serde_json::json!({
+            "reply": {"status": "completed", "result": {}}
+        });
+        apply_ingest_answer(&mut value, IngestAnswer::Refused(Outcome::PolicyDenied)).unwrap();
+        assert_eq!(value["reply"]["outcome"], "policy-denied");
+        assert_eq!(response_exit_code(&value), 3);
+    }
+
+    #[test]
+    fn custodian_lineage_rejoin_requires_a_resigned_policy() {
+        let mut value = serde_json::json!({
+            "reply": {"status": "completed", "result": {}}
+        });
+        apply_ingest_answer(
+            &mut value,
+            IngestAnswer::NeedsPolicy {
                 lineage: rtk_types::LineageId::from_bytes([1; 16]),
-            }),
-            Some(Outcome::PolicyDenied)
-        );
+            },
+        )
+        .unwrap();
+        assert_eq!(value["reply"]["outcome"], "policy-denied");
     }
 
     #[test]
@@ -1845,6 +2220,58 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(received, expected_answer);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_stream_rejects_untrusted_plan_socket_and_peer_uid() {
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let trusted_path = directory.path().join("trusted.sock");
+        let listener = tokio::net::UnixListener::bind(&trusted_path).unwrap();
+        let request = rtk_types::RequestId::from_bytes([7; 16]);
+        let wrong_plan = SecretIngestPlan {
+            custodian_socket: directory.path().join("other.sock").display().to_string(),
+            request,
+            proposal: None,
+        };
+        let token = Zeroizing::new("Bearer test-token".to_owned());
+        let mismatch = stream_secret_plan_to(
+            Zeroizing::new(b"value".to_vec()),
+            &wrong_plan,
+            &token,
+            &trusted_path,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .await;
+        assert_eq!(mismatch.unwrap_err(), SurfaceError::Authentication);
+        drop(listener);
+
+        let peer_path = directory.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&peer_path).unwrap();
+        let plan = SecretIngestPlan {
+            custodian_socket: peer_path.display().to_string(),
+            request,
+            proposal: None,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0_u8; 1];
+            let read =
+                tokio::time::timeout(Duration::from_millis(100), stream.read(&mut bytes)).await;
+            assert!(matches!(read, Err(_) | Ok(Ok(0))));
+        });
+        let wrong_uid = stream_secret_plan_to(
+            Zeroizing::new(b"value".to_vec()),
+            &plan,
+            &token,
+            &peer_path,
+            nix::unistd::geteuid().as_raw().saturating_add(1),
+        )
+        .await;
+        assert_eq!(wrong_uid.unwrap_err(), SurfaceError::Authentication);
         server.await.unwrap();
     }
 }

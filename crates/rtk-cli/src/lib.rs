@@ -13,6 +13,8 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
 use std::{
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
@@ -27,6 +29,7 @@ use zeroize::Zeroizing;
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
 #[cfg(unix)]
 struct TerminalEchoGuard {
@@ -67,6 +70,14 @@ impl Drop for DriverTask {
             handle.abort();
         }
     }
+}
+
+/// Native link opening state kept out of the local API request body. The fragment remains in
+/// this process until the box has been fetched and its provenance has been verified online.
+pub struct NativeOpen {
+    pub url: rtk_links::urls::OpenUrl,
+    pub link: Option<rtk_types::LinkId>,
+    pub redeem: bool,
 }
 
 pub mod command;
@@ -137,6 +148,46 @@ impl SurfaceClient {
         &self.socket
     }
 
+    async fn request_sender(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        accept: &'static str,
+    ) -> Result<
+        (
+            http1::SendRequest<Full<Bytes>>,
+            DriverTask,
+            HttpRequest<Full<Bytes>>,
+        ),
+        SurfaceError,
+    > {
+        let socket = UnixStream::connect(&self.socket)
+            .await
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+        if peer.uid != self.expected_uid {
+            return Err(SurfaceError::Authentication);
+        }
+        let (sender, driver) = http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+        let authorization =
+            HeaderValue::from_str(&self.authorization).map_err(|_| SurfaceError::Authentication)?;
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(spec.path())
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, accept)
+            .header(header::AUTHORIZATION, authorization)
+            .body(Full::new(Bytes::copy_from_slice(arguments)))
+            .map_err(|_| SurfaceError::Malformed)?;
+        let driver_task = DriverTask(Some(tokio::spawn(async move {
+            let _ = driver.await;
+        })));
+        Ok((sender, driver_task, request))
+    }
+
     /// Execute one catalogue operation and validate its complete response envelope.
     pub async fn call(
         &self,
@@ -175,31 +226,9 @@ impl SurfaceClient {
         }
 
         let exchange = async {
-            let socket = UnixStream::connect(&self.socket)
-                .await
-                .map_err(|_| SurfaceError::TargetUnavailable)?;
-            let peer =
-                rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
-            if peer.uid != self.expected_uid {
-                return Err(SurfaceError::Authentication);
-            }
-            let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
-                .await
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            let authorization = HeaderValue::from_str(&self.authorization)
-                .map_err(|_| SurfaceError::Authentication)?;
-            let request = HttpRequest::builder()
-                .method("POST")
-                .uri(spec.path())
-                .header(header::HOST, "localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::ACCEPT, "application/json")
-                .header(header::AUTHORIZATION, authorization)
-                .body(Full::new(Bytes::copy_from_slice(arguments)))
-                .map_err(|_| SurfaceError::Malformed)?;
-            let driver_task = DriverTask(Some(tokio::spawn(async move {
-                let _ = driver.await;
-            })));
+            let (mut sender, driver_task, request) = self
+                .request_sender(spec, arguments, "application/json")
+                .await?;
 
             let response = sender
                 .send_request(request)
@@ -244,43 +273,42 @@ impl SurfaceClient {
         arguments: &[u8],
         deadline: Duration,
     ) -> Result<Vec<Vec<u8>>, SurfaceError> {
+        let mut responses = Vec::new();
+        self.call_stream_to(spec, arguments, deadline, |response| {
+            responses.push(response.to_owned());
+        })
+        .await?;
+        Ok(responses)
+    }
+
+    /// Execute a streaming operation and deliver each validated response before waiting for the
+    /// next event. `deadline` bounds setup and each idle interval; a live stream therefore keeps
+    /// already delivered responses when the caller's idle deadline expires.
+    pub async fn call_stream_to<F>(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        deadline: Duration,
+        mut on_response: F,
+    ) -> Result<(), SurfaceError>
+    where
+        F: FnMut(&[u8]),
+    {
         if !spec.streaming {
             return self
                 .call(spec, arguments, deadline)
                 .await
-                .map(|body| vec![body]);
+                .map(|body| on_response(&body));
         }
         spec.decode_request(arguments)
             .map_err(|error| match error.outcome() {
                 Outcome::BoundViolated { parameter } => SurfaceError::BoundViolated(parameter),
                 _ => SurfaceError::Malformed,
             })?;
-        let exchange = async {
-            let socket = UnixStream::connect(&self.socket)
-                .await
-                .map_err(|_| SurfaceError::TargetUnavailable)?;
-            let peer =
-                rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
-            if peer.uid != self.expected_uid {
-                return Err(SurfaceError::Authentication);
-            }
-            let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
-                .await
-                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-            let authorization = HeaderValue::from_str(&self.authorization)
-                .map_err(|_| SurfaceError::Authentication)?;
-            let request = HttpRequest::builder()
-                .method("POST")
-                .uri(spec.path())
-                .header(header::HOST, "localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::ACCEPT, "text/event-stream")
-                .header(header::AUTHORIZATION, authorization)
-                .body(Full::new(Bytes::copy_from_slice(arguments)))
-                .map_err(|_| SurfaceError::Malformed)?;
-            let driver_task = DriverTask(Some(tokio::spawn(async move {
-                let _ = driver.await;
-            })));
+        let (response, driver_task) = tokio::time::timeout(deadline, async {
+            let (mut sender, driver_task, request) = self
+                .request_sender(spec, arguments, "text/event-stream")
+                .await?;
             let response = sender
                 .send_request(request)
                 .await
@@ -300,36 +328,44 @@ impl SurfaceClient {
             if !content_type.starts_with("text/event-stream") {
                 return Err(SurfaceError::OutcomeUnknown);
             }
-            let mut decoder = SseDecoder::new();
-            let mut responses = Vec::new();
-            let mut incoming = response.into_body();
-            while let Some(frame) = incoming.frame().await {
-                let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
-                if let Ok(data) = frame.into_data() {
-                    for event in decoder
-                        .push(&data)
-                        .map_err(|_| SurfaceError::OutcomeUnknown)?
-                    {
-                        match event.event.as_str() {
-                            "response" => {
-                                spec.validate_response(event.data.as_bytes())
-                                    .map_err(|_| SurfaceError::OutcomeUnknown)?;
-                                responses.push(event.data.into_bytes());
-                            }
-                            "end" if event.data.trim() == "{}" => {
-                                drop(driver_task);
-                                return Ok(responses);
-                            }
-                            _ => return Err(SurfaceError::OutcomeUnknown),
+            Ok::<_, SurfaceError>((response, driver_task))
+        })
+        .await
+        .map_err(|_| SurfaceError::TimedOut)??;
+        let mut decoder = SseDecoder::new();
+        let mut incoming = response.into_body();
+        let driver_task = driver_task;
+        loop {
+            let frame = tokio::time::timeout(deadline, incoming.frame())
+                .await
+                .map_err(|_| SurfaceError::TimedOut)?
+                .ok_or(SurfaceError::OutcomeUnknown)?
+                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+            if let Ok(data) = frame.into_data() {
+                let mut saw_end = false;
+                for event in decoder
+                    .push(&data)
+                    .map_err(|_| SurfaceError::OutcomeUnknown)?
+                {
+                    if saw_end {
+                        return Err(SurfaceError::OutcomeUnknown);
+                    }
+                    match event.event.as_str() {
+                        "response" => {
+                            spec.validate_response(event.data.as_bytes())
+                                .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                            on_response(event.data.as_bytes());
                         }
+                        "end" if event.data.trim() == "{}" => saw_end = true,
+                        _ => return Err(SurfaceError::OutcomeUnknown),
                     }
                 }
+                if saw_end {
+                    drop(driver_task);
+                    return Ok(());
+                }
             }
-            Err(SurfaceError::OutcomeUnknown)
-        };
-        tokio::time::timeout(deadline, exchange)
-            .await
-            .map_err(|_| SurfaceError::TimedOut)?
+        }
     }
 }
 
@@ -353,9 +389,15 @@ pub fn authorization_from_environment() -> Option<Zeroizing<String>> {
         .map(|value| Zeroizing::new(value.to_string_lossy().into_owned()))
 }
 
-/// The expected daemon UID is configuration, not a principal assertion. It defaults to the
-/// current account on Unix and to zero on targets without Unix peer credentials.
+/// The expected daemon UID is configuration, not a principal assertion. `RTK_SERVER_UID` is used
+/// for a dedicated service account; otherwise it defaults to the current account on Unix and to
+/// zero on targets without Unix peer credentials.
 pub fn expected_uid_from_environment() -> u32 {
+    if let Some(uid) = std::env::var_os("RTK_SERVER_UID")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
+    {
+        return uid;
+    }
     #[cfg(unix)]
     {
         nix::unistd::geteuid().as_raw()
@@ -517,6 +559,8 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    pub generated_idempotency_key: Option<rtk_types::RequestId>,
+    pub native_open: Option<NativeOpen>,
 }
 
 impl Invocation {
@@ -525,6 +569,8 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            generated_idempotency_key: None,
+            native_open: None,
         }
     }
 }
@@ -642,8 +688,13 @@ pub(crate) fn read_secret_value_with_capacity(
         #[cfg(unix)]
         {
             let _echo = TerminalEchoGuard::disable()?;
-            let mut stdin = io::stdin().lock();
-            return read_terminal_value(&mut stdin, expected_len);
+            let stdin = io::stdin();
+            let owned: OwnedFd = stdin
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|_| SurfaceError::Malformed)?;
+            let mut input = std::fs::File::from(owned);
+            return read_terminal_value(&mut input, expected_len);
         }
         #[cfg(not(unix))]
         {
@@ -655,8 +706,20 @@ pub(crate) fn read_secret_value_with_capacity(
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
         read_bounded_value(&mut input, capacity)
     } else {
-        let mut stdin = std::io::stdin().lock();
-        read_bounded_value(&mut stdin, capacity)
+        #[cfg(unix)]
+        {
+            let stdin = io::stdin();
+            let owned: OwnedFd = stdin
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|_| SurfaceError::Malformed)?;
+            let mut input = std::fs::File::from(owned);
+            read_bounded_value(&mut input, capacity)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(SurfaceError::Malformed)
+        }
     }
 }
 
@@ -803,5 +866,117 @@ mod tests {
         let _: rtk_api::dto::Response<rtk_api::dto::StateValue> =
             serde_json::from_slice(&responses[0]).unwrap();
         server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_surface_client_delivers_before_idle_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let response = rtk_api::ops::StateWatch::response(rtk_api::dto::Reply::Completed {
+            result: rtk_api::dto::StateValue {
+                space: rtk_types::SpaceId::from_bytes([3; 16]),
+                register: "status".to_owned(),
+                seq: rtk_types::Seq(2),
+                author: rtk_types::PrincipalId::from_bytes([4; 16]),
+                value: b"live".to_vec(),
+            },
+        })
+        .unwrap();
+        let body = format!(
+            "event: response\ndata: {}\n\n",
+            serde_json::to_string(&response).unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let client =
+            SurfaceClient::new(&socket_path, nix::unistd::geteuid().as_raw(), "Bearer test");
+        let request = rtk_api::dto::StateReadRequest {
+            space: rtk_types::SpaceId::from_bytes([3; 16]),
+            register: "status".to_owned(),
+            after: None,
+            limit: 1,
+        };
+        let mut responses = Vec::new();
+        let result = client
+            .call_stream_to(
+                rtk_api::ops::StateWatch::spec(),
+                &serde_json::to_vec(&request).unwrap(),
+                Duration::from_millis(50),
+                |body| responses.push(body.to_owned()),
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), SurfaceError::TimedOut);
+        assert_eq!(responses.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn surface_client_rejects_an_unexpected_daemon_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let unary_path = directory.path().join("unary.sock");
+        let unary_listener = tokio::net::UnixListener::bind(&unary_path).unwrap();
+        let unary_server = tokio::spawn(async move {
+            let _ = unary_listener.accept().await.unwrap();
+        });
+        let unary = SurfaceClient::new(
+            &unary_path,
+            nix::unistd::geteuid().as_raw().saturating_add(1),
+            "Bearer test",
+        );
+        assert_eq!(
+            unary
+                .call(
+                    rtk_api::ops::DaemonStatus::spec(),
+                    b"{}",
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err(),
+            SurfaceError::Authentication
+        );
+        unary_server.await.unwrap();
+
+        let stream_path = directory.path().join("stream.sock");
+        let stream_listener = tokio::net::UnixListener::bind(&stream_path).unwrap();
+        let stream_server = tokio::spawn(async move {
+            let _ = stream_listener.accept().await.unwrap();
+        });
+        let streaming = SurfaceClient::new(
+            &stream_path,
+            nix::unistd::geteuid().as_raw().saturating_add(1),
+            "Bearer test",
+        );
+        let request = rtk_api::dto::StateReadRequest {
+            space: rtk_types::SpaceId::from_bytes([5; 16]),
+            register: "status".to_owned(),
+            after: None,
+            limit: 1,
+        };
+        assert_eq!(
+            streaming
+                .call_stream(
+                    rtk_api::ops::StateWatch::spec(),
+                    &serde_json::to_vec(&request).unwrap(),
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err(),
+            SurfaceError::Authentication
+        );
+        stream_server.await.unwrap();
     }
 }
