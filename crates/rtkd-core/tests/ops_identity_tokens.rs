@@ -513,7 +513,7 @@ async fn key_list_tracks_the_applied_controller_set_instead_of_the_enrollment_sn
         &mut rtk_crypto::SeededRng::from_u64(881),
         rtk_crypto::KeyClass::Controller,
     );
-    let new_material = rtk_proto::KeyMaterial::Ed25519(new_key.verifying_key());
+    let new_material = rtk_proto::KeyMaterial::ExternalEd25519(new_key.verifying_key());
     let new_id: ControllerKeyId = new_material.id().unwrap().into();
     let now = api.runtime.endpoint().now();
     let statement = rtk_proto::SignedControllerStatement::sign_ed25519(

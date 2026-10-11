@@ -49,23 +49,56 @@ pub async fn dispatch(
                 .await
                 .map_err(domain)?;
             let mut items = Vec::new();
+            let bindings = if input.principal == runtime.principal()
+                && context
+                    .state_dir
+                    .join("identity-authority/configuration.rce")
+                    .try_exists()?
+            {
+                let (authority, _) =
+                    crate::identity_authority::open(&runtime, &context.state_dir).await?;
+                authority
+                    .key_bindings(input.principal)
+                    .await
+                    .map_err(domain)?
+            } else {
+                Vec::new()
+            };
             for material in set.keys() {
-                // Native keys have no external binding. Missing KT evidence must not be
-                // reported as a live external binding.
-                if !matches!(material, rtk_proto::KeyMaterial::Ed25519(_)) {
-                    return Err(Error::refused(
-                        Outcome::PolicyInputStale,
-                        "external role binding",
-                    ));
-                }
+                let matching = bindings
+                    .iter()
+                    .filter(|(binding, _, _)| &binding.key == material)
+                    .collect::<Vec<_>>();
                 items.push(rtk_api::dto::KeyView {
                     key: material.id().map_err(domain)?.into(),
                     material: rtk_api::dto::Rce::new(material)
                         .map_err(|_| Error::malformed("controller key"))?,
-                    bindings: Vec::new(),
-                    revoked: false,
-                    external_status_checked_at: None,
+                    bindings: matching
+                        .iter()
+                        .map(|(binding, _, _)| {
+                            rtk_api::dto::Rce::new(binding)
+                                .map_err(|_| Error::malformed("role binding"))
+                        })
+                        .collect::<Result<_>>()?,
+                    revoked: matching.iter().any(|(_, revoked, _)| *revoked),
+                    external_status_checked_at: matching.iter().filter_map(|(_, _, at)| *at).max(),
                 });
+            }
+            for (binding, revoked, checked_at) in bindings {
+                let key = binding.key.id().map_err(domain)?;
+                if !items.iter().any(|item| item.key == key.into()) {
+                    items.push(rtk_api::dto::KeyView {
+                        key: key.into(),
+                        material: rtk_api::dto::Rce::new(&binding.key)
+                            .map_err(|_| Error::malformed("external key"))?,
+                        bindings: vec![
+                            rtk_api::dto::Rce::new(&binding)
+                                .map_err(|_| Error::malformed("role binding"))?,
+                        ],
+                        revoked,
+                        external_status_checked_at: checked_at,
+                    });
+                }
             }
             crate::api::completed(
                 operation,
