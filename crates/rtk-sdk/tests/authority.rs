@@ -487,6 +487,7 @@ async fn a_late_joiner_receives_grant_revocations_before_authorizing() {
     })
     .await;
     join(&pki, &alice, &a, &carol, space).await;
+    c.flush();
     let (second, _) = alice
         .endpoint
         .request(RequestSpec {
