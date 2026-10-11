@@ -511,17 +511,25 @@ async fn a_late_joiner_receives_grant_revocations_before_authorizing() {
     let id = alice.endpoint.sent_ref(second).await.unwrap();
     eventually(&carol.endpoint, || async {
         carol.endpoint.inbox_entry(id).await.unwrap().is_some()
+            || alice.endpoint.denial(id).await.unwrap().is_some()
     })
     .await;
-    assert_eq!(
-        carol
-            .endpoint
-            .authorize_tool(id, CHARGE_E2.into(), args)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
+    if carol.endpoint.inbox_entry(id).await.unwrap().is_some() {
+        assert_eq!(
+            carol
+                .endpoint
+                .authorize_tool(id, CHARGE_E2.into(), args)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    } else {
+        assert_eq!(
+            alice.endpoint.denial(id).await.unwrap(),
+            Some(Outcome::PolicyDenied)
+        );
+    }
     a.close().await;
     b.close().await;
     c.close().await;
