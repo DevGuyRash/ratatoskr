@@ -729,6 +729,15 @@ pub(crate) fn author_consent(
     body: &SealedBody,
     kind: rtk_policy::DerivativeKind,
 ) -> Result<()> {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    crate::governance::derivative_narrowing_gate(
+        ctx,
+        &record,
+        author,
+        held.header.statement.thread,
+    )?;
     let mut projections = rtk_policy::ProjectionStore::default();
     if let Some(projection) = ctx
         .tx

@@ -100,8 +100,6 @@ pub(crate) mod kind {
     pub const GRANT: &str = "grant";
     /// Committed role documents, keyed by space and role name.
     pub const ROLE: &str = "role";
-    /// Role documents queued locally before their control message is sequenced.
-    pub const ROLE_PENDING: &str = "role-pending";
     /// Controller-approved derivative relaxations.
     pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";

@@ -353,6 +353,17 @@ pub(crate) fn apply_sequenced(
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
+            crate::governance::NARROWING_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_narrowing(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::governance::ROLE_CONTROL if !history_only => {
                 if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
                 {

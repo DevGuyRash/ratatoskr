@@ -101,6 +101,7 @@ pub use gateway_inventory::GatewayInventory;
 mod gateway_read;
 mod handoff;
 mod join;
+mod join_flow;
 mod keys;
 pub mod local_broker;
 mod mention;
@@ -164,11 +165,12 @@ pub use facts::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation, RoleRecord};
+pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use join::{JoinHandoff, JoinRequestInfo};
+pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
+pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{

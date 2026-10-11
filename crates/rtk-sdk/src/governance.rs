@@ -78,16 +78,6 @@ impl rtk_proto::Statement for GrantRevocation {
     }
 }
 
-/// The result of an authority write.  The returned projection is metadata only; the signed
-/// authority snapshot is carried by the normal SDK outbox and becomes effective when sequenced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthorityWrite {
-    /// The new authority generation.
-    pub generation: Generation,
-    /// The effective rights in the new snapshot.
-    pub rights: BTreeSet<Right>,
-}
-
 /// Endpoint-local metadata for one issued grant. The credential remains a typed capability
 /// reference; this record is the durable index used by `grant.list` and revocation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +158,7 @@ impl Endpoint {
         parents: Vec<String>,
         expires: Option<Timestamp>,
         mutation: RoleMutation,
-    ) -> Result<AuthorityWrite> {
+    ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             if role.is_empty() || role.len() > 128 {
                 return Err(SdkError::Outcome(Outcome::Malformed));
@@ -184,8 +174,8 @@ impl Endpoint {
             require_right(&record, principal, required)?;
             validate_role_fields(ctx, space, &role, &parents, expires, ctx.now)?;
             let prior = role_record(ctx, space, &role)?;
-            if matches!(mutation, RoleMutation::Create) && record.policy.generation != expected {
-                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            if matches!(mutation, RoleMutation::Create) && expected != Generation(0) {
+                return Err(SdkError::Outcome(Outcome::CasConflict));
             }
             if matches!(
                 mutation,
@@ -204,9 +194,6 @@ impl Endpoint {
                     .map(|record| Generation(record.version.0.saturating_add(1)))
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?,
             };
-            if ctx.tx.exists(kind::ROLE_PENDING, &role_key(space, &role))? {
-                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-            }
             let update = RoleUpdate {
                 space,
                 editor: principal,
@@ -220,36 +207,17 @@ impl Endpoint {
                 mutation,
             };
             let signed = rtk_proto::Signed::sign(update, ctx.inner.keys.signing())?;
-            Ok(AuthorityWrite {
-                generation: version,
-                rights: rights.clone(),
-            })
-            .and_then(|result| {
-                ctx.tx.put(
-                    kind::ROLE_PENDING,
-                    &role_key(space, &role),
-                    &RoleRecord {
-                        space,
-                        role,
-                        version,
-                        rights,
-                        parents,
-                        expires,
-                    },
-                )?;
-                crate::outbox::queue(
-                    ctx,
-                    crate::Compose::new(
-                        space,
-                        record.main_thread,
-                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                            name: ROLE_CONTROL.into(),
-                            body: rtk_codec::to_vec(&signed)?,
-                        }),
-                    ),
-                )?;
-                Ok(result)
-            })
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: ROLE_CONTROL.into(),
+                        body: rtk_codec::to_vec(&signed)?,
+                    }),
+                ),
+            )
         })
         .await
     }
@@ -298,13 +266,14 @@ impl Endpoint {
                 crate::space::ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed: [u8; 32] = seed
-                .as_slice()
-                .try_into()
-                .map_err(|_| SdkError::Invalid("issuer seed"))?;
+            let seed = zeroize::Zeroizing::<[u8; 32]>::new(
+                seed.as_slice()
+                    .try_into()
+                    .map_err(|_| SdkError::Invalid("issuer seed"))?,
+            );
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
-                format!("space:{space}"),
+                format!("space:{}", space.to_bare_string()),
                 format!("principal:{principal}"),
                 holder.to_bytes(),
                 rights.clone(),
@@ -399,21 +368,12 @@ impl Endpoint {
         .await
     }
 
-    /// Read the committed and locally pending role documents for a space.
+    /// Read the committed role documents for a space.
     pub async fn role_records(&self, space: SpaceId) -> Result<Vec<RoleRecord>> {
         self.run(move |ctx| {
             let mut records = Vec::new();
             for (_key, record) in ctx.tx.scan::<RoleRecord>(kind::ROLE, space.as_bytes())? {
                 if record.space == space {
-                    records.push(record);
-                }
-            }
-            for (_key, record) in ctx
-                .tx
-                .scan::<RoleRecord>(kind::ROLE_PENDING, space.as_bytes())?
-            {
-                if record.space == space {
-                    records.retain(|current| current.role != record.role);
                     records.push(record);
                 }
             }
@@ -423,7 +383,7 @@ impl Endpoint {
         .await
     }
 
-    /// Read one committed or pending role document.
+    /// Read one committed role document.
     pub async fn role_record(&self, space: SpaceId, role: String) -> Result<RoleRecord> {
         self.run(move |ctx| {
             role_record(ctx, space, &role)?.ok_or(SdkError::Outcome(Outcome::NotFound))
@@ -449,6 +409,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                 });
             rtk_policy::validate_narrowing(&old, &manifest)?;
+            publish_narrowing(ctx, &old, &manifest)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
         .await
@@ -558,28 +519,51 @@ fn grant_key(space: SpaceId, capability: &CapabilityRef) -> Result<Vec<u8>> {
     Ok([space.as_bytes().as_slice(), digest.as_slice()].concat())
 }
 
+pub(crate) fn revoked_grants(ctx: &Ctx<'_>) -> Result<Vec<Vec<u8>>> {
+    let entries = ctx
+        .tx
+        .scan_after::<()>(kind::GRANT_REVOKED, &[], None, 4097)?;
+    if entries.len() > 4096 {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(entries.into_iter().map(|(id, ())| id).collect())
+}
+
+pub(crate) fn redistribute_grant_revocations(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    if !record.policy.holds(ctx.principal()?, "grant:issue") {
+        return Ok(());
+    }
+    for ids in revoked_grants(ctx)?.chunks(1024) {
+        let signed = rtk_proto::Signed::sign(
+            GrantRevocation {
+                space,
+                issuer: ctx.inner.device,
+                ids: ids.to_vec(),
+            },
+            ctx.inner.keys.signing(),
+        )?;
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: GRANT_REVOKE_CONTROL.into(),
+                    body: rtk_codec::to_vec(&signed)?,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn role_key(space: SpaceId, role: &str) -> Vec<u8> {
     [space.as_bytes().as_slice(), role.as_bytes()].concat()
 }
 
 fn role_record(ctx: &Ctx<'_>, space: SpaceId, role: &str) -> Result<Option<RoleRecord>> {
-    Ok(ctx
-        .tx
-        .get(kind::ROLE_PENDING, &role_key(space, role))?
-        .or(ctx.tx.get(kind::ROLE, &role_key(space, role))?))
-}
-
-fn reject_role_update(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    role: &str,
-    error: SdkError,
-) -> Result<()> {
-    // A locally queued role is only a speculative projection. Once its signed control is
-    // rejected by the member validation path, remove that projection so a later retry can use
-    // the real role/version rather than a permanent phantom.
-    ctx.tx.delete(kind::ROLE_PENDING, &role_key(space, role))?;
-    Err(error)
+    ctx.tx.get(kind::ROLE, &role_key(space, role))
 }
 
 fn validate_role_fields(
@@ -632,38 +616,22 @@ pub(crate) fn apply_role_update(
         RoleMutation::Create => "role:create",
         RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",
     };
-    if let Err(error) = require_right(record, sender, required) {
-        return reject_role_update(ctx, record.space, &update.role, error);
-    }
-    if let Err(error) = validate_role_fields(
+    require_right(record, sender, required)?;
+    validate_role_fields(
         ctx,
         record.space,
         &update.role,
         &update.parents,
         update.expires,
         update.issued_at,
-    ) {
-        return reject_role_update(ctx, record.space, &update.role, error);
-    }
+    )?;
     let prior = ctx
         .tx
         .get::<RoleRecord>(kind::ROLE, &role_key(record.space, &update.role))?;
     match update.mutation {
-        RoleMutation::Create if prior.is_some() => {
-            return reject_role_update(
-                ctx,
-                record.space,
-                &update.role,
-                SdkError::Outcome(Outcome::CasConflict),
-            );
-        }
+        RoleMutation::Create if prior.is_some() => return Err(Outcome::CasConflict.into()),
         RoleMutation::Edit | RoleMutation::ReplaceAuthority if prior.is_none() => {
-            return reject_role_update(
-                ctx,
-                record.space,
-                &update.role,
-                SdkError::Outcome(Outcome::NotFound),
-            );
+            return Err(Outcome::NotFound.into());
         }
         _ => {}
     }
@@ -671,14 +639,8 @@ pub(crate) fn apply_role_update(
         Generation(prior.version.0.saturating_add(1))
     });
     if update.version != expected_version {
-        return reject_role_update(
-            ctx,
-            record.space,
-            &update.role,
-            SdkError::Outcome(Outcome::PolicyInputStale),
-        );
+        return Err(Outcome::CasConflict.into());
     }
-    let next = record.clone();
     ctx.tx.put(
         kind::ROLE,
         &role_key(record.space, &update.role),
@@ -690,10 +652,7 @@ pub(crate) fn apply_role_update(
             parents: update.parents.clone(),
             expires: update.expires,
         },
-    )?;
-    ctx.tx
-        .delete(kind::ROLE_PENDING, &role_key(record.space, &update.role))?;
-    crate::space::store(ctx.tx, &next)
+    )
 }
 
 fn apply_controller_statement(
@@ -717,6 +676,13 @@ fn apply_controller_statement(
     )?;
     if count == 0 {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if !matches!(
+        statement.statement.body,
+        ControllerStatementBody::ControllerChange { .. } | ControllerStatementBody::Veto { .. }
+    ) && count < usize::from(set.use_threshold())
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let digest = statement.digest()?;
     match &statement.statement.body {
@@ -765,8 +731,25 @@ fn apply_controller_statement(
             };
         }
         ControllerStatementBody::Veto { change } => {
-            if count < 1 {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            let pending: PendingChange = ctx
+                .tx
+                .get(kind::CONTROLLER_PENDING, change)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut veto = statement.clone();
+            veto.signatures
+                .retain(|(key, _)| !pending.signers.contains(key));
+            if rtk_identity::valid_controller_signature_count(
+                &set,
+                &veto,
+                &[],
+                ctx.now,
+                ctx.now,
+                ctx.now,
+                rtk_types::defaults::KT_MAX_STALENESS,
+                None,
+            )? == 0
+            {
+                return Err(Outcome::PolicyDenied.into());
             }
             ctx.tx.delete(kind::CONTROLLER_PENDING, change)?;
             ctx.tx
@@ -849,9 +832,21 @@ fn apply_controller_statement(
                 policy,
             )?;
         }
-        ControllerStatementBody::AskAnswer { .. }
-        | ControllerStatementBody::RoleBinding(_)
-        | ControllerStatementBody::Reveal { .. } => {}
+        ControllerStatementBody::AskAnswer { proposal, answer } => {
+            let held = crate::ceremony::pending(ctx.tx, *proposal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if held.principal != principal {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let decision = crate::ceremony::decision(&held)?;
+            let space = match decision {
+                crate::ceremony::TypedDecision::AirlockAsk(value) => value.space,
+                crate::ceremony::TypedDecision::IntroductionAccept(value) => value.space,
+                _ => return Err(Outcome::Malformed.into()),
+            };
+            crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
+        }
+        ControllerStatementBody::RoleBinding(_) | ControllerStatementBody::Reveal { .. } => {}
     }
     if count < usize::from(set.use_threshold()) {
         return Ok(ControllerWrite::Pending(PendingChange {
@@ -866,4 +861,129 @@ fn apply_controller_statement(
     ctx.tx
         .put(kind::CONTROLLER_STATEMENT, &digest, &statement)?;
     Ok(ControllerWrite::Applied)
+}
+
+pub(crate) const NARROWING_CONTROL: &str = "rtk-sdk.derivative-narrowing";
+const NARROWING_PROJECTION: &str = "derivative-narrowing-projection";
+fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto::ConsentRule> {
+    manifest
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.action() == rtk_proto::ConsentAction::Derivatives
+                && match rule.scope() {
+                    rtk_proto::ConsentScope::Global => true,
+                    rtk_proto::ConsentScope::Space(s) | rtk_proto::ConsentScope::Thread(s, _) => {
+                        s == space
+                    }
+                }
+        })
+        .cloned()
+        .collect()
+}
+fn publish_narrowing(
+    ctx: &mut Ctx<'_>,
+    old: &ConsentManifest,
+    manifest: &ConsentManifest,
+) -> Result<()> {
+    for record in crate::space::all(ctx.tx)? {
+        let rules = derivative_rules(manifest, record.space);
+        if rules == derivative_rules(old, record.space) {
+            continue;
+        }
+        let projection = rtk_proto::Signed::sign(
+            ConsentManifest {
+                rules,
+                ..manifest.clone()
+            },
+            ctx.inner.keys.signing(),
+        )?;
+        ctx.tx.put(
+            NARROWING_PROJECTION,
+            &rtk_codec::to_vec(&(record.space, manifest.principal))?,
+            &projection,
+        )?;
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                record.space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: NARROWING_CONTROL.into(),
+                    body: rtk_codec::to_vec(&projection)?,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+pub(crate) fn apply_narrowing(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
+    projection.verify(&crate::facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    let manifest = &projection.statement;
+    if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    if let Some(prior) = ctx
+        .tx
+        .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
+    {
+        if prior == projection {
+            return Ok(());
+        }
+        let mut next = manifest.clone();
+        next.base_version = Some(prior.statement.version);
+        rtk_policy::validate_narrowing(&prior.statement, &next)?;
+    }
+    ctx.tx.put(NARROWING_PROJECTION, &key, &projection)
+}
+impl Endpoint {
+    /// Only the sequenced derivative rules for this space, without the author's private manifest.
+    pub async fn derivative_narrowing(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+    ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            ctx.tx.get(
+                NARROWING_PROJECTION,
+                &rtk_codec::to_vec(&(space, principal))?,
+            )
+        })
+        .await
+    }
+}
+pub(crate) fn derivative_narrowing_gate(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    author: PrincipalId,
+    thread: rtk_types::ThreadId,
+) -> Result<()> {
+    if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(
+        NARROWING_PROJECTION,
+        &rtk_codec::to_vec(&(record.space, author))?,
+    )? {
+        let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
+        // With no matching restriction this projection adds nothing to the derivative decision.
+        let decision = rtk_policy::evaluate_private_consent(
+            ctx.now,
+            Some(&projection.statement),
+            rtk_proto::ConsentAction::Derivatives,
+            &world,
+            rtk_proto::PrincipalKind::Human,
+            None,
+        );
+        if !decision.is_allow() {
+            return Err(Outcome::DeclinedByRecipientPolicy.into());
+        }
+    }
+    Ok(())
 }

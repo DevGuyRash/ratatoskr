@@ -229,6 +229,26 @@ impl Endpoint {
             let mut record = crate::space::load(ctx.tx, annotation.space)?;
             match &delivery.notice {
                 rtk_broker::wire::Notice::Policy(policy) => {
+                    if annotation.seq != rtk_types::Seq(1) {
+                        policy.validate(annotation.space).map_err(domain)?;
+                        let prior: rtk_broker::SpacePolicy = ctx
+                            .tx
+                            .get("native-broker-policy", annotation.space.as_bytes())?
+                            .unwrap_or(initial_policy(&record)?);
+                        if policy.generation < prior.generation
+                            || (policy.generation == prior.generation && **policy != prior)
+                        {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        ctx.tx.put(
+                            "native-broker-policy",
+                            annotation.space.as_bytes(),
+                            &**policy,
+                        )?;
+                        record.cursor = record.cursor.max(annotation.seq);
+                        crate::space::store(ctx.tx, &record)?;
+                        return ctx.tx.put("broker-notice", &key, &delivery);
+                    }
                     if annotation.seq != rtk_types::Seq(1)
                         || record.cursor != rtk_types::Seq(0)
                         || record.policy.generation != rtk_types::Generation(1)
@@ -257,7 +277,10 @@ impl Endpoint {
                     // Notice contents are untrusted airlock data. Do not acknowledge a request
                     // whose ciphertext cannot be opened: the broker must redeliver it after the
                     // admission key or authority facts are repaired.
-                    if *requester != record.policy.creator
+                    let holder = record.policy.holds(ctx.principal()?, "invite")
+                        || record.policy.holds(ctx.principal()?, "admit");
+                    if holder
+                        && *requester != record.policy.creator
                         && let Ok(sealed_request) =
                             rtk_codec::from_slice::<crate::join::SealedJoinRequest>(sealed)
                         && sealed_request.request == *request
@@ -265,7 +288,7 @@ impl Endpoint {
                         && sealed_request.sealed.requester == *requester
                     {
                         crate::join::open_and_store_join_request(ctx, sealed_request)?;
-                    } else if *requester != record.policy.creator {
+                    } else if holder && *requester != record.policy.creator {
                         return Err(Outcome::Malformed.into());
                     }
                     record.cursor = record.cursor.max(annotation.seq);
@@ -307,7 +330,9 @@ impl Endpoint {
     }
 }
 
-fn initial_policy(record: &crate::space::SpaceRecord) -> Result<rtk_broker::SpacePolicy> {
+pub(crate) fn initial_policy(
+    record: &crate::space::SpaceRecord,
+) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
     policy.lock = match record.group.membership.clone() {
         rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,

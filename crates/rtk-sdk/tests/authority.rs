@@ -842,3 +842,79 @@ async fn narrowing_snapshot_applies_without_posture() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_principal_grant_can_be_bound_to_another_active_device_but_not_a_foreign_one() {
+    let mut s = setup(Arc::new(SystemClock), 3671).await;
+    let phone = s.alice.link_device(&s.pki, 3673).await;
+    introduce(&s.alice, &s.bob).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = s
+        .alice
+        .endpoint
+        .grant_capability(
+            s.space,
+            phone.endpoint.device_key(),
+            [Right::new(CHARGE_E2).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (_, message) = request(&s, CHARGE_E2, capability, args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(message, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    let capability = s
+        .alice
+        .endpoint
+        .grant_capability(
+            s.space,
+            s.bob.endpoint.device_key(),
+            [Right::new(CHARGE_E2).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let thread = s
+        .alice
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let (id, _) = s
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: s.space,
+            thread,
+            op: CHARGE_E2.into(),
+            args,
+            capability,
+            deadline: s
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [s.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = s.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&s.alice.endpoint, || async {
+        s.alice.endpoint.denial(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        s.alice.endpoint.denial(message).await.unwrap(),
+        Some(Outcome::PolicyDenied)
+    );
+    s.a.close().await;
+    s.b.close().await;
+}
