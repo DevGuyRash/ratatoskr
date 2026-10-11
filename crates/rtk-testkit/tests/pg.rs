@@ -171,6 +171,59 @@ async fn stopped_cluster_keeps_its_port_reserved_until_restart() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replicated_restart_repoints_standbys_after_a_port_collision() {
+    use tokio::net::TcpSocket;
+
+    let mut pg = cluster!(PgCluster::start_replicated());
+    let old_port = pg.primary().port();
+    // Authentication completes before connect returns. Keep its driver unpolled so this
+    // live client cannot finish the server's TCP close during the crash-style stop.
+    let (client, connection) = pg
+        .primary()
+        .config("postgres")
+        .connect(NoTls)
+        .await
+        .expect("a live primary session");
+    pg.stop("primary").await;
+
+    // On Linux the server-side connection prevents a non-reuse stopped-port reservation,
+    // while a reuse-address listener can occupy the port and force the restart fallback.
+    let blocker = TcpSocket::new_v4().expect("collision socket");
+    blocker.set_reuseaddr(true).expect("reuse the stopped port");
+    blocker
+        .bind(([127, 0, 0, 1], old_port).into())
+        .expect("the live session prevented the stopped-port reservation");
+    let blocker = blocker.listen(1).expect("occupy the old primary port");
+    drop(client);
+    drop(connection);
+
+    pg.restart("primary").await;
+    let new_port = pg.primary().port();
+    assert_ne!(new_port, old_port, "the occupied port forced a fresh port");
+    assert_eq!(pg.config("postgres").get_ports()[0], new_port);
+    drop(blocker);
+
+    let db = pg.create_database().await;
+    pg.connect(&db)
+        .await
+        .batch_execute(
+            "CREATE TABLE restart_probe (value integer); INSERT INTO restart_probe VALUES (7)",
+        )
+        .await
+        .expect("synchronous write on the restarted primary");
+    for name in ["s1", "s2"] {
+        wait_for_count(
+            pg.node(name),
+            &db,
+            "SELECT count(*) FROM restart_probe WHERE value = 7",
+            1,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn dropping_a_cluster_stops_its_server_and_removes_its_files() {
     let pg = cluster!(PgCluster::start());
