@@ -20,6 +20,7 @@ pub struct Daemon {
     pub state: tempfile::TempDir,
     pub client: rtk_api::LocalClient,
     pub authorization: rtk_ipc::BearerToken,
+    pub authorization_seed: zeroize::Zeroizing<[u8; 32]>,
     child: Option<Child>,
     pub binary: PathBuf,
 }
@@ -30,11 +31,13 @@ impl Daemon {
             .await
             .unwrap();
         let state = tempfile::tempdir().unwrap();
-        let (child, client, authorization) = Self::launch(&binary, state.path());
+        let (child, client, authorization, authorization_seed) =
+            Self::launch(&binary, state.path());
         let mut fixture = Self {
             state,
             client,
             authorization,
+            authorization_seed,
             child: Some(child),
             binary,
         };
@@ -45,7 +48,12 @@ impl Daemon {
     fn launch(
         binary: &std::path::Path,
         state: &std::path::Path,
-    ) -> (Child, rtk_api::LocalClient, rtk_ipc::BearerToken) {
+    ) -> (
+        Child,
+        rtk_api::LocalClient,
+        rtk_ipc::BearerToken,
+        zeroize::Zeroizing<[u8; 32]>,
+    ) {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -63,7 +71,7 @@ impl Daemon {
         let mut client =
             rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
-        (child, client, token.authorization_header())
+        (child, client, token.authorization_header(), seed)
     }
 
     async fn ready(&mut self) {
@@ -121,10 +129,12 @@ impl Daemon {
 
     pub async fn restart(&mut self) {
         self.stop();
-        let (child, client, authorization) = Self::launch(&self.binary, self.state.path());
+        let (child, client, authorization, authorization_seed) =
+            Self::launch(&self.binary, self.state.path());
         self.child = Some(child);
         self.client = client;
         self.authorization = authorization;
+        self.authorization_seed = authorization_seed;
         self.ready().await;
     }
 

@@ -113,6 +113,55 @@ impl IdentityDecision {
 }
 
 impl Endpoint {
+    /// Persist a local API credential sealed to this endpoint's keystore. It never enters a
+    /// serializable plaintext record, and copying the database cannot open it.
+    pub async fn store_local_api_credential(
+        &self,
+        authorization: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let key = b"local-api-credential";
+            match authorization {
+                Some(value) if value.len() <= 128 => {
+                    let principal = ctx.principal()?;
+                    let sealed = crate::keys::seal_local(
+                        ctx.inner.keystore.as_ref(),
+                        ctx.rng,
+                        key,
+                        principal.as_bytes(),
+                        value.as_bytes(),
+                    )?;
+                    ctx.tx.put(crate::store::kind::SINGLETON, key, &sealed)
+                }
+                Some(_) => Err(Outcome::Malformed.into()),
+                None => ctx.tx.delete(crate::store::kind::SINGLETON, key),
+            }
+        })
+        .await
+    }
+
+    /// Open the private credential only at the local IPC authentication boundary.
+    pub async fn local_api_credential(&self) -> Result<Option<zeroize::Zeroizing<String>>> {
+        self.run(move |ctx| {
+            let key = b"local-api-credential";
+            let Some(sealed) = ctx
+                .tx
+                .get::<crate::keys::SealedLocal>(crate::store::kind::SINGLETON, key)?
+            else {
+                return Ok(None);
+            };
+            let value = crate::keys::open_local(
+                ctx.inner.keystore.as_ref(),
+                &sealed,
+                key,
+                ctx.principal()?.as_bytes(),
+            )?;
+            let text =
+                std::str::from_utf8(&value).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            Ok(Some(zeroize::Zeroizing::new(text.to_owned())))
+        })
+        .await
+    }
     /// The local applied controller set, or the latest witnessed set for an exact known peer.
     pub async fn principal_controller_set(
         &self,

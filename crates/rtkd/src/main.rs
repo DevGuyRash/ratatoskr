@@ -22,6 +22,9 @@ enum Command {
         /// Revoke this agent instead of minting a new identity.
         #[arg(long)]
         revoke: Option<rtk_types::PrincipalId>,
+        /// Issue a fresh token for an existing identity, retaining its keys and spaces.
+        #[arg(long, conflicts_with = "revoke")]
+        principal: Option<rtk_types::PrincipalId>,
         #[arg(long)]
         token_stdin: bool,
     },
@@ -109,6 +112,7 @@ fn entry() -> Result<()> {
         Command::Token {
             state_dir,
             revoke,
+            principal,
             token_stdin,
         } => {
             if !token_stdin {
@@ -127,7 +131,13 @@ fn entry() -> Result<()> {
                 if let Some(principal) = revoke {
                     rtkd_core::api::revoke_local_agent(&socket, uid, &header, principal).await
                 } else {
-                    let agent = rtkd_core::api::mint_local_agent(&socket, uid, &header).await?;
+                    let agent = match principal {
+                        Some(principal) => {
+                            rtkd_core::api::issue_local_agent(&socket, uid, &header, principal)
+                                .await?
+                        }
+                        None => rtkd_core::api::mint_local_agent(&socket, uid, &header).await?,
+                    };
                     use std::io::Write;
                     // Explicit credential handoff on stdout; never tracing, argv or TOML.
                     let mut output = std::io::stdout().lock();
@@ -324,6 +334,13 @@ impl rtkd_core::api::ApiExecutor for Control {
     ) -> Result<()> {
         self.context.revoke_agent(caller, principal).await
     }
+    async fn issue_agent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<rtkd_core::api::MintedAgent> {
+        self.context.issue_agent(caller, principal).await
+    }
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.context.changes.subscribe()
     }
@@ -402,7 +419,7 @@ async fn run(
             gateway: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::new(bootstrap.id()),
+            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir).await?,
             caller: None,
             lifecycle: Default::default(),
         });

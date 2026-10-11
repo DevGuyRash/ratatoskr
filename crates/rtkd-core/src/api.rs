@@ -84,7 +84,11 @@ struct AgentState {
     owner: Option<TokenId>,
     agents: std::collections::BTreeMap<
         rtk_types::PrincipalId,
-        (TokenId, Arc<crate::endpoint::EndpointRuntime>, PathBuf),
+        (
+            Option<TokenId>,
+            Arc<crate::endpoint::EndpointRuntime>,
+            PathBuf,
+        ),
     >,
 }
 impl AgentDirectory {
@@ -93,6 +97,51 @@ impl AgentDirectory {
             owner: Some(owner),
             agents: Default::default(),
         })))
+    }
+    /// Re-open existing identities and their sealed credentials before accepting API calls.
+    /// Directory names are validated IDs; no caller supplies a filesystem path.
+    pub async fn open(owner: TokenId, tokens: &TokenRegistry, state_dir: &FsPath) -> Result<Self> {
+        let directory = Self::new(owner);
+        let root = state_dir.join("agents");
+        rtk_ipc::ensure_secure_socket_dir(&root)?;
+        let mut state = directory.0.lock().await;
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
+                return Err(Error::denied("agent identity directory"));
+            }
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| Error::malformed("agent directory name"))?;
+            let id: rtk_types::PrincipalId = name
+                .parse()
+                .map_err(|_| Error::malformed("agent directory name"))?;
+            if id.to_string() != name || state.agents.len() >= 64 {
+                return Err(Error::malformed("agent identity directory"));
+            }
+            let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&entry.path()).await?);
+            let token = match endpoint
+                .endpoint()
+                .local_api_credential()
+                .await
+                .map_err(crate::ops::domain)?
+            {
+                Some(value) => {
+                    Some(tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?)?)
+                }
+                None => None,
+            };
+            if state
+                .agents
+                .insert(endpoint.principal(), (token, endpoint, entry.path()))
+                .is_some()
+            {
+                return Err(Error::denied("duplicate agent principal"));
+            }
+        }
+        drop(state);
+        Ok(directory)
     }
     pub async fn is_managed(&self) -> bool {
         self.0.lock().await.owner.is_some()
@@ -109,7 +158,7 @@ impl AgentDirectory {
             .await
             .agents
             .values()
-            .find(|entry| entry.0 == token)
+            .find(|entry| entry.0 == Some(token))
             .map(|entry| (entry.1.clone(), entry.2.clone()))
     }
     async fn mint(
@@ -133,11 +182,21 @@ impl AgentDirectory {
             .join(rtk_types::PrincipalId::from_bytes(random).to_string());
         let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
         let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
+        if let Err(error) = endpoint
+            .endpoint()
+            .store_local_api_credential(Some(zeroize::Zeroizing::new(
+                token.authorization_header().as_str().to_owned(),
+            )))
+            .await
+        {
+            revoke_agent_token(&context.tokens, token.id());
+            return Err(crate::ops::domain(error));
+        }
         let principal = endpoint.principal();
         let device = endpoint.device();
         state
             .agents
-            .insert(principal, (token.id(), endpoint, directory));
+            .insert(principal, (Some(token.id()), endpoint, directory));
         Ok(MintedAgent {
             token,
             principal,
@@ -154,10 +213,52 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        if let Some((token, _, _)) = state.agents.remove(&principal) {
-            revoke_agent_token(&context.tokens, token);
+        if let Some((token, endpoint, _)) = state.agents.get_mut(&principal) {
+            endpoint
+                .endpoint()
+                .store_local_api_credential(None)
+                .await
+                .map_err(crate::ops::domain)?;
+            if let Some(token) = token.take() {
+                revoke_agent_token(&context.tokens, token);
+            }
         }
         Ok(())
+    }
+
+    async fn issue(
+        &self,
+        context: &crate::ops::DispatchContext,
+        caller: ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<MintedAgent> {
+        let mut state = self.0.lock().await;
+        if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
+            return Err(Error::denied("agent token administration"));
+        }
+        let (previous, endpoint, _) = state
+            .agents
+            .get_mut(&principal)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "agent principal"))?;
+        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
+        if let Err(error) = endpoint
+            .endpoint()
+            .store_local_api_credential(Some(zeroize::Zeroizing::new(
+                token.authorization_header().as_str().to_owned(),
+            )))
+            .await
+        {
+            revoke_agent_token(&context.tokens, token.id());
+            return Err(crate::ops::domain(error));
+        }
+        if let Some(previous) = previous.replace(token.id()) {
+            revoke_agent_token(&context.tokens, previous);
+        }
+        Ok(MintedAgent {
+            token,
+            principal,
+            device: endpoint.device(),
+        })
     }
 }
 
@@ -181,7 +282,29 @@ pub async fn mint_local_agent(
     uid: u32,
     token: &rtk_ipc::BearerToken,
 ) -> Result<AgentCredential> {
-    let mut value = local_agent_control(socket, uid, token, "/v1/agents", b"{}".to_vec()).await?;
+    let value = local_agent_control(socket, uid, token, "/v1/agents", b"{}".to_vec()).await?;
+    agent_credential(value)
+}
+
+/// Rotate a credential for an existing agent without replacing its identity or MLS state.
+pub async fn issue_local_agent(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    principal: rtk_types::PrincipalId,
+) -> Result<AgentCredential> {
+    let value = local_agent_control(
+        socket,
+        uid,
+        token,
+        &format!("/v1/agents/{principal}/token"),
+        b"{}".to_vec(),
+    )
+    .await?;
+    agent_credential(value)
+}
+
+fn agent_credential(mut value: Value) -> Result<AgentCredential> {
     let principal = serde_json::from_value(
         value
             .get("principal")
@@ -299,6 +422,13 @@ impl crate::ops::DispatchContext {
     pub async fn mint_agent(&self, caller: ApiCaller) -> Result<MintedAgent> {
         self.agents.mint(self, caller).await
     }
+    pub async fn issue_agent(
+        &self,
+        caller: ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<MintedAgent> {
+        self.agents.issue(self, caller, principal).await
+    }
     pub async fn revoke_agent(
         &self,
         caller: ApiCaller,
@@ -328,6 +458,13 @@ pub trait ApiExecutor: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value>> + Send;
     fn changes(&self) -> watch::Receiver<u64>;
     fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
+        async { Err(Error::denied("agent token administration")) }
+    }
+    fn issue_agent(
+        &self,
+        _caller: ApiCaller,
+        _principal: rtk_types::PrincipalId,
+    ) -> impl Future<Output = Result<MintedAgent>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
     fn revoke_agent(
@@ -472,6 +609,7 @@ async fn connection<
     let router = Router::new()
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
+        .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
         .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
         .route("/v1/operations/{operation}", post(operation::<E>))
@@ -497,6 +635,23 @@ async fn mint_agent<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     request: Request,
 ) -> Response {
+    issue_agent_request(state, None, request).await
+}
+async fn issue_agent<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    Path(principal): Path<String>,
+    request: Request,
+) -> Response {
+    let Ok(principal) = principal.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    issue_agent_request(state, Some(principal), request).await
+}
+async fn issue_agent_request<E: ApiExecutor>(
+    state: Connection<E>,
+    principal: Option<rtk_types::PrincipalId>,
+    request: Request,
+) -> Response {
     let caller = match authorize(&state, request.headers()) {
         Ok(caller) => caller,
         Err(status) => return status.into_response(),
@@ -513,7 +668,11 @@ async fn mint_agent<E: ApiExecutor>(
     if bytes.as_ref() != b"{}" || !state.shared.tokens.is_active(caller.token) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match state.shared.executor.mint_agent(caller).await {
+    let issued = match principal {
+        Some(principal) => state.shared.executor.issue_agent(caller, principal).await,
+        None => state.shared.executor.mint_agent(caller).await,
+    };
+    match issued {
         Ok(agent) => {
             let header = agent.token.authorization_header();
             let value = serde_json::json!({ "principal": agent.principal, "device": agent.device, "authorization": header.as_str() });

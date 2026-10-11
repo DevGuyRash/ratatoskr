@@ -347,6 +347,20 @@ impl TokenRegistry {
         Ok(ClientToken { id, secret })
     }
 
+    /// Restore a credential opened from the daemon's encrypted local store. An occupied ID
+    /// is refused, so restoration can never overwrite the bootstrap owner or another agent.
+    pub fn restore_issued(&self, authorization: &BearerToken) -> Result<TokenId, IpcError> {
+        let (id, secret) = parse_bearer(bearer_payload(authorization.as_str())?)?;
+        let next = id.0.checked_add(1).ok_or(IpcError::TokenRejected)?;
+        let mut state = lock_unpoisoned(&self.state);
+        if id.0 == 0 || state.records.contains_key(&id) {
+            return Err(IpcError::TokenRejected);
+        }
+        state.next_id = state.next_id.max(next);
+        state.records.insert(id, TokenRecord { secret });
+        Ok(id)
+    }
+
     /// Revokes a token. Revocation is idempotent and does not disclose whether an ID existed.
     pub fn revoke(&self, id: TokenId) {
         lock_unpoisoned(&self.state).records.remove(&id);
