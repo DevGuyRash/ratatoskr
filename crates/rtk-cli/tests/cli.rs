@@ -32,6 +32,36 @@ fn json_help_and_version_keep_clap_output() {
 }
 
 #[test]
+fn clap_failures_name_the_requested_catalogue_operation() {
+    for (words, expected) in [
+        (vec!["secret", "put", "--unknown"], "secret.put"),
+        (vec!["role", "edit", "--unknown"], "role.edit"),
+        (
+            vec!["consent", "derivative-relax", "--unknown"],
+            "consent.derivative-relax",
+        ),
+        (
+            vec!["--socket", "send", "state", "watch", "--unknown"],
+            "state.watch",
+        ),
+        (vec!["link", "open", "--unknown"], "link.open"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .arg("--json")
+            .args(words)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["operation"], expected);
+        assert_eq!(
+            value["schema"],
+            rtk_api::operation(expected).unwrap().schema_id()
+        );
+    }
+}
+
+#[test]
 fn completion_uses_clap_commands_and_accepts_powershell_spelling() {
     let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
     let output = Command::new(binary)

@@ -1477,30 +1477,31 @@ async fn await_with_daemon_shutdown<T>(
 }
 
 fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
-    let words = args
-        .iter()
-        .skip(1)
-        .filter_map(|arg| arg.to_str())
-        .filter(|arg| !arg.starts_with('-'))
-        .collect::<Vec<_>>();
-    match words.as_slice() {
-        ["daemon", "start", ..] => OperationId::DaemonStart,
-        ["daemon", "stop", ..] => OperationId::DaemonStop,
-        ["daemon", "status", ..] => OperationId::DaemonStatus,
-        ["daemon", ..] => OperationId::DaemonStatus,
-        ["link", "open", ..] | ["open", ..] => OperationId::LinkOpen,
-        ["link", "redeem", ..] => OperationId::LinkRedeem,
-        ["send", ..] => OperationId::MessageSend,
-        ["inbox", ..] => OperationId::Inbox,
-        ["state", "watch", ..] => OperationId::StateWatch,
-        ["state", "read", ..] => OperationId::StateRead,
-        ["state", "write", ..] => OperationId::StateWrite,
-        ["state", "history", ..] => OperationId::StateHistory,
-        ["rehearse", ..] => OperationId::Rehearse,
-        ["install", ..] => OperationId::Install,
-        ["up", ..] => OperationId::Up,
-        _ => OperationId::Up,
+    let grammar = Cli::command();
+    let mut words = args.iter().skip(1).filter_map(|arg| arg.to_str());
+    let mut current = &grammar;
+    let mut command_path = Vec::new();
+    while let Some(word) = words.next() {
+        if matches!(word, "--socket" | "--state-dir" | "--timeout-seconds") {
+            let _ = words.next();
+            continue;
+        }
+        if let Some(subcommand) = current.get_subcommands().find(|sub| sub.get_name() == word) {
+            command_path.push(word);
+            current = subcommand;
+            if !current.has_subcommands() {
+                break;
+            }
+        }
     }
+    let operation = match command_path.as_slice() {
+        ["send"] => "message.send".to_owned(),
+        ["open"] => "link.open".to_owned(),
+        ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => "link.redeem".to_owned(),
+        ["webhook", "challenge"] => "webhook.verify".to_owned(),
+        _ => command_path.join("."),
+    };
+    rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
 }
 
 async fn stream_secret_plan(
