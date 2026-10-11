@@ -374,7 +374,12 @@ fn failed_connect_validation_keeps_the_connector_handle_available() {
         outcome(&rtk_client_connect(client, duplicate)),
         "cas-conflict"
     );
+    let configuration = prepare_existing(member.endpoint.clone()).unwrap();
+    let second_client = success(rtk_client_create(configuration));
+    success(rtk_free(configuration));
+    success(rtk_client_connect(second_client, duplicate));
     success(rtk_free(duplicate));
+    success(rtk_free(second_client));
     success(rtk_free(client));
 }
 
