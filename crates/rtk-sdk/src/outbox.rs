@@ -696,7 +696,7 @@ pub(crate) fn commit_header(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Resu
         effect_class: None,
         idempotency_key: IdempotencyKey(ctx.random()),
         content_commitment: ContentCommitment([0; 32]),
-        policy_generation: record.policy.generation,
+        policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: None,
         prev_link: record.chain_link,
     };
@@ -860,7 +860,7 @@ fn prepare_entry(
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),
-        policy_generation: record.policy.generation,
+        policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: meta.capability_ref.clone(),
         prev_link: record.chain_link,
     };

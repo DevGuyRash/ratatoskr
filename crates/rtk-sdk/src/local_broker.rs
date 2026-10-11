@@ -267,6 +267,11 @@ impl Endpoint {
                     )?;
                     record.cursor = annotation.seq;
                     crate::space::store(ctx.tx, &record)?;
+                    ctx.tx.put(
+                        "native-broker-policy",
+                        annotation.space.as_bytes(),
+                        &**policy,
+                    )?;
                     ctx.tx.put("broker-notice", &key, &delivery)
                 }
                 rtk_broker::wire::Notice::JoinRequest {

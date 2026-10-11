@@ -433,7 +433,9 @@ fn check_request(
     crate::budget::check(ctx, record, header).map_err(|e| e.outcome())?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
-    if header.policy_generation > record.policy.generation {
+    if header.policy_generation
+        > space::header_generation(ctx.tx, record).map_err(|e| e.outcome())?
+    {
         return Err(Outcome::PolicyInputStale);
     }
     authority(
@@ -1385,7 +1387,8 @@ fn foreign_delivery(
         Err((4, Outcome::PolicyInputStale))
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()
-                && header.statement.policy_generation <= record.policy.generation
+                && header.statement.policy_generation
+                    <= space::header_generation(ctx.tx, record)?
                 && matches!(
                     crate::budget::check(ctx, record, &header.statement),
                     Err(SdkError::Outcome(Outcome::PolicyInputStale))

@@ -305,6 +305,18 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
     tx.put(kind::SPACE, record.space.as_bytes(), record)
 }
 
+const BROKER_GENERATION: &str = "native-broker-generation";
+fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Generation>> {
+    let policy = tx.get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?;
+    let joined = tx.get::<Generation>(BROKER_GENERATION, space.as_bytes())?;
+    Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())
+}
+
+/// The native broker's public-header fence is independent of sealed authority snapshots.
+pub(crate) fn header_generation(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Generation> {
+    Ok(broker_generation(tx, record.space)?.unwrap_or(record.policy.generation))
+}
+
 pub(crate) fn all(tx: &Tx<'_>) -> Result<Vec<SpaceRecord>> {
     Ok(tx
         .scan::<SpaceRecord>(kind::SPACE, &[])?
@@ -452,6 +464,9 @@ pub struct Invitation {
     /// request (§4.10, §13.9).
     #[serde(default)]
     pub revoked_grants: Vec<Vec<u8>>,
+    /// A native broker fence; the Welcome's authenticated header confirms it for the newcomer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_generation: Option<Generation>,
     /// A signed request when the approver holds admit rather than initiating an invitation.
     #[serde(default)]
     pub join_intent: Option<Signed<crate::JoinIntent>>,
@@ -1685,6 +1700,7 @@ fn invite_with_intent(
         note: None,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
     };
     Ok(Signed::sign(invitation, ctx.inner.keys.signing())?)
@@ -1712,6 +1728,7 @@ fn propose_direct(
         note,
         policy_statement: planned.statement.clone(),
         revoked_grants: crate::governance::revoked_grants(ctx)?,
+        broker_generation: None,
         join_intent: None,
     };
     ctx.tx
@@ -2493,6 +2510,16 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     if Some(epoch) != commit.epoch.checked_add(1) {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
+    if let Some(minimum) = statement.broker_generation {
+        if commit_header.policy_generation < minimum {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        ctx.tx.put(
+            BROKER_GENERATION,
+            space.as_bytes(),
+            &commit_header.policy_generation,
+        )?;
+    }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
     // Every sender chain continues from the committer's checkpoint at the commit; a device in
@@ -2668,6 +2695,9 @@ pub(crate) fn process_commit(
     roster: &[DeviceCertificate],
     summary: &CommitSummary,
 ) -> Result<Vec<Signed<JoinConsent>>> {
+    if policy_generation > header_generation(tx, record)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     let policy = admission_policy(record, roster);
     let mut consents = Vec::new();
     for added in &summary.adds {
@@ -2690,7 +2720,7 @@ pub(crate) fn process_commit(
             trust,
             record,
             &policy,
-            policy_generation,
+            record.policy.generation,
             &added.certificate,
             added.key_package_ref,
             &data.consent,
