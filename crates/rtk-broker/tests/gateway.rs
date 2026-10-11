@@ -178,6 +178,24 @@ where
         .await
         .unwrap();
     }
+    // A claim may be replaced by another executor at the same or a higher generation.
+    // Neither row can authenticate stale local work when the caller syncs evidence.
+    let foreign = rtk_types::DeviceId::from_bytes([89; 16]);
+    for (index, generation) in [(4095u64, Generation(1)), (4096u64, Generation(2))] {
+        let mut request = [0; 16];
+        request[..8].copy_from_slice(&index.to_be_bytes());
+        tx.put_claim(rtk_store::SeqClaim {
+            request: rtk_types::RequestId::from_bytes(request),
+            generation,
+            executor: foreign,
+            executor_key: id.key.verifying_key(),
+            effect_class: rtk_types::EffectClass::E1,
+            claimable_at: now,
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    }
     tx.commit().await.unwrap();
     let _ = authority;
     (declaration, request)

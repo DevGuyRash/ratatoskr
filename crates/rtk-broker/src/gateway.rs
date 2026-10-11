@@ -621,7 +621,9 @@ mod tests {
         };
         let mut foreign_claim = own.clone();
         foreign_claim.executor = foreign;
+        assert!(relevant_claims([foreign_claim.clone()], executor).is_empty());
         foreign_claim.generation = Generation(2);
+        assert!(relevant_claims([foreign_claim.clone()], executor).is_empty());
         let claims = relevant_claims([own, foreign_claim], executor);
         assert_eq!(claims, [(request, Generation(1))].into());
     }
