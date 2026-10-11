@@ -6,6 +6,8 @@ use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
 use rtk_types::Outcome;
 
+pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
+
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
     id: OutboxId,

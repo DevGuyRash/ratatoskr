@@ -300,6 +300,11 @@ impl Endpoint {
             .await?;
         let _: rtk_broker::wire::SpaceCreated =
             client.request(&request, Duration::from_secs(10)).await?;
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())
+        })
+        .await?;
         Ok(())
     }
 }

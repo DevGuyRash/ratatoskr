@@ -697,6 +697,9 @@ struct Inflight {
     catching_up: BTreeMap<SpaceId, Seq>,
     /// Spaces this session resumed.
     subscribed: BTreeSet<SpaceId>,
+    /// Spaces already present before this connection's handshake. New locally-created native
+    /// spaces wait for their publication acknowledgment before either resume or outbox send.
+    initial_spaces: BTreeSet<SpaceId>,
     /// Whether the session sent its first resume.
     resumed: bool,
     explicit_cursor_reads: bool,
@@ -722,6 +725,7 @@ async fn run_session<T: FrameTransport>(
         explicit_cursor_reads,
         native,
     } = mode;
+    let initial_spaces = endpoint.spaces().await?.into_iter().collect();
     let mut session = handshake(endpoint, transport, exporter).await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
@@ -731,6 +735,7 @@ async fn run_session<T: FrameTransport>(
     }
     let mut inflight = Inflight {
         explicit_cursor_reads,
+        initial_spaces,
         ..Default::default()
     };
     // Resume every space from its cursor.
@@ -859,17 +864,33 @@ async fn resume<T: FrameTransport>(
     native: bool,
 ) -> Result<()> {
     let subscribed = inflight.subscribed.clone();
+    let initial_spaces = inflight.initial_spaces.clone();
     let cursors = endpoint
         .run(move |ctx| {
-            Ok(space::all(ctx.tx)?
-                .into_iter()
-                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
-                .filter(|r| !subscribed.contains(&r.space))
-                .map(|r| Cursor {
-                    space: r.space,
-                    after: r.cursor,
-                })
-                .collect::<Vec<_>>())
+            let mut cursors = Vec::new();
+            let principal = ctx.principal()?;
+            for record in space::all(ctx.tx)? {
+                if !matches!(record.state, SpaceState::Active | SpaceState::Contradicted)
+                    || subscribed.contains(&record.space)
+                {
+                    continue;
+                }
+                if native
+                    && record.policy.creator == principal
+                    && !initial_spaces.contains(&record.space)
+                    && !ctx.tx.exists(
+                        crate::native_broker::PUBLISHED_SPACE,
+                        record.space.as_bytes(),
+                    )?
+                {
+                    continue;
+                }
+                cursors.push(Cursor {
+                    space: record.space,
+                    after: record.cursor,
+                });
+            }
+            Ok(cursors)
         })
         .await?;
     if cursors.is_empty() && inflight.resumed {
@@ -934,6 +955,13 @@ async fn flush<T: FrameTransport>(
     let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
     let mut frames = Vec::new();
     for (id, message) in ready {
+        if native
+            && !inflight
+                .subscribed
+                .contains(&message.header.statement.space)
+        {
+            continue;
+        }
         if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
             continue;
         }

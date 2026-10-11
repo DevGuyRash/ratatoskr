@@ -170,6 +170,35 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         .await
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    #[cfg(feature = "gateway")]
+    {
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        alice.endpoint.publish_space(&client, space).await.unwrap();
+        client.register_endpoint_state().await.unwrap();
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let message = alice
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: "native burn receipt".into(),
+                    supersedes: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        client.wait_accepted(message, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(message).await.unwrap();
+        assert!(matches!(alice.endpoint.visible_message(target).await.unwrap().payload, rtk_proto::Payload::Text(payload) if payload.text == "native burn receipt"));
+    }
     client.close().await;
     broker.shutdown().await;
 }
