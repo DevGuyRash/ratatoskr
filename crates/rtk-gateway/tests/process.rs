@@ -609,6 +609,10 @@ async fn scenario(mut env: Env) {
     let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
     let inventory = &inventories[0];
+    inventory
+        .declaration
+        .verify(&member.endpoint.device_key())
+        .unwrap();
     let destinations = &inventory.declaration.statement.destinations;
     assert_eq!(destinations.len(), 7);
     assert!(destinations.iter().any(|destination| {
@@ -649,6 +653,35 @@ async fn scenario(mut env: Env) {
         )
     }));
     assert!(inventory.host_parties.is_empty());
+    for destination in destinations.iter().filter(|destination| {
+        matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Gateway
+                | rtk_labels::inventory::DestinationKind::SecretCustodian { .. }
+                | rtk_labels::inventory::DestinationKind::Bridge { .. }
+        )
+    }) {
+        assert_eq!(
+            destination.placement,
+            rtk_labels::inventory::Placement::Service {
+                operator: Some("gateway test operator".parse().unwrap()),
+                infrastructure: Some("gateway account".parse().unwrap()),
+            }
+        );
+    }
+    for name in [
+        "gateway gateway test operator",
+        "custodian gateway test operator",
+        "scripted fetch client",
+        "scripted R1 fetch client",
+    ] {
+        assert!(
+            destinations
+                .iter()
+                .any(|destination| destination.name == name),
+            "missing {name}"
+        );
+    }
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
     let root = http(&network, format!("{origin}/"), None, None, None).await;
