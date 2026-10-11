@@ -2366,6 +2366,181 @@ async fn registration_creation_rejects_each_policy_and_evidence_guard() {
 }
 
 #[tokio::test]
+async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
+    let pki = sdk::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([71; 16]);
+    let principal = PrincipalId::from_bytes([72; 16]);
+    let device = DeviceId::from_bytes([73; 16]);
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let journal = Journal::new(dir.path(), space).await;
+    let now = pki.now();
+    let message = MessageRef {
+        space,
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([0; 32]),
+    };
+    for (index, platform) in [Platform::Discord, Platform::Telegram, Platform::Sms]
+        .into_iter()
+        .enumerate()
+    {
+        if !platform.compiled() {
+            continue;
+        }
+        let mut cfg = config(
+            71 + index as u8,
+            space,
+            principal,
+            device,
+            Mode::Mirror,
+            now,
+        );
+        cfg.platform = platform;
+        let mut guards = checks(principal, false);
+        guards.approved_text = Some(cfg.approval_text());
+        let registration =
+            Registration::create(cfg, guards, &milestones(), store.clone(), &journal, now)
+                .await
+                .unwrap();
+        let mut consent = rtk_policy::ProjectionStore::default();
+        consent
+            .accept(rtk_policy::ConsentProjection {
+                principal,
+                space,
+                cg: 1,
+                value: rtk_proto::DerivativeValue::Allow,
+                bridge_attachments: [registration.config().id].into(),
+                published_at: now,
+            })
+            .unwrap();
+        let policy = rtk_proto::DerivativePolicy {
+            cross_post: rtk_proto::DerivativeValue::Allow,
+            bridge_platforms: [platform.name().into()].into(),
+            ..Default::default()
+        };
+        let delivery = |text: String, sizes: Vec<usize>, secret: bool| {
+            Delivery::mirror(
+                &registration,
+                MirrorInput {
+                    message,
+                    author: principal,
+                    policy: policy.clone(),
+                    per_principal_burn: false,
+                    origin: MessageOrigin::Native,
+                    content: if secret {
+                        Content::Secret
+                    } else {
+                        Content::Text {
+                            text,
+                            files: sizes
+                                .into_iter()
+                                .map(|size| File {
+                                    name: "file.bin".into(),
+                                    media_type: "application/octet-stream".into(),
+                                    bytes: vec![0; size],
+                                })
+                                .collect(),
+                        }
+                    },
+                    locator: locator(),
+                },
+                bridge_auth(),
+                &consent,
+                now,
+            )
+            .unwrap()
+        };
+        let capped = delivery(
+            "ordinary text".into(),
+            vec![256 * 1024, 256 * 1024 + 1],
+            false,
+        )
+        .bound_request(&registration, "sender")
+        .unwrap();
+        let rtk_custodian::adapter::platform::Request::Post { text, files, .. } =
+            rtk_custodian::adapter::platform::Request::decode(&capped.body).unwrap()
+        else {
+            panic!("bounded mirror is not a post")
+        };
+        assert!(text.contains("ordinary text"));
+        assert!(text.contains(WITHHELD_PLACEHOLDER));
+        assert_eq!(files.len(), 1);
+        let many = delivery("ordinary text".into(), vec![1; 17], false)
+            .bound_request(&registration, "sender")
+            .unwrap();
+        let rtk_custodian::adapter::platform::Request::Post { text, files, .. } =
+            rtk_custodian::adapter::platform::Request::decode(&many.body).unwrap()
+        else {
+            panic!("bounded mirror is not a post")
+        };
+        assert!(text.contains(WITHHELD_PLACEHOLDER));
+        assert_eq!(files.len(), 16);
+        if platform == Platform::Sms {
+            let base = delivery("MMS text".into(), vec![3], false);
+            let mms = base
+                .clone()
+                .with_mms_media(
+                    &registration,
+                    vec!["https://media.example.test/file".into()],
+                )
+                .unwrap()
+                .bound_request(&registration, "sender")
+                .unwrap();
+            assert!(
+                matches!(rtk_custodian::adapter::platform::Request::decode(&mms.body).unwrap(), rtk_custodian::adapter::platform::Request::PostMedia { text, urls, .. } if text == "MMS text" && urls == ["https://media.example.test/file"])
+            );
+            assert_eq!(
+                base.clone()
+                    .with_mms_media(&registration, vec![])
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                Outcome::Malformed
+            );
+            assert_eq!(
+                base.with_mms_media(&registration, vec!["http://media.example.test/file".into()])
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+            assert_eq!(
+                delivery(String::new(), vec![], true)
+                    .with_mms_media(
+                        &registration,
+                        vec!["https://media.example.test/file".into()]
+                    )
+                    .err()
+                    .unwrap()
+                    .outcome(),
+                Outcome::PolicyDenied
+            );
+        } else {
+            let limit = if platform == Platform::Discord {
+                2000
+            } else {
+                4096
+            };
+            let long = delivery("x".repeat(limit + 1), vec![], false)
+                .bound_request(&registration, "sender")
+                .unwrap();
+            let rtk_custodian::adapter::platform::Request::Post { text, .. } =
+                rtk_custodian::adapter::platform::Request::decode(&long.body).unwrap()
+            else {
+                panic!("bounded mirror is not a post")
+            };
+            assert_eq!(
+                text,
+                format!("{WITHHELD_PLACEHOLDER} {}", locator().as_str())
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn other_issues_and_sms_senders_never_receive_an_ingest_receipt() {
     use rtk_bridges::ingest::{Ingest, Verifier};
     use rtk_webhooks::{
