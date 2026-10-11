@@ -328,6 +328,7 @@ pub async fn dispatch(
                 .narrow_consent(manifest)
                 .await
                 .map_err(domain)?;
+            publish_derivative_narrowings(&endpoint, &input).await?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ConsentWithdraw, Request::ConsentWithdraw(input)) => {
@@ -337,6 +338,7 @@ pub async fn dispatch(
                 .narrow_consent(manifest)
                 .await
                 .map_err(domain)?;
+            publish_derivative_narrowings(&endpoint, &input).await?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ConsentLoosen, Request::ConsentLoosen(input))
@@ -383,6 +385,39 @@ pub async fn dispatch(
         }
         _ => unavailable(operation, "governance operation mismatch"),
     }
+}
+
+async fn publish_derivative_narrowings(
+    endpoint: &Arc<EndpointRuntime>,
+    input: &rtk_api::dto::ConsentNarrowRequest,
+) -> Result<()> {
+    use rtk_api::dto::ConsentNarrowChange;
+    let mut spaces = std::collections::BTreeSet::new();
+    for change in &input.changes {
+        let scope = match change {
+            ConsentNarrowChange::AddDeny { action, scope, .. }
+                if *action == rtk_proto::ConsentAction::Derivatives => Some(scope),
+            ConsentNarrowChange::WithdrawBridge { scope, .. } => Some(scope),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            match scope {
+                rtk_proto::ConsentScope::Space(space)
+                | rtk_proto::ConsentScope::Thread(space, _) => {
+                    spaces.insert(*space);
+                }
+                rtk_proto::ConsentScope::Global => {}
+            }
+        }
+    }
+    for space in spaces {
+        endpoint
+            .endpoint()
+            .publish_derivative_consent(space, rtk_proto::DerivativeValue::Deny)
+            .await
+            .map_err(domain)?;
+    }
+    Ok(())
 }
 
 fn role_view(role: rtk_sdk::RoleRecord) -> rtk_api::dto::RoleView {
@@ -578,9 +613,28 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
     let mut bytes = [0; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     let request = rtk_types::RequestId::from_bytes(bytes);
+    let bytes = input
+        .admission_key
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "admission key from space card"))?;
+    let generation = input
+        .admission_generation
+        .ok_or_else(|| Error::malformed("admission key generation"))?;
+    let public = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::malformed("admission key"))?;
     let sealed = endpoint
         .endpoint()
-        .prepare_join_request(input.space, request, input.note)
+        .prepare_join_request_with_key(
+            input.space,
+            request,
+            rtk_sdk::AdmissionPublicKey {
+                space: input.space,
+                generation,
+                public: rtk_crypto::X25519Public::from_bytes(public),
+            },
+            input.note,
+        )
         .await
         .map_err(domain)?;
     let client = endpoint.sequencer().await?;
@@ -639,6 +693,11 @@ async fn join_approve(
             )
             .await
             .map_err(domain)?;
+        endpoint
+            .endpoint()
+            .finish_join_request(info.request)
+            .await
+            .map_err(domain)?;
         return crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None);
     }
     let handoff = endpoint
@@ -656,6 +715,11 @@ async fn join_approve(
             Some(info.requester),
             Duration::from_secs(15),
         )
+        .await
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .finish_join_request(info.request)
         .await
         .map_err(domain)?;
     let approver = endpoint.clone();
