@@ -160,6 +160,18 @@ fn plan_named(
     }
     planned.policy.policy.confidentiality = options.confidentiality;
     planned.policy.policy.discoverability = options.discoverability;
+    planned.policy.label = match options.confidentiality {
+        rtk_types::Confidentiality::Transparent => rtk_types::ConfidentialityLabel::Transparent,
+        rtk_types::Confidentiality::Sealed
+            if matches!(
+                planned.policy.label,
+                rtk_types::ConfidentialityLabel::Transparent
+            ) =>
+        {
+            rtk_types::ConfidentialityLabel::Sealed
+        }
+        rtk_types::Confidentiality::Sealed => planned.policy.label,
+    };
     if let Some(retention) = options.retention {
         planned.policy.retention_floor = retention.floor();
         planned.policy.retention_ceiling = retention.ceiling();
@@ -240,43 +252,70 @@ impl Endpoint {
         })
         .await
     }
-    pub async fn prepare_space_fork(
+    /// Forks at the same or a stronger label execute immediately. A weaker destination
+    /// requires declassification authority and a separated approval (§6.6, §6.9).
+    pub async fn fork_space(
         &self,
         sources: Vec<rtk_types::MessageRef>,
         template: TemplateDocument,
         options: CreationOptions,
-    ) -> Result<rtk_types::ProposalId> {
+        pending_publication: bool,
+    ) -> Result<SpaceId> {
         self.run_changed(move |ctx| {
             if sources.is_empty() || sources.len() > 64 {
                 return Err(Outcome::Malformed.into());
             }
+            let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
+            let certificate = ctx.identity()?.certificate.statement.clone();
+            let destination_label =
+                space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
+            let mut weaker = false;
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
-                if !record.policy.holds(ctx.principal()?, "project")
-                    || !record.policy.holds(ctx.principal()?, "declassify")
-                {
+                if !record.policy.holds(ctx.principal()?, "project") {
                     return Err(Outcome::PolicyDenied.into());
+                }
+                if destination_label > space::info(ctx, source.space)?.label {
+                    weaker = true;
+                    if !record.policy.holds(ctx.principal()?, "declassify") {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
                 }
                 crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
             }
-            let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
-            let proposal = crate::ceremony::proposal(
-                ctx.principal()?,
-                &crate::TypedDecision::SpaceFork {
-                    sources,
-                    destination: planned.space,
-                    policy: Box::new(planned.policy.clone()),
-                    group: planned.group.clone(),
-                },
-                ctx.now,
-                ctx.now.saturating_add(DurationMs::from_days(1)),
-            )?;
-            crate::ceremony::keep(ctx.tx, &proposal)?;
-            ctx.tx
-                .put("prepared-space-fork", proposal.id.as_bytes(), &planned)?;
-            Ok(proposal.id)
+            if weaker {
+                let proposal = crate::ceremony::proposal(
+                    ctx.principal()?,
+                    &crate::TypedDecision::SpaceFork {
+                        sources,
+                        destination: planned.space,
+                        policy: Box::new(planned.policy.clone()),
+                        group: planned.group.clone(),
+                    },
+                    ctx.now,
+                    ctx.now.saturating_add(DurationMs::from_days(1)),
+                )?;
+                crate::ceremony::keep(ctx.tx, &proposal)?;
+                ctx.tx
+                    .put("prepared-space-fork", proposal.id.as_bytes(), &planned)?;
+                ctx.tx.put(
+                    "prepared-fork-publication",
+                    proposal.id.as_bytes(),
+                    &pending_publication,
+                )?;
+                return Ok(Err(proposal.id));
+            }
+            let destination = space::materialize(ctx, planned)?;
+            crate::derivation::seed_fork(ctx, sources, destination)?;
+            if pending_publication {
+                let mut record = space::load(ctx.tx, destination)?;
+                record.state = crate::SpaceState::PendingPublication;
+                space::store(ctx.tx, &record)?;
+            }
+            Ok(Ok(destination))
         })
-        .await
+        .await?
+        .map_err(SdkError::CeremonyRequired)
     }
     /// Apply caller choices to a verified template before the first MLS group exists. The
     /// release document stays unchanged; the creator signs the resulting policy.

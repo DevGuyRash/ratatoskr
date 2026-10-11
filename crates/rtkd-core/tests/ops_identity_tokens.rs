@@ -9,6 +9,9 @@ use rtkd_core::{
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+#[path = "../../rtk-sdk/tests/common/release.rs"]
+#[allow(dead_code)]
+mod release;
 
 struct Executor(Arc<DispatchContext>);
 impl ApiExecutor for Executor {
@@ -53,6 +56,7 @@ pub(crate) struct Api {
     pub(crate) directory: tempfile::TempDir,
     pub(crate) runtime: Arc<EndpointRuntime>,
     pub(crate) client: LocalClient,
+    context: Arc<DispatchContext>,
     header: rtk_ipc::BearerToken,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
@@ -104,7 +108,7 @@ impl Api {
             &socket,
             nix::unistd::geteuid().as_raw(),
             tokens,
-            Arc::new(Executor(context)),
+            Arc::new(Executor(context.clone())),
             &Default::default(),
         )
         .await
@@ -118,6 +122,7 @@ impl Api {
             directory,
             runtime,
             client,
+            context,
             header: token.authorization_header(),
             stop,
             task,
@@ -572,7 +577,7 @@ impl OrderedReceipts {
             for (id, wire) in batch {
                 let space = wire.header.statement.space;
                 let epoch = sender.space_info(space).await.unwrap().epoch;
-                self.next += 1;
+                self.next = sender.space_info(space).await.unwrap().cursor.0 + 1;
                 let seq = rtk_types::Seq(self.next);
                 let context = rtk_crypto::FrankingContext {
                     sender: wire.header.statement.sender_device,
@@ -863,6 +868,211 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
             .contains(&bob.runtime.principal())
     );
     assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    alice.close().await;
+    bob.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_weakens() {
+    use rtk_types::{ConfidentialityLabel, HasOutcome};
+    let (alice, bob, mut receipts) = member_pair().await;
+    let a = alice.runtime.endpoint();
+    a.verify_client_release(release::trust(), release::update(3, a.now(), &[1, 2]), 0)
+        .await
+        .unwrap();
+    let checkpoint = a
+        .identity_facts(alice.runtime.principal())
+        .await
+        .unwrap()
+        .kt[0]
+        .checkpoint
+        .clone();
+    a.apply_kt_checkpoint(checkpoint, vec![]).await.unwrap();
+    let mut create = support_create();
+    create.template = "template.team".parse().unwrap();
+    create.history_policy = HistoryPolicy::None;
+    let source = complete(alice.call::<ops::SpaceCreate>(&create).await).space;
+    assert_eq!(
+        a.space_info(source).await.unwrap().label,
+        ConfidentialityLabel::HostConfidential
+    );
+    let thread = a.space_info(source).await.unwrap().main_thread;
+    let id = a
+        .send(rtk_sdk::Compose::new(
+            source,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "selected fork content".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    receipts.drain(a, None).await;
+    let reference = a.sent_ref(id).await.unwrap();
+    let rights = ["read", "send", "project"]
+        .into_iter()
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .collect();
+    a.publish_authority(
+        source,
+        alice.runtime.principal(),
+        rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    receipts.drain(a, None).await;
+    create.name = "selected fork".into();
+    let fork = complete(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create: create.clone(),
+                sources: vec![reference],
+            })
+            .await,
+    );
+    assert_ne!(fork.space, source);
+    assert_eq!(fork.name, "selected fork");
+    receipts.drain(a, None).await;
+    let copied = receipts
+        .log
+        .iter()
+        .rev()
+        .find(|delivery| delivery.annotation.statement.space == fork.space)
+        .unwrap()
+        .annotation
+        .statement
+        .message_ref();
+    let manifest = a.projection_manifest(copied).await.unwrap();
+    assert_eq!(manifest.statement.selection.sources, vec![reference]);
+    assert!(!manifest.statement.declassified);
+    let rtk_proto::Payload::External(value) = a.body(copied).await.unwrap().payload else {
+        panic!("derived copy");
+    };
+    let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content).unwrap();
+    assert!(
+        matches!(&content.payloads[0], rtk_proto::Payload::Text(text) if text.text == "selected fork content")
+    );
+
+    // Frontend provenance follows nested message references and unfiltered space listings.
+    let caller = ApiCaller {
+        uid: nix::unistd::geteuid().as_raw(),
+        token: alice
+            .context
+            .tokens
+            .verify_authorization(alice.header.as_str())
+            .unwrap(),
+        frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
+    };
+    for request in [
+        rtk_api::Request::MessageRead(
+            serde_json::from_value(serde_json::json!({"message": reference})).unwrap(),
+        ),
+        rtk_api::Request::ThreadList(PageRequest {
+            space: Some(source),
+            cursor: None,
+            limit: 10,
+        }),
+        rtk_api::Request::SpaceList(PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        }),
+    ] {
+        let error = rtkd_core::ops::dispatch_with_caller(
+            Some(caller),
+            request.operation(),
+            request,
+            alice.context.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.outcome(),
+            Outcome::ProhibitedCombination { .. }
+        ));
+    }
+
+    // A shorter destination freshness bound makes this label weaker; declassify is scoped
+    // to that move, and the complete immutable selection is confirmed once.
+    create.kt_max_staleness = Some(DurationMs::from_millis(1));
+    refuse(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create: create.clone(),
+                sources: vec![reference],
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let rights = ["read", "send", "project", "declassify"]
+        .into_iter()
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .collect();
+    a.publish_authority(
+        source,
+        alice.runtime.principal(),
+        rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    receipts.drain(a, None).await;
+    let proposal = proposal(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create,
+                sources: vec![reference],
+            })
+            .await,
+    );
+    let pending = a.proposal(proposal).await.unwrap();
+    let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
+        rtk_codec::from_slice(&pending.proposal.decision).unwrap()
+    else {
+        panic!("fork decision");
+    };
+    assert!(a.space_info(destination).await.is_err());
+    let confirmation = a
+        .confirm_proposal(
+            pending.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let result = alice
+        .call::<ops::Confirm>(&ConfirmRequest {
+            proposal,
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+        })
+        .await;
+    refuse(result, Outcome::DurablyQueued);
+    assert!(a.space_info(destination).await.is_ok());
+    assert!(a.proposal(proposal).await.is_err());
+    receipts.drain(a, None).await;
+    let copied = receipts
+        .log
+        .iter()
+        .rev()
+        .find(|delivery| delivery.annotation.statement.space == destination)
+        .unwrap()
+        .annotation
+        .statement
+        .message_ref();
+    assert!(
+        a.projection_manifest(copied)
+            .await
+            .unwrap()
+            .statement
+            .declassified
+    );
+    assert_eq!(a.disclosures(source, None, 10).await.unwrap().len(), 1);
     alice.close().await;
     bob.close().await;
 }

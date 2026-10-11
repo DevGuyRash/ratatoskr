@@ -143,11 +143,19 @@ pub async fn dispatch_with_caller(
         if let Some(frontend) = caller.frontend {
             let arguments =
                 serde_json::to_value(&request).map_err(|_| Error::malformed("request"))?;
-            if let Some(space) = arguments
-                .get("arguments")
-                .and_then(|args| args.get("space"))
-                .and_then(|value| serde_json::from_value::<rtk_types::SpaceId>(value.clone()).ok())
-            {
+            let mut spaces = std::collections::BTreeSet::new();
+            referenced_spaces(&arguments, &mut spaces);
+            if operation == OperationId::SpaceList && spaces.is_empty() {
+                spaces.extend(
+                    scoped
+                        .endpoint()?
+                        .endpoint()
+                        .spaces()
+                        .await
+                        .map_err(domain)?,
+                );
+            }
+            for space in spaces {
                 frontend.require_space(
                     scoped
                         .endpoint()?
@@ -163,6 +171,40 @@ pub async fn dispatch_with_caller(
     } else {
         context
     };
+    if let Request::Confirm(input) = &request
+        && input.confirmation.is_some()
+    {
+        let endpoint = context.endpoint()?;
+        let proposal = endpoint
+            .endpoint()
+            .proposal(input.proposal)
+            .await
+            .map_err(domain)?;
+        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
+            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?
+        {
+            let confirmation = input
+                .confirmation
+                .as_ref()
+                .ok_or_else(|| Error::malformed("fork confirmation"))?
+                .decode()
+                .map_err(domain)?;
+            endpoint
+                .endpoint()
+                .approve_with_ceremony(input.proposal, confirmation)
+                .await
+                .map_err(domain)?;
+            if let Ok(client) = endpoint.sequencer().await {
+                endpoint
+                    .endpoint()
+                    .publish_space(&client, destination)
+                    .await
+                    .map_err(domain)?;
+                client.flush();
+            }
+            return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+        }
+    }
     use OperationId::*;
     match operation {
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
@@ -256,6 +298,27 @@ pub async fn dispatch_with_caller(
         Evidence | Explain | Preflight | Rehearse | Pair => {
             diagnostics::dispatch(operation, request, context).await
         }
+    }
+}
+
+fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_types::SpaceId>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if name == "space"
+                    && let Ok(space) = serde_json::from_value::<rtk_types::SpaceId>(value.clone())
+                {
+                    spaces.insert(space);
+                }
+                referenced_spaces(value, spaces);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                referenced_spaces(item, spaces);
+            }
+        }
+        _ => {}
     }
 }
 

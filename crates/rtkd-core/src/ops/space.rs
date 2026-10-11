@@ -277,20 +277,43 @@ pub async fn dispatch(
             }
         }
         (OperationId::SpaceFork, Request::SpaceFork(input)) => {
-            // The immutable selection is prepared before a destination is materialized.
             let template = template_for(&endpoint, &input.create.template)?;
             let options = creation_options(&endpoint, input.create).await?;
-            let proposal = endpoint
+            let client = endpoint.sequencer().await.ok();
+            let space = match endpoint
                 .endpoint()
-                .prepare_space_fork(input.sources, template, options)
+                .fork_space(input.sources, template, options, client.is_some())
                 .await
-                .map_err(domain)?;
-            crate::api::reported(
+            {
+                Ok(space) => space,
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::CeremonyRequired,
+                        Some(proposal),
+                        Some(
+                            "PRD §6.6, §6.9, §20.1 CER-4: approve declassification to the weaker destination",
+                        ),
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            if let Some(client) = client {
+                endpoint
+                    .endpoint()
+                    .publish_space(&client, space)
+                    .await
+                    .map_err(domain)?;
+                client.flush();
+            }
+            crate::api::completed(
                 operation,
-                Outcome::CeremonyRequired,
-                Some(proposal),
-                Some(
-                    "PRD §6.6, §7.9 and §6.9: projection requires scoped export authority and approval",
+                view(
+                    &endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?,
                 ),
             )
         }

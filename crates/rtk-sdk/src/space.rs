@@ -1533,7 +1533,7 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
         Some(snapshot) => (snapshot.epoch, snapshot.members),
         None => (0, Vec::new()),
     };
-    let label = earned_label(ctx, &record, &roster, epoch)?;
+    let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
     let (shown_label, label_text) = match &record.group.membership {
         MembershipLock::BridgedPair {
             bridge,
@@ -1578,9 +1578,10 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
 /// over the roster it holds, its KT view and its release trust. Admission is host-independent
 /// by construction (each invitee signs its own join-consent for a principal-held key, §4.3);
 /// a device admitted by org enrollment counts as enrolled by a party that may be the host.
-fn earned_label(
+pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
-    record: &SpaceRecord,
+    space: SpaceId,
+    policy: &SpacePolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
@@ -1601,7 +1602,7 @@ fn earned_label(
             ),
         })
         .collect();
-    let inventories = crate::gateway_inventory::records(ctx, record.space)?;
+    let inventories = crate::gateway_inventory::records(ctx, space)?;
     let plaintext_services = inventories
         .iter()
         .flat_map(|i| {
@@ -1618,22 +1619,21 @@ fn earned_label(
         .flat_map(|i| i.statement.host_parties.iter().cloned())
         .collect();
     let inputs = rtk_labels::LabelInputs {
-        broker_readable: record.policy.policy.confidentiality == Confidentiality::Transparent,
+        broker_readable: policy.policy.confidentiality == Confidentiality::Transparent,
         admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,
         join_links: Vec::new(),
         roster,
         plaintext_services,
         host_parties,
         standing_host_readable_paths: Vec::new(),
-        host_readable_exports_enabled: record
-            .policy
+        host_readable_exports_enabled: policy
             .authority
             .values()
             .any(|s| s.statement.rules.host_exports),
         kt: rtk_labels::labels::KtStatus {
             head_at: marks.kt_at,
-            max_staleness: record.policy.kt_max_staleness,
-            required_witnesses: record.policy.witness_k,
+            max_staleness: policy.kt_max_staleness,
+            required_witnesses: policy.witness_k,
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,

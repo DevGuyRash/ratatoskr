@@ -1487,6 +1487,55 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::TypedDecision::SpaceFork {
+                sources,
+                destination,
+                policy,
+                group,
+            } = crate::ceremony::decision(&pending)?
+            {
+                let principal = ctx.principal()?;
+                if pending.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                let devices = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(Outcome::NotAdmitted)?
+                    .device_set(ctx.now)?;
+                crate::ceremony::complete(
+                    &pending,
+                    &confirmation,
+                    &devices,
+                    crate::ceremony::Separation::Required,
+                    ctx.now,
+                )?;
+                let planned: space::ProposedSpace = ctx
+                    .tx
+                    .get("prepared-space-fork", proposal.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                if planned.space != destination
+                    || planned.policy != *policy
+                    || planned.group != group
+                {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                space::materialize(ctx, planned)?;
+                let id = crate::derivation::seed_fork(ctx, sources, destination)?;
+                if ctx
+                    .tx
+                    .get::<bool>("prepared-fork-publication", proposal.as_bytes())?
+                    .unwrap_or(false)
+                {
+                    let mut record = space::load(ctx.tx, destination)?;
+                    record.state = crate::SpaceState::PendingPublication;
+                    space::store(ctx.tx, &record)?;
+                }
+                ctx.tx
+                    .delete("prepared-fork-publication", proposal.as_bytes())?;
+                ctx.tx.delete("prepared-space-fork", proposal.as_bytes())?;
+                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                return Ok(id);
+            }
             let crate::ceremony::TypedDecision::HumanApproval(decision) =
                 crate::ceremony::decision(&pending)?
             else {

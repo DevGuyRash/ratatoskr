@@ -991,6 +991,15 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if let Some(entry) = &next
+            && let Some(carrier) = ctx
+                .tx
+                .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?
+            && !load(ctx.tx, carrier)?
+                .is_some_and(|entry| matches!(entry.state, EntryState::Accepted { .. }))
+        {
+            continue;
+        }
         if record.state == space::SpaceState::Leaving {
             let leave = ctx.tx.get::<OutboxId>(
                 "outgoing-space-leave",
