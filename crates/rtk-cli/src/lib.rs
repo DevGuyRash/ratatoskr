@@ -1017,4 +1017,30 @@ mod tests {
         );
         stream_server.await.unwrap();
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stream_cannot_publish_a_response_after_its_end_event() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let value = reported(OperationId::StateWatch, Outcome::NotFound, None);
+        let body = format!("event: end\ndata: {{}}\n\nevent: response\ndata: {value}\n\n");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+        let client = SurfaceClient::new(&path, nix::unistd::geteuid().as_raw(), "Bearer test");
+        let mut seen = 0;
+        let result = client.call_stream_to(rtk_api::ops::StateWatch::spec(),
+            br#"{"space":"space:aaaaaaaaaaaaaaaaaaaaaaaaaa","register":"status","after":null,"limit":1}"#,
+            Duration::from_secs(30), async |_| { seen += 1; Ok(()) }).await;
+        assert_eq!(result, Err(SurfaceError::OutcomeUnknown));
+        assert_eq!(seen, 0);
+        server.await.unwrap();
+    }
 }
