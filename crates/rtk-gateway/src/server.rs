@@ -131,7 +131,7 @@ impl Gateway {
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
                     let (socket,_)=match accepted {
                         Ok(value)=>value,
-                        Err(error) if retryable_accept(error.kind()) => {
+                        Err(error) if retryable_accept(&error) => {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         }
@@ -260,7 +260,7 @@ impl Gateway {
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::from(Outcome::Malformed))?
         .to_bytes();
-        let authenticated = self
+        let mut authenticated = self
             .auth
             .authenticate(
                 parts.method.clone(),
@@ -731,15 +731,12 @@ impl Gateway {
         ))
     }
 }
-fn retryable_accept(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::Interrupted
-            | ErrorKind::WouldBlock
-            | ErrorKind::TimedOut
-    )
+fn retryable_accept(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    !matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported)
+        && !error.raw_os_error().is_some_and(|code| {
+            [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK].iter().any(|errno| code == *errno as i32)
+        })
 }
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
@@ -759,9 +756,16 @@ mod tests {
             ErrorKind::WouldBlock,
             ErrorKind::TimedOut,
         ] {
-            assert!(retryable_accept(kind));
+            assert!(retryable_accept(&std::io::Error::from(kind)));
         }
-        assert!(!retryable_accept(ErrorKind::InvalidInput));
+        assert!(!retryable_accept(&std::io::Error::from(ErrorKind::InvalidInput)));
+        for errno in [nix::errno::Errno::EPROTO, nix::errno::Errno::EMFILE,
+            nix::errno::Errno::ENFILE, nix::errno::Errno::ENOBUFS, nix::errno::Errno::ENOMEM] {
+            assert!(retryable_accept(&std::io::Error::from_raw_os_error(errno as i32)));
+        }
+        for errno in [nix::errno::Errno::EBADF, nix::errno::Errno::EINVAL, nix::errno::Errno::ENOTSOCK] {
+            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(errno as i32)));
+        }
     }
 }
 fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
