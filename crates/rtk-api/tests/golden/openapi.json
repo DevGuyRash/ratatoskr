@@ -19778,7 +19778,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.answer/2"
+                          "const": "cli.json.consent.answer/3"
                         }
                       }
                     }
@@ -19803,7 +19803,7 @@
         },
         "summary": "Answer an airlock ask with the canonical controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.answer/2",
+        "x-rtk-json-capability": "cli.json.consent.answer/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19813,6 +19813,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -19930,7 +19931,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.bridge-opt-in/2"
+                          "const": "cli.json.consent.bridge-opt-in/3"
                         }
                       }
                     }
@@ -19955,7 +19956,7 @@
         },
         "summary": "Opt into a named bridge under controller threshold and expiry rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in/2",
+        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19965,6 +19966,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20082,7 +20084,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.derivative-relax/2"
+                          "const": "cli.json.consent.derivative-relax/3"
                         }
                       }
                     }
@@ -20107,7 +20109,7 @@
         },
         "summary": "Authorize a relaxation for future derivatives only.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.derivative-relax/2",
+        "x-rtk-json-capability": "cli.json.consent.derivative-relax/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20117,6 +20119,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20378,7 +20381,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.loosen/2"
+                          "const": "cli.json.consent.loosen/3"
                         }
                       }
                     }
@@ -20403,7 +20406,7 @@
         },
         "summary": "Apply a controller-signed consent loosening through ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.loosen/2",
+        "x-rtk-json-capability": "cli.json.consent.loosen/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20413,6 +20416,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20530,7 +20534,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.narrow/3"
+                          "const": "cli.json.consent.narrow/4"
                         }
                       }
                     }
@@ -20555,7 +20559,7 @@
         },
         "summary": "Ask the endpoint to sign and apply a monotone consent narrowing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.narrow/3",
+        "x-rtk-json-capability": "cli.json.consent.narrow/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20565,6 +20569,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20682,7 +20687,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.replace/2"
+                          "const": "cli.json.consent.replace/3"
                         }
                       }
                     }
@@ -20707,7 +20712,7 @@
         },
         "summary": "Compare-and-set a controller consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.replace/2",
+        "x-rtk-json-capability": "cli.json.consent.replace/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20717,6 +20722,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20834,7 +20840,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.withdraw/3"
+                          "const": "cli.json.consent.withdraw/4"
                         }
                       }
                     }
@@ -20859,7 +20865,7 @@
         },
         "summary": "Withdraw future consent without claiming recall of previous disclosures.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.withdraw/3",
+        "x-rtk-json-capability": "cli.json.consent.withdraw/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20869,6 +20875,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20986,7 +20993,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.change/2"
+                          "const": "cli.json.controller.change/3"
                         }
                       }
                     }
@@ -21011,7 +21018,7 @@
         },
         "summary": "Propose or commit a threshold-verified controller-set change.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.change/2",
+        "x-rtk-json-capability": "cli.json.controller.change/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21021,6 +21028,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -21282,7 +21290,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.revert/2"
+                          "const": "cli.json.controller.revert/3"
                         }
                       }
                     }
@@ -21307,7 +21315,7 @@
         },
         "summary": "Revert a suspect controller range under recovery policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.revert/2",
+        "x-rtk-json-capability": "cli.json.controller.revert/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21317,6 +21325,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -21434,7 +21443,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.veto/2"
+                          "const": "cli.json.controller.veto/3"
                         }
                       }
                     }
@@ -21459,7 +21468,7 @@
         },
         "summary": "Veto a pending controller change with the canonical statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.veto/2",
+        "x-rtk-json-capability": "cli.json.controller.veto/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21469,6 +21478,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -24399,7 +24409,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.revoke/2"
+                          "const": "cli.json.grant.revoke/3"
                         }
                       }
                     }
@@ -24424,7 +24434,7 @@
         },
         "summary": "Revoke a grant journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.revoke/2",
+        "x-rtk-json-capability": "cli.json.grant.revoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24434,6 +24444,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -25942,7 +25953,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join.approve/2"
+                          "const": "cli.json.join.approve/3"
                         }
                       }
                     }
@@ -25967,7 +25978,7 @@
         },
         "summary": "Decide a pending join request through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join.approve/2",
+        "x-rtk-json-capability": "cli.json.join.approve/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -25977,6 +25988,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -32521,7 +32533,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.create/2"
+                          "const": "cli.json.role.create/3"
                         }
                       }
                     }
@@ -32546,7 +32558,7 @@
         },
         "summary": "Create a sequenced role document.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.create/2",
+        "x-rtk-json-capability": "cli.json.role.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -32556,6 +32568,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -32673,7 +32686,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.edit/2"
+                          "const": "cli.json.role.edit/3"
                         }
                       }
                     }
@@ -32698,7 +32711,7 @@
         },
         "summary": "Replace a role at the expected generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.edit/2",
+        "x-rtk-json-capability": "cli.json.role.edit/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -32708,6 +32721,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -33113,7 +33127,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.replace-authority/2"
+                          "const": "cli.json.role.replace-authority/3"
                         }
                       }
                     }
@@ -33138,7 +33152,7 @@
         },
         "summary": "Replace effective authority under governance checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.replace-authority/2",
+        "x-rtk-json-capability": "cli.json.role.replace-authority/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -33148,6 +33162,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",

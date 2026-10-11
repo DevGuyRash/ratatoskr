@@ -4043,7 +4043,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join.approve/2:request",
+      "$id": "urn:ratatoskr:cli.json.join.approve/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Approve or decline a pending join request with any required ceremony.",
@@ -10581,7 +10581,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10704,7 +10704,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -10827,7 +10827,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
@@ -11055,7 +11055,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.revoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.grant.revoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Revoke an identified grant reference, not an exposed bearer value.",
@@ -11624,7 +11624,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.narrow/3:request",
+      "$id": "urn:ratatoskr:cli.json.consent.narrow/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
@@ -11679,7 +11679,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.loosen/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.loosen/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -11725,7 +11725,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.replace/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.replace/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -11771,7 +11771,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12192,7 +12192,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.withdraw/3:request",
+      "$id": "urn:ratatoskr:cli.json.consent.withdraw/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Intent for the authenticated principal's endpoint to sign. Rule indices refer to\n`base_version`; the endpoint merges concurrent narrowings and checks monotonicity.",
@@ -12247,7 +12247,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.answer/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.answer/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12293,7 +12293,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/2:request",
+      "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12378,7 +12378,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.change/2:request",
+      "$id": "urn:ratatoskr:cli.json.controller.change/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12424,7 +12424,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.veto/2:request",
+      "$id": "urn:ratatoskr:cli.json.controller.veto/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
@@ -12470,7 +12470,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.controller.revert/2:request",
+      "$id": "urn:ratatoskr:cli.json.controller.revert/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",

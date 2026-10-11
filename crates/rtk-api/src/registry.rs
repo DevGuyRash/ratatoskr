@@ -241,7 +241,10 @@ impl OperationSpec {
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             _ => {}
         }
-        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon | Interrupt) {
+        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon | Interrupt
+            | RoleCreate | RoleEdit | RoleReplaceAuthority | GrantRevoke | JoinApprove
+            | ConsentNarrow | ConsentWithdraw | ConsentLoosen | ConsentReplace | ConsentBridgeOptIn
+            | ConsentAnswer | ConsentDerivativeRelax | ControllerChange | ControllerVeto | ControllerRevert) {
             result.push(F::DurablyQueued);
         }
         if matches!(self.id, MessageSend | MessageEdit) {
@@ -565,7 +568,7 @@ catalogue! {
     Dm: "dm", 2, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
-    JoinApprove: "join.approve", 2, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
+    JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
     MessageSend: "message.send", 5, MessageSendRequest => SendResult, Send, false, "Send prose with replies, quotes, mentions, locators and attachments.";
     MessageRead: "message.read", 2, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates.";
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
@@ -597,24 +600,24 @@ catalogue! {
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
-    RoleCreate: "role.create", 2, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document.";
-    RoleEdit: "role.edit", 2, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation.";
-    RoleReplaceAuthority: "role.replace-authority", 2, RoleWriteRequest => RoleView, Identity, false, "Replace effective authority under governance checks.";
+    RoleCreate: "role.create", 3, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document.";
+    RoleEdit: "role.edit", 3, RoleWriteRequest => RoleView, Identity, false, "Replace a role at the expected generation.";
+    RoleReplaceAuthority: "role.replace-authority", 3, RoleWriteRequest => RoleView, Identity, false, "Replace effective authority under governance checks.";
     GrantIssue: "grant.issue", 2, GrantRequest => GrantView, Identity, false, "Issue a scoped grant; credentials never appear in JSON.";
-    GrantRevoke: "grant.revoke", 2, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
+    GrantRevoke: "grant.revoke", 3, GrantRevokeRequest => Committed, Identity, false, "Revoke a grant journal-first.";
     GrantList: "grant.list", 2, PageRequest => Page<GrantView>, Read, false, "List authorized grant metadata.";
     ConsentList: "consent.list", 2, ConsentRequest => ConsentView, Read, false, "Read a visible signed consent manifest.";
-    ConsentNarrow: "consent.narrow", 3, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
-    ConsentLoosen: "consent.loosen", 2, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
-    ConsentReplace: "consent.replace", 2, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
-    ConsentBridgeOptIn: "consent.bridge-opt-in", 2, ControllerStatementRequest => Committed, Identity, false, "Opt into a named bridge under controller threshold and expiry rules.";
-    ConsentWithdraw: "consent.withdraw", 3, ConsentNarrowRequest => Committed, Identity, false, "Withdraw future consent without claiming recall of previous disclosures.";
-    ConsentAnswer: "consent.answer", 2, ControllerStatementRequest => Committed, Identity, false, "Answer an airlock ask with the canonical controller statement.";
-    ConsentDerivativeRelax: "consent.derivative-relax", 2, ControllerStatementRequest => Committed, Identity, false, "Authorize a relaxation for future derivatives only.";
+    ConsentNarrow: "consent.narrow", 4, ConsentNarrowRequest => Committed, Identity, false, "Ask the endpoint to sign and apply a monotone consent narrowing.";
+    ConsentLoosen: "consent.loosen", 3, ControllerStatementRequest => Committed, Identity, false, "Apply a controller-signed consent loosening through ceremony.";
+    ConsentReplace: "consent.replace", 3, ControllerStatementRequest => Committed, Identity, false, "Compare-and-set a controller consent manifest.";
+    ConsentBridgeOptIn: "consent.bridge-opt-in", 3, ControllerStatementRequest => Committed, Identity, false, "Opt into a named bridge under controller threshold and expiry rules.";
+    ConsentWithdraw: "consent.withdraw", 4, ConsentNarrowRequest => Committed, Identity, false, "Withdraw future consent without claiming recall of previous disclosures.";
+    ConsentAnswer: "consent.answer", 3, ControllerStatementRequest => Committed, Identity, false, "Answer an airlock ask with the canonical controller statement.";
+    ConsentDerivativeRelax: "consent.derivative-relax", 3, ControllerStatementRequest => Committed, Identity, false, "Authorize a relaxation for future derivatives only.";
     ControllerGet: "controller.get", 2, PrincipalRequest => ControllerView, Read, false, "Read public controller keys, thresholds and pending proposals.";
-    ControllerChange: "controller.change", 2, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
-    ControllerVeto: "controller.veto", 2, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
-    ControllerRevert: "controller.revert", 2, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
+    ControllerChange: "controller.change", 3, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
+    ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
+    ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     LinkCreate: "link.create", 2, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
     LinkGet: "link.get", 2, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 2, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";

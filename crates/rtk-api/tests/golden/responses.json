@@ -407,7 +407,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.answer/2"
+    "schema": "cli.json.consent.answer/3"
   },
   "consent.bridge-opt-in": {
     "operation": "consent.bridge-opt-in",
@@ -418,7 +418,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.bridge-opt-in/2"
+    "schema": "cli.json.consent.bridge-opt-in/3"
   },
   "consent.derivative-relax": {
     "operation": "consent.derivative-relax",
@@ -429,7 +429,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.derivative-relax/2"
+    "schema": "cli.json.consent.derivative-relax/3"
   },
   "consent.list": {
     "operation": "consent.list",
@@ -450,7 +450,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.loosen/2"
+    "schema": "cli.json.consent.loosen/3"
   },
   "consent.narrow": {
     "operation": "consent.narrow",
@@ -461,7 +461,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.narrow/3"
+    "schema": "cli.json.consent.narrow/4"
   },
   "consent.replace": {
     "operation": "consent.replace",
@@ -472,7 +472,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.replace/2"
+    "schema": "cli.json.consent.replace/3"
   },
   "consent.withdraw": {
     "operation": "consent.withdraw",
@@ -483,7 +483,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.withdraw/3"
+    "schema": "cli.json.consent.withdraw/4"
   },
   "controller.change": {
     "operation": "controller.change",
@@ -494,7 +494,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.change/2"
+    "schema": "cli.json.controller.change/3"
   },
   "controller.get": {
     "operation": "controller.get",
@@ -518,7 +518,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.revert/2"
+    "schema": "cli.json.controller.revert/3"
   },
   "controller.veto": {
     "operation": "controller.veto",
@@ -529,7 +529,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.veto/2"
+    "schema": "cli.json.controller.veto/3"
   },
   "daemon.start": {
     "operation": "daemon.start",
@@ -7007,7 +7007,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.grant.revoke/2"
+    "schema": "cli.json.grant.revoke/3"
   },
   "handle.issue": {
     "operation": "handle.issue",
@@ -7192,7 +7192,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join.approve/2"
+    "schema": "cli.json.join.approve/3"
   },
   "key.bind": {
     "operation": "key.bind",
@@ -8156,7 +8156,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/2"
+    "schema": "cli.json.role.create/3"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8174,7 +8174,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/2"
+    "schema": "cli.json.role.edit/3"
   },
   "role.get": {
     "operation": "role.get",
@@ -8233,7 +8233,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/2"
+    "schema": "cli.json.role.replace-authority/3"
   },
   "run": {
     "operation": "run",
