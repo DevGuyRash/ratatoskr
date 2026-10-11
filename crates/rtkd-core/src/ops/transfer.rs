@@ -451,6 +451,8 @@ async fn import(
     let endpoint = context.endpoint()?;
     let mut qr = None;
     let mut qr_failed = false;
+    let mut qr_started = None;
+    let mut qr_uploads = Vec::new();
     let mut result = rtk_api::dto::BundleResult {
         accepted: 0,
         history: 0,
@@ -461,11 +463,6 @@ async fn import(
     for upload in input.uploads {
         staged.push((upload, load_meta(context, upload).await?));
     }
-    let earliest = staged
-        .iter()
-        .filter_map(|(_, meta)| meta.as_ref().map(|meta| meta.created_at))
-        .min()
-        .unwrap_or_else(created_at);
     let now = created_at();
     for (upload, meta) in &staged {
         let Some(meta) = meta else {
@@ -491,11 +488,13 @@ async fn import(
                         continue;
                     }
                 };
+                qr_uploads.push(*upload);
                 if qr_failed {
                     continue;
                 }
+                let started = qr_started.get_or_insert(meta.created_at);
                 let assembly =
-                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, earliest));
+                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, *started));
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
@@ -522,13 +521,21 @@ async fn import(
             }
         }
     }
+    let qr_timed_out = qr_started.is_some_and(|started| {
+        now.saturating_since(started) > rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT
+    });
     if qr.is_some() {
         result.rejected += 1;
-        result.outcomes.push(Outcome::Malformed);
+        result.outcomes.push(if qr_timed_out {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleReassemblyTimeout,
+            }
+        } else {
+            Outcome::Malformed
+        });
     }
-    if qr_failed && now.saturating_since(earliest) > rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT
-    {
-        for (upload, _) in staged {
+    if qr_timed_out {
+        for upload in qr_uploads {
             let (data, _) = paths(context, upload)?;
             if let Some(directory) = data.parent() {
                 match tokio::fs::remove_dir_all(directory).await {

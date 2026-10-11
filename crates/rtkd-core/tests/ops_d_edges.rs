@@ -180,6 +180,36 @@ async fn bundle_import_reports_bad_and_incomplete_transfers_without_losing_other
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundle_import_rejects_an_incomplete_qr_sequence() {
+    let daemon = Daemon::start().await;
+    let upload = TransferId([102; 16]);
+    let part = rtk_proto::QrPart::new([103; 16], 0, 2, b"first part".to_vec())
+        .unwrap()
+        .encode()
+        .unwrap();
+    completed(
+        daemon
+            .call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload,
+                offset: 0,
+                data: part,
+                complete: true,
+            })
+            .await,
+    );
+    let report = completed(
+        daemon
+            .call::<ops::BundleImport>(&BundleImportRequest {
+                uploads: vec![upload],
+            })
+            .await,
+    );
+    assert_eq!(report.accepted, 0);
+    assert_eq!(report.rejected, 1);
+    assert_eq!(report.outcomes, vec![Outcome::Malformed]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write() {
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
