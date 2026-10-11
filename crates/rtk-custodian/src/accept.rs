@@ -41,6 +41,23 @@ fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
     })
 }
 
+/// Apply the creator's signed ceiling to the anchored lineage before allocating releases.
+/// Existing slices must be reconciled explicitly after a reduction; only a new, unsliced
+/// lineage can resume immediately. No policy can raise an existing lineage's ceiling.
+pub(crate) fn apply_policy_cap(
+    ledger: &mut LeakageLedger,
+    policy: &UsePolicy,
+    new_lineage: bool,
+) -> Result<()> {
+    if let Some(cap) = policy.q_l {
+        ledger.lower_cap(cap)?;
+        if new_lineage && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
+            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
+        }
+    }
+    Ok(())
+}
+
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
@@ -204,6 +221,7 @@ impl Custodian {
                     Ok(commands)
                 },
                 |txn, durable, grants| {
+                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     let version = version_id(policy.handle, policy.generation);
                     if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
@@ -270,12 +288,13 @@ impl Custodian {
                             policy.lineage,
                             entropy,
                             defaults::RESIDUAL_SECURITY_MARGIN_BITS,
-                            None,
+                            policy.q_l,
                         )?);
                     }
                     let ledger = ledgers
                         .get_mut(&policy.lineage)
                         .ok_or_else(|| Error::failed("lineage ledger"))?;
+                    apply_policy_cap(ledger, &policy, new_lineage)?;
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {
                             // A relayed child holds exactly the bits its relayer transferred.

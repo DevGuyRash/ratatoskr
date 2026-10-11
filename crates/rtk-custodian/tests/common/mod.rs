@@ -375,6 +375,7 @@ pub fn policy(
         high_value: false,
         require_charged: false,
         require_attested: false,
+        q_l: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }

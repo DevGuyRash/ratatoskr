@@ -707,6 +707,7 @@ impl Custodian {
                 },
                 |txn, durable, grants| {
                     let fp = Fingerprint::from_hmac(fingerprint);
+                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let mut verifier = txn
                         .verifier
                         .take()
@@ -721,6 +722,10 @@ impl Custodian {
                         now,
                     )?;
                     txn.verifier = Some(verifier);
+                    if let Some(ledger) = txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                    {
+                        crate::accept::apply_policy_cap(ledger, policy, new_lineage)?;
+                    }
                     if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
                         (&result, &staged)
                     {

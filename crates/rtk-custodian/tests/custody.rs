@@ -29,6 +29,65 @@ fn token_clause(destination: rtk_secrets::policy::Destination) -> UseClause {
     )
 }
 
+#[tokio::test]
+async fn owner_ceiling_survives_activation_delivery_and_restart_and_never_rises() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let mut first = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(api())],
+        None,
+        env.now(),
+    );
+    first.q_l = Some(16);
+    import(&custodian, &creator, &first, &value, env.now()).await;
+    assert_eq!(custodian.explain(first.handle).await.unwrap().cap, 16);
+
+    // Registering the same value under a new handle must keep and narrow its lineage,
+    // including the cap already committed by the first import.
+    let mut second = first.clone();
+    second.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    second.q_l = Some(8);
+    import(&custodian, &creator, &second, &value, env.now()).await;
+    assert_eq!(custodian.explain(first.handle).await.unwrap().cap, 8);
+    assert_eq!(custodian.explain(second.handle).await.unwrap().cap, 8);
+
+    let mut wider = first.clone();
+    wider.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let request = creator.request(&wider, IngestOrigin::Import, key, value.len(), env.now());
+    assert_eq!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value.clone()))
+            .await,
+        IngestAnswer::Refused(Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL
+        })
+    );
+    assert_eq!(custodian.explain(first.handle).await.unwrap().cap, 8);
+    drop(custodian);
+    let reopened = env.open().await;
+    assert_eq!(reopened.explain(first.handle).await.unwrap().cap, 8);
+    assert_eq!(reopened.explain(second.handle).await.unwrap().cap, 8);
+
+    // A declaration never rehabilitates low-entropy material beyond H - M.
+    let mut low = first;
+    low.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    low.lineage = rtk_types::LineageId::from_bytes(random16());
+    let low_value = Zeroizing::new(vec![b'a'; 32]);
+    let request = creator.request(&low, IngestOrigin::Import, key, low_value.len(), env.now());
+    assert_eq!(
+        reopened.put(&creator.context(), request, low_value).await,
+        IngestAnswer::Refused(Outcome::BoundViolated {
+            parameter: rtk_types::Param::QL
+        })
+    );
+}
+
 fn api() -> rtk_secrets::policy::Destination {
     rtk_secrets::policy::Destination::Origin {
         origin: "https://api.acme.test".into(),
