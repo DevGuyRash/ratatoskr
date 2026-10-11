@@ -303,6 +303,15 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
+                crate::reputation::apply_response(
+                    ctx,
+                    message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::gateway_inventory::CONTROL => {
                 crate::gateway_inventory::apply(
                     ctx,
@@ -532,6 +541,22 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        // A live replacement is also a notice. Cancellation uses an expired,
+                        // empty payload, so it removes the old pin without creating another.
+                        if notice.expiry > ctx.now && record.policy.holds(sender, "notice:post") {
+                            ctx.tx.put_with_secret(
+                                kind::NOTICE,
+                                &seq_key(record.space, message.seq),
+                                &NoticeRecord {
+                                    message,
+                                    author: sender,
+                                    scope: notice.scope.clone(),
+                                    expiry: notice.expiry,
+                                    cancelled: false,
+                                },
+                                Some(notice.text.as_bytes()),
+                            )?;
+                        }
                     }
                 }
                 Some(_) => {}
@@ -1184,57 +1209,23 @@ impl Endpoint {
         spec: RequestSpec,
         budget: Option<rtk_proto::BudgetClaim>,
     ) -> Result<(OutboxId, RequestId)> {
+        self.run_changed(move |ctx| queue_request(ctx, spec, budget))
+            .await
+    }
+
+    /// Bind a typed request to a surface retry key in the same transaction as its outbox row.
+    pub async fn request_idempotent(
+        &self,
+        spec: RequestSpec,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
-            let descriptor = ctx.inner.registry.resolve(&spec.op);
-            if spec.deadline <= ctx.now {
-                return Err(SdkError::Outcome(Outcome::TimedOut));
-            }
-            let request_id = ctx
-                .delegate
-                .as_ref()
-                .and_then(|d| d.typed_request)
-                .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
-            let parent = match spec.parent {
-                None => None,
-                Some(parent) => {
-                    let held = crate::request::load(ctx.tx, spec.space, parent)?
-                        .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                    Some((
-                        parent,
-                        held.header.statement.ancestry_digest,
-                        held.header.statement.hop_count,
-                    ))
-                }
-            };
-            let external = matches!(
-                descriptor.effect_class,
-                rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3
-            );
-            let effect_key = external.then(|| EffectKey::generate(&mut *ctx.rng));
-            outbox::check_effect_key(Some(descriptor.effect_class), effect_key.is_some())?;
-            let mut compose = Compose::new(
-                spec.space,
-                spec.thread,
-                Payload::Request(RequestPayload {
-                    op: spec.op.clone(),
-                    args: spec.args,
-                    deadline: spec.deadline,
-                }),
-            );
-            compose.budget_claim = budget;
-            compose.audience = spec.audience;
-            compose.wake = spec.wake;
-            compose.wake_targets = spec.wake_targets;
-            compose.request = Some(RequestHeader {
-                request_id,
-                parent,
-                op_class: descriptor.op_class,
-                effect_class: Some(descriptor.effect_class),
-                capability: Some(spec.capability),
-                effect_key,
-            });
-            let id = outbox::queue(ctx, compose)?;
-            Ok((id, request_id))
+            let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
+                queue_request(ctx, spec, None).map(|(id, _)| id)
+            })?;
+            let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            Ok((id, entry.meta.request_id))
         })
         .await
     }
@@ -1365,6 +1356,57 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// Read a register's sequenced write references without decrypting unrelated history.
+    /// Each returned reference still requires the current retention and read gates at use.
+    pub async fn register_history_refs(
+        &self,
+        space: SpaceId,
+        register: String,
+        after: Option<Seq>,
+        limit: usize,
+    ) -> Result<Vec<MessageRef>> {
+        if register.is_empty() || register.len() > 256 || !(1..=257).contains(&limit) {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::NotVisible.into());
+            }
+            let mut cursor = after.map(|seq| seq_key(space, seq));
+            let mut refs = Vec::new();
+            loop {
+                let rows = ctx.tx.scan_after::<String>(
+                    kind::REGISTER_INDEX,
+                    space.as_bytes(),
+                    cursor.as_deref(),
+                    256,
+                )?;
+                if rows.is_empty() {
+                    return Ok(refs);
+                }
+                for (key, name) in rows {
+                    cursor = Some(key.clone());
+                    if name != register {
+                        continue;
+                    }
+                    let seq = Seq(u64::from_be_bytes(
+                        key.get(16..24)
+                            .and_then(|bytes| bytes.try_into().ok())
+                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                    ));
+                    if let Some(held) = receive::message(ctx.tx, space, seq)? {
+                        refs.push(held.reference());
+                        if refs.len() == limit {
+                            return Ok(refs);
+                        }
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
@@ -1604,6 +1646,24 @@ impl Endpoint {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            if change == StateChange::Renew {
+                let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                if claim.device != ctx.inner.device
+                    || claim.principal != ctx.principal()?
+                    || claim.generation != generation
+                    || claim.at.saturating_add(crate::effect::CLAIM_LEASE) <= ctx.now
+                    || held.deadline <= ctx.now
+                    || held.result.is_some()
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                if !space::load(ctx.tx, space)?
+                    .policy
+                    .holds(ctx.principal()?, "claim")
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
             }
             // A claim is the first step toward executing: never on a request whose content
             // is burned, or whose trigger elapsed (it burns here first).
@@ -2505,4 +2565,61 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }
         Err(error) => return Err(error.into()),
     })
+}
+
+fn queue_request(
+    ctx: &mut Ctx<'_>,
+    spec: RequestSpec,
+    budget: Option<rtk_proto::BudgetClaim>,
+) -> Result<(OutboxId, RequestId)> {
+    let descriptor = ctx.inner.registry.resolve(&spec.op);
+    if spec.deadline <= ctx.now {
+        return Err(SdkError::Outcome(Outcome::TimedOut));
+    }
+    let request_id = ctx
+        .delegate
+        .as_ref()
+        .and_then(|d| d.typed_request)
+        .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
+    let parent = match spec.parent {
+        None => None,
+        Some(parent) => {
+            let held = crate::request::load(ctx.tx, spec.space, parent)?
+                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            Some((
+                parent,
+                held.header.statement.ancestry_digest,
+                held.header.statement.hop_count,
+            ))
+        }
+    };
+    let external = matches!(
+        descriptor.effect_class,
+        rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3
+    );
+    let effect_key = external.then(|| EffectKey::generate(&mut *ctx.rng));
+    outbox::check_effect_key(Some(descriptor.effect_class), effect_key.is_some())?;
+    let mut compose = Compose::new(
+        spec.space,
+        spec.thread,
+        Payload::Request(RequestPayload {
+            op: spec.op.clone(),
+            args: spec.args,
+            deadline: spec.deadline,
+        }),
+    );
+    compose.budget_claim = budget;
+    compose.audience = spec.audience;
+    compose.wake = spec.wake;
+    compose.wake_targets = spec.wake_targets;
+    compose.request = Some(RequestHeader {
+        request_id,
+        parent,
+        op_class: descriptor.op_class,
+        effect_class: Some(descriptor.effect_class),
+        capability: Some(spec.capability),
+        effect_key,
+    });
+    let id = outbox::queue(ctx, compose)?;
+    Ok((id, request_id))
 }

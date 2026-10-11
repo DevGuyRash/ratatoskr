@@ -1539,7 +1539,7 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
 /// over the roster it holds, its KT view and its release trust. Admission is host-independent
 /// by construction (each invitee signs its own join-consent for a principal-held key, §4.3);
 /// a device admitted by org enrollment counts as enrolled by a party that may be the host.
-fn earned_label(
+pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     roster: &[DeviceCertificate],

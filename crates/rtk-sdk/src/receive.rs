@@ -1528,7 +1528,7 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
-    fn of(record: MessageRecord) -> Self {
+    pub(crate) fn of(record: MessageRecord) -> Self {
         HistoryEntry {
             message: record.reference(),
             sender: record.sender,

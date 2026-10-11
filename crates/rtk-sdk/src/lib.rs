@@ -88,6 +88,8 @@ mod conformance;
 mod consent;
 mod delegate;
 mod derivation;
+mod diagnostics;
+pub use diagnostics::MessageTrace;
 mod dispatch;
 mod effect;
 mod endpoint;
@@ -109,6 +111,8 @@ mod ops;
 mod outbound;
 mod outbox;
 mod posture;
+mod preflight;
+pub use preflight::{SendPreview, SendPreviewInput};
 mod qr;
 mod read_claim;
 mod receive;
@@ -191,7 +195,10 @@ pub use rejoin::{RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
-pub use reputation::{ReputationResponse, ReputationSignal, ReputationView, SignalId, SignalKind};
+pub use reputation::{
+    REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
+    SignalKind,
+};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
