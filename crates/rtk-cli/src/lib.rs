@@ -393,10 +393,12 @@ pub fn authorization_from_environment() -> Option<Zeroizing<String>> {
 /// for a dedicated service account; otherwise it defaults to the current account on Unix and to
 /// zero on targets without Unix peer credentials.
 pub fn expected_uid_from_environment() -> u32 {
-    if let Some(uid) = std::env::var_os("RTK_SERVER_UID")
-        .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
-    {
-        return uid;
+    if let Some(uid) = std::env::var_os("RTK_SERVER_UID") {
+        // An invalid configured identity must never fall back to trusting this account.
+        return uid
+            .to_str()
+            .and_then(|text| text.parse::<u32>().ok())
+            .unwrap_or(u32::MAX);
     }
     #[cfg(unix)]
     {
@@ -469,6 +471,12 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| SurfaceError::Startup)?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| SurfaceError::Startup)?;
         let state_dir = state_dir.as_ref().to_owned();
         std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
         let mut seed = Zeroizing::new([0_u8; 32]);
@@ -496,31 +504,44 @@ impl DaemonLease {
             return Err(SurfaceError::Startup);
         }
         let socket = state_dir.join("api").join("rtkd.sock");
-        let client = SurfaceClient::new(&socket, expected_uid_from_environment(), authorization);
+        let client = SurfaceClient::new(&socket, nix::unistd::geteuid().as_raw(), authorization);
         let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
-        loop {
-            if child
-                .try_wait()
-                .map_err(|_| SurfaceError::Startup)?
-                .is_some()
-            {
-                return Err(SurfaceError::Startup);
+        let startup = async {
+            loop {
+                if child
+                    .try_wait()
+                    .map_err(|_| SurfaceError::Startup)?
+                    .is_some()
+                {
+                    return Err(SurfaceError::Startup);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(SurfaceError::TimedOut);
+                }
+                let probe = client
+                    .call(
+                        rtk_api::ops::DaemonStatus::spec(),
+                        b"{}",
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                if probe.is_ok() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(SurfaceError::TimedOut);
-            }
-            let probe = client
-                .call(
-                    rtk_api::ops::DaemonStatus::spec(),
-                    b"{}",
-                    Duration::from_millis(250),
-                )
-                .await;
-            if probe.is_ok() {
-                return Ok(Self { child, client });
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let ready = tokio::select! {
+            ready = startup => ready,
+            _ = interrupt.recv() => Err(SurfaceError::Startup),
+            _ = terminate.recv() => Err(SurfaceError::Startup),
+        };
+        if let Err(error) = ready {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(error);
         }
+        Ok(Self { child, client })
     }
 
     pub fn client(&self) -> &SurfaceClient {

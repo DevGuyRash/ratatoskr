@@ -1422,27 +1422,6 @@ fn emit_line(value: impl AsRef<str>) {
     let _ = writeln!(stdout, "{}", value.as_ref());
 }
 
-async fn daemon_start_with_signals(state: PathBuf) -> Result<DaemonLease, SurfaceError> {
-    #[cfg(unix)]
-    {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| SurfaceError::Startup)?;
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|_| SurfaceError::Startup)?;
-        tokio::select! {
-            result = DaemonLease::start(state) => result,
-            _ = interrupt.recv() => Err(SurfaceError::Startup),
-            _ = terminate.recv() => Err(SurfaceError::Startup),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        DaemonLease::start(state).await
-    }
-}
-
 async fn await_with_daemon_shutdown<T>(
     lease: &mut Option<DaemonLease>,
     future: impl std::future::Future<Output = T>,
@@ -1782,7 +1761,7 @@ where
                     return response_exit_code(&value);
                 }
             };
-        match daemon_start_with_signals(state).await {
+        match DaemonLease::start(state).await {
             Ok(started) => {
                 let client = started.client().clone();
                 lease = Some(started);
