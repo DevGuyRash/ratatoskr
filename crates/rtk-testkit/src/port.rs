@@ -7,11 +7,13 @@ use std::sync::{Mutex, PoisonError};
 /// Returns a loopback TCP port that is free now and has not been returned before in this
 /// process.
 ///
-/// On Linux, ports are chosen outside the kernel's automatic client-port range and leased
-/// between test processes using file locks, held until process exit. A connecting client or
-/// another testkit allocator therefore cannot claim a pending server port. The lock files are
-/// reusable coordination state under the system temporary directory; their contents are empty.
-/// Other platforms bind port 0 and release it, with only process-local uniqueness.
+/// On Linux, allocation first tries ports outside the kernel's automatic client-port range,
+/// with file-lock leases held until process exit. The empty lock files live in a per-user
+/// directory under `/tmp`, independent of `TMPDIR`. A lease prevents another allocator using
+/// that directory from claiming the port, and the excluded range prevents automatic client
+/// binds from claiming it. If the range or lease directory is unavailable, or no candidate can
+/// be leased, allocation falls back to binding port 0 and releasing it, with only process-local
+/// uniqueness. Other platforms always use that fallback.
 ///
 /// This is a cooperative allocation, not a bound TCP listener: an unrelated program explicitly
 /// binding the returned address can still claim it. Prefer binding port 0 directly when possible.

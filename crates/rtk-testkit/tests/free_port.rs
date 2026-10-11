@@ -30,14 +30,27 @@ fn concurrent_callers_never_share_a_port() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn server_ports_are_outside_linux_automatic_client_ports() {
-    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
-    let bounds: Vec<u16> = range
-        .split_whitespace()
-        .map(|p| p.parse().unwrap())
-        .collect();
+fn server_ports_avoid_linux_client_ports_when_available() {
     let port = free_port();
-    assert!(!(bounds[0]..=bounds[1]).contains(&port));
+    TcpListener::bind(("127.0.0.1", port)).expect("port is usable even with fallback allocation");
+    let Ok(range) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") else {
+        return;
+    };
+    let Ok(bounds) = range
+        .split_whitespace()
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return;
+    };
+    // A host can put every server candidate in its client range. Allocation must still work
+    // there, but avoiding that range is impossible. Malformed bounds also use the fallback.
+    if let [first, last] = bounds.as_slice()
+        && first <= last
+        && (*first > 10_000 || *last < u16::MAX)
+    {
+        assert!(!(*first..=*last).contains(&port));
+    }
 }
 
 #[cfg(target_os = "linux")]

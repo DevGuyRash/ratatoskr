@@ -224,8 +224,9 @@ impl PgCluster {
 
     /// Stops node `name` at once (`pg_ctl stop -m immediate`, like a crash: no checkpoint, and
     /// clients are cut off). The stopped port is reserved on a best-effort basis; an active
-    /// client session can leave a TCP `TIME_WAIT` entry that prevents that reservation, in which
-    /// case [`PgCluster::restart`] chooses a fresh port and updates dependent configurations.
+    /// client session can leave a TCP `TIME_WAIT` entry that prevents that reservation.
+    /// [`PgCluster::restart`] may choose a fresh port if the current one is unavailable, and
+    /// updates dependent configurations when it does.
     pub async fn stop(&mut self, name: &str) {
         let i = self.index(name);
         self.nodes[i].stop().await;
