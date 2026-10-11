@@ -25,14 +25,19 @@ pub async fn dispatch(
                 origin
                     .as_deref()
                     .map(|origin| {
+                        let destination = rtk_net::Destination::parse(origin).map_err(domain)?;
+                        let origin = destination.origin().as_str();
                         let web_origin = origin
                             .strip_prefix("wss://")
                             .map_or_else(|| origin.to_owned(), |host| format!("https://{host}"));
-                        let web_origin = web_origin.trim_end_matches('/');
-                        rtk_sdk::web_locator(&rtk_sdk::native_locator(&locator), web_origin)
+                        let web_origin = url::Url::parse(&web_origin)
+                            .map_err(|_| Error::malformed("locator broker origin"))?
+                            .origin()
+                            .ascii_serialization();
+                        rtk_sdk::web_locator(&rtk_sdk::native_locator(&locator), &web_origin)
+                            .map_err(domain)
                     })
-                    .transpose()
-                    .map_err(domain)?
+                    .transpose()?
             } else {
                 None
             };

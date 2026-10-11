@@ -317,7 +317,7 @@ impl EndpointRuntime {
         })
     }
 
-    /// Public HTTPS origin of the live embedded sequencer, for its static locator pages.
+    /// Public HTTPS origin of the attached sequencer, for its static locator pages.
     pub async fn embedded_broker_origin(&self) -> Result<Option<String>> {
         let mut broker = self.broker.lock().await;
         if let Some(session) = broker.as_mut()
@@ -325,6 +325,18 @@ impl EndpointRuntime {
             && child.try_wait()?.is_none()
         {
             return Ok(session.port.map(|port| format!("https://127.0.0.1:{port}")));
+        }
+        if broker
+            .as_ref()
+            .is_some_and(|session| session.child.is_none())
+            && let Some(provision) = load_remote_provision(&self.state_dir)?
+        {
+            let origin = rtk_net::Destination::parse(&provision.endpoint)
+                .map_err(domain)?
+                .origin()
+                .as_str()
+                .to_owned();
+            return Ok(Some(origin.replacen("wss://", "https://", 1)));
         }
         Ok(None)
     }

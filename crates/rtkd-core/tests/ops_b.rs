@@ -164,7 +164,7 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
     client
         .call::<ops::ConfigSet>(
             &ConfigDocument {
-                toml: "broker_endpoint = \"wss://broker.example/\"".into(),
+                toml: "broker_endpoint = \"wss://broker.example/v1/ws\"".into(),
             },
             Duration::from_secs(15),
         )
