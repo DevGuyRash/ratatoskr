@@ -7,6 +7,85 @@ use rtk_proto::PrincipalKind;
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_credentials_can_rotate_past_the_live_registration_bound() {
+    use rtk_env::{Clock, ManualClock};
+    use std::sync::Arc;
+    let clock = Arc::new(ManualClock::new(rtk_types::Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let member = common::Member::enroll(&pki, 919, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let directory = tempfile::tempdir().unwrap();
+    let auth = AuthStore::new(
+        rtk_store::EndpointStore::open(directory.path().join("auth.db")).unwrap(),
+        pki.pool.clone(),
+        member.endpoint.clone(),
+    );
+    for index in 0..4097u128 {
+        let lifetime = DurationMs::from_millis(1);
+        let token = member
+            .endpoint
+            .grant_capability(
+                space,
+                member.endpoint.device_key(),
+                [Right::new("read").unwrap()].into(),
+                lifetime,
+            )
+            .await
+            .unwrap();
+        auth.register(
+            DelegateRegistration {
+                principal: PrincipalId::from_bytes(index.to_be_bytes()),
+                holder: member.endpoint.device_key(),
+                signature_key: None,
+                space,
+                thread,
+                assistant: None,
+                services: Vec::new(),
+                expires: Some(clock.now().saturating_add(lifetime)),
+            },
+            CapabilityToken::from_bytes(token.0).unwrap(),
+        )
+        .await
+        .unwrap();
+        clock.advance(DurationMs::from_millis(2));
+    }
+    assert!(auth.registrations().await.unwrap().is_empty());
+    let token = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(1),
+        )
+        .await
+        .unwrap();
+    auth.register(
+        DelegateRegistration {
+            principal: PrincipalId::from_bytes([100; 16]),
+            holder: member.endpoint.device_key(),
+            signature_key: None,
+            space,
+            thread,
+            assistant: None,
+            services: Vec::new(),
+            expires: Some(clock.now().saturating_add(DurationMs::from_mins(1))),
+        },
+        CapabilityToken::from_bytes(token.0).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth.registrations().await.unwrap().len(), 1);
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
     let pki = common::system_pki();
