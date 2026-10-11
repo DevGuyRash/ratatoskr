@@ -459,7 +459,13 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         .await,
         Outcome::PolicyDenied,
     );
-    refuse(api.call::<ops::HandleResolve>(&HandleRequest { handle: "nobody@example.org".into() }).await, Outcome::TargetUnavailable);
+    refuse(
+        api.call::<ops::HandleResolve>(&HandleRequest {
+            handle: "nobody@example.org".into(),
+        })
+        .await,
+        Outcome::TargetUnavailable,
+    );
     api.close().await;
 }
 
@@ -798,6 +804,71 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
     alice.close().await;
     bob.close().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove() {
+    let (alice, bob, mut receipts) = member_pair().await;
+    let a = alice.runtime.endpoint();
+    let b = bob.runtime.endpoint();
+    let mut create = support_create();
+    create.template = "template.team".parse().unwrap();
+    create.history_policy = HistoryPolicy::None;
+    let space = complete(alice.call::<ops::SpaceCreate>(&create).await).space;
+    let rtk_sdk::JoinDecision::Offer(offer) = b
+        .consider_invitation(a.invite(space, bob.runtime.principal()).await.unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("join consent");
+    };
+    let pending = a.admit(*offer).await.unwrap();
+    receipts.drain(a, None).await;
+    b.accept_welcome(a.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    let thread = b.space_info(space).await.unwrap().main_thread;
+    let text = |value: &str| {
+        rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: value.into(),
+                supersedes: None,
+            }),
+        )
+    };
+    let leave = b.request_space_leave(space).await.unwrap();
+    assert_eq!(
+        b.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Leaving
+    );
+    use rtk_types::HasOutcome;
+    assert_eq!(
+        b.send(text("refused after leave"))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(b.request_space_leave(space).await.unwrap(), leave);
+    receipts.drain(b, Some(a)).await;
+    let id = a.send(text("never processed by leaver")).await.unwrap();
+    receipts.drain(a, Some(b)).await;
+    assert_eq!(
+        b.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Removed
+    );
+    assert!(
+        !a.space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&bob.runtime.principal())
+    );
+    assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    alice.close().await;
+    bob.close().await;
+}
+
 pub(crate) fn support_create() -> SpaceCreateRequest {
     SpaceCreateRequest {
         name: "notes".into(),

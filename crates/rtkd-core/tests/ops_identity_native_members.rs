@@ -103,17 +103,32 @@ async fn members() {
     let left = alice
         .call::<ops::SpaceLeave>(&SpaceRequest { space: space.space })
         .await;
-    match left.reply {
-        Reply::Completed { .. } => assert_eq!(
-            a.space_info(space.space).await.unwrap().state,
-            rtk_sdk::SpaceState::Removed
-        ),
+    assert!(matches!(
+        left.reply,
         Reply::Reported {
             outcome: rtk_types::Outcome::LeavePending,
             ..
-        } => {}
-        other => panic!("expected completed removal or a pending leave: {other:?}"),
-    }
+        }
+    ));
+    assert_eq!(
+        a.space_info(space.space).await.unwrap().state,
+        rtk_sdk::SpaceState::Leaving
+    );
+    use rtk_types::HasOutcome;
+    assert_eq!(
+        a.send(rtk_sdk::Compose::new(
+            space.space,
+            a.space_info(space.space).await.unwrap().main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "test.after-leave".into(),
+                body: vec![]
+            })
+        ))
+        .await
+        .unwrap_err()
+        .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
     alice.close().await;
     bob.close().await;
 }

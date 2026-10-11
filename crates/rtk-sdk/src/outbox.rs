@@ -576,6 +576,10 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 }
 
 fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> bool {
+    if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == crate::space_management::LEAVE_CONTROL)
+    {
+        return true;
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::rejoin::READMISSION_CONTROL
     {
@@ -979,13 +983,23 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
     }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
+        crate::space_management::queue_self_removes(ctx, space.space)?;
         erase(ctx, space.space)?;
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
-        if !record.is_operational() {
+        if !record.is_operational() && record.state != space::SpaceState::Leaving {
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if record.state == space::SpaceState::Leaving {
+            let leave = ctx.tx.get::<OutboxId>(
+                "outgoing-space-leave",
+                &rtk_codec::to_vec(&(space.space, ctx.principal()?))?,
+            )?;
+            if next.as_ref().is_none_or(|entry| Some(entry.id) != leave) {
+                continue;
+            }
+        }
         if let Some(entry) = &next
             && crate::space_management::native_commit(ctx.tx, entry.id)?
         {
@@ -1041,6 +1055,23 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         }
     }
     Ok(out)
+}
+
+pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            unlink_refused(ctx, &entry)?;
+            if matches!(entry.kind, EntryKind::Commit(_)) {
+                crate::space::commit_refused(ctx, &entry)?;
+            }
+            entry.state = EntryState::Failed(Outcome::PolicyDenied);
+            store(ctx.tx, &entry)?;
+        }
+    }
+    Ok(())
 }
 
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's

@@ -969,6 +969,11 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
         own_delivery(ctx, &record, &annotation, &header)?;
         return Ok(Processed::Done(quiet));
     }
+    if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
+        && header.statement.op_class != OpClass::Membership
+    {
+        return Ok(Processed::Done(quiet));
+    }
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
         return Ok(Processed::Done(quiet));

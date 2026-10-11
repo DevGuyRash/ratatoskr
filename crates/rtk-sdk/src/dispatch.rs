@@ -568,7 +568,10 @@ enum Gate {
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
 fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Result<Gate> {
     let record = space::load(ctx.tx, entry.message.space)?;
-    if record.state == SpaceState::Contradicted {
+    if matches!(
+        record.state,
+        SpaceState::Contradicted | SpaceState::Leaving | SpaceState::Removed
+    ) {
         return Ok(Gate::Settled(InboxState::Held(Outcome::PolicyDenied)));
     }
     let validated = match revalidate(ctx, &record, entry.message) {

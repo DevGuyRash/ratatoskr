@@ -74,6 +74,8 @@ pub enum SpaceState {
     Rejoining,
     /// This device was removed.
     Removed,
+    /// A self-remove was submitted; only its removal commits are processed (§12.4).
+    Leaving,
 }
 
 /// The policy bundle every member holds (§6.1): the template's full policy, the space's label,
@@ -322,7 +324,7 @@ pub(crate) fn require_sendable(record: &SpaceRecord) -> Result<()> {
     match record.state {
         SpaceState::PendingPublication => Err(SdkError::Outcome(Outcome::PolicyInputStale)),
         SpaceState::Active | SpaceState::Rejoining => Ok(()),
-        SpaceState::Contradicted | SpaceState::Removed => {
+        SpaceState::Contradicted | SpaceState::Removed | SpaceState::Leaving => {
             Err(SdkError::Outcome(Outcome::PolicyDenied))
         }
     }
@@ -2327,6 +2329,7 @@ pub(crate) fn remove_device(
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let permitted = target_principal == me
         || record.policy.holds(me, "space:admin")
+        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?
         || (readmission && record.policy.holds(me, "invite"));
     if !permitted {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -2549,7 +2552,7 @@ pub(crate) fn commit_accepted(
         }
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
-            if *device == me.device {
+            if *device == me.device || matches!(record.group.membership, MembershipLock::Pair(..)) {
                 record.state = SpaceState::Removed;
             }
         }
@@ -2674,7 +2677,11 @@ pub(crate) fn record_commit(
         }
     }
     let me = ctx.inner.device;
-    if summary.self_removed || summary.removes.iter().any(|r| r.device == me) {
+    if summary.self_removed
+        || summary.removes.iter().any(|r| r.device == me)
+        || (!summary.removes.is_empty()
+            && matches!(record.group.membership, MembershipLock::Pair(..)))
+    {
         record.state = SpaceState::Removed;
     }
     record.cursor = record.cursor.max(seq);

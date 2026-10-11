@@ -981,9 +981,13 @@ impl Endpoint {
     /// signing leaf; a leave remains pending until a peer sequences that Remove.
     pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            space::require_sendable(&record)?;
+            let mut record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
+            let key = rtk_codec::to_vec(&(space, principal))?;
+            if let Some(id) = ctx.tx.get("outgoing-space-leave", &key)? {
+                return Ok(id);
+            }
+            space::require_sendable(&record)?;
             let devices: BTreeSet<_> = space::roster(ctx, space)?
                 .iter()
                 .filter(|device| device.principal == principal)
@@ -992,10 +996,7 @@ impl Endpoint {
             if devices.is_empty() {
                 return Err(Outcome::NotFound.into());
             }
-            let key = rtk_codec::to_vec(&(space, principal))?;
-            if let Some(id) = ctx.tx.get("outgoing-space-leave", &key)? {
-                return Ok(id);
-            }
+            crate::outbox::cancel_space_sends(ctx, space)?;
             let id = crate::outbox::queue(
                 ctx,
                 Compose::new(
@@ -1008,13 +1009,17 @@ impl Endpoint {
                 ),
             )?;
             ctx.tx.put("outgoing-space-leave", &key, &id)?;
+            crate::outbox::prepare_space(ctx, space)?;
+            record = space::load(ctx.tx, space)?;
+            record.state = crate::SpaceState::Leaving;
+            space::store(ctx.tx, &record)?;
             Ok(id)
         })
         .await
     }
 }
 pub(crate) fn apply_leave(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
     body: &[u8],
@@ -1023,6 +1028,81 @@ pub(crate) fn apply_leave(
     if request.principal != sender || request.devices.is_empty() || request.devices.len() > 256 {
         return Err(Outcome::PolicyDenied.into());
     }
+    let members = space::roster(ctx, record.space)?;
+    let expected: BTreeSet<_> = members
+        .iter()
+        .filter(|member| member.principal == sender)
+        .map(|member| member.device)
+        .collect();
+    if expected != request.devices || sender == ctx.principal()? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let key = rtk_codec::to_vec(&(record.space, sender))?;
     ctx.tx.put("incoming-space-leave", &key, &request)
+}
+
+pub(crate) fn self_remove_requested(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    Ok(tx
+        .get::<LeaveRequest>(
+            "incoming-space-leave",
+            &rtk_codec::to_vec(&(space, principal))?,
+        )?
+        .is_some_and(|request| request.devices.contains(&device)))
+}
+
+/// Consume authenticated self-removes on the transport driver's ordinary outbox pass. Any
+/// remaining member can commit them, including one without administrative removal rights.
+pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if !record.is_operational() || record.pending_commit.is_some() {
+        return Ok(());
+    }
+    for (key, request) in ctx.tx.scan::<LeaveRequest>("incoming-space-leave", &[])? {
+        if key != rtk_codec::to_vec(&(space, request.principal))? {
+            continue;
+        }
+        let members = space::roster(ctx, space)?;
+        let remaining = members
+            .iter()
+            .filter(|member| request.devices.contains(&member.device))
+            .collect::<Vec<_>>();
+        if let Some(member) = remaining.first() {
+            let id = space::remove_device(ctx, space, member.device, false)?;
+            ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
+            return Ok(());
+        }
+        ctx.tx.delete("incoming-space-leave", &key)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn self_remove_frame(
+    endpoint: &Endpoint,
+    id: OutboxId,
+    message: &rtk_proto::SendMessage,
+    corr: u64,
+) -> Result<Option<rtk_proto::Frame>> {
+    let device = endpoint
+        .run(move |ctx| ctx.tx.get::<DeviceId>("automatic-self-remove", &id.0))
+        .await?;
+    device
+        .map(|device| {
+            rtk_proto::Frame::wrap(
+                corr,
+                &rtk_broker::wire::MembershipCommit {
+                    header: message.header.clone(),
+                    mls: message.mls.clone(),
+                    adds: vec![],
+                    removes: vec![device],
+                    welcome: vec![],
+                },
+            )
+            .map_err(SdkError::from)
+        })
+        .transpose()
 }

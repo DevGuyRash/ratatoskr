@@ -815,7 +815,12 @@ async fn resume<T: FrameTransport>(
         .run(move |ctx| {
             Ok(space::all(ctx.tx)?
                 .into_iter()
-                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        SpaceState::Active | SpaceState::Contradicted | SpaceState::Leaving
+                    )
+                })
                 .filter(|r| !subscribed.contains(&r.space))
                 .map(|r| Cursor {
                     space: r.space,
@@ -890,11 +895,17 @@ async fn flush<T: FrameTransport>(
             continue;
         }
         let corr = session.corr();
-        frames.push(if native {
-            crate::native_broker::outbox_frame(endpoint, id, message, corr).await?
-        } else {
-            Frame::wrap(corr, &message)?
-        });
+        frames.push(
+            if let Some(frame) =
+                crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
+            {
+                frame
+            } else if native {
+                crate::native_broker::outbox_frame(endpoint, id, message, corr).await?
+            } else {
+                Frame::wrap(corr, &message)?
+            },
+        );
         inflight.sends.insert(corr, id);
         inflight.ids.insert(id);
     }
