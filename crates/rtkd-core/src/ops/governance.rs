@@ -717,11 +717,6 @@ async fn join_approve(
         )
         .await
         .map_err(domain)?;
-    endpoint
-        .endpoint()
-        .finish_join_request(info.request)
-        .await
-        .map_err(domain)?;
     let approver = endpoint.clone();
     let background = client.clone();
     tokio::spawn(async move {
@@ -757,12 +752,15 @@ async fn join_requester_flow(
             )
             .await
         else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         };
         if !offer_sent {
-            let Ok(rtk_sdk::JoinHandoff::Invitation(invitation)) = rtk_codec::from_slice(&bytes)
-            else {
+            let handoff = rtk_codec::from_slice::<rtk_sdk::JoinHandoff>(&bytes);
+            let Ok(rtk_sdk::JoinHandoff::Invitation(invitation)) = handoff else {
+                if matches!(handoff, Ok(rtk_sdk::JoinHandoff::Declined)) {
+                    tracing::info!(request = %request, "join request declined");
+                }
                 return;
             };
             let Ok(rtk_sdk::JoinHandoff::Offer(offer)) =
@@ -793,7 +791,9 @@ async fn join_requester_flow(
             let Ok(rtk_sdk::JoinHandoff::Welcome(welcome)) = rtk_codec::from_slice(&bytes) else {
                 return;
             };
-            let _ = endpoint.endpoint().accept_join_welcome(welcome).await;
+            if let Err(error) = endpoint.endpoint().accept_join_welcome(welcome).await {
+                tracing::warn!(request = %request, outcome = %error.outcome(), "join welcome rejected");
+            }
             return;
         }
     }
@@ -819,7 +819,7 @@ async fn join_approver_flow(
             )
             .await
         else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         };
         let Ok(rtk_sdk::JoinHandoff::Offer(offer)) = rtk_codec::from_slice(&bytes) else {
@@ -841,7 +841,7 @@ async fn join_approver_flow(
         let Ok(encoded) = rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Welcome(welcome)) else {
             return;
         };
-        let _ = client
+        client
             .join_request(
                 space,
                 request,
@@ -850,7 +850,11 @@ async fn join_approver_flow(
                 Some(requester),
                 Duration::from_secs(15),
             )
-            .await;
+            .await
+            .ok();
+        if let Err(error) = endpoint.endpoint().finish_join_request(request).await {
+            tracing::warn!(request = %request, outcome = %error.outcome(), "join request cleanup failed");
+        }
         return;
     }
 }
