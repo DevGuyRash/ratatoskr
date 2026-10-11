@@ -330,8 +330,10 @@ async fn run(
             state_dir: state_dir.clone(),
             embedded_broker: false,
             gateway: Default::default(),
+            join_driver: Default::default(),
             changes,
         });
+        context.resume_joins().await;
         let executor = Arc::new(Control {
             context: context.clone(),
         });
@@ -354,6 +356,7 @@ async fn run(
                 signal_result = shutdown_signal().await;
             })
             .await;
+        context.close_joins().await;
         context.gateway.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
