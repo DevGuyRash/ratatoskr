@@ -114,6 +114,23 @@ async fn diagnostic_and_message_boundaries_are_typed_over_the_local_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn introduction_send_checks_the_recipient_of_the_named_space() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    outcome(
+        daemon
+            .call::<ops::IntroductionSend>(&IntroductionRequest {
+                space: up.solo.space,
+                subject: up.principal,
+                recipient: rtk_types::PrincipalId::from_bytes([87; 16]),
+                text: "known principal introduction".into(),
+            })
+            .await,
+        Outcome::NotVisible,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bundle_export_and_import_use_staged_caller_owned_transfers() {
     let daemon = Daemon::start().await;
     let up = daemon.up().await;

@@ -75,6 +75,14 @@ fn all_vectors() -> Vectors {
         reopened.encode().unwrap().as_slice(),
         full_body().encode().unwrap().as_slice()
     );
+    v.add(
+        "introduction-payload",
+        &IntroductionPayload {
+            subject: principal(),
+            note: "a known principal".into(),
+            proposed_space: space(),
+        },
+    );
     for (name, payload) in payloads(&keys) {
         v.add(&format!("payload-{name}"), &payload);
         let mut body = SealedBody::new(payload, franking_key());

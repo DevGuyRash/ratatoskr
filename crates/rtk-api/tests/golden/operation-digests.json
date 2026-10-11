@@ -420,7 +420,7 @@
     "schema": "cli.json.interrupt/2"
   },
   "introduction.send": {
-    "outcomes": "f9c1fd681f0e9a5add9e2de44f440eaf89379c4078bfdf2eee918b327494bf45",
+    "outcomes": "a04ba9c25fd8809c9e5368d714c76d6e898b40f78ab8292f96aaa43d0dfacd48",
     "request": "6729350bb4efdf060a4cebea6b2e0cb20bb33bd85346cdbf0b64272f0d44a948",
     "response": "f5d012fef1894602665ca13f8ce56a1996a5a9eae577586d9bae2ab5deca1aaf",
     "schema": "cli.json.introduction.send/2"

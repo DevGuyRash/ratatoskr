@@ -25673,6 +25673,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",

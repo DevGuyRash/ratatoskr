@@ -229,6 +229,7 @@ pub(crate) fn post_right(kind: &rtk_types::Kind) -> Option<&'static str> {
         | Kind::ApprovalRequest
         | Kind::Interrupt
         | Kind::Report
+        | Kind::Introduction
         | Kind::Extension(_) => Some("send"),
         _ => None,
     }

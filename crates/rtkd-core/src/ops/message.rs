@@ -216,9 +216,13 @@ pub async fn dispatch(
         (OperationId::ProgressSend, Request::ProgressSend(input)) => {
             progress_send(input, endpoint.endpoint(), &context.changes).await
         }
-        (OperationId::IntroductionSend, Request::IntroductionSend(_)) => unavailable(
+        (OperationId::IntroductionSend, Request::IntroductionSend(input)) => queued(
             operation,
-            "recipient airlock and contact-consent transport assembly",
+            endpoint
+                .endpoint()
+                .send_introduction(input.space, input.recipient, input.subject, input.text)
+                .await,
+            &context,
         ),
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(_)) => unavailable(
             operation,

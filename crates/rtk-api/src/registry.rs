@@ -251,6 +251,9 @@ impl OperationSpec {
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
+        if self.id == IntroductionSend {
+            result.push(F::NotVisible);
+        }
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }

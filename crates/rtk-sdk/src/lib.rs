@@ -102,7 +102,9 @@ pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handoff;
+mod introduction;
 mod join;
+pub use introduction::Introduction;
 mod keys;
 pub mod local_broker;
 mod mention;

@@ -90,10 +90,10 @@ pub use authority::{
 };
 pub use body::{
     AndonControl, AndonScope, ApprovalRequestPayload, Attachment, ControlPayload, DefectReport,
-    Excerpt, ExternalPayload, InterruptPayload, Locator, LocatorKeyId, LocatorKind, LocatorTarget,
-    Mention, MentionTarget, NoticePayload, Payload, ProgressPayload, Quote, Reaction,
-    ReactionToken, RegisterWrite, RequestPayload, ResultPayload, ResultStatus, SealedBody,
-    SecretEnvelope, SecretPayload, Severity, TextPayload,
+    Excerpt, ExternalPayload, InterruptPayload, IntroductionPayload, Locator, LocatorKeyId,
+    LocatorKind, LocatorTarget, Mention, MentionTarget, NoticePayload, Payload, ProgressPayload,
+    Quote, Reaction, ReactionToken, RegisterWrite, RequestPayload, ResultPayload, ResultStatus,
+    SealedBody, SecretEnvelope, SecretPayload, Severity, TextPayload,
 };
 pub use bundle::{
     Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,

@@ -302,7 +302,13 @@ pub(crate) fn apply_sequenced(
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;
     }
     match &body.payload {
+        Payload::Introduction(bytes) if !own && !history_only => {
+            crate::introduction::hold(ctx, record, message, sender, bytes)?;
+        }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::consent::PUBLISHED_CONTROL if !history_only => {
+                crate::consent::apply_published(ctx, record.space, sender, bytes)?;
+            }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
                 crate::reputation::apply_response(
                     ctx,
