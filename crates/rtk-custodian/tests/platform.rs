@@ -19,7 +19,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{ExtKey, ExternalClass, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UsePolicy};
-use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind};
+use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind, SecretUseDeniedReason};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -704,7 +704,16 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     &env,
                 ))
                 .await;
-            assert!(matches!(answer.result, UseResult::Refused(_)));
+            assert!(matches!(
+                answer.result,
+                UseResult::Refused(Outcome::SecretUseDenied {
+                    reason: Some(SecretUseDeniedReason::OutsideAdapter)
+                })
+            ));
+            assert!(matches!(
+                listener.try_accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
         }
         gate.close().await;
     }
