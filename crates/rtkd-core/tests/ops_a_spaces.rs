@@ -142,7 +142,9 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
         daemon
             .call::<TemplateApply>(&TemplateApplyRequest { create: apply })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::UnsupportedRequirement {
+            id: "rtk.cap.unsupported-space-option/1".parse().unwrap(),
+        },
     );
     assert_eq!(
         completed(daemon.call::<SpaceList>(&page(None, 10)).await)
