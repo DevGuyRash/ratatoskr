@@ -711,8 +711,8 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                 })
             ));
             assert!(matches!(
-                listener.try_accept(),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await,
+                Err(_)
             ));
         }
         gate.close().await;
