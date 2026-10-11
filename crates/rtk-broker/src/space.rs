@@ -494,8 +494,8 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("join-pending", request.as_bytes())
 }
 
-fn join_pending_count_key() -> rtk_proto::DedupKey {
-    state_key("join-pending-count", &[])
+fn join_pending_index_key() -> rtk_proto::DedupKey {
+    state_key("join-pending-index", &[])
 }
 
 /// The sequencer machine names its holder as a device ID; the broker's holder is its broker ID.
@@ -2748,6 +2748,37 @@ where
         if !self.exists() || self.policy.visibility == Discoverability::Private {
             return Err(BrokerError::not_found());
         }
+        if response.is_none() && sealed.is_empty() {
+            self.member(&caller)?;
+            if self
+                .shared
+                .is_revoked(caller.principal, caller.device)
+                .await?
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let key = join_pending_key(request);
+            let Some(bytes) = self
+                .shared
+                .journals
+                .primary
+                .read_register(self.space, key)
+                .await?
+            else {
+                return Err(BrokerError::not_found());
+            };
+            let value: JoinPending = decode(&bytes)?;
+            if value.expires <= now {
+                return Err(BrokerError::not_found());
+            }
+            if value.requester != caller.principal && value.approver != Some(caller.principal) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            return Ok(Accepted {
+                seq: None,
+                data: value.responses.get(&caller.principal).cloned(),
+            });
+        }
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
@@ -2811,23 +2842,26 @@ where
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
             }
+            let index_key = join_pending_index_key();
+            let mut active = txn
+                .get(StateTable::Registers, index_key)
+                .await?
+                .map(|bytes| decode::<BTreeMap<RequestId, Timestamp>>(&bytes))
+                .transpose()?
+                .unwrap_or_default();
+            if matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined) {
+                active.remove(&request);
+            } else {
+                active.insert(request, value.expires);
+            }
             txn.put(StateTable::Registers, key, encode(&value)?).await?;
+            txn.put(StateTable::Registers, index_key, encode(&active)?)
+                .await?;
             txn.commit().await?;
             return Ok(Accepted {
                 seq: None,
                 data: None,
             });
-        }
-        if sealed.is_empty() {
-            let Some(value) = pending else {
-                return Err(BrokerError::not_found());
-            };
-            if value.requester != caller.principal && value.approver != Some(caller.principal) {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            let data = value.responses.get(&caller.principal).cloned();
-            txn.commit().await?;
-            return Ok(Accepted { seq: None, data });
         }
         if self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
             || self.roster.principals().contains(&caller.principal)
@@ -2844,16 +2878,7 @@ where
         if sealed.len() > self.shared.limits.max_frame_bytes / 2 {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let count = txn
-            .get(StateTable::Registers, join_pending_count_key())
-            .await?
-            .map(|bytes| decode::<u32>(&bytes))
-            .transpose()?
-            .unwrap_or(0);
-        if count >= MAX_JOIN_PENDING {
-            return Err(BrokerError::refused(Outcome::Overloaded));
-        }
-        if let Some(value) = pending {
+        if let Some(value) = &pending {
             if value.requester == caller.principal {
                 txn.commit().await?;
                 return Ok(Accepted {
@@ -2863,6 +2888,17 @@ where
             }
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
+        let index_key = join_pending_index_key();
+        let mut active = txn
+            .get(StateTable::Registers, index_key)
+            .await?
+            .map(|bytes| decode::<BTreeMap<RequestId, Timestamp>>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        active.retain(|_, expires| *expires > now);
+        if active.len() >= MAX_JOIN_PENDING as usize {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
         let value = JoinPending {
             requester: caller.principal,
             approver: None,
@@ -2871,12 +2907,9 @@ where
             responses: BTreeMap::new(),
         };
         txn.put(StateTable::Registers, key, encode(&value)?).await?;
-        txn.put(
-            StateTable::Registers,
-            join_pending_count_key(),
-            encode(&count.saturating_add(1))?,
-        )
-        .await?;
+        active.insert(request, value.expires);
+        txn.put(StateTable::Registers, index_key, encode(&active)?)
+            .await?;
         txn.commit().await?;
         let notice = Notice::JoinRequest {
             requester: caller.principal,
