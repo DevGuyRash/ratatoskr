@@ -247,6 +247,91 @@ async fn wake_storm(backend: Backend) {
     drop(process);
 }
 
+/// The broker portion of W5: acknowledged messages and E2/E3 attempt records survive an
+/// actual sequencer kill. External execution and the endpoint PB matrix are separate obligations.
+async fn journal_workload(backend: Backend) {
+    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
+        .unwrap()
+        .verifying_key();
+    let (mut process, address, mode) =
+        support::Process::broker(&config, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    let alice = env.org.identity();
+    let bob = env.org.identity();
+    let mut a = Client::connect(address, &env.ca, &alice).await;
+    let mut b = Client::connect(address, &env.ca, &bob).await;
+    let (space, added) = space_with(&mut a, &mut [&mut b]).await;
+    let expected: Vec<_> = (0..8u64).map(|n| n.to_be_bytes().to_vec()).collect();
+    for body in &expected {
+        let accepted = send_text(&mut a, space, 1, body).await;
+        accepted.annotation.verify(&key).unwrap();
+    }
+    let mut attempts = Vec::new();
+    let mut acknowledgments = Vec::new();
+    for index in 0..8u64 {
+        let class = if index % 2 == 0 {
+            rtk_types::EffectClass::E2
+        } else {
+            rtk_types::EffectClass::E3
+        };
+        let request = request_and_claim(&mut b, space, class).await;
+        let record = attempt(&bob, space, request, Generation(1), class);
+        let started = tokio::time::Instant::now();
+        let ack: rtk_proto::AttemptAck = open_or_refusal(&b.call(&record).await).unwrap();
+        acknowledgments.push(started.elapsed());
+        assert_eq!(ack.position, index + 1);
+        assert!(!ack.deduplicated);
+        attempts.push(record);
+    }
+    a.close().await;
+    b.close().await;
+    process.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!process.wait().await.success());
+    drop(process);
+    let (process, address, mode) =
+        support::Process::broker(&config, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    let mut b = Client::connect(address, &env.ca, &bob).await;
+    for (index, record) in attempts.iter().enumerate() {
+        let ack: rtk_proto::AttemptAck = open_or_refusal(&b.call(record).await).unwrap();
+        assert!(
+            ack.deduplicated,
+            "a committed attempt cannot be appended twice"
+        );
+        assert_eq!(ack.position, index as u64 + 1);
+    }
+    let scope = SqlParam::Bytes(rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap());
+    assert_eq!(
+        env.query_count(
+            Db::Evidence,
+            "SELECT count(*) FROM journal_entries WHERE scope = $1",
+            &[scope]
+        )
+        .await,
+        8
+    );
+    resume(&mut b, space, added).await;
+    let delivered = items_through(&mut b, added + 24, WAIT).await;
+    let messages: Vec<_> = delivered.iter().filter_map(Item::body).collect();
+    assert_eq!(&messages[..8], expected);
+    assert_eq!(
+        messages.len(),
+        24,
+        "no acknowledged log item lost on restart"
+    );
+    for item in &delivered {
+        item.annotation().verify(&key).unwrap();
+    }
+    eprintln!(
+        "W5 broker CI ({backend:?}): eight E1 messages, eight E2/E3 attempts, kill/replay/dedup; journal acknowledgment samples {acknowledgments:?}"
+    );
+    b.close().await;
+    drop(process);
+}
+
 macro_rules! cases {
     ($sqlite:ident, $postgres:ident, $scenario:ident) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -266,4 +351,9 @@ cases!(
     w4_ci_wake_coalescing_sqlite,
     w4_ci_wake_coalescing_postgres,
     wake_storm
+);
+cases!(
+    w5_ci_journal_recovery_sqlite,
+    w5_ci_journal_recovery_postgres,
+    journal_workload
 );
