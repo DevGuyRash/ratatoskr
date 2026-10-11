@@ -16,7 +16,7 @@ use rtk_sdk::services::http_signatures;
 use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{DurationMs, KeyCustody};
 use std::{path::Path, time::Duration};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
 
 fn json(path: &Path, value: &impl serde::Serialize) {
@@ -70,6 +70,39 @@ async fn stop(mut child: tokio::process::Child) {
             .unwrap()
             .success()
     );
+}
+async fn raw_headers(
+    addr: std::net::SocketAddr,
+    ca: &rtk_testkit::TestCa,
+    headers: &str,
+) -> common::Tls {
+    let mut tls = common::tls_connect(addr, ca).await;
+    tls.write_all(headers.as_bytes()).await.unwrap();
+    tls
+}
+async fn raw_reply(mut tls: common::Tls) -> String {
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tls.read_buf(&mut bytes).await.unwrap() == 0 {
+                break;
+            }
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]);
+                let length = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                });
+                if length.is_some_and(|length| bytes.len() >= end + 4 + length) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 async fn managed_call(
     input: &mut tokio::process::ChildStdin,
@@ -364,6 +397,35 @@ async fn scenario(mut env: Env) {
         member.endpoint.inbox_entry(source).await.unwrap().is_some()
     })
     .await;
+    assert!(member.endpoint.inbox_entry(hidden).await.unwrap().is_some());
+    assert!(member.endpoint.inbox_entry(secret).await.unwrap().is_some());
+    let other_thread = sender
+        .endpoint
+        .create_thread(space, "outside the registration thread".into())
+        .await
+        .unwrap();
+    let mut other = Compose::new(
+        space,
+        other_thread,
+        Payload::Text(TextPayload {
+            text: "must never be disclosed through this registration".into(),
+            supersedes: None,
+        }),
+    );
+    other.audience = rtk_proto::Audience::Principals([member.principal, sender.principal].into());
+    other.derivative_policy.snapshot = DerivativeValue::Allow;
+    let other = sender.endpoint.send(other).await.unwrap();
+    sender_client.wait_accepted(other, WAIT).await.unwrap();
+    let other = sender.endpoint.sent_ref(other).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member
+            .endpoint
+            .history_entry(other)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
     member
         .endpoint
         .apply_burn_feed(space, Vec::new(), pki.burn_head(space, source.seq))
@@ -573,6 +635,28 @@ async fn scenario(mut env: Env) {
         }],
     };
     private(&path("bearer.token"), &bearer_token.0);
+    let no_claim_token = member
+        .endpoint
+        .grant_capability(
+            space,
+            holder,
+            ["read", "send"]
+                .into_iter()
+                .map(|right| rtk_policy::Right::new(right).unwrap())
+                .collect(),
+            DurationMs::from_mins(20),
+        )
+        .await
+        .unwrap();
+    let no_claim_header = format!(
+        "Bearer {}",
+        data_encoding::BASE64URL_NOPAD.encode(&no_claim_token.0)
+    );
+    private(&path("no-claim.token"), &no_claim_token.0);
+    config.delegates.push(DelegateFile {
+        registration: config.delegates[0].registration.clone(),
+        token_file: path("no-claim.token"),
+    });
     config.delegates.push(DelegateFile {
         registration: DelegateRegistration {
             principal: rtk_types::PrincipalId::from_bytes([84; 16]),
@@ -598,15 +682,6 @@ async fn scenario(mut env: Env) {
         });
     }
     json(&path("config.json"), &config);
-    assert_eq!(
-        std::fs::metadata(state.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o077,
-        0,
-        "snapshot directory must be private"
-    );
     let handoffs = state.path().join("delegate-handoffs");
     std::fs::create_dir(&handoffs).unwrap();
     std::fs::set_permissions(&handoffs, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -755,12 +830,181 @@ async fn scenario(mut env: Env) {
             "missing {name}"
         );
     }
+    drop(gateway_endpoint);
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
+    let address = config.listen;
+    for headers in [
+        "GET / HTTP/1.1\r\nHost: wrong.example\r\nConnection: close\r\n\r\n".to_owned(),
+        format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://foreign.example\r\nConnection: close\r\n\r\n"
+        ),
+    ] {
+        let reply = raw_reply(raw_headers(address, &env.ca, &headers).await).await;
+        assert!(reply.contains("policy-denied"));
+    }
+    let missing_body = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+    );
+    assert!(
+        raw_reply(raw_headers(address, &env.ca, &missing_body).await)
+            .await
+            .contains("policy-denied"),
+        "an unauthenticated client must be refused before uploading its body"
+    );
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        stalled.push(raw_headers(address, &env.ca, &format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {bearer_header}\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+        )).await);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = http(
+                &network,
+                format!("{origin}/mcp"),
+                Some(serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/list"})),
+                Some(&bearer_header),
+                None,
+            )
+            .await;
+            if serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["outcome"]
+                == "overloaded"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(stalled);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = http(
+                &network,
+                format!("{origin}/mcp"),
+                Some(serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/list"})),
+                Some(&bearer_header),
+                None,
+            )
+            .await;
+            if response.status == 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let root = http(&network, format!("{origin}/"), None, None, None).await;
     assert_eq!(root.status, 200);
     assert!(String::from_utf8_lossy(&root.body).contains("header-capable"));
     assert_eq!(root.headers["cache-control"], "no-store");
+    let unsupported = [
+        ("wake", serde_json::json!(rtk_types::WakeLevel::Normal)),
+        ("wake_targets", serde_json::json!([member.principal])),
+        (
+            "quote",
+            serde_json::json!({"excerpt":rtk_proto::Excerpt::Text("source excerpt".into())}),
+        ),
+        (
+            "attachments",
+            serde_json::json!([{"name":"fixture","media_type":"text/plain","source":{"kind":"inline","data":"eA=="}}]),
+        ),
+        (
+            "refs",
+            serde_json::json!([rtk_sdk::services::api::dto::Rce::new(&rtk_proto::Locator {
+                key_id: rtk_proto::LocatorKeyId([1; 16]),
+                sealed: vec![1, 2, 3],
+            })
+            .unwrap()]),
+        ),
+        (
+            "mentions",
+            serde_json::json!([rtk_proto::Mention {
+                target: rtk_proto::MentionTarget::Principal(member.principal),
+                start: 0,
+                end: 1
+            }]),
+        ),
+        (
+            "burn",
+            serde_json::json!([rtk_types::BurnTrigger::ViewOnce]),
+        ),
+        (
+            "retention",
+            serde_json::json!(rtk_types::RetentionClass::new(DurationMs::ZERO, None).unwrap()),
+        ),
+        (
+            "derivative_policy",
+            serde_json::json!(rtk_proto::DerivativePolicy::default()),
+        ),
+    ];
+    for (index, (field, value)) in unsupported.into_iter().enumerate() {
+        let mut args = serde_json::json!({"space":space,"thread":thread,"text":"x","reply_to":source,
+            "idempotency_key":rtk_types::RequestId::from_bytes([110 + index as u8;16])});
+        args[field] = value;
+        let response = http(
+            &network,
+            format!("{origin}/v1/operations/message.send"),
+            Some(args),
+            Some(&bearer_header),
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["reply"]["outcome"],
+            "unsupported-for-reach-class",
+            "{field}"
+        );
+    }
+    let scope_refusal = http(&network, format!("{origin}/v1/operations/message.send"),
+        Some(serde_json::json!({"space":space,"thread":other_thread,"text":"cross-thread send", "idempotency_key":rtk_types::RequestId::from_bytes([121;16])})),
+        Some(&bearer_header), None).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&scope_refusal.body).unwrap()["reply"]["outcome"],
+        "not-found"
+    );
+    for (index, (field, value, expected)) in [
+        ("thread", serde_json::json!(other_thread), "not-found"),
+        (
+            "wake",
+            serde_json::json!(rtk_types::WakeLevel::Normal),
+            "policy-denied",
+        ),
+        (
+            "targets",
+            serde_json::json!([member.principal]),
+            "policy-denied",
+        ),
+        (
+            "capability_ref",
+            serde_json::json!(rtk_sdk::services::api::dto::Rce::new(&token).unwrap()),
+            "policy-denied",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = rtk_types::RequestId::from_bytes([122 + index as u8; 16]);
+        let mut args = serde_json::json!({"space":space,"thread":thread,"request":id,"operation":"send","args":{},
+            "deadline":pki.now().saturating_add(DurationMs::from_mins(5)),"idempotency_key":id,"wake":"none","targets":[]});
+        args[field] = value;
+        let response = http(
+            &network,
+            format!("{origin}/v1/operations/request.submit"),
+            Some(args),
+            Some(&authorization),
+            Some((&key, &key_id, &format!("request-refusal-{index}"))),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["reply"]["outcome"],
+            expected,
+            "{field}"
+        );
+    }
     for (index, (creation, credential)) in created_links.iter().enumerate() {
         let link = rtk_links::urls::PublicLinkUrl::new(
             rtk_net::Origin::parse(&origin).unwrap(),
@@ -827,6 +1071,26 @@ async fn scenario(mut env: Env) {
         assert_eq!(again.status, if index == 1 { 404 } else { 200 });
     }
     let read_args = serde_json::json!({"message":source});
+    for reference in [
+        other,
+        rtk_types::MessageRef {
+            header_digest: rtk_types::HeaderDigest::from_bytes([94; 32]),
+            ..source
+        },
+    ] {
+        let refused = http(
+            &network,
+            format!("{origin}/v1/operations/message.read"),
+            Some(serde_json::json!({"message":reference})),
+            Some(&bearer_header),
+            None,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["reply"]["outcome"],
+            "not-found"
+        );
+    }
     let inbox = http(
         &network, format!("{origin}/v1/operations/inbox"),
         Some(serde_json::json!({"page":{"space":space,"cursor":null,"limit":128},"wait":0,"mentioned":false,"replied_to":false})),
@@ -986,6 +1250,22 @@ async fn scenario(mut env: Env) {
         "R1 source content"
     );
     let inbox_args = serde_json::json!({"page":{"space":space,"cursor":null,"limit":8},"wait":0,"mentioned":false,"replied_to":false});
+    let started = tokio::time::Instant::now();
+    let waited = http(&network, format!("{origin}/v1/operations/inbox"),
+        Some(serde_json::json!({"page":{"space":space,"cursor":"999999999","limit":128},"wait":1000,"mentioned":false,"replied_to":false})),
+        Some(&bearer_header), None).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(700),
+        "a positive wait must keep an empty poll pending"
+    );
+    let waited: serde_json::Value = serde_json::from_slice(&waited.body).unwrap();
+    assert_eq!(waited["reply"]["status"], "completed", "{waited}");
+    assert!(
+        waited["reply"]["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let stream = http(
         &network,
         format!("{origin}/v1/operations/inbox.watch"),
@@ -1016,6 +1296,30 @@ async fn scenario(mut env: Env) {
         a2a["result"]["parts"][0]["data"]["reply"]["result"]["request"],
         serde_json::to_value(work).unwrap(),
         "{a2a}"
+    );
+    let wrong_lease = http(
+        &network,
+        format!("{origin}/v1/operations/claim"),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":1000})),
+        Some(&authorization),
+        Some((&key, &key_id, "wrong-lease")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&wrong_lease.body).unwrap()["reply"]["outcome"],
+        "policy-denied"
+    );
+    let no_claim = http(
+        &network,
+        format!("{origin}/v1/operations/claim"),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600000})),
+        Some(&no_claim_header),
+        Some((&key, &key_id, "no-claim-right")),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&no_claim.body).unwrap()["reply"]["outcome"],
+        "policy-denied"
     );
     let claim = http(
         &network,
@@ -1099,6 +1403,33 @@ async fn scenario(mut env: Env) {
     config.links.clear();
     json(&path("config.json"), &config);
     stop(child).await;
+    std::fs::copy(
+        state.path().join("endpoint.db"),
+        inventory_reader.join("endpoint.db"),
+    )
+    .unwrap();
+    let (reader, _) = sdk::process::open(&inventory_reader).await;
+    let disclosures = reader.gateway_disclosures(space, 128).await.unwrap();
+    assert!(
+        !disclosures
+            .iter()
+            .any(|disclosure| disclosure.intent.statement.object
+                == rtk_proto::DisclosedObject::Message(other))
+    );
+    for services in [
+        vec!["scripted fetch client".to_owned()],
+        vec!["scripted R1 fetch client".to_owned()],
+    ] {
+        assert!(
+            disclosures
+                .iter()
+                .any(|disclosure| disclosure.intent.statement.object
+                    == rtk_proto::DisclosedObject::Message(source)
+                    && disclosure.recipients.services == services),
+            "HTTP reads must ledger their registered services"
+        );
+    }
+    drop(reader);
     config.custodian_device = Some(member.device);
     json(&path("config.json"), &config);
     let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))

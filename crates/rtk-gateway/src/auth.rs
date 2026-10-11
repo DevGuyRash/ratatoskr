@@ -15,7 +15,10 @@ use rtk_sdk::services::{
 use rtk_sdk::{DelegateContext, Endpoint};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +53,12 @@ pub struct AuthStore {
     compute: Arc<ComputePool>,
     endpoint: Endpoint,
     transitions: Arc<tokio::sync::Mutex<()>>,
+    inflight: Arc<Mutex<BTreeMap<PrincipalId, Weak<tokio::sync::Semaphore>>>>,
 }
 pub struct Authenticated {
     pub registration: DelegateRegistration,
     token: CapabilityToken,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Authenticated {
     pub fn context(&self, request: RequestId) -> Result<DelegateContext> {
@@ -156,6 +161,7 @@ impl AuthStore {
             compute,
             endpoint,
             transitions: Arc::new(tokio::sync::Mutex::new(())),
+            inflight: Default::default(),
         }
     }
     /// Trusted provisioning API. HTTP delegates cannot call it. The SDK verifies scope and
@@ -427,6 +433,59 @@ impl AuthStore {
             .await??;
         Ok(())
     }
+    /// Admit only a live registered credential before buffering its body. The permit is
+    /// held through the response (including a stream); idle delegate entries are discarded.
+    pub(crate) async fn admit(
+        &self,
+        headers: &http::HeaderMap,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let raw = parse_authorization(headers)?;
+        let key = credential_key(&raw);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let principal = self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let now = clock.now();
+                    let record: Record =
+                        get(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+                    if record.revoked
+                        || record
+                            .registration
+                            .expires
+                            .is_some_and(|expiry| expiry <= now)
+                    {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    if let Some(assistant) = &record.registration.assistant
+                        && !classification(tx, assistant)?.permits_delegate(now)
+                    {
+                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
+                    }
+                    Ok(record.registration.principal)
+                })
+            })?
+            .await??;
+        let limit = {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            inflight.retain(|_, limit| limit.strong_count() > 0);
+            match inflight.get(&principal).and_then(Weak::upgrade) {
+                Some(limit) => limit,
+                None => {
+                    let limit = Arc::new(tokio::sync::Semaphore::new(4));
+                    inflight.insert(principal, Arc::downgrade(&limit));
+                    limit
+                }
+            }
+        };
+        limit
+            .try_acquire_owned()
+            .map_err(|_| Outcome::Overloaded.into())
+    }
     pub async fn authenticate(
         &self,
         method: http::Method,
@@ -505,6 +564,7 @@ impl AuthStore {
         Ok(Authenticated {
             registration: result,
             token,
+            _permit: None,
         })
     }
 }

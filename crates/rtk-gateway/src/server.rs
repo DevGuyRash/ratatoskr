@@ -252,6 +252,7 @@ impl Gateway {
         if parts.method != Method::POST {
             return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
         }
+        let permit = self.auth.admit(&parts.headers).await?;
         let bytes = tokio::time::timeout(
             Duration::from_secs(20),
             Limited::new(body, MAX_BODY).collect(),
@@ -275,6 +276,7 @@ impl Gateway {
                 Zeroizing::new(bytes.to_vec()),
             )
             .await?;
+        authenticated._permit = Some(permit);
         if path == "/mcp" {
             return self.mcp(authenticated, &bytes).await;
         }
@@ -405,6 +407,10 @@ impl Gateway {
                     .generation
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
+                let info = endpoint.request_info(args.space, args.request).await?;
+                if info.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
                 let id = endpoint
                     .claim(args.space, registration.thread, args.request, generation)
                     .await?;
@@ -477,9 +483,13 @@ impl Gateway {
                         .map_err(|_| Error::from(Outcome::Malformed))?,
                 );
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
-                if endpoint
+                let info = endpoint
                     .request_info(args.space, args.result.request)
-                    .await?
+                    .await?;
+                if info.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
+                if info
                     .claim
                     .is_none_or(|(generation, _)| generation != args.generation)
                 {
@@ -733,10 +743,14 @@ impl Gateway {
 }
 fn retryable_accept(error: &std::io::Error) -> bool {
     use nix::errno::Errno;
-    !matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported)
-        && !error.raw_os_error().is_some_and(|code| {
-            [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK].iter().any(|errno| code == *errno as i32)
-        })
+    !matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+    ) && !error.raw_os_error().is_some_and(|code| {
+        [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK]
+            .iter()
+            .any(|errno| code == *errno as i32)
+    })
 }
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
@@ -758,13 +772,28 @@ mod tests {
         ] {
             assert!(retryable_accept(&std::io::Error::from(kind)));
         }
-        assert!(!retryable_accept(&std::io::Error::from(ErrorKind::InvalidInput)));
-        for errno in [nix::errno::Errno::EPROTO, nix::errno::Errno::EMFILE,
-            nix::errno::Errno::ENFILE, nix::errno::Errno::ENOBUFS, nix::errno::Errno::ENOMEM] {
-            assert!(retryable_accept(&std::io::Error::from_raw_os_error(errno as i32)));
+        assert!(!retryable_accept(&std::io::Error::from(
+            ErrorKind::InvalidInput
+        )));
+        for errno in [
+            nix::errno::Errno::EPROTO,
+            nix::errno::Errno::EMFILE,
+            nix::errno::Errno::ENFILE,
+            nix::errno::Errno::ENOBUFS,
+            nix::errno::Errno::ENOMEM,
+        ] {
+            assert!(retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
         }
-        for errno in [nix::errno::Errno::EBADF, nix::errno::Errno::EINVAL, nix::errno::Errno::ENOTSOCK] {
-            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(errno as i32)));
+        for errno in [
+            nix::errno::Errno::EBADF,
+            nix::errno::Errno::EINVAL,
+            nix::errno::Errno::ENOTSOCK,
+        ] {
+            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
         }
     }
 }
