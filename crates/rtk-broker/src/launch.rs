@@ -428,25 +428,39 @@ where
         Some(settings) => broker.federation(settings),
         None => broker,
     };
+    // Decode every operator file before opening the listener. A conflicting persisted entry
+    // can still be found only after loading the hosted log; that failure must stop the broker.
+    let entries: Vec<rtk_kt::KtEntry> = config
+        .state
+        .bootstrap_kt
+        .iter()
+        .map(|path| decode(&read(&config.state_path(path))?))
+        .collect::<BrokerResult<_>>()?;
     let broker = broker.start().await?;
-    for path in &config.state.bootstrap_kt {
-        let entry: rtk_kt::KtEntry = decode(&read(&config.state_path(path))?)?;
-        let principal = entry.principal;
-        match broker.kt_entry(principal) {
-            Some(existing) if existing != entry => {
-                return Err(BrokerError::Config(
-                    "bootstrap KT entry conflicts with the hosted principal".into(),
-                ));
-            }
-            Some(_) => {}
-            None => {
-                broker.kt_append(
-                    rtk_kt::LookupIdentifier::Principal(principal),
-                    entry,
-                    clock.now(),
-                )?;
+    let bootstrap = (|| -> BrokerResult<()> {
+        for entry in entries {
+            let principal = entry.principal;
+            match broker.kt_entry(principal) {
+                Some(existing) if existing != entry => {
+                    return Err(BrokerError::Config(
+                        "bootstrap KT entry conflicts with the hosted principal".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    broker.kt_append(
+                        rtk_kt::LookupIdentifier::Principal(principal),
+                        entry,
+                        clock.now(),
+                    )?;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Err(error) = bootstrap {
+        broker.shutdown().await;
+        return Err(error);
     }
     let local_addr = broker.local_addr();
     let broker_id = broker.broker_id();

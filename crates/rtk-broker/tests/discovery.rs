@@ -33,9 +33,74 @@ on_both! {
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
+    operator_kt_bootstrap_survives_restart_and_closes_on_conflict => bootstrap_kt;
     the_operator_statement_is_signed_and_declares_storage => operator_statement;
     the_operator_statement_is_served_with_its_release_log_inclusion => statement_inclusion;
     feeds_exist_only_for_listed_transparent_spaces => feeds;
+}
+
+async fn bootstrap_kt(env: Env) {
+    let identity = env.org.identity();
+    let mut entry = kt_entry_of(
+        identity.principal,
+        &identity.credential,
+        &[&identity.certificate],
+    );
+    let state = env.path("operator-bootstrap");
+    std::fs::create_dir_all(&state).unwrap();
+    let document = state.join("kt-bootstrap-0.rce");
+    std::fs::write(&document, rtk_codec::to_vec(&entry).unwrap()).unwrap();
+    let path = write_config(&env, &state, "");
+    let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let mut previous = None;
+    for _ in 0..2 {
+        let broker = rtk_broker::launch(&config, false).await.unwrap();
+        let reply = Https::new(broker.local_addr, &env.ca)
+            .request(
+                "POST",
+                "/v1/kt/lookup",
+                rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(identity.principal))
+                    .unwrap(),
+                &[],
+            )
+            .await;
+        assert_eq!(reply.status, 200);
+        let response: rtk_kt::LookupResponse = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(response.entry, entry);
+        assert_eq!(
+            response.head.size, 1,
+            "a restart must not append the bootstrap again"
+        );
+        if let Some(head) = previous {
+            assert_eq!(response.head, head);
+        }
+        previous = Some(response.head);
+        Client::connect(broker.local_addr, &env.ca, &identity)
+            .await
+            .close()
+            .await;
+        broker.shutdown().await;
+    }
+    entry.devices.clear();
+    std::fs::write(&document, rtk_codec::to_vec(&entry).unwrap()).unwrap();
+    config.server.listen = ([127, 0, 0, 1], rtk_testkit::free_port()).into();
+    assert!(matches!(
+        rtk_broker::launch(&config, false).await,
+        Err(rtk_broker::BrokerError::Config(_))
+    ));
+    assert!(
+        tokio::net::TcpStream::connect(config.server.listen)
+            .await
+            .is_err(),
+        "failed bootstrap must close the listener and owned broker tasks"
+    );
+    std::fs::write(&document, [255u8]).unwrap();
+    assert!(rtk_broker::launch(&config, false).await.is_err());
+    assert!(
+        tokio::net::TcpStream::connect(config.server.listen)
+            .await
+            .is_err()
+    );
 }
 
 /// Search the directory over HTTPS; the cards returned.
