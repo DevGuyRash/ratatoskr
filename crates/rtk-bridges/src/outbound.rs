@@ -613,18 +613,19 @@ fn bounded_content(
     files: Vec<File>,
     locator: &Locator,
 ) -> Result<(String, Vec<File>)> {
-    if files.iter().any(|f| {
-        f.name.len() > 255
-            || f.media_type.len() > 255
-            || f.name.chars().any(char::is_control)
-            || f.media_type.chars().any(char::is_control)
-    }) {
-        return Err(Outcome::Malformed.into());
-    }
     let mut omitted_file = files.len() > MAX_PLATFORM_FILES;
     let mut total = 0usize;
     let mut accepted = Vec::with_capacity(files.len().min(MAX_PLATFORM_FILES));
     for file in files.into_iter().take(MAX_PLATFORM_FILES) {
+        if file.name.is_empty()
+            || file.name.len() > 255
+            || file.media_type.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.media_type.chars().any(char::is_control)
+        {
+            omitted_file = true;
+            continue;
+        }
         let fits = file.bytes.len() <= MAX_PLATFORM_FILE
             && total
                 .checked_add(file.bytes.len())
@@ -851,7 +852,7 @@ fn slack_response_outcome(body: &[u8]) -> core::result::Result<(), Outcome> {
     }
     let retryable = matches!(
         json.get("error").and_then(serde_json::Value::as_str),
-        Some("ratelimited" | "fatal_error" | "internal_error")
+        Some("ratelimited" | "fatal_error" | "internal_error" | "service_unavailable")
     );
     Err(if retryable {
         Outcome::TargetUnavailable

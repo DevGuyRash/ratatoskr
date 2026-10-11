@@ -2528,6 +2528,39 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         };
         assert!(text.contains(WITHHELD_PLACEHOLDER));
         assert_eq!(files.len(), 16);
+        let invalid = Delivery::mirror(
+            &registration,
+            MirrorInput {
+                message,
+                author: principal,
+                policy: policy.clone(),
+                per_principal_burn: false,
+                origin: MessageOrigin::Native,
+                content: Content::Text {
+                    text: "text survives invalid attachment metadata".into(),
+                    files: vec![File {
+                        name: String::new(),
+                        media_type: "text/plain".into(),
+                        bytes: b"invalid name".to_vec(),
+                    }],
+                },
+                locator: locator(),
+            },
+            bridge_auth(),
+            &consent,
+            now,
+        )
+        .unwrap()
+        .bound_request(&registration, "sender")
+        .unwrap();
+        let rtk_custodian::adapter::platform::Request::Post { text, files, .. } =
+            rtk_custodian::adapter::platform::Request::decode(&invalid.body).unwrap()
+        else {
+            panic!("invalid metadata mirror is not a post")
+        };
+        assert!(text.contains("text survives invalid attachment metadata"));
+        assert!(text.contains(WITHHELD_PLACEHOLDER));
+        assert!(files.is_empty());
         if platform == Platform::Sms {
             let base = delivery("MMS text".into(), vec![3], false);
             let mms = base
