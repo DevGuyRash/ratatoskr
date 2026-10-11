@@ -384,22 +384,12 @@ impl Gateway {
                 value(page)
             }
             api::Request::SecretUse(_args) => {
-                let custody = self.custodian.conformance().await?.statement.earned;
-                let member = rtk_sdk::services::policy::MemberDeclaration {
-                    enforcement: rtk_sdk::services::types::EnforcementClass::X0,
-                    custodian: custody,
-                    ..Default::default()
-                };
-                match rtk_sdk::services::policy::permits_s2(&member) {
-                    Err(error) => Err(Error::new(
-                        error.outcome(),
-                        "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
-                    )),
-                    Ok(()) => Err(Error::new(
-                        Outcome::CapabilityAbsent,
-                        "no gateway use construction is registered",
-                    )),
-                }
+                // This build always runs an SC-3 custodian and exposes X0 remote tools.
+                // §7.11 forbids S2 uses on either construction, before handle evaluation.
+                Err(Error::new(
+                    Outcome::UnsupportedForRecipient,
+                    "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
+                ))
             }
             api::Request::Claim(args) => {
                 if args.lease != rtk_sdk::CLAIM_LEASE {
