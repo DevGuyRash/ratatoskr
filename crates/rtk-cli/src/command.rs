@@ -1600,11 +1600,9 @@ fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), Su
             );
         }
         IngestAnswer::NeedsPolicy { lineage } => {
-            // The current policy cannot authorize a newly joined lineage. The import remains
-            // unusable until the creator re-signs it, as required by PRD §7.11.
             *value = reported(
                 OperationId::SecretPut,
-                Outcome::PolicyDenied,
+                Outcome::ImportedPendingActivation,
                 Some(&format!(
                     "custodian requires a re-signed policy for lineage {lineage}"
                 )),
@@ -2116,7 +2114,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(value["reply"]["outcome"], "policy-denied");
+        assert_eq!(value["reply"]["outcome"], "imported, pending-activation");
+        assert_eq!(response_exit_code(&value), 8);
     }
 
     #[test]
