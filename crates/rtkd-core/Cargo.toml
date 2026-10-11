@@ -11,6 +11,7 @@ publish.workspace = true
 [features]
 default = []
 lan = ["dep:mdns-sd"]
+notify = ["dep:rtk-bridges", "rtk-bridges/email", "dep:rtk-webhooks"]
 postgres = ["rtk-custodian/postgres"]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
@@ -36,6 +37,8 @@ rtk-mls.workspace = true
 rtk-store.workspace = true
 rtk-sdk.workspace = true
 rtk-broker.workspace = true
+rtk-bridges = { workspace = true, optional = true }
+rtk-webhooks = { workspace = true, optional = true }
 rtk-kt.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
@@ -46,6 +49,8 @@ futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true
 rtk-labels.workspace = true
+rtk-explain.workspace = true
+rtk-wake.workspace = true
 rtk-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

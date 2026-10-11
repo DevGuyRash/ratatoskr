@@ -30,6 +30,7 @@ pub mod key;
 pub mod link;
 pub mod message;
 pub mod notification;
+mod notify;
 pub mod request;
 pub mod secret;
 pub mod space;
@@ -111,7 +112,7 @@ pub async fn dispatch(
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend | NoticePost
         | NoticeList | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke
         | SubscriptionRequest | ReputationInspect | ReputationRespond => {
-            message::dispatch(operation, request, context).await
+            Box::pin(message::dispatch(operation, request, context)).await
         }
         RequestSubmit | RequestGet | RequestCancel | RequestDispute | RequestResolve
         | RequestRedrive | Claim | ClaimRenew | ClaimRelease | Result | Accept | Reconcile => {

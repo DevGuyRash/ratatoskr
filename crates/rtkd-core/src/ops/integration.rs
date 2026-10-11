@@ -14,6 +14,9 @@ pub async fn dispatch(
     }
 
     match request {
+        request @ (Request::NotifyAdd(_) | Request::NotifyRemove(_) | Request::NotifyList(_)) => {
+            super::notify::dispatch(operation, request, context).await
+        }
         Request::DirectorySearch(request) => {
             if operation != OperationId::DirectorySearch {
                 return Err(Error::malformed("integration operation mismatch"));
@@ -32,10 +35,7 @@ pub async fn dispatch(
         | Request::BridgeDetach(_)
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
-        | Request::BridgeConfirm(_)
-        | Request::NotifyAdd(_)
-        | Request::NotifyRemove(_)
-        | Request::NotifyList(_) => {
+        | Request::BridgeConfirm(_) => {
             let (outcome, reason) = match operation {
                 OperationId::WebhookRegister
                 | OperationId::WebhookGet
@@ -51,18 +51,21 @@ pub async fn dispatch(
                 | OperationId::BridgeDetach
                 | OperationId::BridgeList
                 | OperationId::BridgeLink
-                | OperationId::BridgeConfirm => (
-                    // PRD §25 E3: no ingest/mirror milestone is assembled in this daemon
-                    // build. A library's platform tests alone do not ship that milestone.
-                    Outcome::CapabilityAbsent,
-                    "bridge milestone not present in this build",
-                ),
-                OperationId::NotifyAdd | OperationId::NotifyRemove | OperationId::NotifyList => (
-                    // PRD §25 E3: notify-egress is a separate milestone; this build has no
-                    // compiled endpoint-owned fixed-schema platform sender.
-                    Outcome::CapabilityAbsent,
-                    "notify milestone not present in this build",
-                ),
+                | OperationId::BridgeConfirm => {
+                    if !super::notify::bridge_milestone_present() {
+                        (
+                            // PRD §25 E3: no ingest/mirror milestone is assembled in this daemon
+                            // build. A library's platform tests alone do not ship that milestone.
+                            Outcome::CapabilityAbsent,
+                            "bridge milestone not present in this build",
+                        )
+                    } else {
+                        (
+                            Outcome::TargetUnavailable,
+                            "bridge runtime is not configured",
+                        )
+                    }
+                }
                 _ => return Err(Error::malformed("integration operation mismatch")),
             };
             crate::api::reported(operation, outcome, None, Some(reason))

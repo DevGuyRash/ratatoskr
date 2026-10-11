@@ -975,10 +975,35 @@ where
         }
         let lease = self.writable().await?;
         let validate = self.session_validation();
+        let declaration = match &event {
+            rtk_proto::AuthorityEvent::RegistrationDeclared {
+                registration,
+                registrant,
+                kind,
+                ..
+            } => Some((*registration, *registrant, *kind)),
+            _ => None,
+        };
         let outcome = self
             .shared
             .journals
-            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
+            .commit_authority(lease, &event, move |tx| {
+                Box::pin(async move {
+                    use rtk_store::ApplyTxn;
+                    validate()?;
+                    if let Some((registration, registrant, kind)) = declaration
+                        && let Some(bytes) = tx
+                            .get(crate::journal::registration_owner_key(registration))
+                            .await?
+                        && decode::<(PrincipalId, rtk_proto::RegistrationKind)>(&bytes)
+                            .map_err(|error| rtk_store::StoreError::Invalid(error.to_string()))?
+                            != (registrant, kind)
+                    {
+                        return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    Ok(())
+                })
+            })
             .await?;
         Ok(ack(&outcome))
     }

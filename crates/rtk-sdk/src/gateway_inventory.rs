@@ -20,6 +20,113 @@ impl Statement for GatewayInventory {
     }
 }
 impl Endpoint {
+    /// Keep notify destinations visible to peers without replacing other egress declarations.
+    pub async fn publish_notify_destination(
+        &self,
+        space: SpaceId,
+        destination: Destination,
+        removed: bool,
+    ) -> Result<OutboxId> {
+        if !matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Notify { .. }
+        ) {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let old = records(ctx, space)?.into_iter().find(|inventory| {
+                inventory.statement.declaration.statement.device == ctx.inner.device
+            });
+            let mut destinations = old
+                .as_ref()
+                .map(|inventory| {
+                    inventory
+                        .statement
+                        .declaration
+                        .statement
+                        .destinations
+                        .clone()
+                })
+                .unwrap_or_default();
+            destinations.retain(|current| current.id != destination.id);
+            if !removed {
+                destinations.push(destination);
+            }
+            let declaration = Signed::sign(
+                EgressDeclaration {
+                    space,
+                    member: ctx.principal()?,
+                    device: ctx.inner.device,
+                    policy_generation: record.policy.generation,
+                    issued_at: ctx.now,
+                    refresh_interval: rtk_types::DurationMs::from_days(1),
+                    destinations,
+                    persists_plaintext_to_disk: old.as_ref().is_some_and(|inventory| {
+                        inventory
+                            .statement
+                            .declaration
+                            .statement
+                            .persists_plaintext_to_disk
+                    }),
+                    user_backup: old.as_ref().is_some_and(|inventory| {
+                        inventory.statement.declaration.statement.user_backup
+                    }),
+                    backup_includes_custodian_keys: old.as_ref().is_some_and(|inventory| {
+                        inventory
+                            .statement
+                            .declaration
+                            .statement
+                            .backup_includes_custodian_keys
+                    }),
+                    unmediated_paths: old
+                        .as_ref()
+                        .map(|inventory| {
+                            inventory
+                                .statement
+                                .declaration
+                                .statement
+                                .unmediated_paths
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                    unknown_paths: old
+                        .as_ref()
+                        .map(|inventory| {
+                            inventory
+                                .statement
+                                .declaration
+                                .statement
+                                .unknown_paths
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            let inventory = Signed::sign(
+                GatewayInventory {
+                    declaration,
+                    host_parties: old
+                        .map(|inventory| inventory.statement.host_parties)
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
     pub async fn publish_gateway_inventory(
         &self,
         space: SpaceId,

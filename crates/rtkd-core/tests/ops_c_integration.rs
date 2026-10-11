@@ -234,16 +234,7 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .call::<ops::NotifyList>(&PageRequest::default(), DEADLINE)
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::CapabilityAbsent,
-            result: None,
-            proposal_id: None,
-            reason: Some(reason),
-            ..
-        } if reason == "notify milestone not present in this build"
-    ));
+    assert!(matches!(response.reply, Reply::Completed { result } if result.items.is_empty()));
 
     let response = daemon
         .client

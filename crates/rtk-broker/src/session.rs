@@ -101,7 +101,13 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
 /// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
 /// read, and ending the session.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
+    if cap == AUTHORITY_CAP && op == wire::ops::AUTHORITY_HEADS {
+        return true;
+    }
     if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
+        return true;
+    }
+    if cap == AUTHORITY_CAP && op == wire::ops::NOTIFY_GET {
         return true;
     }
     cap == caps::SIGNATURE_BINDING
@@ -1896,6 +1902,100 @@ where
                 &wire::ApprovalConsumptionStatus { consumed },
             )?])
         }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+            let input: wire::NotifyDeclare = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let authority = crate::context::authority(shared);
+            if authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let ack = authority
+                .declare_registration(
+                    input.space,
+                    input.registration,
+                    rtk_proto::RegistrationKind::Notify,
+                    caller.principal,
+                )
+                .await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+            let input: wire::AuthorityHeadsRead = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::not_found());
+            }
+            let heads = crate::context::authority(shared)
+                .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
+                .await?
+                .into_iter()
+                .map(|entry| entry.head)
+                .collect();
+            Ok(vec![Frame::wrap(0, &wire::AuthorityHeads { heads })?])
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => {
+            let input: wire::NotifyRemove = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let authority = crate::context::authority(shared);
+            match authority
+                .registration_owner(input.space, input.registration)
+                .await?
+            {
+                Some((owner, rtk_proto::RegistrationKind::Notify)) if owner == caller.principal => {
+                }
+                Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                None => return Err(BrokerError::not_found()),
+            }
+            let ack = authority
+                .remove_registration(
+                    input.space,
+                    input.registration,
+                    rtk_proto::RegistrationKind::Notify,
+                )
+                .await?;
+            let committed = authority
+                .committed(
+                    rtk_proto::Scope::Space(input.space),
+                    ack.position.saturating_sub(1),
+                    1,
+                )
+                .await?;
+            let head = committed
+                .into_iter()
+                .next()
+                .filter(|entry| entry.head.position == ack.position)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?
+                .head;
+            Ok(vec![Frame::wrap(0, &wire::NotifyRemoved { head })?])
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => {
+            let input: wire::NotifyGet = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let authority = crate::context::authority(shared);
+            if authority
+                .registration_owner(input.space, input.registration)
+                .await?
+                != Some((caller.principal, rtk_proto::RegistrationKind::Notify))
+            {
+                return Err(BrokerError::not_found());
+            }
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::NotifyStatus {
+                    removed: authority
+                        .registration_removed(input.space, input.registration)
+                        .await?
+                        .is_some(),
+                },
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
@@ -2083,6 +2183,14 @@ where
         }
         (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+            frame.open::<wire::NotifyDeclare>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => frame.open::<wire::NotifyRemove>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => frame.open::<wire::NotifyGet>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+            frame.open::<wire::AuthorityHeadsRead>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             frame

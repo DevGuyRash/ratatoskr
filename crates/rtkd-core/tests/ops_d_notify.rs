@@ -1,0 +1,117 @@
+#![cfg(all(unix, feature = "notify"))]
+#[path = "support/ops_l_api.rs"]
+mod support;
+use rtk_api::{dto::*, ops};
+use rtk_types::{DurationMs, Outcome};
+use support::{Api, completed};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_durably() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let input = NotifyAddRequest {
+        platform: Platform::Email,
+        destinations: vec![NotifySpace {
+            space,
+            space_alias: "my space".into(),
+        }],
+        mentions: true,
+        replies: false,
+        sender_alias: false,
+        choice: DigestChoice::EveryMessage,
+        cadence: DigestCadence::Immediate,
+        credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+    };
+    assert!(matches!(
+        api.call::<ops::NotifyAdd>(&input).await.reply,
+        Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    let identity = runtime.endpoint().identity().await.unwrap();
+    runtime
+        .endpoint()
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: runtime.principal(),
+                version: 1,
+                base_version: None,
+                rules: vec![
+                    rtk_proto::ConsentRule::new(
+                        rtk_proto::ConsentSubject::Anyone,
+                        rtk_proto::ConsentAction::SpacePosture,
+                        rtk_proto::ConsentDecision::Allow,
+                        None,
+                        rtk_proto::ConsentScope::Global,
+                        Some(
+                            runtime
+                                .endpoint()
+                                .now()
+                                .saturating_add(DurationMs::from_days(1)),
+                        ),
+                        false,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                ],
+                issued_at: runtime.endpoint().now(),
+            }),
+            Some(rtk_policy::AgentConsentPolicy {
+                own_org: Some(identity.credential.statement.org),
+                approved_destinations: ["email".to_owned()].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let registration = completed(api.call::<ops::NotifyAdd>(&input).await);
+    assert_eq!(registration.destinations, input.destinations);
+    let page = PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 10,
+    };
+    assert_eq!(
+        completed(api.call::<ops::NotifyList>(&page).await).items,
+        vec![registration.clone()]
+    );
+    let inventory = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert!(
+        inventory
+            .iter()
+            .flat_map(|entry| &entry.declaration.statement.destinations)
+            .any(|destination| matches!(
+                destination.kind,
+                rtk_labels::inventory::DestinationKind::Notify { .. }
+            ))
+    );
+    completed(
+        api.call::<ops::NotifyRemove>(&RegistrationRequest {
+            registration: registration.registration,
+        })
+        .await,
+    );
+    assert!(
+        completed(api.call::<ops::NotifyList>(&page).await)
+            .items
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .endpoint()
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|entry| &entry.declaration.statement.destinations)
+            .all(|destination| !matches!(
+                destination.kind,
+                rtk_labels::inventory::DestinationKind::Notify { .. }
+            ))
+    );
+    api.close().await;
+    drop(runtime);
+    server.shutdown().await;
+}

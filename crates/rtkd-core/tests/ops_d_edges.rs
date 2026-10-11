@@ -353,7 +353,7 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_unshipped_bridge_and_notify_operation_has_the_e3_build_refusal() {
+async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_state() {
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
     let registration = RegistrationId::from_bytes([102; 16]);
@@ -417,16 +417,17 @@ async fn every_unshipped_bridge_and_notify_operation_has_the_e3_build_refusal() 
                 credential: None,
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::PolicyDenied,
     );
     outcome(
         daemon
             .call::<ops::NotifyRemove>(&RegistrationRequest { registration })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
-    outcome(
-        daemon.call::<ops::NotifyList>(&page(None, 10)).await,
-        Outcome::CapabilityAbsent,
+    assert!(
+        completed(daemon.call::<ops::NotifyList>(&page(None, 10)).await)
+            .items
+            .is_empty()
     );
 }

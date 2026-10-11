@@ -1021,6 +1021,12 @@ pub(crate) fn registration_removed_key(
     state_key("registration-removed", registration.as_bytes())
 }
 
+pub(crate) fn registration_owner_key(
+    registration: rtk_types::RegistrationId,
+) -> rtk_proto::DedupKey {
+    state_key("registration-owner", registration.as_bytes())
+}
+
 /// The state key of a burn record.
 pub(crate) fn burn_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
     state_key("burn", &seq.0.to_be_bytes())
@@ -1166,6 +1172,18 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             }
             AuthorityEvent::LinkEnded { link, end, .. } => {
                 tx.put(link_ended_key(*link), store_encode(end)?).await
+            }
+            AuthorityEvent::RegistrationDeclared {
+                registration,
+                registrant,
+                kind,
+                ..
+            } => {
+                tx.put(
+                    registration_owner_key(*registration),
+                    store_encode(&(*registrant, *kind))?,
+                )
+                .await
             }
             AuthorityEvent::RegistrationRemoved {
                 registration, kind, ..

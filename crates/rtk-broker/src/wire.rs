@@ -93,8 +93,15 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
+    pub const NOTIFY_GET: &str = "authority.notify-get";
+    pub const NOTIFY_STATUS: &str = "authority.notify-status";
+    pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
+    pub const AUTHORITY_HEADS: &str = "authority.heads";
+    pub const AUTHORITY_HEADS_RESULT: &str = "authority.heads-result";
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
@@ -481,6 +488,47 @@ frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+/// Bind the authenticated recipient to its notify registration before publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Remove only a registration owned by the authenticated recipient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+frame_body!(NotifyDeclare, AUTHORITY_CAP, ops::NOTIFY_DECLARE);
+frame_body!(NotifyRemove, AUTHORITY_CAP, ops::NOTIFY_REMOVE);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyStatus {
+    pub removed: bool,
+}
+frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
+frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityHeadsRead {
+    pub space: SpaceId,
+    pub after: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityHeads {
+    pub heads: Vec<rtk_proto::JournalHead>,
+}
+frame_body!(AuthorityHeadsRead, AUTHORITY_CAP, ops::AUTHORITY_HEADS);
+frame_body!(AuthorityHeads, AUTHORITY_CAP, ops::AUTHORITY_HEADS_RESULT);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalConsumptionQuery {
     pub space: SpaceId,

@@ -25,6 +25,23 @@ struct ContactProjection {
 }
 
 impl crate::Endpoint {
+    /// Registration uses the recipient's read authority and live space-posture consent.
+    pub async fn check_notify_registration(&self, space: SpaceId, platform: String) -> Result<()> {
+        self.run(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut world = world(ctx, &record, ctx.principal()?, None)?;
+            world.destination = Some(platform);
+            if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(())
+        })
+        .await
+    }
     /// Deliberately publish only the caller's contact rules and contact operator policy.
     /// Unpublished rules for every other action remain local (§12.9).
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {

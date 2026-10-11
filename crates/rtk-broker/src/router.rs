@@ -94,6 +94,39 @@ pub(crate) trait AuthorityOps: Send + Sync {
 }
 
 impl Authority {
+    pub async fn declare_registration(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        kind: RegistrationKind,
+        registrant: rtk_types::PrincipalId,
+    ) -> BrokerResult<AuthorityAck> {
+        self.0
+            .commit(
+                space,
+                rtk_proto::AuthorityEvent::RegistrationDeclared {
+                    space,
+                    registration,
+                    kind,
+                    registrant,
+                },
+            )
+            .await
+    }
+    pub async fn registration_owner(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> BrokerResult<Option<(rtk_types::PrincipalId, RegistrationKind)>> {
+        self.0
+            .state(
+                rtk_proto::Scope::Space(space),
+                crate::journal::registration_owner_key(registration),
+            )
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
     /// Replay up to 128 applied transitions after `after`. Services persist their last
     /// processed head and resume after restart, including when several objects changed in
     /// the same category. A scope awaiting journal repair is refused until it is applied.

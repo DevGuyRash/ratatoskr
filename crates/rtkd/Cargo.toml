@@ -26,7 +26,8 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-default = ["broker"]
+default = ["broker", "notify"]
+notify = ["rtkd-core/notify"]
 broker = ["dep:rtk-broker"]
 lan = ["rtkd-core/lan"]
 postgres = ["broker", "rtk-broker/postgres", "rtkd-core/postgres"]
