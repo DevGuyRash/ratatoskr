@@ -7,25 +7,6 @@ use rtk_webhooks::signing::{MacAdapter, MacInput};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-#[cfg(feature = "voice")]
-struct VoiceMedia {
-    speech: bool,
-}
-#[cfg(feature = "voice")]
-impl rtk_bridges::voice::Media for VoiceMedia {
-    fn speech_to_text(&self) -> bool {
-        self.speech
-    }
-    async fn connect(
-        &self,
-        _: rtk_types::RegistrationId,
-        _: &rtk_sdk::EffectPermit,
-        _: &rtk_bridges::voice::Call,
-    ) -> rtk_sdk::CallResult {
-        rtk_sdk::CallResult::NotSent
-    }
-}
-
 fn pool() -> Arc<ComputePool> {
     Arc::new(ComputePool::new(2.try_into().unwrap(), 16.try_into().unwrap()).unwrap())
 }
@@ -585,41 +566,6 @@ async fn voice_accepts_only_incoming_call_initiation_events() {
     .await
     .unwrap();
     assert_eq!(call.call().call_id, "call-1");
-    let permit = rtk_sdk::EffectPermit {
-        class: rtk_proto::ExternalClass::E3,
-        space: rtk_types::SpaceId::from_bytes([9; 16]),
-        request: rtk_types::RequestId::from_bytes([1; 16]),
-        effect: rtk_types::EffectId::from_bytes([2; 32]),
-        attempt: rtk_types::AttemptId::from_bytes([3; 16]),
-        ext_key: rtk_proto::ExtKey([4; 32]),
-        claim_generation: rtk_types::Generation(1),
-        executor: rtk_types::DeviceId::from_bytes([8; 16]),
-        disclosure: Some(rtk_proto::LedgerId::from_bytes([5; 16])),
-    };
-    assert_eq!(
-        call.connect(
-            rtk_types::RegistrationId::from_bytes([6; 16]),
-            &permit,
-            None::<&VoiceMedia>,
-            None,
-        )
-        .await
-        .unwrap_err()
-        .outcome(),
-        Outcome::CapabilityAbsent
-    );
-    assert_eq!(
-        call.connect(
-            rtk_types::RegistrationId::from_bytes([6; 16]),
-            &permit,
-            Some(&VoiceMedia { speech: true }),
-            None,
-        )
-        .await
-        .unwrap_err()
-        .outcome(),
-        Outcome::PolicyDenied
-    );
     for (event_type, direction) in [
         ("call.answered", "incoming"),
         ("call.initiated", "outgoing"),

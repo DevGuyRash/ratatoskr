@@ -76,11 +76,6 @@ pub struct AttachmentRefusal {
     pub reason: Outcome,
 }
 impl InboundMessage {
-    /// Guest rights are the only rights an external bridge identity may expose. The SDK
-    /// enforces them at dispatch; this accessor is for sealed provenance projections.
-    pub fn rights(&self) -> std::collections::BTreeSet<rtk_policy::Right> {
-        rtk_policy::guest_rights()
-    }
     fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
         let content = serde_json::to_vec(self).map_err(malformed)?;
         let marker = b"\"text\":\"";
