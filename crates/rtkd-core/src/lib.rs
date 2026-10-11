@@ -17,6 +17,8 @@ pub mod endpoint;
 mod error;
 pub mod forms;
 pub mod frontend;
+#[cfg(unix)]
+mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(unix)]

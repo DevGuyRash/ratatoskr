@@ -85,14 +85,10 @@ pub async fn dispatch(
             )
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
-            prepare(
-                operation,
-                endpoint,
-                IdentityDecision::RevokeDevice {
-                    device: input.device,
-                },
-            )
-            .await
+            let committed =
+                crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
+                    .await?;
+            crate::api::completed(operation, committed)
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
             prepare(

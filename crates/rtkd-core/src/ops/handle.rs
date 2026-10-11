@@ -1,5 +1,4 @@
 use super::*;
-use rtk_sdk::identity_ops::IdentityDecision;
 
 pub async fn dispatch(
     operation: OperationId,
@@ -16,10 +15,37 @@ pub async fn dispatch(
             let canonical = rtk_identity::normalize_handle(&input.handle)
                 .map_err(domain)?
                 .as_str();
-            let principal = endpoint
-                .resolve_known_handle(canonical.clone())
-                .await
-                .map_err(domain)?;
+            let principal = match endpoint.resolve_known_handle(canonical.clone()).await {
+                Ok(principal) => principal,
+                Err(error)
+                    if error.outcome() == Outcome::TargetUnavailable
+                        && canonical.ends_with("@local.invalid")
+                        && context
+                            .state_dir
+                            .join("identity-authority/configuration.rce")
+                            .try_exists()? =>
+                {
+                    let (authority, _) =
+                        crate::identity_authority::open(&runtime, &context.state_dir).await?;
+                    match authority
+                        .resolve_handle(runtime.principal(), &canonical)
+                        .await
+                        .map_err(domain)?
+                    {
+                        rtk_authority::Resolution::Principal(principal) => principal,
+                        rtk_authority::Resolution::Retired { .. } => {
+                            return Err(Error::refused(Outcome::HandleRetired, "retired handle"));
+                        }
+                        rtk_authority::Resolution::NotFound => {
+                            return Err(Error::refused(
+                                Outcome::TargetUnavailable,
+                                "unknown handle",
+                            ));
+                        }
+                    }
+                }
+                Err(error) => return Err(domain(error)),
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -33,15 +59,26 @@ pub async fn dispatch(
             let handle = rtk_identity::normalize_handle(&input.handle)
                 .map_err(domain)?
                 .as_str();
-            super::device::prepare(
-                operation,
-                endpoint,
-                IdentityDecision::IssueHandle {
+            let handle = crate::identity_authority::handle(
+                &runtime,
+                &context.state_dir,
+                input.principal,
+                rtk_authority::HandleAction::Issue {
                     principal: input.principal,
                     handle,
                 },
+                None,
+                None,
             )
-            .await
+            .await?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::HandleResult {
+                    principal: input.principal,
+                    canonical_handle: handle,
+                    card: None,
+                },
+            )
         }
         (OperationId::HandleRename, Request::HandleRename(input)) => {
             let old = rtk_identity::normalize_handle(&input.from).map_err(domain)?;
@@ -61,17 +98,26 @@ pub async fn dispatch(
                     "handle forward lifetime",
                 ));
             }
-            super::device::prepare(
-                operation,
-                endpoint,
-                IdentityDecision::RenameHandle {
+            let handle = crate::identity_authority::handle(
+                &runtime,
+                &context.state_dir,
+                input.principal,
+                rtk_authority::HandleAction::Rename {
                     principal: input.principal,
-                    from: old.as_str(),
-                    to: new.as_str(),
-                    forward_until: input.forward_until,
+                    new_handle: new.as_str(),
+                },
+                Some(old.as_str()),
+                input.forward_until,
+            )
+            .await?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::HandleResult {
+                    principal: input.principal,
+                    canonical_handle: handle,
+                    card: None,
                 },
             )
-            .await
         }
         _ => Err(Error::malformed("handle operation mismatch")),
     }

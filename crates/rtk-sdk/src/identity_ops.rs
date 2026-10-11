@@ -13,9 +13,6 @@ pub enum IdentityDecision {
         org: Option<OrgId>,
         new_device: bool,
     },
-    RevokeDevice {
-        device: DeviceId,
-    },
     RotateDevice {
         device: DeviceId,
     },
@@ -30,27 +27,14 @@ pub enum IdentityDecision {
         principal: PrincipalId,
         key: rtk_proto::ControllerKeyId,
     },
-    IssueHandle {
-        principal: PrincipalId,
-        handle: String,
-    },
-    RenameHandle {
-        principal: PrincipalId,
-        from: String,
-        to: String,
-        forward_until: Option<rtk_types::Timestamp>,
-    },
 }
 
 impl IdentityDecision {
     pub(crate) fn class(&self) -> CeremonyClass {
         match self {
             Self::Enroll { .. } | Self::RotateDevice { .. } => CeremonyClass::DeviceLinking,
-            Self::Recover { .. } | Self::RevokeDevice { .. } => CeremonyClass::AcknowledgeRecovery,
-            Self::BindKey { .. }
-            | Self::RevokeKey { .. }
-            | Self::IssueHandle { .. }
-            | Self::RenameHandle { .. } => CeremonyClass::ExternalKeyBinding,
+            Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
+            Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
     }
 
@@ -62,9 +46,6 @@ impl IdentityDecision {
                 new_device,
             } => format!(
                 "Authorize device enrollment for principal {principal:?}, organization {org:?}, new device: {new_device}. Compare the authenticated device-linking code on the separated devices before admitting this device. Confirming principal: {owner}.\n"
-            ),
-            Self::RevokeDevice { device } => format!(
-                "Revoke device {device} for principal {owner}. Remove its leaves from every space. This stops future exposure; content already received cannot be recalled.\n"
             ),
             Self::RotateDevice { device } => format!(
                 "Replace the key of device {device} for principal {owner}. The replacement must be admitted to the authenticated device set and each space before receiving new content.\n"
@@ -97,22 +78,165 @@ impl IdentityDecision {
             Self::RevokeKey { principal, key } => format!(
                 "Revoke key {key:?} for principal {principal} in its exact authority scope. Future controller statements using this binding are refused; already performed effects cannot be undone.\n"
             ),
-            Self::IssueHandle { principal, handle } => format!(
-                "Request identity-authority issuance of handle {handle} for principal {principal}. The handle is never reused for another principal.\n"
-            ),
-            Self::RenameHandle {
-                principal,
-                from,
-                to,
-                forward_until,
-            } => format!(
-                "Request identity-authority rename from {from} to {to} for principal {principal}. The old handle is retired permanently. Explicit forward expiry: {forward_until:?}. Principal ID, keys, roles and spaces stay the same.\n"
-            ),
         })
     }
 }
 
 impl Endpoint {
+    /// Journal the authority's device revocation at the connected broker, ending sessions,
+    /// fencing claims and revoking custody before MLS removal completes (§4.7).
+    pub async fn publish_device_revocation(
+        &self,
+        client: &crate::BrokerClient,
+        record: &rtk_identity::RevocationRecord,
+    ) -> Result<()> {
+        let request = rtk_broker::wire::RevokeSubmit {
+            id: record.id,
+            target: record.target.clone(),
+            compromised_since: record.compromised_since,
+            requested_at: record.sequenced_at,
+        };
+        let _: rtk_broker::wire::AuthorityAck = client
+            .request(&request, std::time::Duration::from_secs(20))
+            .await?;
+        Ok(())
+    }
+    /// Private, keystore-sealed KT seeds for the embedded local identity authority.
+    pub async fn local_authority_seeds(
+        &self,
+    ) -> Result<(zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>)> {
+        self.run(|ctx| {
+            let key = b"local-authority-seeds";
+            let principal = ctx.principal()?;
+            let bytes = match ctx
+                .tx
+                .get::<crate::keys::SealedLocal>(crate::store::kind::SINGLETON, key)?
+            {
+                Some(sealed) => crate::keys::open_local(
+                    ctx.inner.keystore.as_ref(),
+                    &sealed,
+                    key,
+                    principal.as_bytes(),
+                )?,
+                None => {
+                    let mut bytes = zeroize::Zeroizing::new(vec![0; 64]);
+                    ctx.rng.fill_bytes(&mut bytes);
+                    let sealed = crate::keys::seal_local(
+                        ctx.inner.keystore.as_ref(),
+                        ctx.rng,
+                        key,
+                        principal.as_bytes(),
+                        &bytes,
+                    )?;
+                    ctx.tx.put(crate::store::kind::SINGLETON, key, &sealed)?;
+                    bytes
+                }
+            };
+            if bytes.len() != 64 {
+                return Err(Outcome::Malformed.into());
+            }
+            let mut vrf = zeroize::Zeroizing::new([0; 32]);
+            let mut log = zeroize::Zeroizing::new([0; 32]);
+            vrf.copy_from_slice(&bytes[..32]);
+            log.copy_from_slice(&bytes[32..]);
+            Ok((vrf, log))
+        })
+        .await
+    }
+
+    /// A surviving device signs the exact self-principal removal. Removing this signing
+    /// device requires the recovery-signer route (§4.3 rule 13).
+    pub async fn sign_device_removal(
+        &self,
+        device: DeviceId,
+    ) -> Result<Signed<rtk_identity::DeviceSetRemoval>> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            if let Some(removal) = ctx.tx.get::<Signed<rtk_identity::DeviceSetRemoval>>(
+                "pending-device-removal",
+                device.as_bytes(),
+            )? {
+                if removal.statement.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                return Ok(removal);
+            }
+            if device == ctx.inner.device
+                || crate::facts::principal_of(ctx.tx, device) != Some(principal)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
+            if !facts
+                .device_set(ctx.now)?
+                .active_devices()
+                .any(|id| id == device)
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            let removal = Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal,
+                    device,
+                    removed_at: ctx.now,
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            ctx.tx
+                .put("pending-device-removal", device.as_bytes(), &removal)?;
+            Ok(removal)
+        })
+        .await
+    }
+
+    /// Apply an authority-committed removal before any further endpoint action.
+    pub async fn apply_device_removal(
+        &self,
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        record: rtk_identity::RevocationRecord,
+    ) -> Result<Vec<rtk_types::SpaceId>> {
+        self.run_changed(move |ctx| {
+            let principal = ctx.principal()?;
+            let device = removal.statement.device;
+            if record.target != (rtk_proto::RevocationTarget::Device { principal, device })
+                || record.journal_position.is_none()
+                || removal.statement.principal != principal
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            rtk_identity::revocation_effects(&record)?;
+            removal.verify(&ctx.inner.keys.verifying_key())?;
+            let mut facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
+            if !facts
+                .removals
+                .iter()
+                .any(|old| old.removal.statement.device == device)
+            {
+                facts.removals.push(crate::facts::DeviceRemoval {
+                    after_certificates: facts.chain.len(),
+                    removal,
+                    signer: ctx.inner.keys.verifying_key(),
+                });
+                facts.device_set(ctx.now)?;
+                ctx.tx
+                    .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
+            }
+            ctx.tx
+                .put("device-revocation", device.as_bytes(), &record)?;
+            let mut spaces = Vec::new();
+            for space in crate::space::all(ctx.tx)? {
+                if space.is_operational()
+                    && crate::space::roster(ctx, space.space)?
+                        .iter()
+                        .any(|member| member.device == device)
+                {
+                    spaces.push(space.space);
+                }
+            }
+            Ok(spaces)
+        })
+        .await
+    }
     /// Persist a local API credential sealed to this endpoint's keystore. It never enters a
     /// serializable plaintext record, and copying the database cannot open it.
     pub async fn store_local_api_credential(
@@ -302,8 +426,7 @@ impl Endpoint {
                             crate::facts::principal_of(ctx.tx, *device) == Some(principal)
                         })
                 }
-                IdentityDecision::RevokeDevice { device }
-                | IdentityDecision::RotateDevice { device } => {
+                IdentityDecision::RotateDevice { device } => {
                     crate::facts::principal_of(ctx.tx, *device) == Some(principal)
                 }
                 IdentityDecision::BindKey { statement } => {
@@ -323,12 +446,6 @@ impl Endpoint {
                             .iter()
                             .any(|material| material.id().is_ok_and(|id| id == *key))
                 }
-                IdentityDecision::IssueHandle {
-                    principal: target, ..
-                }
-                | IdentityDecision::RenameHandle {
-                    principal: target, ..
-                } => *target == principal,
             };
             if !authorized {
                 return Err(Outcome::PolicyDenied.into());

@@ -291,9 +291,10 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
     let api = Api::start().await;
     let device = api.runtime.device();
     let principal = api.runtime.principal();
-    let revoke = proposal(
+    refuse(
         api.call::<ops::DeviceRevoke>(&DeviceRequest { device })
             .await,
+        Outcome::PolicyDenied,
     );
     let rotate = proposal(
         api.call::<ops::DeviceRotate>(&DeviceRequest { device })
@@ -306,13 +307,8 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         })
         .await,
     );
-    assert_ne!(revoke, rotate);
     assert_ne!(rotate, recover);
     for (id, expected) in [
-        (
-            revoke,
-            rtk_sdk::identity_ops::IdentityDecision::RevokeDevice { device },
-        ),
         (
             rotate,
             rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device },
@@ -425,14 +421,15 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         .await,
         Outcome::PolicyDenied,
     );
-    proposal(
+    refuse(
         api.call::<ops::HandleIssue>(&HandleIssueRequest {
             principal,
             handle: "Alice@example.org".into(),
         })
         .await,
+        Outcome::TargetUnavailable,
     );
-    proposal(
+    refuse(
         api.call::<ops::HandleRename>(&HandleRenameRequest {
             principal,
             from: "alice@example.org".into(),
@@ -440,6 +437,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             forward_until: None,
         })
         .await,
+        Outcome::TargetUnavailable,
     );
     refuse(
         api.call::<ops::HandleIssue>(&HandleIssueRequest {

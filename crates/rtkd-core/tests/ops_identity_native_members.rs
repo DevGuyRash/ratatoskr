@@ -129,6 +129,54 @@ async fn members() {
         .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
+    // A surviving device revokes a certified sibling through both authority journals.
+    let identity = a.identity().await.unwrap();
+    let sibling = rtk_types::DeviceId::from_bytes([123; 16]);
+    let key = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Device);
+    let certificate = a
+        .certify_device(rtk_proto::DeviceCertificate {
+            device: sibling,
+            principal: alice.runtime.principal(),
+            device_key: key.verifying_key(),
+            client_class: identity.certificate.statement.client_class,
+            key_custody: identity.certificate.statement.key_custody.clone(),
+            issued_at: a.now(),
+            admitted_by: rtk_proto::Admitter::Device(a.device()),
+        })
+        .await
+        .unwrap();
+    let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
+    facts.chain.push(rtk_sdk::ChainEntry {
+        certificate,
+        signer: a.device_key(),
+    });
+    a.record_principal(facts).await.unwrap();
+    let revoked = completed(
+        alice
+            .call::<ops::DeviceRevoke>(&DeviceRequest { device: sibling })
+            .await,
+    );
+    assert!(revoked.seq.0 > 0);
+    assert!(
+        !a.identity_devices(alice.runtime.principal())
+            .await
+            .unwrap()
+            .iter()
+            .any(|certificate| certificate.statement.device == sibling)
+    );
+    assert_eq!(
+        a.identity_certificate(sibling).await.unwrap_err().outcome(),
+        rtk_types::Outcome::NotFound
+    );
+    assert_eq!(
+        completed(
+            alice
+                .call::<ops::DeviceRevoke>(&DeviceRequest { device: sibling })
+                .await
+        )
+        .seq,
+        revoked.seq
+    );
     alice.close().await;
     bob.close().await;
 }
