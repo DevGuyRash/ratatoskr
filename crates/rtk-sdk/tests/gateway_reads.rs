@@ -6,7 +6,7 @@ use common::{Member, Pki, WAIT};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{DerivativeValue, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, DelegateContext, GatewayRecipients, SpaceKind};
-use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId};
+use rtk_types::{DurationMs, HasOutcome, HeaderDigest, Outcome, PrincipalId, RequestId};
 use std::collections::BTreeSet;
 
 async fn reads<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
@@ -17,9 +17,14 @@ where
     let member = Member::enroll(pki, 734, PrincipalKind::Human).await;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Team);
+    assert_eq!(
+        template.policy.min_label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
     let space = member
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
@@ -108,6 +113,67 @@ where
     assert_eq!(prepared.author, member.principal);
     assert_eq!(prepared.thread, thread);
     assert_eq!(prepared.reply_to, None);
+    let host_recipients = GatewayRecipients {
+        gateway: rtk_policy::GatewayDeclaration {
+            operator: Some("host operator".into()),
+            infrastructure: Some("host infrastructure".into()),
+            host_independent: false,
+        },
+        services: recipients.services.clone(),
+    };
+    let host_error = match delegate.prepare_read(message, host_recipients).await {
+        Ok(_) => panic!("host-operated gateway read escaped the host export gate"),
+        Err(error) => error,
+    };
+    assert_eq!(host_error.outcome(), Outcome::PolicyDenied);
+    let host_party: rtk_types::OperatingParty = "host operator".parse().unwrap();
+    let host_parties = BTreeSet::from([host_party.clone()]);
+    let mut host_destination = inventories[0].declaration.statement.destinations[0].clone();
+    host_destination.name = "gateway host operator".into();
+    host_destination.placement = rtk_labels::inventory::Placement::Service {
+        operator: Some(host_party),
+        infrastructure: Some("host infrastructure".parse().unwrap()),
+    };
+    host_destination.id = host_destination.expected_id().unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .publish_gateway_inventory(space, vec![host_destination.clone()], host_parties.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "a host gateway cannot join a host-confidential configuration through its declaration"
+    );
+    let sealed = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let declaration = member
+        .endpoint
+        .publish_gateway_inventory(sealed, vec![host_destination], host_parties.clone())
+        .await
+        .unwrap();
+    client.wait_accepted(declaration, WAIT).await.unwrap();
+    let host_inventory = member.endpoint.gateway_inventories(sealed).await.unwrap();
+    assert_eq!(host_inventory[0].host_parties, host_parties);
+    host_inventory[0]
+        .declaration
+        .verify(&member.endpoint.device_key())
+        .unwrap();
+    let wrong_reference = rtk_types::MessageRef {
+        header_digest: HeaderDigest::from_bytes([91; 32]),
+        ..message
+    };
+    let wrong_error = match delegate
+        .prepare_read(wrong_reference, recipients.clone())
+        .await
+    {
+        Ok(_) => panic!("a mismatched authenticated reference was disclosed"),
+        Err(error) => error,
+    };
+    assert_eq!(wrong_error.outcome(), Outcome::NotFound);
     let ledger = member
         .endpoint
         .gateway_disclosures(space, 10)

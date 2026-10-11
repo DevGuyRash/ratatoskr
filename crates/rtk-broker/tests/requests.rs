@@ -1018,6 +1018,7 @@ async fn delivery_service(env: Env) {
     let membership = rtk_proto_membership();
     let signed = header(&alice_id, space, &membership, b"commit");
     let framed_as_app = rtk_broker::wire::MembershipCommit {
+        device_generation: 0,
         mls: mls_private(space, 3, 1, &signed.aad().unwrap(), b"commit"),
         header: signed,
         adds: Vec::new(),

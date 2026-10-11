@@ -126,6 +126,22 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         .await
         .unwrap();
     assert_eq!(card.version, 1);
+    let repeated = client
+        .publish_display_name("SDK fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(repeated.version, 1);
+    assert_eq!(repeated.position, None);
+    let renamed = client
+        .publish_display_name("Renamed SDK fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(renamed.version, 2);
+    client.register_endpoint_state().await.unwrap();
+    assert_eq!(
+        client.synchronize_endpoint().await.unwrap(),
+        rtk_sdk::StartupState::Normal
+    );
     #[cfg(feature = "gateway")]
     {
         client.register_gateway_state().await.unwrap();
@@ -154,6 +170,48 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         .await
         .unwrap_err();
     assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    #[cfg(feature = "gateway")]
+    {
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        alice.endpoint.publish_space(&client, space).await.unwrap();
+        client.register_endpoint_state().await.unwrap();
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let message = alice
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: "native burn receipt".into(),
+                    supersedes: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        client.wait_accepted(message, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(message).await.unwrap();
+        let request = alice.endpoint.request_burn(target).await.unwrap();
+        let annotation = client.burn(request.clone()).await.unwrap();
+        annotation.verify(&pki.broker.verifying_key()).unwrap();
+        assert_eq!(annotation.statement.space, target.space);
+        assert!(annotation.statement.seq > target.seq);
+        assert_eq!(
+            alice.endpoint.body(target).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        let repeated = client.burn(request).await.unwrap();
+        assert_eq!(
+            repeated, annotation,
+            "journal deduplication preserves the original burn sequence"
+        );
+    }
     client.close().await;
     broker.shutdown().await;
 }

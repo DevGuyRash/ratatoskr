@@ -14,7 +14,7 @@ use rtk_sdk::services::{
     types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -129,7 +129,14 @@ impl Gateway {
                 _=shutdown.cancelled()=>break,
                 Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
-                    let (socket,_)=match accepted {Ok(value)=>value,Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}};
+                    let (socket,_)=match accepted {
+                        Ok(value)=>value,
+                        Err(error) if retryable_accept(&error) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        Err(_)=>{failure=Some(Error::new(Outcome::Failed,"gateway accept failed"));break;}
+                    };
                     let acceptor=acceptor.clone();let gateway=self.clone();
                     tasks.spawn(async move {
                         let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(socket)).await else{return;};
@@ -245,6 +252,7 @@ impl Gateway {
         if parts.method != Method::POST {
             return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
         }
+        let permit = self.auth.admit(&parts.headers).await?;
         let bytes = tokio::time::timeout(
             Duration::from_secs(20),
             Limited::new(body, MAX_BODY).collect(),
@@ -253,7 +261,7 @@ impl Gateway {
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::from(Outcome::Malformed))?
         .to_bytes();
-        let authenticated = self
+        let mut authenticated = self
             .auth
             .authenticate(
                 parts.method.clone(),
@@ -268,6 +276,7 @@ impl Gateway {
                 Zeroizing::new(bytes.to_vec()),
             )
             .await?;
+        authenticated._permit = Some(permit);
         if path == "/mcp" {
             return self.mcp(authenticated, &bytes).await;
         }
@@ -309,6 +318,17 @@ impl Gateway {
         }
         match request {
             api::Request::MessageRead(args) => {
+                let entry = self
+                    .endpoint
+                    .history_entry(args.message)
+                    .await?
+                    .ok_or(Outcome::NotFound)?;
+                if entry.message != args.message
+                    || entry.message.space != registration.space
+                    || entry.thread != registration.thread
+                {
+                    return Err(Outcome::NotFound.into());
+                }
                 let context = auth.context(random_request())?;
                 let read = self
                     .endpoint
@@ -319,9 +339,6 @@ impl Gateway {
                     )
                     .await
                     .map_err(private_error)?;
-                if read.message.space != registration.space || read.thread != registration.thread {
-                    return Err(Outcome::NotFound.into());
-                }
                 value(message_view(read)?)
             }
             api::Request::MessageSend(args) => {
@@ -369,22 +386,12 @@ impl Gateway {
                 value(page)
             }
             api::Request::SecretUse(_args) => {
-                let custody = self.custodian.conformance().await?.statement.earned;
-                let member = rtk_sdk::services::policy::MemberDeclaration {
-                    enforcement: rtk_sdk::services::types::EnforcementClass::X0,
-                    custodian: custody,
-                    ..Default::default()
-                };
-                match rtk_sdk::services::policy::permits_s2(&member) {
-                    Err(error) => Err(Error::new(
-                        error.outcome(),
-                        "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
-                    )),
-                    Ok(()) => Err(Error::new(
-                        Outcome::CapabilityAbsent,
-                        "no gateway use construction is registered",
-                    )),
-                }
+                // This build always runs an SC-3 custodian and exposes X0 remote tools.
+                // §7.11 forbids S2 uses on either construction, before handle evaluation.
+                Err(Error::new(
+                    Outcome::UnsupportedForRecipient,
+                    "gateway user-install custody and remote-tool enforcement do not meet the S2 floor",
+                ))
             }
             api::Request::Claim(args) => {
                 if args.lease != rtk_sdk::CLAIM_LEASE {
@@ -400,6 +407,10 @@ impl Gateway {
                     .generation
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
+                let info = endpoint.request_info(args.space, args.request).await?;
+                if info.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
                 let id = endpoint
                     .claim(args.space, registration.thread, args.request, generation)
                     .await?;
@@ -472,9 +483,13 @@ impl Gateway {
                         .map_err(|_| Error::from(Outcome::Malformed))?,
                 );
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
-                if endpoint
+                let info = endpoint
                     .request_info(args.space, args.result.request)
-                    .await?
+                    .await?;
+                if info.thread != registration.thread {
+                    return Err(Outcome::NotFound.into());
+                }
+                if info
                     .claim
                     .is_none_or(|(generation, _)| generation != args.generation)
                 {
@@ -726,9 +741,21 @@ impl Gateway {
         ))
     }
 }
+fn retryable_accept(error: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    !matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+    ) && !error.raw_os_error().is_some_and(|code| {
+        [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK]
+            .iter()
+            .any(|errno| code == *errno as i32)
+    })
+}
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
+
 fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
     let kind = read.payload.kind();
     let text = match read.payload {
@@ -835,4 +862,46 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
         return Err(Outcome::Malformed.into());
     }
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retryable_accept;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn transient_accept_failures_are_retried() {
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(retryable_accept(&std::io::Error::from(kind)));
+        }
+        assert!(!retryable_accept(&std::io::Error::from(
+            ErrorKind::InvalidInput
+        )));
+        for errno in [
+            nix::errno::Errno::EPROTO,
+            nix::errno::Errno::EMFILE,
+            nix::errno::Errno::ENFILE,
+            nix::errno::Errno::ENOBUFS,
+            nix::errno::Errno::ENOMEM,
+        ] {
+            assert!(retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
+        }
+        for errno in [
+            nix::errno::Errno::EBADF,
+            nix::errno::Errno::EINVAL,
+            nix::errno::Errno::ENOTSOCK,
+        ] {
+            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
+        }
+    }
 }

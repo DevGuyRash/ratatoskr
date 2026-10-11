@@ -217,6 +217,15 @@ impl DelegatedEndpoint {
         })
         .await?;
         self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.header.statement.thread != thread {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                Ok(())
+            })
+            .await?;
+        self.endpoint
             .claim(space, thread, request, generation)
             .await
     }
@@ -234,6 +243,15 @@ impl DelegatedEndpoint {
             ..OperationRequest::new("progress.send", Vec::new())
         })
         .await?;
+        self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.header.statement.thread != thread {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                Ok(())
+            })
+            .await?;
         self.endpoint
             .send_result(space, thread, request, status, output)
             .await

@@ -95,7 +95,7 @@ where
             request.frame.op.as_str(),
             "gateway.register" | "gateway.startup"
         ) {
-            return endpoint_state(&shared, request).await;
+            return crate::endpoint_state::handle(&shared, &request.caller, &request.frame).await;
         }
         if request.frame.op == "gateway.evidence" {
             return sync_evidence(&shared, request).await;
@@ -378,141 +378,7 @@ where
 // SDK-owned wire statements. The broker is earlier in tier 3, so it consumes their
 // canonical schema here without linking the SDK. The SDK's process integration verifies
 // these signatures as its public DeviceState/StartupEvidence types.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct DeviceState {
-    pub device: rtk_types::DeviceId,
-    pub generation: u64,
-    pub epochs: Vec<(SpaceId, u64)>,
-}
-impl Statement for DeviceState {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.device-state", KeyClass::Device)
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub struct StartupQuery {
-    pub nonce: [u8; 32],
-    pub local: Signed<DeviceState>,
-}
-impl Statement for StartupQuery {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.startup-query", KeyClass::Device)
-    }
-}
-#[derive(Serialize, Deserialize)]
-pub struct EpochObservation {
-    pub space: SpaceId,
-    pub epoch: u64,
-    pub queued_handshakes: u64,
-}
-#[derive(Serialize, Deserialize)]
-pub struct StartupEvidence {
-    pub device: rtk_types::DeviceId,
-    pub nonce: [u8; 32],
-    pub generation: u64,
-    pub at: rtk_types::Timestamp,
-    pub epochs: Vec<EpochObservation>,
-}
-impl Statement for StartupEvidence {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.startup-evidence", KeyClass::Broker)
-    }
-}
-
-async fn endpoint_state<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    request: &ServiceRequest,
-) -> BrokerResult<Frame>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let state_key = crate::wire::state_key("sdk-device-state", request.caller.device.as_bytes());
-    let scope = Scope::Principal(request.caller.principal);
-    let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
-    let body = if request.frame.op == "gateway.register" {
-        let signed: Signed<DeviceState> = crate::wire::decode(&request.frame.body)?;
-        let state = signed.verify(&request.caller.key)?;
-        if state.device != request.caller.device || state.epochs.len() > 1024 {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, scope, None)
-            .await?;
-        let prior = tx
-            .get(state_key)
-            .await?
-            .map(|b| crate::wire::decode::<Signed<DeviceState>>(&b))
-            .transpose()?;
-        if prior
-            .as_ref()
-            .is_some_and(|p| p.statement.generation > state.generation)
-        {
-            return Ok(Frame {
-                cap: request.frame.cap.clone(),
-                op: request.frame.op.clone(),
-                corr: request.frame.corr,
-                body: rtk_codec::to_vec(&())?,
-            });
-        }
-        tx.put(state_key, rtk_codec::to_vec(&signed)?).await?;
-        tx.commit().await?;
-        rtk_codec::to_vec(&())?
-    } else {
-        let signed: Signed<StartupQuery> = crate::wire::decode(&request.frame.body)?;
-        let query = signed.verify(&request.caller.key)?;
-        let local = query.local.verify(&request.caller.key)?;
-        if local.device != request.caller.device || local.epochs.len() > 1024 {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, scope, None)
-            .await?;
-        let prior: Signed<DeviceState> = crate::wire::decode(
-            &tx.get(state_key)
-                .await?
-                .ok_or(BrokerError::refused(Outcome::PolicyInputStale))?,
-        )?;
-        drop(tx);
-        let mut epochs = Vec::new();
-        for (space, _) in &local.epochs {
-            let roster = roster(shared, *space).await?;
-            if !roster.members.contains_key(&request.caller.device) {
-                return Err(BrokerError::not_found());
-            }
-            epochs.push(EpochObservation {
-                space: *space,
-                epoch: roster.epoch,
-                queued_handshakes: 0,
-            });
-        }
-        let evidence = StartupEvidence {
-            device: local.device,
-            nonce: query.nonce,
-            generation: prior.statement.generation,
-            at: shared.now(),
-            epochs,
-        };
-        let key = shared.keys.signing().clone();
-        let signed = shared
-            .journals
-            .compute()
-            .submit(move || Signed::sign(evidence, &key))?
-            .await??;
-        rtk_codec::to_vec(&signed)?
-    };
-    Ok(Frame {
-        cap: request.frame.cap.clone(),
-        op: request.frame.op.clone(),
-        corr: request.frame.corr,
-        body,
-    })
-}
+pub use crate::endpoint_state::{DeviceState, EpochObservation, StartupEvidence, StartupQuery};
 
 /// A bounded sync request, authenticated by the member's session and device signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -584,6 +450,25 @@ where
     }
     Ok(())
 }
+
+fn relevant_claims(
+    claims: impl IntoIterator<Item = rtk_store::SeqClaim>,
+    executor: rtk_types::DeviceId,
+) -> std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation> {
+    let mut relevant = std::collections::BTreeMap::new();
+    for claim in claims {
+        if claim.closed_at.is_none() && claim.executor == executor {
+            relevant
+                .entry(claim.request)
+                .and_modify(|generation: &mut rtk_types::Generation| {
+                    *generation = (*generation).max(claim.generation)
+                })
+                .or_insert(claim.generation);
+        }
+    }
+    relevant
+}
+
 async fn sync_evidence<P, J>(
     shared: &Arc<Shared<P, J>>,
     request: &ServiceRequest,
@@ -608,7 +493,7 @@ where
     if query.after > head.position {
         return Err(BrokerError::refused(Outcome::JournalUnavailable));
     }
-    let entries = shared
+    let entries: Vec<rtk_proto::JournalEntry> = shared
         .journals
         .evidence
         .read_from(
@@ -620,25 +505,25 @@ where
         .into_iter()
         .take_while(|e| e.position() <= head.position)
         .collect();
-    let mut claims = std::collections::BTreeMap::new();
-    for (space, claim) in shared
-        .journals
-        .primary
-        .claims_since(rtk_types::Timestamp::UNIX_EPOCH)
-        .await?
-    {
-        if space == query.space {
-            claims
-                .entry(claim.request)
-                .and_modify(|generation: &mut rtk_types::Generation| {
-                    *generation = (*generation).max(claim.generation)
-                })
-                .or_insert(claim.generation);
-        }
-    }
-    if claims.len() > 4096 {
-        return Err(BrokerError::refused(Outcome::Overloaded));
-    }
+    // Claim evidence is needed only for work that can still resume on this endpoint. Closed
+    // claims are already represented by their terminal evidence, and claims held by another
+    // device cannot authorize this caller after a restore. Compute the bounded final-page
+    // summary only once; intermediate journal pages carry no duplicate claim inventory.
+    let final_page = entries
+        .last()
+        .is_none_or(|entry| entry.position() >= head.position);
+    let claims = if final_page {
+        let mut tx = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
+            .await?;
+        let claims = tx.claims().await?;
+        drop(tx);
+        relevant_claims(claims, request.caller.device)
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let head = EvidenceHead {
         space: query.space,
         nonce: query.nonce,
@@ -668,5 +553,78 @@ pub struct LinkLookup {
 impl Statement for LinkLookup {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.gateway.link-lookup/1", KeyClass::Device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relevant_claims;
+    use rtk_crypto::{KeyClass, OsRng, SigningKey};
+    use rtk_store::SeqClaim;
+    use rtk_types::{DeviceId, EffectClass, Generation, RequestId, Timestamp};
+
+    #[test]
+    fn closed_claim_history_does_not_overload_evidence_summary() {
+        let executor = DeviceId::from_bytes([2; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let mut claims = Vec::with_capacity(4098);
+        for index in 0..4097u64 {
+            let mut request = [0; 16];
+            request[..8].copy_from_slice(&index.to_be_bytes());
+            claims.push(SeqClaim {
+                request: RequestId::from_bytes(request),
+                generation: Generation(1),
+                executor,
+                executor_key: key,
+                effect_class: EffectClass::E1,
+                claimable_at: Timestamp::UNIX_EPOCH,
+                closed_at: Some(Timestamp::from_millis(1)),
+            });
+        }
+        assert!(relevant_claims(claims, executor).is_empty());
+    }
+
+    #[test]
+    fn active_claim_history_is_filtered_to_the_calling_executor_without_a_count_cap() {
+        let executor = DeviceId::from_bytes([4; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let claims = (0..4097u64).map(|index| {
+            let mut request = [0; 16];
+            request[..8].copy_from_slice(&index.to_be_bytes());
+            SeqClaim {
+                request: RequestId::from_bytes(request),
+                generation: Generation(1),
+                executor,
+                executor_key: key,
+                effect_class: EffectClass::E1,
+                claimable_at: Timestamp::UNIX_EPOCH,
+                closed_at: None,
+            }
+        });
+        assert_eq!(relevant_claims(claims, executor).len(), 4097);
+    }
+
+    #[test]
+    fn active_claims_drop_foreign_executor_even_at_a_newer_generation() {
+        let executor = DeviceId::from_bytes([6; 16]);
+        let foreign = DeviceId::from_bytes([7; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let request = RequestId::from_bytes([8; 16]);
+        let own = SeqClaim {
+            request,
+            generation: Generation(1),
+            executor,
+            executor_key: key,
+            effect_class: EffectClass::E1,
+            claimable_at: Timestamp::UNIX_EPOCH,
+            closed_at: None,
+        };
+        let mut foreign_claim = own.clone();
+        foreign_claim.executor = foreign;
+        assert!(relevant_claims([foreign_claim.clone()], executor).is_empty());
+        foreign_claim.generation = Generation(2);
+        assert!(relevant_claims([foreign_claim.clone()], executor).is_empty());
+        let claims = relevant_claims([own, foreign_claim], executor);
+        assert_eq!(claims, [(request, Generation(1))].into());
     }
 }

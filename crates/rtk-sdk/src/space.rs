@@ -1512,7 +1512,28 @@ pub(crate) fn info(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
                 "Bridged conversation with {platform_user} through {bridge} on {platform}. The bridge operator and {platform} read everything here."
             ),
         ),
-        _ => (label.label, label.render()),
+        _ => {
+            let mut label_text = label.render();
+            let destinations: BTreeSet<_> = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .flat_map(|inventory| {
+                    inventory
+                        .statement
+                        .declaration
+                        .statement
+                        .destinations
+                        .into_iter()
+                        .map(|destination| destination.display_name())
+                })
+                .collect();
+            if !destinations.is_empty() {
+                label_text.push_str(&format!(
+                    " Members declare that content in this space reaches: {}.",
+                    destinations.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            (label.label, label_text)
+        }
     };
     Ok(SpaceInfo {
         space,
@@ -1562,22 +1583,25 @@ fn earned_label(
             ),
         })
         .collect();
-    let inventories = crate::gateway_inventory::records(ctx, record.space)?;
-    let plaintext_services = inventories
-        .iter()
-        .flat_map(|i| {
-            i.statement
-                .declaration
-                .statement
-                .destinations
-                .iter()
-                .cloned()
-        })
-        .collect();
-    let host_parties = inventories
-        .iter()
-        .flat_map(|i| i.statement.host_parties.iter().cloned())
-        .collect();
+    let (plaintext_services, host_parties) = {
+        let inventories = crate::gateway_inventory::records(ctx, record.space)?;
+        let plaintext_services = inventories
+            .iter()
+            .flat_map(|i| {
+                i.statement
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .cloned()
+            })
+            .collect();
+        let host_parties = inventories
+            .iter()
+            .flat_map(|i| i.statement.host_parties.iter().cloned())
+            .collect();
+        (plaintext_services, host_parties)
+    };
     let inputs = rtk_labels::LabelInputs {
         broker_readable: record.policy.policy.confidentiality == Confidentiality::Transparent,
         admission: rtk_labels::labels::AdmissionPolicy::HostIndependent,

@@ -4,7 +4,7 @@ use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
     ipc, policy,
-    types::{DelegateClass, HasOutcome, Outcome, ProposalId},
+    types::{DelegateClass, HasOutcome, Outcome, ProposalId, Timestamp},
 };
 use std::{path::Path, sync::Arc};
 
@@ -87,7 +87,7 @@ impl Parent {
                         // The SDK persists the local hold but has no principal-journal receipt.
                         // Do not invent the generation/sequence required by Committed.
                         Ok(()) => Err(Error::new(
-                            Outcome::TargetUnavailable,
+                            Outcome::OutcomeUnknown { reason: None },
                             "delegate revoked locally; sequenced revocation receipt unavailable",
                         )),
                         Err(error) => Err(error),
@@ -152,6 +152,7 @@ async fn create(
         thread: space.main_thread,
         assistant: None,
         services: Vec::new(),
+        expires: Some(input.expiry),
     };
     // AuthStore enforces the entire bearer ceiling, against the gateway's current authority.
     let bytes = zeroize::Zeroizing::new(token.to_bytes());
@@ -167,6 +168,20 @@ async fn create(
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             crate::custodian::secure_dir(&directory)?;
+            let mut expiry_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(format!("{proposal}.expires")))
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            let expiry_bytes = rtk_sdk::services::codec::to_vec(&input.expiry)
+                .map_err(|_| Error::from(Outcome::Malformed))?;
+            expiry_file
+                .write_all(&expiry_bytes)
+                .and_then(|()| expiry_file.sync_all())
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            // Commit the expiry marker before the bearer so a crash cannot strand a token
+            // that the expiry sweep cannot identify.
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -188,4 +203,72 @@ async fn create(
         credential_proposal: proposal,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Outcome::Failed.into()),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry.map_err(|_| Error::from(Outcome::Failed))?;
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("expires") {
+            continue;
+        }
+        let expiry: Timestamp = match std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| rtk_sdk::services::codec::from_slice(&bytes).ok())
+        {
+            Some(expiry) => expiry,
+            None => continue,
+        };
+        if expiry > now {
+            continue;
+        }
+        let Some(token) = path.file_stem() else {
+            continue;
+        };
+        let token = directory.join(token);
+        match std::fs::remove_file(token) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Outcome::Failed.into()),
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Outcome::Failed.into()),
+        }
+    }
+    if removed {
+        std::fs::File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| Error::from(Outcome::Failed))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sweep_handoffs;
+    use rtk_sdk::services::types::Timestamp;
+
+    #[test]
+    fn expired_handoff_and_expiry_marker_are_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let proposal = directory.path().join("proposal");
+        let marker = directory.path().join("proposal.expires");
+        std::fs::write(&proposal, [1, 2, 3]).unwrap();
+        std::fs::write(
+            &marker,
+            rtk_sdk::services::codec::to_vec(&Timestamp::UNIX_EPOCH).unwrap(),
+        )
+        .unwrap();
+        sweep_handoffs(directory.path(), Timestamp::from_millis(1)).unwrap();
+        assert!(!proposal.exists());
+        assert!(!marker.exists());
+    }
 }

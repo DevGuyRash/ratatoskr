@@ -1996,6 +1996,7 @@ pub fn commit(
     let header = header(id, space, &spec, b"commit");
     let mls = mls_private(space, epoch, 3, &header.aad().unwrap(), b"commit");
     MembershipCommit {
+        device_generation: 0,
         header,
         mls,
         adds: adds.iter().map(|id| id.certificate.clone()).collect(),

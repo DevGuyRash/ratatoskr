@@ -48,6 +48,7 @@
 /// same implementations the SDK builds on; no daemon implementation is linked.
 #[cfg(feature = "gateway")]
 pub mod services {
+    pub use crate::keys::bootstrap_ipc_token;
     pub use rtk_api as api;
     pub use rtk_broker::gateway as gateway_protocol;
     pub use rtk_codec as codec;
@@ -173,7 +174,8 @@ pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSpec, native_locator, parse_locator, web_locator,
+    ReminderId, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
+    web_locator,
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus};

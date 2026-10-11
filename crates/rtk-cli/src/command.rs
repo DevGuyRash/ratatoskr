@@ -902,10 +902,35 @@ async fn stream_secret_plan(
     value: &Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
 ) -> Result<Option<Outcome>, SurfaceError> {
-    let Some(token) = std::env::var_os("RTK_CUSTODIAN_TOKEN") else {
-        return Err(SurfaceError::TargetUnavailable);
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let token_path = std::path::PathBuf::from(&plan.custodian_socket).with_extension("token");
+    let token = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&token_path)
+    {
+        Ok(file) => {
+            let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
+            if metadata.uid() != nix::unistd::geteuid().as_raw()
+                || metadata.mode() & 0o777 != 0o600
+                || !metadata.is_file()
+                || metadata.len() > 4096
+            {
+                return Err(SurfaceError::Authentication);
+            }
+            let mut token = Zeroizing::new(String::new());
+            file.take(4096)
+                .read_to_string(&mut token)
+                .map_err(|_| SurfaceError::Authentication)?;
+            std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+            token
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Zeroizing::new(
+            std::env::var("RTK_CUSTODIAN_TOKEN").map_err(|_| SurfaceError::TargetUnavailable)?,
+        ),
+        Err(_) => return Err(SurfaceError::Authentication),
     };
-    let token = token.to_string_lossy().into_owned();
     let socket = tokio::net::UnixStream::connect(&plan.custodian_socket)
         .await
         .map_err(|_| SurfaceError::TargetUnavailable)?;
@@ -933,8 +958,7 @@ async fn stream_secret_plan(
         .await
         .map_err(|_| SurfaceError::OutcomeUnknown)?;
     let status = response.status();
-    let body = response
-        .into_body()
+    let body = http_body_util::Limited::new(response.into_body(), 1024 * 1024)
         .collect()
         .await
         .map_err(|_| SurfaceError::OutcomeUnknown)?
@@ -943,17 +967,18 @@ async fn stream_secret_plan(
     if status != http::StatusCode::OK {
         return Err(SurfaceError::OutcomeUnknown);
     }
-    let parsed: Value = serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
-    let outcome = parsed
-        .get("refused")
-        .and_then(Value::as_str)
-        .and_then(|text| text.parse::<Outcome>().ok())
-        .or_else(|| {
-            parsed
-                .get("pending-activation")
-                .map(|_| Outcome::ImportedPendingActivation)
-        });
-    Ok(outcome)
+    let parsed: rtkd_core::ingest_http::IngestAnswer =
+        serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+    match parsed {
+        rtkd_core::ingest_http::IngestAnswer::Refused(outcome) => Ok(Some(outcome)),
+        rtkd_core::ingest_http::IngestAnswer::PendingActivation { .. } => {
+            Ok(Some(Outcome::ImportedPendingActivation))
+        }
+        rtkd_core::ingest_http::IngestAnswer::NeedsPolicy { .. } => {
+            Ok(Some(Outcome::ImportedPendingActivation))
+        }
+        rtkd_core::ingest_http::IngestAnswer::Sealed { .. } => Ok(None),
+    }
 }
 
 fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {

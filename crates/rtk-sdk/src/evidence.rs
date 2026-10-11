@@ -159,7 +159,6 @@ impl Endpoint {
                     || value.at > ctx.now
                     || ctx.now.saturating_since(value.at)
                         > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-                    || value.claims.len() > 4096
                 {
                     return Err(gap());
                 }

@@ -190,8 +190,8 @@ impl Endpoint {
                 .map_err(|_| SdkError::Invalid("issuer seed"))?;
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
-                format!("space:{space}"),
-                format!("principal:{principal}"),
+                format!("space:{}", space.to_bare_string()),
+                format!("space:{}", space.to_bare_string()),
                 holder.to_bytes(),
                 rights,
                 ctx.now,

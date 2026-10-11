@@ -481,6 +481,7 @@ async fn run_owned(
     let feed_pool = gateway.pool.clone();
     let feed_path = config.feeds.clone();
     let burn_paths = config.burn_heads.clone();
+    let handoffs = config.state.join("delegate-handoffs");
     let feed_stop = shutdown.clone();
     tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -488,6 +489,11 @@ async fn run_owned(
             tokio::select! {
                 _ = feed_stop.cancelled() => break,
                 _ = interval.tick() => {
+                    let directory = handoffs.clone();
+                    let now = feed_endpoint.now();
+                    if let Ok(pending) = feed_pool.submit(move || crate::management::sweep_handoffs(&directory, now)) {
+                        let _ = pending.await;
+                    }
                     // Failed refreshes never fabricate freshness or demote assistants. The
                     // SDK's gates close operations when the signed inputs lapse.
                     let _ = refresh_feeds(

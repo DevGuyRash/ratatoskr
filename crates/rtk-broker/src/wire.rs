@@ -128,6 +128,9 @@ pub struct SpaceCreated {
 /// added devices. Admission itself is validated by every endpoint (§4.3), never by the broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipCommit {
+    /// The sending device's durable MLS state generation.
+    #[serde(default)]
+    pub device_generation: u64,
     /// The sender-signed header (`op_class: membership`).
     pub header: SignedHeader,
     /// The MLS commit; its AAD is the signed header.

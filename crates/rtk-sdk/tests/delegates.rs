@@ -2,8 +2,8 @@
 mod common;
 use common::{Member, WAIT};
 use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
-use rtk_proto::PrincipalKind;
-use rtk_sdk::{AuthorityRules, BrokerClient, DelegateContext, SpaceKind};
+use rtk_proto::{Audience, PrincipalKind};
+use rtk_sdk::{AuthorityRules, BrokerClient, DelegateContext, RequestSpec, SpaceKind};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId};
 use std::collections::BTreeSet;
 
@@ -77,19 +77,115 @@ async fn delegate_writes_keep_their_token_attribution_idempotency_and_current_au
     assert_eq!(attribution.principal, principal);
     assert_eq!(attribution.gateway, member.principal);
     assert_ne!(attribution.capability_digest, rtk_crypto::sha256(&token.0));
-    let error = delegate
-        .claim(
+    let (request_outbox, real_request) = member
+        .endpoint
+        .request(RequestSpec {
             space,
             thread,
-            RequestId::from_bytes([77; 16]),
-            rtk_types::Generation(1),
-        )
+            op: "send".into(),
+            args: Vec::new(),
+            capability: token.clone(),
+            deadline: pki.now().saturating_add(DurationMs::from_mins(5)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(request_outbox, WAIT).await.unwrap();
+    let error = delegate
+        .claim(space, thread, real_request, rtk_types::Generation(1))
         .await
         .unwrap_err();
-    assert!(matches!(
-        error.outcome(),
-        Outcome::PolicyDenied | Outcome::DependencyMissing
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
+    let other_thread = member
+        .endpoint
+        .create_thread(space, "other request thread".into())
+        .await
+        .unwrap();
+    let (outbox, other_request) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread: other_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability: token.clone(),
+            deadline: pki.now().saturating_add(DurationMs::from_mins(5)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(outbox, WAIT).await.unwrap();
+    let claim_token = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            ["read", "send", "claim"]
+                .into_iter()
+                .map(|right| Right::new(right).unwrap())
+                .collect(),
+            DurationMs::from_mins(20),
+        )
+        .await
+        .unwrap();
+    let signed = member.endpoint.delegate(DelegateContext::new(
+        PrincipalId::from_bytes([79; 16]),
+        CapabilityToken::from_bytes(claim_token.0).unwrap(),
+        member.endpoint.device_key(),
+        false,
+        RequestId::from_bytes([80; 16]),
     ));
+    assert_eq!(
+        signed
+            .claim(space, thread, other_request, rtk_types::Generation(1))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert_eq!(
+        signed
+            .result(
+                space,
+                thread,
+                other_request,
+                rtk_proto::ResultStatus::Completed,
+                Vec::new()
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert!(
+        signed
+            .request_info(space, other_request)
+            .await
+            .unwrap()
+            .claim
+            .is_none()
+    );
+    let claim = signed
+        .claim(space, other_thread, other_request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    client.wait_accepted(claim, WAIT).await.unwrap();
+    assert_eq!(
+        signed
+            .request_info(space, other_request)
+            .await
+            .unwrap()
+            .claim
+            .unwrap()
+            .0,
+        rtk_types::Generation(1)
+    );
     member
         .endpoint
         .set_delegate_revoked(principal, true)

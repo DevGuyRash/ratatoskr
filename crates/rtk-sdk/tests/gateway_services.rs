@@ -5,6 +5,32 @@
 use rtk_sdk::services::{api, links, types};
 
 #[test]
+fn private_ipc_bootstrap_replays_one_fresh_token_draw() {
+    use crypto::rand_core::RngCore;
+    use rtk_sdk::services::{bootstrap_ipc_token, crypto};
+    let mut entropy = zeroize::Zeroizing::new([0; 32]);
+    crypto::OsRng.fill_bytes(&mut *entropy);
+    let (parent, parent_token) = bootstrap_ipc_token(&entropy).unwrap();
+    let (child, child_token) = bootstrap_ipc_token(&entropy).unwrap();
+    assert!(parent_token.as_bytes() == entropy.as_slice());
+    assert!(child_token.as_bytes() == entropy.as_slice());
+    parent
+        .verify(child_token.id(), child_token.as_bytes())
+        .unwrap();
+    child
+        .verify(parent_token.id(), parent_token.as_bytes())
+        .unwrap();
+    let mut other_entropy = zeroize::Zeroizing::new([0; 32]);
+    crypto::OsRng.fill_bytes(&mut *other_entropy);
+    let (_, other_token) = bootstrap_ipc_token(&other_entropy).unwrap();
+    assert!(
+        parent
+            .verify(other_token.id(), other_token.as_bytes())
+            .is_err()
+    );
+}
+
+#[test]
 fn public_gateway_contracts_supply_instructions_and_surface_schemas() {
     let response = links::pages::Instructions {
         level: types::LinkLevel::L0,

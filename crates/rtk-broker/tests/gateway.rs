@@ -2,9 +2,17 @@
 #![cfg(all(feature = "gateway-links", feature = "postgres"))]
 mod common;
 use common::*;
-use rtk_links::{LinkLevel, LinkVerb, RetrievalMode, machine::*};
+use rtk_broker::gateway::GatewayPost;
+use rtk_links::{
+    LinkLevel, LinkVerb, RetrievalMode,
+    dropbox::{Deposit, DepositScreen, ScreenedDeposit},
+    gateway::PostRequest,
+    machine::*,
+};
 use rtk_proto::{EvidenceEvent, Frame, LedgerId, Scope, Signed};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
+use rtk_store::{
+    ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease,
+};
 use rtk_types::{DurationMs, Generation, LinkId, Outcome, Seq};
 use std::collections::BTreeSet;
 
@@ -15,6 +23,7 @@ async fn seed<P, J>(
     space: rtk_types::SpaceId,
     id: &Identity,
     broker: &TestBroker,
+    verb: LinkVerb,
 ) -> (Declaration, Signed<rtk_links::wire::CreateRequest>)
 where
     P: PrimaryStore + JournalApplier,
@@ -28,7 +37,7 @@ where
         space,
         ledger: LedgerId::from_bytes(random16()),
         level: LinkLevel::L3,
-        verb: LinkVerb::View,
+        verb,
         mode: Some(RetrievalMode::Repeatable),
         expiry: Some(now.saturating_add(DurationMs::from_mins(5))),
         uses: None,
@@ -47,7 +56,11 @@ where
         join_target: None,
         guest_threads: BTreeSet::new(),
         enrollment_org: None,
-        receiver: None,
+        receiver: (verb == LinkVerb::Post).then(|| DropReceiver {
+            principal: id.principal,
+            age_recipient: age::x25519::Identity::generate().to_public().to_string(),
+            secret: false,
+        }),
         reader: rtk_types::ReachClass::R1,
         admission_key: None,
     };
@@ -106,6 +119,30 @@ where
         )
         .await
         .unwrap();
+    let mut evidence_head = evidence.head(scope).await.unwrap();
+    for index in 0..130u8 {
+        let event = EvidenceEvent::ApprovalConsumption(rtk_proto::ApprovalConsumption {
+            approval: rtk_proto::ApprovalDigest([index; 32]),
+            request_id: rtk_types::RequestId::from_bytes([index; 16]),
+            consumer: id.device,
+            time: now,
+        });
+        let outcome = evidence
+            .append_cas(
+                scope,
+                evidence_head.position + 1,
+                SequencerLease::new(Generation(1), broker.id),
+                evidence_head.hash,
+                event.dedup_key().unwrap(),
+                event.to_body().unwrap(),
+            )
+            .await
+            .unwrap();
+        evidence_head = match outcome {
+            rtk_store::AppendOutcome::Committed(head) => head,
+            rtk_store::AppendOutcome::Deduplicated(entry) => entry.head(),
+        };
+    }
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
     ledger
         .replay(
@@ -122,11 +159,45 @@ where
     )
     .unwrap();
     let request = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
-    let _ = (
-        primary,
-        authority,
-        SequencerLease::new(Generation(1), broker.id),
-    );
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    for index in 0..4098u64 {
+        let mut request = [0; 16];
+        request[..8].copy_from_slice(&index.to_be_bytes());
+        tx.put_claim(rtk_store::SeqClaim {
+            request: rtk_types::RequestId::from_bytes(request),
+            generation: Generation(1),
+            executor: id.device,
+            executor_key: id.key.verifying_key(),
+            effect_class: rtk_types::EffectClass::E1,
+            claimable_at: now,
+            closed_at: (index < 4097).then_some(now),
+        })
+        .await
+        .unwrap();
+    }
+    // Foreign claims at the same or a higher generation cannot authenticate local work.
+    // Preserve the closed history while adding both live foreign-executor cases.
+    let foreign = rtk_types::DeviceId::from_bytes([89; 16]);
+    for (index, generation) in [(4098u64, Generation(1)), (4099u64, Generation(2))] {
+        let mut request = [0; 16];
+        request[..8].copy_from_slice(&index.to_be_bytes());
+        tx.put_claim(rtk_store::SeqClaim {
+            request: rtk_types::RequestId::from_bytes(request),
+            generation,
+            executor: foreign,
+            executor_key: id.key.verifying_key(),
+            effect_class: rtk_types::EffectClass::E1,
+            claimable_at: now,
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let _ = authority;
     (declaration, request)
 }
 async fn scenario(env: Env) {
@@ -150,6 +221,7 @@ async fn scenario(env: Env) {
                 space,
                 &identity,
                 &broker,
+                LinkVerb::View,
             )
             .await
         }
@@ -171,7 +243,16 @@ async fn scenario(env: Env) {
             )
             .await
             .unwrap();
-            seed(primary, authority, evidence, space, &identity, &broker).await
+            seed(
+                primary,
+                authority,
+                evidence,
+                space,
+                &identity,
+                &broker,
+                LinkVerb::View,
+            )
+            .await
         }
     };
     let frame = client.corr_frame(Frame {
@@ -204,6 +285,22 @@ async fn scenario(env: Env) {
     });
     let ack = client.call_frame(frame).await;
     assert!(!ack.is::<rtk_proto::Refused>());
+    let stale = Signed::sign(
+        rtk_broker::gateway::DeviceState {
+            device: identity.device,
+            generation: 6,
+            epochs: vec![(space, 0)],
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.register".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&stale).unwrap(),
+    });
+    assert!(!client.call_frame(frame).await.is::<rtk_proto::Refused>());
     let query = Signed::sign(
         rtk_broker::gateway::StartupQuery {
             nonce: [17; 32],
@@ -241,7 +338,40 @@ async fn scenario(env: Env) {
     let answer = client.call_frame(frame).await;
     let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
     assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [18; 32]);
-    assert_eq!(evidence.entries.len(), 1);
+    assert!(evidence.head.statement.claims.is_empty());
+    assert_eq!(evidence.entries.len(), 128);
+    assert_eq!(evidence.entries.last().unwrap().position(), 128);
+    assert!(
+        rtk_broker::gateway::evidence_event(&evidence.entries[0])
+            .unwrap()
+            .is_some()
+    );
+    let query = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [19; 32],
+            after: 128,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = client.call_frame(frame).await;
+    let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [19; 32]);
+    let mut request = [0; 16];
+    request[..8].copy_from_slice(&4097u64.to_be_bytes());
+    assert_eq!(
+        evidence.head.statement.claims,
+        [(rtk_types::RequestId::from_bytes(request), Generation(1))].into()
+    );
+    assert_eq!(evidence.entries.len(), 3);
+    assert_eq!(evidence.entries.first().unwrap().position(), 129);
     assert!(
         rtk_broker::gateway::evidence_event(&evidence.entries[0])
             .unwrap()
@@ -264,6 +394,158 @@ async fn scenario(env: Env) {
     let answer = client.call_frame(frame).await;
     let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&answer.body).unwrap();
     assert_eq!(current.declaration(), &declaration);
+
+    // POST is a distinct gateway handler path. This package is deliberately screened for a
+    // view link, so the broker must reject it after authenticating the outer device signature;
+    // the lower link service owns the detailed deposit refusal.
+    let deposit = Deposit {
+        link: declaration.link,
+        receiver: identity.principal,
+        depositor: None,
+        secret: false,
+        ciphertext: Vec::new(),
+    };
+    let claim = Signed::sign(
+        PostRequest {
+            request: rtk_types::RequestId::from_bytes(random16()),
+            link: declaration.link,
+            space,
+            deposit_digest: [0; 32],
+            expiry: declaration.expiry,
+            ip: rtk_links::machine::IpClass::Public,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let screen = Signed::sign(
+        DepositScreen {
+            link: declaration.link,
+            deposit_digest: [0; 32],
+            receiver: identity.principal,
+            device: identity.device,
+            poster: format!(
+                "link:{}",
+                data_encoding::BASE32_NOPAD.encode(declaration.link.as_bytes())
+            ),
+            importer: None,
+            origin: None,
+            trust_floor: "external".into(),
+            message_digest: [0; 32],
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let package = GatewayPost {
+        claim,
+        deposit,
+        screened: ScreenedDeposit {
+            receipt: screen,
+            header: common::header(&identity, space, &common::Spec::text(), b""),
+            ciphertext: Vec::new(),
+        },
+    };
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::POST.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(package, &identity.key).unwrap()).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+
+    let outsider = env.org.identity();
+    let mut outsider_client = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &outsider,
+        &["link.l3".parse().unwrap()],
+    )
+    .await;
+    let lookup = Signed::sign(
+        rtk_broker::gateway::LinkLookup {
+            space,
+            link: declaration.link,
+        },
+        &outsider.key,
+    )
+    .unwrap();
+    let frame = outsider_client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::INSPECT.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&lookup).unwrap(),
+    });
+    assert_eq!(
+        outsider_client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    let outsider_evidence = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [33; 32],
+            after: 0,
+        },
+        &outsider.key,
+    )
+    .unwrap();
+    let frame = outsider_client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&outsider_evidence).unwrap(),
+    });
+    assert_eq!(
+        outsider_client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    // A member with read authority still cannot inspect another gateway's declaration or
+    // create a link in another creator's name.
+    add_members(&mut client, space, 0, &[&outsider]).await;
+    for (op, body) in [
+        (
+            rtk_broker::gateway::INSPECT,
+            rtk_codec::to_vec(&lookup).unwrap(),
+        ),
+        (
+            rtk_broker::gateway::CREATE,
+            rtk_codec::to_vec(&creation).unwrap(),
+        ),
+    ] {
+        let frame = outsider_client.corr_frame(Frame {
+            cap: "link.l3".parse().unwrap(),
+            op: op.into(),
+            corr: 0,
+            body,
+        });
+        assert_eq!(
+            outsider_client
+                .call_frame(frame)
+                .await
+                .open::<rtk_proto::Refused>()
+                .unwrap()
+                .outcome,
+            Outcome::NotFound,
+            "{op}"
+        );
+    }
+    outsider_client.close().await;
     let request = rtk_links::gateway::ReadRequest {
         link: declaration.link,
         space,
@@ -331,4 +613,206 @@ async fn scenario(env: Env) {
     drop(client);
     broker.stop().await;
 }
-on_both! { l3_normal_handlers => scenario; }
+async fn post_scenario(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let identity = env.org.identity();
+    let mut client = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &identity,
+        &["link.l3".parse().unwrap()],
+    )
+    .await;
+    let space = create_space(&mut client).await;
+    let stores = Stores::main(&env);
+    let (declaration, creation) = match env.backend {
+        Backend::Sqlite => {
+            seed(
+                rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap(),
+                space,
+                &identity,
+                &broker,
+                LinkVerb::Post,
+            )
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 8))
+                    .await
+                    .unwrap();
+            let authority = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.authority, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.evidence, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            seed(
+                primary,
+                authority,
+                evidence,
+                space,
+                &identity,
+                &broker,
+                LinkVerb::Post,
+            )
+            .await
+        }
+    };
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::CREATE.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&creation).unwrap(),
+    });
+    assert_eq!(
+        rtk_codec::from_slice::<LinkId>(&client.call_frame(frame).await.body).unwrap(),
+        declaration.link
+    );
+    let deposit = Deposit::seal_external(&declaration, b"external drop-box input").unwrap();
+    let request = PostRequest {
+        request: rtk_types::RequestId::from_bytes(random16()),
+        link: declaration.link,
+        space,
+        deposit_digest: deposit.digest().unwrap(),
+        expiry: declaration.expiry,
+        ip: IpClass::Public,
+    };
+    let ciphertext = b"receiver-screened encrypted message".to_vec();
+    let mut spec = common::Spec::text();
+    spec.kind = rtk_types::Kind::External;
+    let header = common::header(&identity, space, &spec, &ciphertext);
+    let screen = DepositScreen {
+        link: declaration.link,
+        deposit_digest: deposit.digest().unwrap(),
+        receiver: identity.principal,
+        device: identity.device,
+        poster: format!(
+            "link:{}",
+            data_encoding::BASE32_NOPAD.encode(declaration.link.as_bytes())
+        ),
+        importer: None,
+        origin: None,
+        trust_floor: "external".into(),
+        message_digest: rtk_proto::tagged_digest(
+            "ratatoskr.dropbox.message/1",
+            &(&header, &ciphertext),
+        )
+        .unwrap(),
+    };
+    let package = Signed::sign(
+        GatewayPost {
+            claim: Signed::sign(request.clone(), &identity.key).unwrap(),
+            deposit,
+            screened: ScreenedDeposit {
+                receipt: Signed::sign(screen, &identity.key).unwrap(),
+                header,
+                ciphertext,
+            },
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::POST.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&package).unwrap(),
+    });
+    let reply = client.call_frame(frame.clone()).await;
+    assert!(
+        !reply.is::<rtk_proto::Refused>(),
+        "{:?}",
+        reply.open::<rtk_proto::Refused>()
+    );
+    let permit: Signed<rtk_links::gateway::PostPermit> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    assert_eq!(permit.verify(&broker.key).unwrap().request, request);
+    let replay = client.corr_frame(frame);
+    assert_eq!(
+        client
+            .call_frame(replay)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+
+    // A live member and declared gateway loses both read and evidence access when read is
+    // removed from its current role, even though its device/session remains valid.
+    let mut policy = rtk_broker::SpacePolicy::new_private(identity.principal);
+    policy.generation = Generation(2);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .remove(&rtk_policy::Right::new("read").unwrap());
+    let changed = client
+        .call(&rtk_broker::wire::PolicyChange { space, policy })
+        .await;
+    assert!(
+        !changed.is::<rtk_proto::Refused>(),
+        "{:?}",
+        changed.open::<rtk_proto::Refused>()
+    );
+    let query = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [35; 32],
+            after: 0,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    let lookup = Signed::sign(
+        rtk_broker::gateway::LinkLookup {
+            space,
+            link: declaration.link,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::INSPECT.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&lookup).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    client.close().await;
+    broker.stop().await;
+}
+on_both! { l3_normal_handlers => scenario; l3_gateway_post => post_scenario; }

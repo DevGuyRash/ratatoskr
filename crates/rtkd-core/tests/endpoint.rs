@@ -19,23 +19,23 @@ async fn persistent_endpoint_bootstraps_identity_and_idempotent_solo_space() {
 }
 
 #[tokio::test]
-async fn partial_endpoint_database_replays_creation_after_a_crash_boundary() {
+async fn an_empty_database_cannot_replace_an_enrolled_device_key() {
     let directory = tempfile::tempdir().unwrap();
     let first = EndpointRuntime::open(directory.path()).await.unwrap();
+    let key = first.endpoint().device_key();
+    let principal = first.principal();
     drop(first);
-
-    // Leave the schema and keystore in place but remove every endpoint record. This is the
-    // durable state left by a process crash after key persistence and before the first commit.
-    let store = rtk_store::EndpointStore::open(directory.path().join("endpoint.db")).unwrap();
-    store
-        .with_txn(|tx| {
-            tx.execute("DELETE FROM endpoint_kv", [])
-                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
-            Ok(())
-        })
-        .unwrap();
-
-    let recovered = EndpointRuntime::open(directory.path()).await.unwrap();
-    assert!(recovered.endpoint().identity().await.is_ok());
-    assert!(recovered.endpoint().spaces().await.unwrap().is_empty());
+    let database = directory.path().join("endpoint.db");
+    let backup = directory.path().join("saved.db");
+    std::fs::rename(&database, &backup).unwrap();
+    let error = EndpointRuntime::open(directory.path()).await.err().unwrap();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&error),
+        rtk_types::Outcome::CasConflict
+    );
+    std::fs::remove_file(&database).unwrap();
+    std::fs::rename(&backup, &database).unwrap();
+    let reopened = EndpointRuntime::open(directory.path()).await.unwrap();
+    assert_eq!(reopened.principal(), principal);
+    assert_eq!(reopened.endpoint().device_key(), key);
 }

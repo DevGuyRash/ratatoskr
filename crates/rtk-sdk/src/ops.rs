@@ -19,8 +19,8 @@ use rtk_proto::{
     SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
-    Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq,
-    SpaceId, ThreadId, Timestamp, WakeLevel,
+    DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId,
+    RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -68,6 +68,19 @@ pub struct RequestSpec {
     pub wake: WakeLevel,
     /// Whom to wake.
     pub wake_targets: BTreeSet<PrincipalId>,
+}
+
+/// The authenticated, local projection needed by a surface to render request lifecycle state.
+/// Arguments and effect keys are intentionally absent; they remain in the endpoint's secret
+/// column and are never exposed as an API read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestSnapshot {
+    pub space: SpaceId,
+    pub request: RequestId,
+    pub thread: ThreadId,
+    pub deadline: Timestamp,
+    pub result: Option<(ResultStatus, MessageRef)>,
+    pub claim: Option<(DeviceId, Generation, Timestamp)>,
 }
 
 /// A request for approval of a typed operation (§6.9).
@@ -1177,6 +1190,19 @@ impl Endpoint {
     pub async fn request(&self, spec: RequestSpec) -> Result<(OutboxId, RequestId)> {
         self.request_with_budget(spec, None).await
     }
+
+    /// Submit a request with a caller-selected idempotency identity. Surface adapters use this
+    /// when the API request carries its own `RequestId`; library callers that do not need that
+    /// contract continue to use [`Self::request`], which generates a fresh id.
+    pub async fn request_with_id(
+        &self,
+        spec: RequestSpec,
+        request_id: RequestId,
+    ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget_and_id(spec, None, Some(request_id))
+            .await
+    }
+
     /// Claim the named budget in the header. A sender claim is not authority: every receiver
     /// requires the matching broker-signed reservation before validating this request.
     pub async fn request_with_budget(
@@ -1184,15 +1210,22 @@ impl Endpoint {
         spec: RequestSpec,
         budget: Option<rtk_proto::BudgetClaim>,
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget_and_id(spec, budget, None).await
+    }
+
+    async fn request_with_budget_and_id(
+        &self,
+        spec: RequestSpec,
+        budget: Option<rtk_proto::BudgetClaim>,
+        requested_id: Option<RequestId>,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let descriptor = ctx.inner.registry.resolve(&spec.op);
             if spec.deadline <= ctx.now {
                 return Err(SdkError::Outcome(Outcome::TimedOut));
             }
-            let request_id = ctx
-                .delegate
-                .as_ref()
-                .and_then(|d| d.typed_request)
+            let request_id = requested_id
+                .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
                 .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
             let parent = match spec.parent {
                 None => None,
@@ -1300,6 +1333,29 @@ impl Endpoint {
         self.run(move |ctx| {
             Ok(crate::request::load(ctx.tx, space, request)?
                 .and_then(|record| record.result.map(|(status, _)| status)))
+        })
+        .await
+    }
+
+    /// Read the value-free request projection held by this endpoint.
+    pub async fn request_snapshot(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<RequestSnapshot>> {
+        self.run(move |ctx| {
+            Ok(
+                crate::request::load(ctx.tx, space, request)?.map(|record| RequestSnapshot {
+                    space: record.space,
+                    request: record.request_id(),
+                    thread: record.header.statement.thread,
+                    deadline: record.deadline,
+                    result: record.result,
+                    claim: record
+                        .claim
+                        .map(|claim| (claim.device, claim.generation, claim.at)),
+                }),
+            )
         })
         .await
     }

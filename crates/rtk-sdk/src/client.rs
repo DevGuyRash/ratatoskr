@@ -24,9 +24,7 @@ use rtk_proto::{
     EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
     SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{
-    ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, Timestamp, WakeTier,
-};
+use rtk_types::{ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, WakeTier};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -212,7 +210,7 @@ impl BrokerClient {
     /// Establish the authenticated control channel before publishing initial space records.
     /// The outbox and cursor resume are held until `flush`, including across reconnects.
     pub fn start_bootstrap<C: Connector>(endpoint: Endpoint, connector: C) -> BrokerClient {
-        Self::start_sending(endpoint, connector, false, false)
+        Self::start_sending(endpoint, connector, false, true)
     }
 
     /// Start the standalone gateway's native membership binding.
@@ -249,6 +247,39 @@ impl BrokerClient {
     /// A receiver of status changes.
     pub fn status(&self) -> watch::Receiver<ClientStatus> {
         self.status.clone()
+    }
+
+    /// Compare the freshly reopened endpoint against the authenticated broker before allowing
+    /// MLS state to advance. This read never overwrites the broker's high-water mark.
+    pub async fn synchronize_endpoint(&self) -> Result<crate::StartupState> {
+        let challenge = self.endpoint.startup_challenge().await?;
+        let frame = self
+            .domain_request(
+                caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                "endpoint.startup".into(),
+                challenge,
+            )
+            .await?;
+        self.endpoint
+            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .await
+    }
+
+    /// Publish a device's current monotonic state after initial space publication.
+    pub async fn register_endpoint_state(&self) -> Result<()> {
+        let state = self.endpoint.device_state().await?;
+        let frame = self
+            .domain_request(
+                caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                "endpoint.register".into(),
+                state.statement,
+            )
+            .await?;
+        rtk_codec::from_slice(&frame.body).map_err(SdkError::from)
     }
 
     /// Wait until a session is established.
@@ -383,13 +414,47 @@ impl BrokerClient {
         Ok(accepted.data)
     }
 
-    /// Submit a signed burn request to the authority path of the attached broker.
-    pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_broker::wire::Accepted> {
-        self.request(
-            &rtk_broker::wire::BurnSubmit { request },
-            Duration::from_secs(10),
-        )
+    /// Submit a signed burn request, then wait for its independently authenticated sequence
+    /// annotation. The broker returns an authority-journal acknowledgment, not `Accepted`.
+    /// Only after both observations does this endpoint erase its controlled local copy.
+    pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
+        let target = request.statement.target;
+        let authorization = rtk_proto::BurnAuthorization::Explicit(request.clone()).digest()?;
+        let ack: rtk_broker::wire::AuthorityAck = self
+            .request(
+                &rtk_broker::wire::BurnSubmit { request },
+                Duration::from_secs(10),
+            )
+            .await?;
+        let endpoint = self.endpoint.clone();
+        let annotation = tokio::time::timeout(Duration::from_secs(10), async move {
+            loop {
+                let found = endpoint
+                    .run(move |ctx| {
+                        if let Some(notice) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
+                            "native-burn-notice",
+                            &crate::store::seq_key(target.space, target.seq),
+                        )? && let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+                            && burn.space == target.space
+                            && burn.seq == target.seq
+                            && burn.header_digest == target.header_digest
+                            && (ack.deduplicated || burn.authorization_ref == authorization)
+                        {
+                            return Ok(Some(notice.annotation));
+                        }
+                        Ok(None)
+                    })
+                    .await?;
+                if let Some(annotation) = found {
+                    return Ok::<_, SdkError>(annotation);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
+        .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+        self.endpoint.burn_local(target).await?;
+        Ok(annotation)
     }
 
     /// Publish the caller's display name as a signed principal directory card. The broker owns
@@ -398,7 +463,10 @@ impl BrokerClient {
         &self,
         display_name: String,
     ) -> Result<rtk_broker::wire::CardAck> {
-        if display_name.trim().is_empty() || display_name.len() > 256 {
+        if display_name.trim().is_empty()
+            || display_name.len() > 256
+            || display_name.chars().any(char::is_control)
+        {
             return Err(Outcome::Malformed.into());
         }
         let card = self
@@ -406,9 +474,21 @@ impl BrokerClient {
             .run(move |ctx| {
                 let identity = ctx.identity()?;
                 let principal = identity.credential.statement.principal_id;
+                let previous: Option<Signed<Card>> =
+                    ctx.tx.get(kind::SINGLETON, b"principal-card")?;
+                if let Some(previous) = &previous
+                    && previous.statement.name == display_name
+                {
+                    return Ok(previous.clone());
+                }
+                let version = previous
+                    .as_ref()
+                    .map_or(0, |card| card.statement.version)
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
                 let card = Card {
                     subject: rtk_proto::CardSubject::Principal(principal),
-                    version: 1,
+                    version,
                     name: display_name,
                     description: "Ratatoskr native endpoint".into(),
                     capabilities: Vec::new(),
@@ -425,9 +505,11 @@ impl BrokerClient {
                     }),
                     gateway: None,
                     handle: None,
-                    issued_at: Timestamp::from_millis(ctx.now.as_millis()),
+                    issued_at: ctx.now,
                 };
-                Ok(Signed::sign(card, ctx.inner.keys.signing())?)
+                let signed = Signed::sign(card, ctx.inner.keys.signing())?;
+                ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
+                Ok(signed)
             })
             .await?;
         self.request(
@@ -649,6 +731,9 @@ struct Inflight {
     catching_up: BTreeMap<SpaceId, Seq>,
     /// Spaces this session resumed.
     subscribed: BTreeSet<SpaceId>,
+    /// Spaces already present before this connection's handshake. New locally-created native
+    /// spaces wait for their publication acknowledgment before either resume or outbox send.
+    initial_spaces: BTreeSet<SpaceId>,
     /// Whether the session sent its first resume.
     resumed: bool,
     explicit_cursor_reads: bool,
@@ -674,6 +759,7 @@ async fn run_session<T: FrameTransport>(
         explicit_cursor_reads,
         native,
     } = mode;
+    let initial_spaces = endpoint.spaces().await?.into_iter().collect();
     let mut session = handshake(endpoint, transport, exporter).await?;
     let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
     if !regressed {
@@ -683,6 +769,7 @@ async fn run_session<T: FrameTransport>(
     }
     let mut inflight = Inflight {
         explicit_cursor_reads,
+        initial_spaces,
         ..Default::default()
     };
     // Resume every space from its cursor.
@@ -811,17 +898,33 @@ async fn resume<T: FrameTransport>(
     native: bool,
 ) -> Result<()> {
     let subscribed = inflight.subscribed.clone();
+    let initial_spaces = inflight.initial_spaces.clone();
     let cursors = endpoint
         .run(move |ctx| {
-            Ok(space::all(ctx.tx)?
-                .into_iter()
-                .filter(|r| matches!(r.state, SpaceState::Active | SpaceState::Contradicted))
-                .filter(|r| !subscribed.contains(&r.space))
-                .map(|r| Cursor {
-                    space: r.space,
-                    after: r.cursor,
-                })
-                .collect::<Vec<_>>())
+            let mut cursors = Vec::new();
+            let principal = ctx.principal()?;
+            for record in space::all(ctx.tx)? {
+                if !matches!(record.state, SpaceState::Active | SpaceState::Contradicted)
+                    || subscribed.contains(&record.space)
+                {
+                    continue;
+                }
+                if native
+                    && record.policy.creator == principal
+                    && !initial_spaces.contains(&record.space)
+                    && !ctx.tx.exists(
+                        crate::native_broker::PUBLISHED_SPACE,
+                        record.space.as_bytes(),
+                    )?
+                {
+                    continue;
+                }
+                cursors.push(Cursor {
+                    space: record.space,
+                    after: record.cursor,
+                });
+            }
+            Ok(cursors)
         })
         .await?;
     if cursors.is_empty() && inflight.resumed {
@@ -886,6 +989,13 @@ async fn flush<T: FrameTransport>(
     let ready = endpoint.outbox_batch(SEND_WINDOW * 2).await?;
     let mut frames = Vec::new();
     for (id, message) in ready {
+        if native
+            && !inflight
+                .subscribed
+                .contains(&message.header.statement.space)
+        {
+            continue;
+        }
         if inflight.ids.contains(&id) || inflight.sends.len() >= SEND_WINDOW {
             continue;
         }
@@ -946,7 +1056,7 @@ async fn handle_frame(
     inflight: &mut Inflight,
     status: &watch::Sender<ClientStatus>,
     frame: Frame,
-    #[allow(unused_variables)] native: bool,
+    native: bool,
 ) -> Result<Option<SessionEnd>> {
     if let Some(reply) = inflight
         .control
@@ -964,7 +1074,6 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        #[cfg(feature = "gateway")]
         if native {
             let notice = frame.open::<rtk_broker::wire::NoticeDeliver>()?;
             endpoint

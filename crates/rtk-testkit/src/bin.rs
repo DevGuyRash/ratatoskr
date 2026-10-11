@@ -108,7 +108,23 @@ impl Layout {
             other => other.to_owned(),
         };
         let above = profile_dir.parent()?;
-        let (target_dir, triple) = if above.join("CACHEDIR.TAG").is_file() {
+        // Cargo also puts a cache marker in a target-triple directory. Prefer the configured
+        // root when it matches this executable's layout, so child builds do not nest the
+        // triple twice. An unrelated environment value never relocates a running test.
+        let configured = std::env::var_os("CARGO_TARGET_DIR")
+            .and_then(|path| PathBuf::from(path).canonicalize().ok())
+            .filter(|root| above == root || above.parent() == Some(root.as_path()));
+        let (target_dir, triple) = if let Some(root) = configured {
+            let triple = (above != root)
+                .then(|| {
+                    above
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .flatten();
+            (root, triple)
+        } else if above.join("CACHEDIR.TAG").is_file() {
             (above.to_path_buf(), None)
         } else {
             let root = above.parent()?;

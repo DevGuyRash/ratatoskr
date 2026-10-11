@@ -157,6 +157,7 @@ async fn create(
         .create_space(template, kind)
         .await
         .map_err(domain)?;
+    endpoint.publish_space(space).await?;
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));

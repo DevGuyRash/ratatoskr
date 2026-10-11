@@ -165,15 +165,11 @@ pub async fn dispatch(
                 .map_err(domain)?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
-            let seq = accepted.seq.ok_or_else(|| {
-                Error::refused(Outcome::OutcomeUnknown { reason: None }, "burn sequence")
-            })?;
-            let state = endpoint.endpoint().device_state().await.map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::Committed {
-                    generation: rtk_types::Generation(state.statement.generation),
-                    seq,
+                    generation: accepted.statement.generation,
+                    seq: accepted.statement.seq,
                 },
             )
         }
