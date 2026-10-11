@@ -527,6 +527,32 @@ where
     Ok(Some(Ok(line)))
 }
 
+/// Build the local client used by the binary. Tool discovery remains available without it.
+pub async fn configured_server(
+    state_dir: Option<&Path>,
+    start_daemon: bool,
+) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
+    let socket = socket_from_environment(state_dir);
+    if let Some(token) = authorization_from_environment() {
+        return Ok((
+            McpServer::new(Some(SurfaceClient::new(
+                socket,
+                expected_uid_from_environment(),
+                token.as_str().to_owned(),
+            ))),
+            None,
+        ));
+    }
+    if start_daemon {
+        let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
+        let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
+        let lease = DaemonLease::start(state).await?;
+        let client = lease.client().clone();
+        return Ok((McpServer::new(Some(client)), Some(lease)));
+    }
+    Ok((McpServer::new(None), None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,30 +786,4 @@ mod tests {
         );
         assert_eq!(result["isError"], false);
     }
-}
-
-/// Build the local client used by the binary. Tool discovery remains available without it.
-pub async fn configured_server(
-    state_dir: Option<&Path>,
-    start_daemon: bool,
-) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
-    let socket = socket_from_environment(state_dir);
-    if let Some(token) = authorization_from_environment() {
-        return Ok((
-            McpServer::new(Some(SurfaceClient::new(
-                socket,
-                expected_uid_from_environment(),
-                token.as_str().to_owned(),
-            ))),
-            None,
-        ));
-    }
-    if start_daemon {
-        let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
-        let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
-        let lease = DaemonLease::start(state).await?;
-        let client = lease.client().clone();
-        return Ok((McpServer::new(Some(client)), Some(lease)));
-    }
-    Ok((McpServer::new(None), None))
 }
