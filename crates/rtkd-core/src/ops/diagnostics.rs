@@ -31,8 +31,8 @@ pub async fn dispatch(
         (OperationId::Explain, Request::Explain(input)) => {
             explain(operation, input, &context).await
         }
-        (OperationId::Preflight, Request::Preflight(_)) => {
-            diagnostics_unavailable(operation, "preflight policy snapshot assembly")
+        (OperationId::Preflight, Request::Preflight(input)) => {
+            preflight(operation, input, &context).await
         }
         (OperationId::Rehearse, Request::Rehearse(_)) => {
             diagnostics_unavailable(operation, "rehearsal harness is linked by the CLI surface")
@@ -69,6 +69,9 @@ pub async fn dispatch(
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::StateHistory, Request::StateHistory(input)) => {
+            if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&input.limit) {
+                return Err(Error::malformed("state history limit"));
+            }
             let endpoint = context.endpoint()?;
             let mut values = state_values(&endpoint, &input).await?;
             let next_cursor = if values.len() > input.limit as usize {
@@ -89,23 +92,133 @@ pub async fn dispatch(
     }
 }
 
+async fn preflight(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    preflight_endpoint(operation, input, endpoint.endpoint()).await
+}
+
+/// Endpoint-owned preflight used by the daemon's local API driver.
+pub async fn preflight_endpoint(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    endpoint: &rtk_sdk::Endpoint,
+) -> Result<Value> {
+    if operation != OperationId::Preflight {
+        return Err(Error::malformed("preflight operation"));
+    }
+
+    let rtk_api::dto::PreflightAction::Send(send) = input.action else {
+        return diagnostics_unavailable(
+            operation,
+            "non-send preflight requires its operation owner's authenticated policy snapshot",
+        );
+    };
+    let quote = if send.quote.is_some() {
+        Some(
+            send.reply_to
+                .ok_or_else(|| Error::malformed("quote requires reply target"))?,
+        )
+    } else {
+        None
+    };
+    let preview = endpoint
+        .preflight_send(rtk_sdk::SendPreviewInput {
+            space: send.space,
+            thread: send.thread,
+            wake: send.wake,
+            wake_targets: send.wake_targets.into_iter().collect(),
+            burn: send.burn.map(|triggers| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(triggers),
+                hide_until_floor: false,
+            }),
+            quote,
+        })
+        .await
+        .map_err(domain)?;
+    let recipients = preview
+        .info
+        .members
+        .iter()
+        .map(|principal| rtk_api::dto::RecipientPrediction {
+            principal: *principal,
+            reached: rtk_api::dto::Prediction::Unknown,
+            flagged: rtk_api::dto::Prediction::Unknown,
+            wake: None,
+            outcome: Some(Outcome::Unknown),
+        })
+        .collect();
+    crate::api::completed(
+        operation,
+        rtk_api::dto::PreflightResult {
+            snapshot: rtk_api::dto::PolicySnapshotId(preview.snapshot),
+            cached_only: true,
+            advisory: true,
+            label: preview.info.label,
+            open_paths: preview.open_paths,
+            label_history: Vec::new(),
+            destinations: preview.destinations,
+            recipients,
+            burn_conflicts: preview.burn_conflicts,
+            registration: None,
+            secrets: Vec::new(),
+            aggregate_rate: None,
+            effect: rtk_types::EffectClass::E1,
+            approval_required: false,
+            ceremony_required: preview.ceremony_required,
+            unavailable: Vec::new(),
+            template_policy: None,
+        },
+    )
+}
+
 async fn explain(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let rtk_api::dto::ExplainTarget::Message(message) = input.target.clone() else {
-        return diagnostics_unavailable(operation, "explain target assembler");
+    explain_endpoint(operation, input, endpoint.endpoint()).await
+}
+
+/// Endpoint-owned explain used by the daemon's local API driver.
+pub async fn explain_endpoint(
+    operation: OperationId,
+    input: rtk_api::dto::ExplainRequest,
+    endpoint: &rtk_sdk::Endpoint,
+) -> Result<Value> {
+    if operation != OperationId::Explain {
+        return Err(Error::malformed("explain operation"));
+    }
+
+    let message = match &input.target {
+        rtk_api::dto::ExplainTarget::Message(message)
+        | rtk_api::dto::ExplainTarget::Wake(message) => *message,
+        rtk_api::dto::ExplainTarget::Request(request) => endpoint
+            .request_trace_message(*request)
+            .await
+            .map_err(domain)?,
+        rtk_api::dto::ExplainTarget::Locator(locator) => match endpoint
+            .resolve_locator_artifact(locator.decode().map_err(|_| Error::malformed("locator"))?)
+            .await
+            .map_err(domain)?
+        {
+            rtk_sdk::LocatorResolution::Resolved(message) => message,
+            rtk_sdk::LocatorResolution::Superseded { latest, .. } => latest,
+            _ => {
+                return diagnostics_unavailable(
+                    operation,
+                    "space and thread locator trace assembler",
+                );
+            }
+        },
+        _ => return diagnostics_unavailable(operation, "explain target assembler"),
     };
-    let Some(entry) = endpoint
-        .endpoint()
-        .history_entry(message)
-        .await
-        .map_err(domain)?
-    else {
-        return Err(Error::refused(Outcome::NotFound, "explain message"));
-    };
+    let trace = endpoint.message_trace(message).await.map_err(domain)?;
+    let entry = &trace.entry;
     let mut lifecycle = vec![
         rtk_api::dto::TraceStep {
             stage: rtk_api::dto::TraceStage::Accepted,
@@ -124,20 +237,19 @@ async fn explain(
         },
     ];
     let mut denials = Vec::new();
-    match entry.status {
+    match &entry.status {
         HistoryStatus::Validated | HistoryStatus::Own => lifecycle.push(rtk_api::dto::TraceStep {
             stage: rtk_api::dto::TraceStage::Validated,
             at: entry.at,
             outcome: None,
         }),
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
-            outcome,
+            outcome: outcome.clone(),
             published_reason: None,
         }),
-        HistoryStatus::Burned => lifecycle.push(rtk_api::dto::TraceStep {
-            stage: rtk_api::dto::TraceStage::Validated,
-            at: entry.at,
-            outcome: Some(Outcome::TargetBurned),
+        HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
+            outcome: Outcome::TargetBurned,
+            published_reason: None,
         }),
         HistoryStatus::Commit
         | HistoryStatus::HistoryOnly
@@ -161,7 +273,11 @@ async fn explain(
         rtk_api::dto::ExplainResult {
             target: input.target,
             lifecycle,
-            wake: None,
+            wake: Some(rtk_api::dto::WakeTrace {
+                requested: trace.requested,
+                granted: trace.granted,
+                tier: None,
+            }),
             denials,
             budgets: Vec::new(),
             attempts: Vec::new(),
@@ -169,8 +285,8 @@ async fn explain(
             authority: Vec::new(),
             burns: Vec::new(),
             delegations: Vec::new(),
-            generation: None,
-            role_version: None,
+            generation: Some(trace.generation),
+            role_version: Some(trace.policy_generation),
             registration: None,
             secret: None,
             controller: None,
@@ -192,12 +308,25 @@ async fn current_value(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "register"))?;
-    let mut lookup = input.clone();
-    lookup.after = None;
-    let mut values = state_values(endpoint, &lookup).await?;
-    values
-        .drain(..)
-        .find(|value| value.seq == current.seq)
+    let reference = endpoint
+        .endpoint()
+        .register_history_refs(
+            input.space,
+            input.register.clone(),
+            Some(rtk_types::Seq(current.seq.0.saturating_sub(1))),
+            1,
+        )
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .find(|reference| reference.seq == current.seq)
+        .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))?;
+    let message = endpoint
+        .endpoint()
+        .visible_message(reference)
+        .await
+        .map_err(domain)?;
+    state_value(input.space, &input.register, &message)?
         .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
 }
 
@@ -206,34 +335,41 @@ async fn state_values(
     input: &rtk_api::dto::StateReadRequest,
 ) -> Result<Vec<rtk_api::dto::StateValue>> {
     let mut values = Vec::new();
-    for entry in endpoint
-        .endpoint()
-        .history(input.space)
-        .await
-        .map_err(domain)?
-    {
-        if entry.kind != rtk_types::Kind::State
-            || !matches!(entry.status, HistoryStatus::Validated | HistoryStatus::Own)
-        {
-            continue;
+    let mut after = input.after;
+    loop {
+        let references = endpoint
+            .endpoint()
+            .register_history_refs(
+                input.space,
+                input.register.clone(),
+                after,
+                input.limit as usize + 1,
+            )
+            .await
+            .map_err(domain)?;
+        if references.is_empty() {
+            break;
         }
-        if input.after.is_some_and(|after| entry.message.seq <= after) {
-            continue;
-        }
-        let message = match endpoint.endpoint().visible_message(entry.message).await {
-            Ok(message) => message,
-            Err(error)
-                if matches!(
-                    error.outcome(),
-                    Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
-                ) =>
-            {
-                continue;
+        for reference in references {
+            after = Some(reference.seq);
+            let message = match endpoint.endpoint().visible_message(reference).await {
+                Ok(message) => message,
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            if let Some(value) = state_value(input.space, &input.register, &message)? {
+                values.push(value);
+                if values.len() > input.limit as usize {
+                    return Ok(values);
+                }
             }
-            Err(error) => return Err(domain(error)),
-        };
-        if let Some(value) = state_value(input.space, &input.register, &message)? {
-            values.push(value);
         }
     }
     values.sort_by_key(|value| value.seq);

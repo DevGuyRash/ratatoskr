@@ -3,6 +3,7 @@ use rtk_api::dto::{
     BlobRequest, BlobStatus, BlobWriteRequest, BundleExportRequest, BundleImportRequest,
     CompletedTransfer, Empty, TransferId,
 };
+use rtk_env::Clock;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,12 @@ const MAX_STAGED: u64 = 256 * 1024 * 1024;
 struct TransferMeta {
     size: u64,
     complete: bool,
+    #[serde(default = "created_at")]
+    created_at: rtk_types::Timestamp,
+}
+
+fn created_at() -> rtk_types::Timestamp {
+    rtk_env::SystemClock.now()
 }
 
 fn hex(id: TransferId) -> String {
@@ -26,9 +33,25 @@ fn paths(context: &DispatchContext, id: TransferId) -> (PathBuf, PathBuf) {
 async fn load_meta(context: &DispatchContext, id: TransferId) -> Result<Option<TransferMeta>> {
     let (_, meta) = paths(context, id);
     match tokio::fs::read(meta).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| Error::malformed("transfer metadata")),
+        Ok(bytes) => {
+            let value: TransferMeta = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::malformed("transfer metadata"))?;
+            if value.size > MAX_STAGED {
+                return Err(Error::malformed("transfer metadata size"));
+            }
+            if value
+                .created_at
+                .saturating_add(rtk_types::DurationMs::from_days(1))
+                <= created_at()
+            {
+                let (data, _) = paths(context, id);
+                if let Some(directory) = data.parent() {
+                    tokio::fs::remove_dir_all(directory).await?;
+                }
+                return Ok(None);
+            }
+            Ok(Some(value))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -48,7 +71,8 @@ async fn write_meta(context: &DispatchContext, id: TransferId, value: &TransferM
 }
 
 async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
-    let bytes = tokio::fs::read(path).await.map_err(|error| {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Error::refused(Outcome::NotFound, "transfer")
         } else {
@@ -58,10 +82,13 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     let end = offset
         .checked_add(length as u64)
         .ok_or_else(|| Error::malformed("transfer range"))?;
-    if end > bytes.len() as u64 {
+    if end > file.metadata().await?.len() {
         return Err(Error::refused(Outcome::NotFound, "transfer range"));
     }
-    Ok(bytes[offset as usize..end as usize].to_vec())
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut bytes = vec![0; length as usize];
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
 }
 
 pub async fn dispatch(
@@ -72,6 +99,14 @@ pub async fn dispatch(
     if request.operation() != operation {
         return Err(Error::malformed("transfer operation mismatch"));
     }
+    // Contiguous offsets and the data/metadata commit form one operation. In particular,
+    // concurrent API connections must not both append at the same committed offset.
+    static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _operation = TRANSFERS.lock().await;
+    let directory = context.state_dir.join("transfers");
+    tokio::fs::create_dir_all(&directory).await?;
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
     match (operation, request) {
         (OperationId::BlobWrite, Request::BlobWrite(input)) => {
             write(operation, input, &context).await
@@ -103,9 +138,19 @@ async fn write(
     let mut meta = current.unwrap_or(TransferMeta {
         size: 0,
         complete: false,
+        created_at: created_at(),
     });
     if meta.complete {
-        if input.offset == meta.size && input.data.is_empty() && input.complete {
+        let end = input.offset.checked_add(input.data.len() as u64);
+        if end.is_some_and(|end| end <= meta.size)
+            && read_range(
+                &data,
+                input.offset,
+                u32::try_from(input.data.len()).map_err(|_| Error::malformed("transfer chunk"))?,
+            )
+            .await?
+                == input.data
+        {
             return crate::api::completed(
                 operation,
                 BlobStatus {
@@ -152,9 +197,14 @@ async fn write(
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(true)
         .open(&data)
         .await?;
+    // A crash after the data fsync and before metadata replacement may leave an uncommitted
+    // suffix. The last committed metadata is authoritative when the caller resumes.
+    file.set_len(meta.size).await?;
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(meta.size)).await?;
     file.write_all(&input.data).await?;
     file.sync_all().await?;
     meta.size = new_size;
@@ -276,6 +326,7 @@ async fn export(
                 &TransferMeta {
                     size: bytes.len() as u64,
                     complete: true,
+                    created_at: created_at(),
                 },
             )
             .await?;
@@ -316,61 +367,15 @@ async fn import(
         let (data, _) = paths(context, upload);
         let bytes = tokio::fs::read(data).await?;
         match endpoint.endpoint().import_bundle(bytes.clone()).await {
-            Ok(report) => {
-                result.accepted += report
-                    .items
-                    .iter()
-                    .filter(|item| item.outcome.is_none())
-                    .count() as u64;
-                result.rejected += report
-                    .items
-                    .iter()
-                    .filter(|item| item.outcome.is_some())
-                    .count() as u64;
-                result.history += report
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item.outcome,
-                            Some(Outcome::BundleStale | Outcome::OfflineStale)
-                        )
-                    })
-                    .count() as u64;
-                result
-                    .outcomes
-                    .extend(report.items.into_iter().filter_map(|item| item.outcome));
-            }
-            Err(error) if error.outcome() == Outcome::Malformed => {
-                match qr.scan(&bytes).await.map_err(domain)? {
-                    Some(report) => {
-                        result.accepted += report
-                            .items
-                            .iter()
-                            .filter(|item| item.outcome.is_none())
-                            .count() as u64;
-                        result.rejected += report
-                            .items
-                            .iter()
-                            .filter(|item| item.outcome.is_some())
-                            .count() as u64;
-                        result.history += report
-                            .items
-                            .iter()
-                            .filter(|item| {
-                                matches!(
-                                    item.outcome,
-                                    Some(Outcome::BundleStale | Outcome::OfflineStale)
-                                )
-                            })
-                            .count() as u64;
-                        result
-                            .outcomes
-                            .extend(report.items.into_iter().filter_map(|item| item.outcome));
-                    }
-                    None => {}
+            Ok(report) => merge_import(&mut result, report),
+            Err(error) if error.outcome() == Outcome::Malformed => match qr.scan(&bytes).await {
+                Ok(Some(report)) => merge_import(&mut result, report),
+                Ok(None) => {}
+                Err(error) => {
+                    result.rejected += 1;
+                    result.outcomes.push(error.outcome());
                 }
-            }
+            },
             Err(error) => {
                 result.rejected += 1;
                 result.outcomes.push(error.outcome());
@@ -378,4 +383,20 @@ async fn import(
         }
     }
     crate::api::completed(operation, result)
+}
+
+fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {
+    for item in report.items {
+        match item.outcome {
+            None => result.accepted += 1,
+            Some(outcome @ (Outcome::BundleStale | Outcome::OfflineStale)) => {
+                result.history += 1;
+                result.outcomes.push(outcome);
+            }
+            Some(outcome) => {
+                result.rejected += 1;
+                result.outcomes.push(outcome);
+            }
+        }
+    }
 }
