@@ -24886,6 +24886,7 @@
           "capability-absent",
           "capability-withdrawn",
           "failed",
+          "handle-retired",
           "malformed",
           "not-admitted",
           "not-found",

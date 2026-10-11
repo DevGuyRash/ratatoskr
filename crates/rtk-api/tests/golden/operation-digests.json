@@ -390,7 +390,7 @@
     "schema": "cli.json.handle.rename/3"
   },
   "handle.resolve": {
-    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "outcomes": "0339c5b2f214a2285e8398b62e3b4c630b2f6ec77a676906e6985ce230dd34ee",
     "request": "03c315de523566d979c1ac603b506203ddf7606968f06e0e6e919a9f5bc36612",
     "response": "c0607882f32224d4f95fa1f3f23dd97019fa2b740e4efe329728bd284b61fb6a",
     "schema": "cli.json.handle.resolve/3"
