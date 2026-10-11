@@ -1457,6 +1457,7 @@ where
     };
     let content: rtk_bridges::ingest::InboundMessage =
         serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(content.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
     assert_eq!(content.mentions.len(), 1);
     assert_eq!(
         content.mentions[0].target,
