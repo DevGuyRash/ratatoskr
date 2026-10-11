@@ -30,6 +30,8 @@ pub struct Fixture {
     open_space_len: usize,
     send: *const u8,
     send_len: usize,
+    wss: *const u8,
+    wss_len: usize,
     result_size: usize,
     result_alignment: usize,
 }
@@ -162,6 +164,12 @@ unsafe fn run<P, J>(
         &json!({"op":"send", "space":space, "thread":thread, "text":"hello from C \0 snowman ☃"}),
     )
     .unwrap();
+    let wss = serde_json::to_vec(&json!({
+        "endpoint":format!("wss://127.0.0.1:{port}/v1/ws"),
+        "ca":ca.cert_der().to_vec(),
+        "addresses":["127.0.0.1"]
+    }))
+    .unwrap();
     let fixture = Fixture {
         configuration,
         connector,
@@ -171,6 +179,8 @@ unsafe fn run<P, J>(
         open_space_len: open_space.len(),
         send: send.as_ptr(),
         send_len: send.len(),
+        wss: wss.as_ptr(),
+        wss_len: wss.len(),
         result_size: std::mem::size_of::<RtkResult>(),
         result_alignment: std::mem::align_of::<RtkResult>(),
     };

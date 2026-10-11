@@ -73,6 +73,36 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn c_abi_refuses_invalid_wss_provisioning() {
+    let ca = rtk_testkit::TestCa::new();
+    let valid = json!({
+        "endpoint":"wss://127.0.0.1:443/v1/ws",
+        "ca":ca.cert_der().to_vec(),
+        "addresses":["127.0.0.1"]
+    });
+    for (field, invalid) in [
+        ("endpoint", json!("https://127.0.0.1:443/v1/ws")),
+        ("endpoint", json!("wss://127.0.0.1:443/other")),
+        ("addresses", json!([])),
+        ("addresses", json!(vec!["127.0.0.1"; 17])),
+        ("ca", json!([])),
+        ("ca", json!(vec![0; 64 * 1024 + 1])),
+        ("ca", json!(["byte"])),
+        ("unknown", json!(true)),
+    ] {
+        let mut document = valid.clone();
+        document[field] = invalid;
+        let bytes = serde_json::to_vec(&document).unwrap();
+        // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
+        let result = unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) };
+        assert_eq!(outcome(&result), "malformed", "{field}");
+        assert_eq!(result.code, 2);
+        assert_eq!(result.value, 0);
+    }
+}
+
 #[test]
 fn grammar_operations_are_exercised_through_the_c_abi() {
     use rtk_policy::SpaceTemplate;

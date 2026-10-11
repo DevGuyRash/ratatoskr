@@ -14,6 +14,8 @@ typedef struct fixture {
     size_t open_space_len;
     const uint8_t *send;
     size_t send_len;
+    const uint8_t *wss;
+    size_t wss_len;
     size_t result_size;
     size_t result_alignment;
 } fixture;
@@ -78,6 +80,9 @@ static void event(void *context, uint64_t revision) {
 static int exercise(const fixture *f) {
     assert(sizeof(rtk_result) == f->result_size);
     assert(_Alignof(rtk_result) == f->result_alignment);
+    rtk_result connector = rtk_connector_wss(f->wss, f->wss_len);
+    success(connector);
+    success(rtk_free(connector.value));
     rtk_result made = rtk_client_create(f->configuration);
     success(made);
     rtk_handle client = made.value;
@@ -162,6 +167,23 @@ static int exercise(const fixture *f) {
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
+    assert(rtk_abi_version() == RTK_ABI_VERSION);
+    const char *tmpdir = getenv("TMPDIR");
+    assert(tmpdir != NULL);
+    char path[4096];
+    int n = snprintf(path, sizeof path, "%s/standalone-%s", tmpdir, argv[1]);
+    assert(n > 0 && (size_t)n < sizeof path);
+    rtk_result configuration = rtk_endpoint_open((const uint8_t *)path, (size_t)n);
+    success(configuration);
+    rtk_result client = rtk_client_create(configuration.value);
+    success(client);
+    success(rtk_free(configuration.value));
+    rtk_result device = call(client.value, "{\"op\":\"device\"}");
+    success(device);
+    char *document = read_buffer(device.value);
+    assert(strstr(document, "\"device\":") != NULL);
+    free(document);
+    success(rtk_free(client.value));
     int rc = rtk_fixture_run(strcmp(argv[1], "postgres") == 0, exercise);
     if (rc == 0) puts("C ABI enrollment, messaging, streams and ownership passed");
     return rc;
