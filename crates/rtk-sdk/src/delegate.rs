@@ -210,16 +210,21 @@ impl DelegatedEndpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
-        let info = self.request_info(space, request).await?;
-        if info.thread != thread {
-            return Err(Outcome::TargetMismatch.into());
-        }
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
             ..OperationRequest::new("claim", Vec::new())
         })
         .await?;
+        self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.header.statement.thread != thread {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                Ok(())
+            })
+            .await?;
         self.endpoint
             .claim(space, thread, request, generation)
             .await
@@ -232,16 +237,21 @@ impl DelegatedEndpoint {
         status: rtk_proto::ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        let info = self.request_info(space, request).await?;
-        if info.thread != thread {
-            return Err(Outcome::TargetMismatch.into());
-        }
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
             ..OperationRequest::new("progress.send", Vec::new())
         })
         .await?;
+        self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.header.statement.thread != thread {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                Ok(())
+            })
+            .await?;
         self.endpoint
             .send_result(space, thread, request, status, output)
             .await
