@@ -272,6 +272,7 @@ impl Endpoint {
             let mut weaker = false;
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
+                space::require_sendable(&record)?;
                 if !record.policy.holds(ctx.principal()?, "project") {
                     return Err(Outcome::PolicyDenied.into());
                 }

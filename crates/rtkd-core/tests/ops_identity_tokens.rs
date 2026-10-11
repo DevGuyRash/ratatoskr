@@ -989,6 +989,25 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             cursor: None,
             limit: 10,
         }),
+        rtk_api::Request::Inbox(InboxRequest {
+            page: PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            },
+            wait: DurationMs::ZERO,
+            mentioned: false,
+            replied_to: false,
+        }),
+        rtk_api::Request::MessageSearch(SearchRequest {
+            space: None,
+            query: "selected".into(),
+            page: PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            },
+        }),
     ] {
         let error = rtkd_core::ops::dispatch_with_caller(
             Some(caller),
@@ -1040,6 +1059,19 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .await,
     );
     let pending = a.proposal(proposal).await.unwrap();
+    let request = rtk_api::Request::ProposalGet(ProposalRequest { proposal });
+    let error = rtkd_core::ops::dispatch_with_caller(
+        Some(caller),
+        request.operation(),
+        request,
+        alice.context.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.outcome(),
+        Outcome::ProhibitedCombination { .. }
+    ));
     let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
         rtk_codec::from_slice(&pending.proposal.decision).unwrap()
     else {

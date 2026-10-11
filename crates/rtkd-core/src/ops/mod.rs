@@ -145,7 +145,43 @@ pub async fn dispatch_with_caller(
                 serde_json::to_value(&request).map_err(|_| Error::malformed("request"))?;
             let mut spaces = std::collections::BTreeSet::new();
             referenced_spaces(&arguments, &mut spaces);
-            if operation == OperationId::SpaceList && spaces.is_empty() {
+            let proposal = match &request {
+                Request::ProposalGet(input) => Some(input.proposal),
+                Request::Confirm(input) => Some(input.proposal),
+                _ => None,
+            };
+            if let Some(proposal) = proposal {
+                let pending = scoped
+                    .endpoint()?
+                    .endpoint()
+                    .proposal(proposal)
+                    .await
+                    .map_err(domain)?;
+                let decision: rtk_sdk::TypedDecision =
+                    rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                referenced_spaces(
+                    &serde_json::to_value(decision)
+                        .map_err(|_| Error::malformed("proposal decision"))?,
+                    &mut spaces,
+                );
+            }
+            if matches!(
+                operation,
+                OperationId::SpaceList
+                    | OperationId::ThreadList
+                    | OperationId::MessageSearch
+                    | OperationId::Inbox
+                    | OperationId::InboxWatch
+                    | OperationId::RoleList
+                    | OperationId::GrantList
+                    | OperationId::LinkList
+                    | OperationId::SecretList
+                    | OperationId::WebhookList
+                    | OperationId::BridgeList
+                    | OperationId::NotifyList
+                    | OperationId::NoticeList
+            ) && spaces.is_empty()
+            {
                 spaces.extend(
                     scoped
                         .endpoint()?
@@ -305,7 +341,7 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     match value {
         Value::Object(fields) => {
             for (name, value) in fields {
-                if name == "space"
+                if matches!(name.as_str(), "space" | "space_id")
                     && let Ok(space) = serde_json::from_value::<rtk_types::SpaceId>(value.clone())
                 {
                     spaces.insert(space);
