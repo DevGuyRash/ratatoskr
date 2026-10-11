@@ -405,8 +405,13 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                 .unwrap();
             let call: GateCall = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
             assert!(matches!(call, GateCall::Use(_)));
+            let message_id = if uid == 5 {
+                "Message-ID: <bridge-echo@ratatoskr.invalid>\r\n"
+            } else {
+                ""
+            };
             let mime = format!(
-                "From: envelope{uid}@example.test\r\nSubject: outer {uid}\r\nContent-Type: multipart/signed; boundary=\"signed\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed\r\n{}\r\n--signed\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed--\r\n",
+                "From: envelope{uid}@example.test\r\n{message_id}Subject: outer {uid}\r\nContent-Type: multipart/signed; boundary=\"signed\"; protocol=\"application/pgp-signature\"\r\n\r\n--signed\r\n{}\r\n--signed\r\nContent-Type: application/pgp-signature\r\n\r\n{signature}\r\n--signed--\r\n",
                 std::str::from_utf8(entity).unwrap()
             );
             let body = serde_json::to_vec(&serde_json::json!({"uid":uid,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime.as_bytes())})).unwrap();

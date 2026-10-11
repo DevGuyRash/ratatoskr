@@ -1203,7 +1203,7 @@ impl Ingest {
         blobs: &B,
         mail: crate::email::ReceivedMail,
     ) -> Result<rtk_sdk::OutboxId> {
-        if mail.bridge_origin || mail.from.eq_ignore_ascii_case(&event.namespace) {
+        if mail.bridge_origin {
             return Err(Outcome::PolicyDenied.into());
         }
         let registration =
