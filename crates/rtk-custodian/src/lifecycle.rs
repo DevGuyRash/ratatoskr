@@ -53,6 +53,38 @@ pub struct Explanation {
 }
 
 impl Custodian {
+    /// Inventory only handles this principal is named to receive; pending imports remain
+    /// explicitly pending and cannot be used before the independent activation ceremony.
+    pub async fn inventory(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: Option<rtk_types::SpaceId>,
+    ) -> Result<Vec<SecretHandle>> {
+        let records = self
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .values()
+                    .filter(|record| {
+                        space.is_none_or(|space| record.space == space)
+                            && record
+                                .bundle
+                                .policy
+                                .recipients
+                                .iter()
+                                .any(|r| r.principal == principal)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let mut handles = Vec::with_capacity(records.len());
+        for record in records {
+            handles.push(self.render(&record).await?);
+        }
+        handles.sort_by_key(SecretHandle::id);
+        Ok(handles)
+    }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound
     /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed.
     pub async fn revoke(&self, handle: SecretHandleId) -> Result<()> {

@@ -20,10 +20,21 @@ use std::sync::{Mutex, PoisonError};
 /// Panics with Cargo's output when the build fails, and when the running executable is not
 /// inside a Cargo target directory (for example a doctest).
 pub fn bin_path(package: &str, bin: &str) -> PathBuf {
-    static BUILT: Mutex<BTreeMap<(String, String), PathBuf>> = Mutex::new(BTreeMap::new());
+    bin_path_with_features(package, bin, &[])
+}
+
+/// Build a real binary with the explicitly requested optional backend features. The feature
+/// set is part of the cache key and the saved executable name, so concurrent fixtures cannot
+/// silently reuse a binary built for a different deployment.
+pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> PathBuf {
+    static BUILT: Mutex<BTreeMap<(String, String, String), PathBuf>> = Mutex::new(BTreeMap::new());
+    let mut features = features.to_vec();
+    features.sort_unstable();
+    features.dedup();
+    let features = features.join(",");
 
     let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (package.to_owned(), bin.to_owned());
+    let key = (package.to_owned(), bin.to_owned(), features.clone());
     if let Some(path) = built.get(&key) {
         return path.clone();
     }
@@ -54,10 +65,12 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
     if let Some(triple) = &layout.triple {
         cmd.arg("--target").arg(triple);
     }
+    if !features.is_empty() {
+        cmd.arg("--features").arg(&features);
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("cannot run cargo to build {package}/{bin}: {e}"));
-    drop(lock);
     assert!(
         output.status.success(),
         "cargo build of {package}/{bin} failed ({}):\n{}",
@@ -73,6 +86,18 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
         "cargo built {package}/{bin} but {} does not exist",
         path.display()
     );
+    let path = if features.is_empty() {
+        path
+    } else {
+        let saved = layout.profile_dir.join(format!(
+            "{bin}-{}{}",
+            features.replace(',', "-"),
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::copy(&path, &saved).expect("save feature-specific executable");
+        saved
+    };
+    drop(lock);
     built.insert(key, path.clone());
     path
 }

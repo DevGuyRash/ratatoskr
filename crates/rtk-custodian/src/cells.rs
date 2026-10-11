@@ -114,6 +114,39 @@ impl Custodian {
         valid_until: Timestamp,
         need_bits: u32,
     ) -> Result<(CellId, Vec<u8>)> {
+        self.register_cell_inner(kind, principal, key, valid_until, need_bits, false)
+            .await
+    }
+
+    /// Driver-only registration after its platform classifier has observed a live SC-2/X2
+    /// launch. This method is not exposed on the ordinary use socket.
+    pub async fn register_isolated_execution(
+        &self,
+        principal: PrincipalId,
+        key: VerifyingKey,
+        valid_until: Timestamp,
+        need_bits: u32,
+    ) -> Result<(CellId, Vec<u8>)> {
+        self.register_cell_inner(
+            CellKind::Execution,
+            principal,
+            key,
+            valid_until,
+            need_bits,
+            true,
+        )
+        .await
+    }
+
+    async fn register_cell_inner(
+        &self,
+        kind: CellKind,
+        principal: PrincipalId,
+        key: VerifyingKey,
+        valid_until: Timestamp,
+        need_bits: u32,
+        isolated: bool,
+    ) -> Result<(CellId, Vec<u8>)> {
         let now = self.now();
         if valid_until <= now {
             return Err(Error::malformed("cell attestation already lapsed"));
@@ -141,6 +174,7 @@ impl Custodian {
                     valid_until,
                     fence: 1,
                     destroyed: false,
+                    isolated,
                 },
             );
             Ok(())
@@ -204,6 +238,7 @@ impl Custodian {
                     valid_until: channel.first_at,
                     fence: 1,
                     destroyed: false,
+                    isolated: false,
                 },
             );
             Ok(())

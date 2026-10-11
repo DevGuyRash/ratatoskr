@@ -152,6 +152,11 @@ const EVIDENCE_WINDOW: usize = 64;
 const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 
 impl BrokerClient {
+    /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
+    /// signature and monotonic-head checks through the SDK's existing feed evaluator.
+    pub async fn refresh_authority(&self) -> Result<()> {
+        crate::secret_gate::refresh_authority(&self.endpoint, self).await
+    }
     /// Send a device-signed domain request inside the authenticated session. The domain
     /// owns its wire types and verifies the returned statement. No automatic retry occurs:
     /// after an ambiguous disconnect a caller must use its domain's idempotency contract.

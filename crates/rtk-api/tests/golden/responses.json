@@ -130,7 +130,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.confirm/2"
+    "schema": "cli.json.bridge.confirm/3"
   },
   "bridge.detach": {
     "operation": "bridge.detach",
@@ -396,7 +396,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.confirm/2"
+    "schema": "cli.json.confirm/3"
   },
   "consent.answer": {
     "operation": "consent.answer",

@@ -77,6 +77,11 @@ pub async fn dispatch(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     use OperationId::*;
+    if matches!(operation, ProposalGet | Confirm)
+        && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
+    {
+        return Ok(answer);
+    }
     match operation {
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {

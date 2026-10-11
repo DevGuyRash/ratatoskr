@@ -48,7 +48,7 @@ pub fn authorization_channel() -> (mpsc::Sender<PendingUse>, mpsc::Receiver<Pend
 
 /// The only session material given to the confined tool: an address, a public CA certificate,
 /// and a placeholder. It contains neither a provider key nor a private CA key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProxyInfo {
     pub address: SocketAddr,
     pub ca_der: Vec<u8>,
@@ -172,6 +172,9 @@ impl EgressProxy {
             .compute(move || {
                 let mut params = CertificateParams::new(Vec::<String>::new())
                     .map_err(|_| Error::failed("proxy CA parameters"))?;
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, "Ratatoskr per-run proxy CA");
                 params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
                 params.name_constraints = Some(rcgen::NameConstraints {
                     permitted_subtrees,
@@ -316,6 +319,12 @@ async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result
         .compute(move || {
             let mut params = CertificateParams::new(vec![host])
                 .map_err(|_| Error::failed("proxy leaf parameters"))?;
+            // DNS/IP identities live only in SAN. A common name containing an IP is treated
+            // as DNS by OpenSSL's legacy name-constraint check and conflicts with an IP-only CA.
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationName, "Ratatoskr proxy leaf");
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
             let key = KeyPair::generate().map_err(|_| Error::failed("proxy leaf key"))?;
             let issuer = ca.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

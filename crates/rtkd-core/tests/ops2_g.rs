@@ -220,6 +220,7 @@ async fn pair_stays_at_the_build_gate_and_unknown_confirmation_is_not_completed(
     let confirm = client
         .call::<ops::Confirm>(
             &ConfirmRequest {
+                secret_grants: Vec::new(),
                 confirmation: None,
                 proposal: rtk_types::ProposalId::from_bytes([9; 16]),
             },

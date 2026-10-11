@@ -50,6 +50,8 @@ mod delivery_outcome;
 mod device_sessions;
 mod directory;
 mod e1;
+pub mod endpoint_evidence;
+pub mod endpoint_feeds;
 pub mod endpoint_state;
 mod error;
 pub mod federation;

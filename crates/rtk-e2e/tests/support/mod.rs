@@ -132,27 +132,36 @@ pub struct Daemon {
     pub process: Option<Process>,
     pub client: rtk_api::LocalClient,
     pub authorization: zeroize::Zeroizing<String>,
+    executable: PathBuf,
 }
 impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
     }
     pub async fn resume(state: tempfile::TempDir) -> Self {
-        let (process, client, authorization) = Self::launch(state.path()).await;
+        let executable = binary("rtkd", "rtkd").await;
+        Self::resume_binary(state, executable).await
+    }
+    pub async fn resume_binary(state: tempfile::TempDir, executable: PathBuf) -> Self {
+        let (process, client, authorization) = Self::launch(state.path(), &executable).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
+            executable,
         }
     }
-    async fn launch(state: &Path) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
+    async fn launch(
+        state: &Path,
+        executable: &Path,
+    ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
         let authorization =
             zeroize::Zeroizing::new(token.authorization_header().as_str().to_owned());
-        let mut command = Command::new(binary("rtkd", "rtkd").await);
+        let mut command = Command::new(executable);
         command
             .args(["run", "--state-dir"])
             .arg(state)
@@ -207,7 +216,8 @@ impl Daemon {
     }
     pub async fn restart(&mut self) {
         drop(self.process.take());
-        let (process, client, authorization) = Self::launch(self.state.path()).await;
+        let (process, client, authorization) =
+            Self::launch(self.state.path(), &self.executable).await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;

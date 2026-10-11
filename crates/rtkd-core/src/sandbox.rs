@@ -96,6 +96,16 @@ struct Plan {
     root: PathBuf,
     request: Option<SandboxRequest>,
     supervisor_pid: u32,
+    #[serde(default)]
+    proxy: bool,
+}
+
+/// Public material released to a paused, already-confined tool. Private CA keys and provider
+/// credentials never enter this message.
+#[derive(Serialize, Deserialize)]
+pub struct ToolBootstrap {
+    pub environment: BTreeMap<String, String>,
+    pub ca_pem: String,
 }
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
@@ -187,6 +197,9 @@ mod linux_or_unix {
         pub fn wait(&mut self) -> Result<ExitStatus> {
             Ok(self.child.wait()?)
         }
+        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+            Ok(self.child.try_wait()?)
+        }
         pub fn terminate(&mut self) -> Result<()> {
             if self.child.try_wait()?.is_none() {
                 let pid = i32::try_from(self.namespace_init)
@@ -224,7 +237,31 @@ mod linux_or_unix {
             if let Some(path) = &mut request.workspace {
                 *path = path.canonicalize()?;
             }
-            let (mut child, root, status) = self.start(Some(request), gate, "launch")?;
+            self.launch_mode(request, gate, false)
+        }
+        /// Pause inside the complete construction before exec. A loopback listener is sent
+        /// over `gate` with SCM_RIGHTS; the custodian can operate it outside the namespace.
+        /// The tool waits for a bounded ToolBootstrap on the same descriptor.
+        #[cfg(target_os = "linux")]
+        pub fn launch_proxy(
+            &self,
+            request: SandboxRequest,
+            gate: UnixStream,
+        ) -> Result<SandboxChild> {
+            self.launch_mode(request, gate, true)
+        }
+        fn launch_mode(
+            &self,
+            mut request: SandboxRequest,
+            gate: UnixStream,
+            proxy: bool,
+        ) -> Result<SandboxChild> {
+            request.validate()?;
+            request.executable = request.executable.canonicalize()?;
+            if let Some(path) = &mut request.workspace {
+                *path = path.canonicalize()?;
+            }
+            let (mut child, root, status) = self.start(Some(request), gate, "launch", proxy)?;
             if status.outcome.is_some() {
                 return Err(Error::absent("sandbox layer could not be applied"));
             }
@@ -245,7 +282,7 @@ mod linux_or_unix {
             let mut support = SandboxSupport::default();
             for stage in ["probe-user", "probe-seccomp", "probe-landlock", "launch"] {
                 let (unused, gate) = UnixStream::pair()?;
-                let (mut child, root, response) = self.start(None, gate, stage)?;
+                let (mut child, root, response) = self.start(None, gate, stage, false)?;
                 let status = child.wait()?;
                 drop(unused);
                 drop(root);
@@ -280,10 +317,11 @@ mod linux_or_unix {
             request: Option<SandboxRequest>,
             gate: UnixStream,
             stage: &str,
+            proxy: bool,
         ) -> Result<(Child, TempDir, Reply)> {
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (request, gate, stage);
+                let _ = (request, gate, stage, proxy);
                 Err(Error::absent("Linux sandbox"))
             }
             #[cfg(target_os = "linux")]
@@ -294,6 +332,7 @@ mod linux_or_unix {
                     root: root.path().to_owned(),
                     request,
                     supervisor_pid: std::process::id(),
+                    proxy,
                 })
                 .map_err(|_| Error::malformed("sandbox plan"))?;
                 let (mut report, output) = UnixStream::pair()?;
@@ -597,6 +636,14 @@ mod linux {
                 paths.push(name.into());
             }
         }
+        let proxy_listener = if plan.proxy {
+            Some(std::net::TcpListener::bind((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))?)
+        } else {
+            None
+        };
         let abi = restrict(&paths, writable)?;
         seccomp()?;
         reply(&Reply {
@@ -608,6 +655,28 @@ mod linux {
         let Some(request) = &plan.request else {
             return Ok(0);
         };
+        let mut environment = request.environment.clone();
+        if let Some(listener) = proxy_listener {
+            crate::descriptor::send(std::io::stdin(), &listener)?;
+            drop(listener);
+            let mut input = std::io::stdin().lock();
+            let mut prefix = [0; 4];
+            use std::io::Read;
+            input.read_exact(&mut prefix)?;
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length > MAX_PLAN {
+                return Err(Error::malformed("tool bootstrap bounds"));
+            }
+            let mut bytes = vec![0; length];
+            input.read_exact(&mut bytes)?;
+            let bootstrap: ToolBootstrap =
+                serde_json::from_slice(&bytes).map_err(|_| Error::malformed("tool bootstrap"))?;
+            let mut validated = request.clone();
+            validated.environment = bootstrap.environment;
+            validated.validate()?;
+            environment = validated.environment;
+            fs::write("/tmp/rtk-proxy-ca.pem", bootstrap.ca_pem)?;
+        }
         // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
         // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
         unistd::dup2_stdout(std::io::stdin()).map_err(|_| Error::absent("gate stdout"))?;
@@ -620,7 +689,7 @@ mod linux {
         let error = Command::new("/program")
             .args(&request.args)
             .env_clear()
-            .envs(&request.environment)
+            .envs(&environment)
             .env("RTK_GATE_FD", "0")
             .exec();
         Err(Error::Io(error))

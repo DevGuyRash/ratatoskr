@@ -45,12 +45,10 @@ async fn link_service_absence_is_target_unavailable_over_the_real_api() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custodian_assembly_absence_is_not_reported_as_a_build_gate() {
+async fn secret_run_still_requires_a_custodian_but_inventory_is_empty_without_handles() {
     let mut daemon = Daemon::start().await;
-    outcome(
-        daemon.call::<ops::SecretList>(&page(None, 10)).await,
-        Outcome::TargetUnavailable,
-    );
+    let page = support::completed(daemon.call::<ops::SecretList>(&page(None, 10)).await);
+    assert!(page.items.is_empty());
     outcome(
         daemon
             .call::<ops::Run>(&RunRequest {
@@ -59,7 +57,7 @@ async fn custodian_assembly_absence_is_not_reported_as_a_build_gate() {
                 enforcement: rtk_types::EnforcementClass::X0,
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::Malformed,
     );
     daemon.stop();
 }

@@ -19,6 +19,7 @@ reqwest.workspace = true
 time.workspace = true
 rtk-types.workspace = true
 data-encoding.workspace = true
+memchr.workspace = true
 rand_core.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true

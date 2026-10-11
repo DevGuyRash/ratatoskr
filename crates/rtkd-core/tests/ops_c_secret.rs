@@ -166,7 +166,7 @@ impl Drop for Daemon {
 
 /// Seed an existing handle through the custodian, using explicit fixture conformance. The
 /// subsequent production child independently renders its public metadata after reopening it.
-async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp) {
+async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
     let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
         .unwrap();
@@ -357,13 +357,13 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp) {
         )
         .await
         .unwrap();
-    (handle, expires)
+    (handle, expires, space)
 }
 
 #[tokio::test]
 async fn secret_get_reads_current_custodian_metadata_after_restart() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, expiry) = existing_handle(state.path()).await;
+    let (handle, expiry, _) = existing_handle(state.path()).await;
     let daemon = Daemon::start(state.path()).await;
     let response = daemon
         .client
@@ -417,6 +417,80 @@ async fn secret_get_preserves_not_found_from_the_real_custodian() {
             ..
         }
     ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn secret_list_uses_the_authenticated_principal_inventory() {
+    let state = tempfile::tempdir().unwrap();
+    let (handle, _, _) = existing_handle(state.path()).await;
+    let daemon = Daemon::start(state.path()).await;
+    let response = daemon
+        .client
+        .call::<ops::SecretList>(
+            &PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result } = response.reply else {
+        panic!("inventory refused: {:?}", response.reply);
+    };
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].handle.decode().unwrap().id(), handle);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn secret_revoke_requires_the_broker_secret_authority_record() {
+    let state = tempfile::tempdir().unwrap();
+    let (handle, _, _) = existing_handle(state.path()).await;
+    let daemon = Daemon::start(state.path()).await;
+    let response = daemon
+        .client
+        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ),
+        "revoke response: {:?}",
+        response.reply
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn secret_reveal_requires_the_daemon_policy_record() {
+    let state = tempfile::tempdir().unwrap();
+    let (handle, _, _) = existing_handle(state.path()).await;
+    let daemon = Daemon::start(state.path()).await;
+    let recipient = PrincipalId::from_bytes([0; 16]);
+    let response = daemon
+        .client
+        .call::<ops::SecretReveal>(&SecretRevealRequest { handle, recipient }, DEADLINE)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &response.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ),
+        "reveal response: {:?}",
+        response.reply
+    );
     daemon.stop().await;
 }
 

@@ -1134,7 +1134,25 @@ where
             serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
     {
         match stream_secret_plan(secret_value, &plan).await {
-            Ok(Some(outcome)) => value = reported(operation, outcome, Some("custodian ingestion")),
+            Ok(Some(outcome)) => {
+                let pending = outcome == Outcome::ImportedPendingActivation;
+                value = reported(operation, outcome, Some("custodian ingestion"));
+                if pending {
+                    match serde_json::to_value(&plan) {
+                        Ok(result) => {
+                            value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
+                            value["reply"]["result"] = result;
+                        }
+                        Err(_) => {
+                            value = reported(
+                                operation,
+                                Outcome::Failed,
+                                Some("custodian handoff encoding"),
+                            )
+                        }
+                    }
+                }
+            }
             Ok(None) => {}
             Err(error) => value = reported(operation, error.outcome(), Some("custodian ingestion")),
         }

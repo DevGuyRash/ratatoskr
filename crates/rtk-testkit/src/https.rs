@@ -18,6 +18,7 @@ use crate::tls::TestCa;
 pub(crate) struct HttpsServer {
     addr: SocketAddr,
     task: JoinHandle<()>,
+    spki: [u8; 32],
 }
 
 impl HttpsServer {
@@ -27,14 +28,21 @@ impl HttpsServer {
             .await
             .expect("bind a loopback port");
         let addr = listener.local_addr().expect("bound address");
-        let acceptor = TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+        let certificate = ca.issue_localhost();
+        let spki = rtk_net::tls::SpkiPin::from_certificate(certificate.chain()[0].as_ref())
+            .expect("test certificate SPKI")
+            .0;
+        let acceptor = TlsAcceptor::from(Arc::new(certificate.server_config()));
         let task = tokio::spawn(accept_loop(listener, acceptor, router));
-        Self { addr, task }
+        Self { addr, task, spki }
     }
 
     /// `https://127.0.0.1:<port>`.
     pub(crate) fn base_url(&self) -> String {
         format!("https://{}", self.addr)
+    }
+    pub(crate) fn spki(&self) -> [u8; 32] {
+        self.spki
     }
 }
 

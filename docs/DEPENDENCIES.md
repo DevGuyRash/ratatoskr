@@ -606,6 +606,13 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Attack surface:** privileged position — installs the syscall filter; unsafe/native — 4 `unsafe` sites; reachable code — filter compilation from first-party rules; publishers — 1 crate beneath it; maintenance — maintained by rust-vmm (Firecracker's filter compiler); ownership — rust-vmm.
 - **Features:** none (its defaults are empty).
 
+### `rustix`
+
+- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian; first-party code forbids unsafe code.
+- **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
+- **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
+- **Features:** `default-features = false`; `std`, `net`; Linux only in `rtkd-core`.
+
 ### `nix`
 
 - **Version · license:** 0.30.1 · `MIT`

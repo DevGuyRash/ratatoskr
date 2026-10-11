@@ -573,7 +573,7 @@ impl Custodian {
         now: Timestamp,
     ) -> Result<Admitted> {
         let me = self.inner.keys.custodian_id();
-        let custody = self.custody();
+        let default_custody = self.custody();
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
@@ -594,6 +594,18 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
             let attestation = attestation(&cell, now);
+            let custody = if cell.isolated
+                && cell.kind == crate::state::CellKind::Execution
+                && !cell.destroyed
+                && now < cell.valid_until
+            {
+                rtk_secrets::custody::Custody {
+                    class: rtk_types::CustodianClass::Sc2,
+                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                }
+            } else {
+                default_custody
+            };
             let preflighted = txn.preflight(&passport_key).cloned();
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();

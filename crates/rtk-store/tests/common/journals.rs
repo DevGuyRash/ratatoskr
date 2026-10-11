@@ -15,6 +15,76 @@ fn validate<T: ApplyTxn>(tx: &mut T) -> ApplyFuture<'_> {
     })
 }
 
+/// §10.2 permits a deficient external E2 contract to run as E3; no executor can upgrade E3.
+#[allow(dead_code)]
+pub async fn effect_class_floor<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
+    let keys = fixtures::keys();
+    let space = fixtures::space();
+    let scope = Scope::Space(space);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([97; 32]));
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let compute = Arc::new(
+        rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
+    );
+    for (index, declared, actual, allowed) in [
+        (31, EffectClass::E2, EffectClass::E3, true),
+        (32, EffectClass::E3, EffectClass::E2, false),
+    ] {
+        let mut record = fixtures::attempt_record();
+        record.request_id = rtk_types::RequestId::from_bytes([index; 16]);
+        record.attempt_id = rtk_types::AttemptId::from_bytes([index; 16]);
+        record.effect_class = actual;
+        let claim = SeqClaim {
+            request: record.request_id,
+            generation: record.claim_generation,
+            executor: record.executor,
+            executor_key: keys.device.verifying_key(),
+            effect_class: declared,
+            claimable_at: fixtures::T0,
+            closed_at: None,
+        };
+        let mut tx = primary.sequenced(space, lease).await.unwrap();
+        tx.put_claim(claim).await.unwrap();
+        tx.commit().await.unwrap();
+        let event = EvidenceEvent::Attempt(Box::new(
+            AttemptEvent::new(
+                Signed::sign(record, &keys.device).unwrap(),
+                None,
+                Default::default(),
+            )
+            .unwrap(),
+        ));
+        let answer = commit_evidence_event(
+            primary,
+            journal,
+            space,
+            lease,
+            &event,
+            compute.clone(),
+            validate,
+            &apply,
+        )
+        .await;
+        if allowed {
+            answer.unwrap();
+        } else {
+            assert!(matches!(answer, Err(StoreError::Invalid(_))));
+        }
+    }
+    assert_eq!(
+        journal.head(scope).await.unwrap().position,
+        1,
+        "an upgrade never reaches the journal"
+    );
+}
+
 pub async fn protocol<P: JournalApplier, J: JournalStore>(
     primary: &P,
     restored: &P,

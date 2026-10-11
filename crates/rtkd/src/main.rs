@@ -14,6 +14,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Render and explicitly confirm an import on an independently enrolled device.
+    #[cfg(unix)]
+    SecretConfirm {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Supervise local roles and serve the credential-checked HTTP API.
     Run {
         #[arg(long)]
@@ -94,6 +100,10 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::SecretConfirm { state_dir } => {
+            runtime()?.block_on(rtkd_core::secret_confirmation::confirm_device(&state_dir))
+        }
         Command::Run {
             state_dir,
             config,

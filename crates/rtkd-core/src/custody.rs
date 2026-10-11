@@ -28,12 +28,64 @@ use zeroize::Zeroizing;
 const MAX_CREATORS: usize = 32;
 const CREATOR_LEASE: Duration = Duration::from_secs(3600);
 
+/// Operator-selected destinations and private CA for a custodian deployment. Values and
+/// passwords are forbidden here. The endpoint may use these public pins when signing policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetworkProvision {
+    pub ca: Vec<u8>,
+    pub destinations: Vec<PinnedDestination>,
+    pub postgres: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PinnedDestination {
+    pub origin: String,
+    pub addresses: Vec<std::net::IpAddr>,
+    pub spki: [u8; 32],
+}
+pub(crate) fn network_provision(state: &Path) -> Result<Option<NetworkProvision>> {
+    match std::fs::read(state.join("custodian-network.rce")) {
+        Ok(bytes) => rtk_codec::from_slice_with_limits(
+            &bytes,
+            rtk_codec::Limits {
+                max_size: 64 * 1024,
+                max_depth: 16,
+                max_seq_len: 65536,
+            },
+        )
+        .map(Some)
+        .map_err(|_| Error::malformed("custodian network provision")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Describe,
     Gate(Box<GateCall>),
     Creator(PrincipalId),
     HttpCreator(PrincipalId),
+    Activate {
+        creator: rtk_custodian::protocol::CreatorContext,
+        handle: rtk_types::SecretHandleId,
+        confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        device_key: rtk_crypto::VerifyingKey,
+    },
+    #[cfg(target_os = "linux")]
+    IsolatedCell {
+        principal: PrincipalId,
+        key: rtk_crypto::VerifyingKey,
+        valid_until: rtk_types::Timestamp,
+    },
+    #[cfg(target_os = "linux")]
+    AcceptInCell {
+        payload: rtk_proto::SecretPayload,
+        facts: rtk_custodian::protocol::AcceptFacts,
+        cell: rtk_secrets::CellId,
+    },
+    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    Proxy(crate::secret_proxy::ProxyRequest),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
@@ -45,9 +97,10 @@ enum Answer {
     Description(Box<CustodianInfo>),
     Gate(Box<GateAnswer>),
     Creator(PathBuf),
+    Ingest(Box<rtk_custodian::protocol::IngestAnswer>),
     Refused(Outcome),
 }
-fn domain(error: impl HasOutcome) -> Error {
+pub(crate) fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "custodian service")
 }
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -70,6 +123,106 @@ fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
 #[derive(Clone)]
 pub struct CustodianPeer(pub RoleHandle);
 impl CustodianPeer {
+    pub async fn activate(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        handle: rtk_types::SecretHandleId,
+        confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        device_key: rtk_crypto::VerifyingKey,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .0
+                .call(encode(&Command::Activate {
+                    creator,
+                    handle,
+                    confirmation,
+                    device_key,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian activation")),
+            _ => Err(Error::malformed("custodian activation reply")),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub async fn isolated_cell(
+        &self,
+        child: &mut crate::sandbox::SandboxChild,
+        principal: PrincipalId,
+        key: rtk_crypto::VerifyingKey,
+        valid_until: rtk_types::Timestamp,
+    ) -> Result<(rtk_secrets::CellId, Vec<u8>)> {
+        child.evidence()?;
+        match decode(
+            &self
+                .0
+                .call(encode(&Command::IsolatedCell {
+                    principal,
+                    key,
+                    valid_until,
+                })?)
+                .await?,
+        )? {
+            Answer::Gate(answer) => match *answer {
+                GateAnswer::Cell { cell, attestation } => Ok((cell, attestation)),
+                GateAnswer::Refused(outcome) => {
+                    Err(Error::refused(outcome, "isolated execution cell"))
+                }
+                _ => Err(Error::malformed("isolated cell reply")),
+            },
+            _ => Err(Error::malformed("isolated cell reply")),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub async fn accept_in_cell(
+        &self,
+        payload: rtk_proto::SecretPayload,
+        facts: rtk_custodian::protocol::AcceptFacts,
+        cell: rtk_secrets::CellId,
+    ) -> Result<rtk_types::SecretHandle> {
+        match decode(
+            &self
+                .0
+                .call(encode(&Command::AcceptInCell {
+                    payload,
+                    facts,
+                    cell,
+                })?)
+                .await?,
+        )? {
+            Answer::Gate(answer) => match *answer {
+                GateAnswer::Accepted(handle) => Ok(handle),
+                GateAnswer::Refused(outcome) => {
+                    Err(Error::refused(outcome, "confined secret delivery"))
+                }
+                _ => Err(Error::malformed("confined secret delivery reply")),
+            },
+            _ => Err(Error::malformed("confined secret delivery reply")),
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    pub(crate) async fn proxy(
+        &self,
+        request: crate::secret_proxy::ProxyRequest,
+        listener: std::net::TcpListener,
+    ) -> Result<crate::secret_proxy::ProxyConnection> {
+        let mut seed = Zeroizing::new([0; 32]);
+        rand_core::OsRng
+            .try_fill_bytes(&mut *seed)
+            .map_err(|_| Error::refused(Outcome::Failed, "proxy entropy"))?;
+        let (_, token) = token_from_entropy(seed.clone())?;
+        let mut bytes = encode(&Command::Proxy(request))?;
+        bytes.extend_from_slice(&*seed);
+        match decode(&self.0.call(bytes).await?)? {
+            Answer::Creator(socket) => {
+                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener).await
+            }
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
+            _ => Err(Error::malformed("custodian proxy reply")),
+        }
+    }
     pub async fn describe(&self) -> Result<CustodianInfo> {
         match decode(&self.0.call(encode(&Command::Describe)?).await?)? {
             Answer::Description(info) => Ok(*info),
@@ -168,6 +321,11 @@ pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
 
 /// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
 pub async fn run(mut context: RoleContext) -> Result<()> {
+    let state = context
+        .state_directory
+        .as_ref()
+        .ok_or_else(|| Error::malformed("custodian state directory"))?;
+    let provision = network_provision(state)?;
     let directory = context
         .state_directory
         .as_ref()
@@ -185,6 +343,61 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         .await
         .map_err(domain)??;
     let clock = Arc::new(SystemClock);
+    let mut network_policy = rtk_net::NetworkPolicy::default();
+    let roots = match &provision {
+        Some(provision) => {
+            if provision.destinations.is_empty() || provision.destinations.len() > 32 {
+                return Err(Error::malformed("custodian destination bounds"));
+            }
+            for destination in &provision.destinations {
+                let origin = rtk_net::Origin::parse(&destination.origin).map_err(domain)?;
+                let target = rtk_net::Destination::parse(&destination.origin).map_err(domain)?;
+                network_policy
+                    .allowed_ports
+                    .insert((target.protocol(), target.port()));
+                network_policy.allowed_origins.insert(origin.clone());
+                network_policy
+                    .internal_destinations
+                    .push(rtk_net::InternalDestination {
+                        origin,
+                        addresses: destination.addresses.iter().copied().collect(),
+                    });
+            }
+            rtk_net::tls::TrustRoots::Private(vec![provision.ca.clone().into()])
+        }
+        None => rtk_net::tls::TrustRoots::Public,
+    };
+    let store = match provision
+        .as_ref()
+        .and_then(|provision| provision.postgres.as_ref())
+    {
+        None => StoreConfig::Sqlite(directory.join("custodian.db")),
+        Some(dsn) => {
+            #[cfg(feature = "postgres")]
+            {
+                let config: tokio_postgres::Config = dsn
+                    .parse()
+                    .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
+                if config.get_password().is_some() {
+                    return Err(Error::denied(
+                        "custodian configuration cannot hold a password",
+                    ));
+                }
+                let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+                StoreConfig::Postgres(
+                    deadpool_postgres::Pool::builder(manager)
+                        .max_size(8)
+                        .build()
+                        .map_err(|_| Error::malformed("custodian PostgreSQL pool"))?,
+                )
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = dsn;
+                return Err(Error::absent("PostgreSQL custodian store is not built"));
+            }
+        }
+    };
     let conformance = ConformanceInput {
         issued_at: clock.now(),
         facts: Conformance {
@@ -203,13 +416,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     let custodian = Custodian::open(CustodianConfig {
         deployment_keys: None,
         verifier: None,
-        store: StoreConfig::Sqlite(directory.join("custodian.db")),
+        store,
         key_store: keys,
         clock: clock.clone(),
         network: Some(rtk_custodian::NetworkConfig {
-            policy: rtk_net::NetworkPolicy::default(),
+            policy: network_policy,
             dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-            roots: rtk_net::tls::TrustRoots::Public,
+            roots,
             clock,
         }),
         compute,
@@ -274,12 +487,77 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                             .await
                             .map_err(domain)?,
                     )),
+                    Ok(Command::Activate {
+                        creator,
+                        handle,
+                        confirmation,
+                        device_key,
+                    }) => Answer::Ingest(Box::new(
+                        custodian
+                            .activate(&creator, handle, &confirmation, &device_key)
+                            .await,
+                    )),
+                    #[cfg(target_os = "linux")]
+                    Ok(Command::IsolatedCell {
+                        principal,
+                        key,
+                        valid_until,
+                    }) => Answer::Gate(Box::new(
+                        custodian
+                            .register_isolated_execution(principal, key, valid_until, 0)
+                            .await
+                            .map_or_else(
+                                |error| GateAnswer::Refused(error.outcome()),
+                                |(cell, attestation)| GateAnswer::Cell { cell, attestation },
+                            ),
+                    )),
+                    #[cfg(target_os = "linux")]
+                    Ok(Command::AcceptInCell {
+                        payload,
+                        facts,
+                        cell,
+                    }) => Answer::Gate(Box::new(
+                        custodian
+                            .accept_in_cell(payload, facts, cell)
+                            .await
+                            .map_or_else(
+                                |error| GateAnswer::Refused(error.outcome()),
+                                GateAnswer::Accepted,
+                            ),
+                    )),
                     _ => {
                         // The credential seed is a raw suffix, deliberately outside serialized DTOs.
                         let split = bytes.len().saturating_sub(32);
                         let command = decode::<Command>(&bytes[..split]);
                         let http = matches!(&command, Ok(Command::HttpCreator(_)));
                         match command {
+                            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+                            Ok(Command::Proxy(request))
+                                if bytes.len() >= 32 && creators.len() < MAX_CREATORS =>
+                            {
+                                let mut seed = Zeroizing::new([0; 32]);
+                                seed.copy_from_slice(&bytes[split..]);
+                                let (tokens, _) = token_from_entropy(seed)?;
+                                let directory = tempfile::Builder::new()
+                                    .prefix("proxy-")
+                                    .tempdir_in(&context.runtime_directory)?;
+                                let socket = directory.path().join("control.sock");
+                                let server = crate::secret_proxy::ProxyServer::bind(
+                                    &socket,
+                                    context.supervisor_uid,
+                                    tokens,
+                                    custodian.clone(),
+                                    request,
+                                )
+                                .await?;
+                                let cancel = context.cancellation.child_token();
+                                creators.spawn(async move {
+                                    let result = server.run(cancel.cancelled()).await;
+                                    drop(directory);
+                                    result
+                                });
+                                Answer::Creator(socket)
+                            }
                             Ok(Command::Creator(principal) | Command::HttpCreator(principal))
                                 if bytes.len() >= 32 && creators.len() < MAX_CREATORS =>
                             {

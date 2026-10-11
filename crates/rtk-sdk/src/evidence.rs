@@ -116,15 +116,7 @@ impl Endpoint {
             let cursor = ctx.tx.get(CURSOR, space.as_bytes())?.ok_or_else(gap)?;
             let next = rtk_proto::verify_chain(&cursor, &entries)?;
             for entry in &entries {
-                #[cfg(feature = "gateway")]
-                rtk_broker::gateway::evidence_event(entry).map_err(|_| gap())?;
-                #[cfg(not(feature = "gateway"))]
-                {
-                    let event: EvidenceEvent = rtk_codec::from_slice(entry.body())?;
-                    if event.dedup_key()? != entry.dedup_key() {
-                        return Err(gap());
-                    }
-                }
+                rtk_broker::endpoint_evidence::evidence_event(entry).map_err(|_| gap())?;
                 ctx.tx.put(
                     PENDING,
                     &crate::store::seq_key(space, rtk_types::Seq(entry.position())),
@@ -212,14 +204,11 @@ impl Endpoint {
                     }
                     let mut last = None;
                     for (key, entry) in page {
-                        #[cfg(feature = "gateway")]
-                        if let Some(event) =
-                            rtk_broker::gateway::evidence_event(&entry).map_err(|_| gap())?
+                        if let Some(event) = rtk_broker::endpoint_evidence::evidence_event(&entry)
+                            .map_err(|_| gap())?
                         {
                             apply_event(ctx, value.space, event)?;
                         }
-                        #[cfg(not(feature = "gateway"))]
-                        apply_event(ctx, value.space, EvidenceEvent::from_body(entry.body())?)?;
                         last = Some(key);
                     }
                     Ok(last)

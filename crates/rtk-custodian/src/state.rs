@@ -73,6 +73,10 @@ pub(crate) struct CellRecord {
     pub valid_until: Timestamp,
     pub fence: u64,
     pub destroyed: bool,
+    /// The authenticated launcher registered this execution only after the Linux user-install
+    /// construction completed. It qualifies this cell, never other same-user callers.
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 /// The two cell kinds.

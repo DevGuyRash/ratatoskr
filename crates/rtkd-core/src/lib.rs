@@ -12,6 +12,8 @@ pub mod ceremony;
 pub mod config;
 #[cfg(unix)]
 pub mod custody;
+#[cfg(target_os = "linux")]
+pub(crate) mod descriptor;
 #[cfg(unix)]
 pub mod endpoint;
 mod error;
@@ -24,6 +26,14 @@ pub mod ops;
 pub mod platform;
 pub mod process;
 pub mod sandbox;
+#[cfg(unix)]
+pub mod secret_confirmation;
+#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+pub(crate) mod secret_proxy;
+#[cfg(unix)]
+pub(crate) mod secret_run;
+#[cfg(unix)]
+pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;
 pub use error::{Error, Result};

@@ -351,6 +351,11 @@ pub struct RelayNarrowing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Principal-scoped current handle inventory.
+    Inventory {
+        principal: PrincipalId,
+        space: Option<rtk_types::SpaceId>,
+    },
     /// Hand over a received `secret` message sealed to this custodian (S1 carry, S2 delivery,
     /// import from another device, a relayed child, or a rotation to a newer generation).
     Accept {
@@ -412,6 +417,8 @@ pub enum GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    /// Current metadata only.
+    Inventory(Vec<SecretHandle>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
     /// A cell's attestation bytes for its passports.

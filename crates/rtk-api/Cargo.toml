@@ -15,6 +15,7 @@ rtk-codec.workspace = true
 data-encoding.workspace = true
 rtk-proto.workspace = true
 rtk-policy.workspace = true
+rtk-secrets.workspace = true
 rtk-labels.workspace = true
 rtk-delivery.workspace = true
 serde.workspace = true

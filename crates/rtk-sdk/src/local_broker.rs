@@ -311,6 +311,15 @@ impl Endpoint {
 
 fn initial_policy(record: &crate::space::SpaceRecord) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
+    if record.policy.kind == crate::SpaceKind::Solo {
+        // §6.11 permits the principal's own sealed secrets in note-to-self. Native request
+        // revalidation intersects broker rights as well as the stricter MLS policy.
+        policy
+            .roles
+            .get_mut("owner")
+            .ok_or(Outcome::PolicyDenied)?
+            .extend(crate::space::rights(&["secret:create", "secret:use"]));
+    }
     policy.lock = match record.group.membership.clone() {
         rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,
         rtk_mls::MembershipLock::Solo(principal) => rtk_identity::MembershipLock::Solo(principal),

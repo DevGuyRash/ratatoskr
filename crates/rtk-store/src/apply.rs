@@ -401,8 +401,12 @@ async fn verify_evidence<T: ApplyTxn>(
         )
         .map_err(|e| StoreError::Invalid(e.to_string()))?
     };
+    // §10.2: an external contract may downgrade a registered E2 operation to E3. It cannot
+    // upgrade E3 to E2, and E1 uses the broker's internal transaction protocol.
     if let EvidenceEvent::Attempt(a) = event
-        && (a.record().statement.effect_class != claim.effect_class
+        && ((a.record().statement.effect_class != claim.effect_class
+            && !(claim.effect_class == rtk_types::EffectClass::E2
+                && a.record().statement.effect_class == rtk_types::EffectClass::E3))
             || claim.effect_class == rtk_types::EffectClass::E1)
     {
         return Err(StoreError::Invalid(

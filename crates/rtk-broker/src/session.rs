@@ -60,6 +60,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SEND
                 | "endpoint.register"
                 | "endpoint.startup"
+                | "endpoint.feeds"
+                | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
@@ -1511,6 +1513,12 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
+            crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
+        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
+            crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),

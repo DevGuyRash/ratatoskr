@@ -54,6 +54,7 @@ pub struct EndpointRuntime {
     state_dir: PathBuf,
     root: rtk_crypto::VerifyingKey,
     broker: Arc<Mutex<Option<BrokerSession>>>,
+    pub(crate) keystore: Arc<FileKeyStore>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -252,11 +253,14 @@ impl EndpointRuntime {
                 .map_err(domain)?;
         }
         let identity = endpoint.identity().await.map_err(domain)?;
+        let bootstrap_root = remote
+            .as_ref()
+            .map_or(root.verifying_key(), |provision| provision.anchor.root);
         let bootstrap = PublicBootstrap {
             identity: identity.clone(),
             anchor: rtk_sdk::local_broker::TrustAnchor {
                 org: identity.credential.statement.org,
-                root: root.verifying_key(),
+                root: bootstrap_root,
                 authorities: vec![identity.authority.clone()],
                 namespace: None,
                 probationary: false,
@@ -272,8 +276,9 @@ impl EndpointRuntime {
             endpoint,
             release,
             state_dir: state_dir.to_owned(),
-            root: root.verifying_key(),
+            root: bootstrap_root,
             broker: Arc::new(Mutex::new(None)),
+            keystore,
         })
     }
 
@@ -722,7 +727,8 @@ fn load_org(path: &Path) -> Result<OrgId> {
     Ok(org)
 }
 
-fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
+/// Bootstrap profile approval under the deployment's pinned release key.
+pub fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
     let record = Signed::sign(
         ProfileRegistry {
             generation: rtk_types::Generation(1),
@@ -739,7 +745,8 @@ fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
     ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None).map_err(domain)
 }
 
-fn local_kt_trust() -> KtTrust {
+/// Public KT trust for devices enrolled in the local bootstrap deployment.
+pub fn local_kt_trust() -> KtTrust {
     let log = TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32])
         .expect("static KT key name");
     let vrf = VrfKey::from_secret(&[0x32; 32]);

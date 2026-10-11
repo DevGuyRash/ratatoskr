@@ -120,6 +120,7 @@ mod reporting;
 mod reputation;
 mod request;
 mod search;
+pub mod secret_gate;
 mod space;
 mod store;
 mod verification;

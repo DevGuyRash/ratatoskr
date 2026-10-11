@@ -7043,6 +7043,13 @@
             },
             "proposal": {
               "$ref": "#/$defs/ProposalId"
+            },
+            "secret_grants": {
+              "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+              "items": {
+                "$ref": "#/$defs/Rce"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -7062,7 +7069,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm/2:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -7080,6 +7087,13 @@
         },
         "proposal": {
           "$ref": "#/$defs/ProposalId"
+        },
+        "secret_grants": {
+          "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+          "items": {
+            "$ref": "#/$defs/Rce"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -16867,6 +16881,13 @@
             },
             "proposal": {
               "$ref": "#/$defs/ProposalId"
+            },
+            "secret_grants": {
+              "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+              "items": {
+                "$ref": "#/$defs/Rce"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -16886,7 +16907,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.confirm/2:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.confirm/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -16904,6 +16925,13 @@
         },
         "proposal": {
           "$ref": "#/$defs/ProposalId"
+        },
+        "secret_grants": {
+          "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+          "items": {
+            "$ref": "#/$defs/Rce"
+          },
+          "type": "array"
         }
       },
       "required": [

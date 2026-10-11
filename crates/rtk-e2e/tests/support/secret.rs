@@ -1,0 +1,359 @@
+//! SEC-7.11-RTK-RUN: real importer, separate enrolled confirmer, sidecar, pinned API and stores.
+use crate::common::{Backend, Env, Stores, write_config_for};
+use crate::support::{Daemon, Process, WAIT, completed};
+use rtk_api::{dto::*, ops};
+use rtk_testkit::{
+    canary::{Canary, CanaryScanner},
+    credential_api::CredentialApi,
+};
+use rtk_types::*;
+use std::{io::Write, process::Command, time::Duration};
+#[path = "secret_devices.rs"]
+mod devices;
+
+pub struct Fixture {
+    pub daemon: Daemon,
+    pub second: tempfile::TempDir,
+    pub env: Env,
+    pub broker: Option<Process>,
+    pub api: CredentialApi,
+    pub other: CredentialApi,
+    pub up: UpResult,
+    pub binary: std::path::PathBuf,
+}
+impl Fixture {
+    pub async fn new(backend: Backend, canary: &Canary) -> Self {
+        let env = Env::new(backend).await.expect("PostgreSQL is required");
+        let api = CredentialApi::start(&env.ca, canary.value()).await;
+        let other = CredentialApi::start(&env.ca, canary.value()).await;
+        let state = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let bootstrap = devices::enroll(state.path(), second.path()).await;
+        let broker_state = env.path("secret-broker");
+        std::fs::create_dir_all(&broker_state).unwrap();
+        let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
+            &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
+        )
+        .unwrap()
+        .identity
+        .certificate
+        .statement;
+        let entry = rtk_kt::KtEntry {
+            principal: bootstrap.identity.credential.statement.principal_id,
+            devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
+            custodian_keys: Vec::new(),
+            credentials: vec![bootstrap.identity.credential.statement.clone()],
+            controller_set: bootstrap
+                .identity
+                .credential
+                .statement
+                .controller_set
+                .clone(),
+            attributes: Vec::new(),
+        };
+        std::fs::write(
+            broker_state.join("kt-bootstrap-0.rce"),
+            rtk_codec::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
+            .unwrap()
+            .verifying_key();
+        let config = write_config_for(
+            &env,
+            &broker_state,
+            &Stores::main(&env),
+            &[&bootstrap.anchor],
+            "",
+        );
+        let (broker, address, mode) =
+            Process::broker(&config, &env.path("captures"), None, false).await;
+        assert_eq!(mode, "Serving");
+        let remote = rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: format!("wss://{address}/v1/ws"),
+            ca: env.ca.cert_der().to_vec(),
+            broker: broker_key,
+            anchor: bootstrap.anchor,
+            addresses: vec![address.ip()],
+        };
+        for directory in [state.path(), second.path()] {
+            std::fs::write(
+                directory.join("remote-broker.rce"),
+                rtk_codec::to_vec(&remote).unwrap(),
+            )
+            .unwrap();
+        }
+        let postgres = if let Some(pg) = &env.pg {
+            let db = pg.cluster.create_database().await;
+            Some(pg.conninfo(&db))
+        } else {
+            None
+        };
+        let network = rtkd_core::custody::NetworkProvision {
+            ca: env.ca.cert_der().to_vec(),
+            destinations: vec![rtkd_core::custody::PinnedDestination {
+                origin: api.origin(),
+                addresses: vec!["127.0.0.1".parse().unwrap()],
+                spki: api.spki(),
+            }],
+            postgres,
+        };
+        std::fs::write(
+            state.path().join("custodian-network.rce"),
+            rtk_codec::to_vec(&network).unwrap(),
+        )
+        .unwrap();
+        let binary = tokio::task::spawn_blocking(|| {
+            rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"])
+        })
+        .await
+        .unwrap();
+        let daemon = Daemon::resume_binary(state, binary.clone()).await;
+        let up = completed(
+            daemon
+                .call::<ops::Up>(&UpRequest {
+                    broker: Some(remote.endpoint),
+                    display_name: None,
+                })
+                .await,
+        );
+        Self {
+            daemon,
+            second,
+            env,
+            broker: Some(broker),
+            api,
+            other,
+            up,
+            binary,
+        }
+    }
+    pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
+        let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rtk-api/tests/golden/requests.json"
+        ))
+        .unwrap();
+        let mut metadata = golden["secret.put"]["metadata"].clone();
+        metadata["space"] = serde_json::json!(self.up.solo.space);
+        metadata["recipients"] = serde_json::json!([self.up.principal]);
+        metadata["display_name"] = "pinned e2e credential".into();
+        metadata["origin"] = "import".into();
+        metadata["value_len"] = canary.value().len().into();
+        metadata["declared_entropy_bits"] = 256.into();
+        metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
+        metadata["policy"]["expiry"] = serde_json::json!(
+            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(10))
+        );
+        metadata["policy"]["q_l"] = 16.into();
+        metadata["policy"]["require_charged"] = false.into();
+        metadata["policy"]["acknowledgments"] =
+            serde_json::json!(["acknowledged: reveal-equivalent"]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([{"form":{"kind":"http-header","name":"authorization"},"destination":{"kind":"origin","origin":self.api.origin(),"method":"GET","path_prefix":"/resource"},"rate":{"uses":2,"per":60_000}}]);
+        let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
+            .expect("fixture uses the public secret metadata contract");
+        let (status, response) = self
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &metadata.to_string()],
+                Some(canary.value()),
+            )
+            .await;
+        assert!(!status.success(), "an upload is still pending activation");
+        assert_eq!(
+            response["reply"]["outcome"],
+            "imported, pending-activation",
+            "import metadata decision: {response}; daemon diagnostics: {}",
+            String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
+        );
+        let proposal = serde_json::from_value(response["reply"]["proposal_id"].clone()).unwrap();
+        let view = completed(
+            self.daemon
+                .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+                .await,
+        );
+        let proposal = view.proposal.decode().unwrap();
+        let policy: rtk_secrets::policy::UsePolicy =
+            rtk_codec::from_slice(&proposal.decision).unwrap();
+        (policy.handle, proposal)
+    }
+    pub async fn confirm(&self, proposal: &rtk_proto::Proposal) -> ConfirmRequest {
+        let binary = self.binary.clone();
+        let state = self.second.path().to_owned();
+        let captures = self.daemon.state.path().join("captures");
+        let proposal = proposal.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(binary);
+            command
+                .args(["secret-confirm", "--state-dir"])
+                .arg(state)
+                .env_clear();
+            let mut process = Process::spawn(command, &captures, "confirming-device");
+            let mut stdin = process.child.stdin.take().unwrap();
+            let bytes = rtk_codec::to_vec(&proposal).unwrap();
+            stdin
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stdin.write_all(&bytes).unwrap();
+            let until = std::time::Instant::now() + WAIT;
+            let rendered = loop {
+                let bytes = process.stdout();
+                if bytes.ends_with(b"\n") && !bytes.is_empty() {
+                    break serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+                }
+                assert!(
+                    process.child.try_wait().unwrap().is_none(),
+                    "confirming device failed before rendering"
+                );
+                assert!(
+                    std::time::Instant::now() < until,
+                    "confirming device rendering deadline"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(
+                rendered["rendered"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reveal-equivalent")
+            );
+            assert_eq!(
+                rendered["digest"],
+                data_encoding::HEXLOWER.encode(
+                    &rtkd_core::ops::secret::render_activation(&proposal)
+                        .unwrap()
+                        .1
+                        .0
+                )
+            );
+            // The independent fixture's human acts only after seeing this device's rendering.
+            stdin
+                .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+                .unwrap();
+            drop(stdin);
+            assert!(
+                process.child.wait().unwrap().success(),
+                "confirming device exited successfully"
+            );
+            let response = process.stdout();
+            serde_json::from_slice(response.split(|byte| *byte == b'\n').nth(1).unwrap()).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+    pub async fn stop(&mut self) {
+        drop(self.daemon.process.take());
+        drop(self.broker.take());
+        if let Some(pg) = &mut self.env.pg {
+            pg.cluster.stop("primary").await;
+        }
+    }
+}
+
+/// Freeze only the endpoint process this fixture created; scan its environment and every
+/// readable userspace mapping coherently. Kernel vvar pages cannot hold application values.
+pub fn scan_endpoint(scanner: &CanaryScanner, pid: u32) {
+    use std::os::unix::fs::FileExt;
+    struct Resume(nix::unistd::Pid);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+        }
+    }
+    let process = nix::unistd::Pid::from_raw(pid as i32);
+    nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGSTOP).unwrap();
+    let _resume = Resume(process);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .all(|entry| {
+                std::fs::read_to_string(entry.unwrap().path().join("status"))
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.starts_with("State:") && line.contains("T (stopped)"))
+            })
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(
+        scanner
+            .scan_file(format!("/proc/{pid}/environ"))
+            .unwrap()
+            .is_empty(),
+        "canary reached endpoint environment"
+    );
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let memory = std::fs::File::open(format!("/proc/{pid}/mem"))
+        .expect("endpoint memory must be readable by its owning fixture");
+    let pages = std::fs::File::open(format!("/proc/{pid}/pagemap"))
+        .expect("pagemap is required for a complete memory scan");
+    let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps")).unwrap();
+    let page_size = smaps
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("KernelPageSize:")
+                .and_then(|text| text.split_whitespace().next())
+                .and_then(|number| number.parse::<usize>().ok())
+        })
+        .unwrap()
+        * 1024;
+    let mut bytes = zeroize::Zeroizing::new(vec![0; page_size]);
+    let mut previous = zeroize::Zeroizing::new(Vec::new());
+    let mut mappings = 0;
+    let mut scanned_pages = 0;
+    for line in maps.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if !fields[1].starts_with('r') || line.contains("[vvar") || line.contains("[vsyscall]") {
+            continue;
+        }
+        let (first, last) = fields[0].split_once('-').unwrap();
+        let mut at = u64::from_str_radix(first, 16).unwrap();
+        let end = u64::from_str_radix(last, 16).unwrap();
+        previous.clear();
+        while at < end {
+            let mut flags = [0; 8];
+            pages
+                .read_exact_at(&mut flags, (at / page_size as u64) * 8)
+                .unwrap();
+            let flags = u64::from_ne_bytes(flags);
+            // Linux 6.15+: bit 58 denotes MADV_GUARD_INSTALL, which has no readable
+            // application bytes even when its enclosing VMA has read/write permission.
+            if flags & (1u64 << 58) != 0 {
+                previous.clear();
+                at += page_size as u64;
+                continue;
+            }
+            // Absent anonymous pages contain no application bytes. Mutable file mappings
+            // are read even when evicted; complete file scans cover their backing too.
+            let mutable_file =
+                fields[1].contains('w') && fields.get(5).is_some_and(|path| path.starts_with('/'));
+            if flags & ((1u64 << 63) | (1u64 << 62)) == 0 && !mutable_file {
+                previous.clear();
+                at += page_size as u64;
+                continue;
+            }
+            let count = bytes.len().min((end - at) as usize);
+            memory
+                .read_exact_at(&mut bytes[..count], at)
+                .unwrap_or_else(|error| {
+                    panic!("cannot read application mapping {line}; page flags {flags:#x}: {error}")
+                });
+            let mut window = zeroize::Zeroizing::new(previous.to_vec());
+            window.extend_from_slice(&bytes[..count]);
+            assert!(
+                scanner.scan(&window).is_empty(),
+                "canary reached endpoint memory"
+            );
+            previous.clear();
+            previous.extend_from_slice(&window[window.len().saturating_sub(1024)..]);
+            scanned_pages += 1;
+            at += count as u64;
+        }
+        mappings += 1;
+    }
+    assert!(scanned_pages > 100, "scan covers actual application memory");
+    assert!(mappings > 10, "scan covers heap, stacks and image mappings");
+}

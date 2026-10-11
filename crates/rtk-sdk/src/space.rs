@@ -193,6 +193,16 @@ pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
 /// member rights (`announce` keeps `send` for its publishers, so members read and react;
 /// `incident` pre-wires `andon` for everyone).
 pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> BTreeSet<Right> {
+    if policy.kind == SpaceKind::Solo {
+        // §6.11 explicitly includes the principal's own sealed secrets in note-to-self.
+        return rights(
+            &[
+                MEMBER_RIGHTS,
+                &["invite", "admit", "secret:create", "secret:use"],
+            ]
+            .concat(),
+        );
+    }
     if !matches!(policy.kind, SpaceKind::Group) {
         return rights(&[MEMBER_RIGHTS, &["invite", "admit"]].concat());
     }

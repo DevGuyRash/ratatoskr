@@ -61,6 +61,55 @@ pub(crate) fn apply_policy_cap(
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
+        self.accept_with_custody(payload, facts, self.custody())
+            .await
+    }
+
+    /// Delivery qualified only toward an execution cell the trusted launcher confined.
+    pub async fn accept_in_cell(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+        cell: rtk_secrets::CellId,
+    ) -> Result<SecretHandle> {
+        let now = self.now();
+        let custody = self
+            .read(|state, _| {
+                let record = state
+                    .cells
+                    .get(&cell)
+                    .ok_or_else(|| Error::from(Outcome::NotFound))?;
+                if !record.isolated
+                    || record.destroyed
+                    || now >= record.valid_until
+                    || record.kind != crate::state::CellKind::Execution
+                {
+                    return Err(Outcome::UnsupportedForRecipient.into());
+                }
+                let bundle = PolicyBundle::decode(&payload.policy)?;
+                if !bundle
+                    .policy
+                    .recipients
+                    .iter()
+                    .any(|r| r.principal == record.principal)
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(rtk_secrets::custody::Custody {
+                    class: rtk_types::CustodianClass::Sc2,
+                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                })
+            })
+            .await?;
+        self.accept_with_custody(payload, facts, custody).await
+    }
+
+    async fn accept_with_custody(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+        custody: rtk_secrets::custody::Custody,
+    ) -> Result<SecretHandle> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
@@ -129,7 +178,7 @@ impl Custodian {
                 mode: rtk_secrets::custody::CarryMode::S2Bound,
                 agent: recipient.agent,
                 enforcement: rtk_types::EnforcementClass::X1,
-                custody: self.custody(),
+                custody,
                 veiled: false,
                 signed_same_host_ack: policy.acknowledgments.same_host_custody,
                 require_attested: policy.require_attested,

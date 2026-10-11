@@ -256,6 +256,10 @@ async fn serve_gate(
 pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        GateCall::Inventory { principal, space } => custodian
+            .inventory(principal, space)
+            .await
+            .map_or_else(refused, GateAnswer::Inventory),
         GateCall::Accept { payload, facts } => custodian
             .accept(payload, facts)
             .await

@@ -29,6 +29,7 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
 rtk-policy.workspace = true
+rtk-secrets.workspace = true
 rtk-retention.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-store.workspace = true

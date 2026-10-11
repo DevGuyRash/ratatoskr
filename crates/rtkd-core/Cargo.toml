@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 default = []
 lan = ["dep:mdns-sd"]
-postgres = ["rtk-custodian/postgres"]
+postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
 adapter-cloud = ["rtk-custodian/adapter-cloud"]
@@ -42,6 +42,9 @@ hyper-util = { workspace = true, features = ["tokio", "service"] }
 http.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+data-encoding.workspace = true
+deadpool-postgres = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true
@@ -67,6 +70,7 @@ nix = { workspace = true, features = ["fs", "process", "signal"] }
 nix = { workspace = true, features = ["mount", "sched", "resource"] }
 landlock.workspace = true
 seccompiler.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
