@@ -490,14 +490,7 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error)
-                    if matches!(
-                        error.0,
-                        Outcome::JournalUnavailable
-                            | Outcome::TargetUnavailable
-                            | Outcome::OutcomeUnknown { .. }
-                    ) =>
-                {
+                Err(error) if error.0 == Outcome::JournalUnavailable => {
                     return Err(error);
                 }
                 Err(error) => {

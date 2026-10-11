@@ -1578,6 +1578,53 @@ where
         blob_failure.attachment_refusals[0].reason,
         Outcome::TargetUnavailable
     );
+    let transient_attachment = br#"{"event_id":"attachment-transient-failure","team_id":"team","event":{"user":"human","channel":"channel","ts":"transient-failure-post","text":"text survives unavailable attachment hosts","files":[{"name":"unreachable","mimetype":"text/plain","url":"https://files.example.test/unreachable"},{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]}}"#;
+    let event = verifier
+        .verify(
+            "slack/team",
+            &slack_headers(transient_attachment, pki.now()),
+            zeroize::Zeroizing::new(transient_attachment.to_vec()),
+            pki.now(),
+            &ProviderMac,
+            &pki.pool,
+        )
+        .await
+        .unwrap();
+    let transient_id = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            event,
+            "team",
+            pki.now(),
+            group,
+            &TransientSource,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(transient_id, sdk::WAIT).await.unwrap();
+    let transient_message = alice.endpoint.sent_ref(transient_id).await.unwrap();
+    let rtk_proto::Payload::External(external) = alice
+        .endpoint
+        .body(transient_message)
+        .await
+        .unwrap()
+        .payload
+    else {
+        panic!("transient attachment failure message is not external data");
+    };
+    let transient: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(transient.text, "text survives unavailable attachment hosts");
+    assert_eq!(transient.attachment_refusals.len(), 2);
+    assert_eq!(
+        transient.attachment_refusals[0].reason,
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        transient.attachment_refusals[1].reason,
+        Outcome::OutcomeUnknown { reason: None }
+    );
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier
         .verify(
@@ -2739,6 +2786,19 @@ impl rtk_bridges::ingest::AttachmentSource for RefusalSource {
         _: &rtk_bridges::ingest::IncomingFile,
     ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
         Err(Outcome::NotFound.into())
+    }
+}
+struct TransientSource;
+impl rtk_bridges::ingest::AttachmentSource for TransientSource {
+    async fn fetch(
+        &self,
+        file: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        if file.name == "slow" {
+            Err(Outcome::OutcomeUnknown { reason: None }.into())
+        } else {
+            Err(Outcome::TargetUnavailable.into())
+        }
     }
 }
 struct PlainSource;
