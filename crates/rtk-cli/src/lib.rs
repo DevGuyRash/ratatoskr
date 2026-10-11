@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
 #[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::{
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
@@ -688,12 +688,7 @@ pub(crate) fn read_secret_value_with_capacity(
         #[cfg(unix)]
         {
             let _echo = TerminalEchoGuard::disable()?;
-            let stdin = io::stdin();
-            let owned: OwnedFd = stdin
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(|_| SurfaceError::Malformed)?;
-            let mut input = std::fs::File::from(owned);
+            let mut input = stdin_file()?;
             return read_terminal_value(&mut input, expected_len);
         }
         #[cfg(not(unix))]
@@ -708,18 +703,38 @@ pub(crate) fn read_secret_value_with_capacity(
     } else {
         #[cfg(unix)]
         {
-            let stdin = io::stdin();
-            let owned: OwnedFd = stdin
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(|_| SurfaceError::Malformed)?;
-            let mut input = std::fs::File::from(owned);
+            let mut input = stdin_file()?;
             read_bounded_value(&mut input, capacity)
         }
         #[cfg(not(unix))]
         {
             Err(SurfaceError::Malformed)
         }
+    }
+}
+
+#[cfg(unix)]
+fn stdin_file() -> Result<std::fs::File, SurfaceError> {
+    io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|_| SurfaceError::Malformed)
+}
+
+pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
+    #[cfg(unix)]
+    {
+        let _echo = io::stdin()
+            .is_terminal()
+            .then(TerminalEchoGuard::disable)
+            .transpose()?;
+        read_terminal_value(&mut stdin_file()?, Some(capacity))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = capacity;
+        Err(SurfaceError::Malformed)
     }
 }
 

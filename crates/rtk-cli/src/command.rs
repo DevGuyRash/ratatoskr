@@ -1628,7 +1628,7 @@ fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), Su
 }
 
 fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
-    let mut value = read_secret_value_with_capacity(None, Some(crate::MAX_STDIN_TOKEN_BYTES))
+    let mut value = crate::read_stdin_line(crate::MAX_STDIN_TOKEN_BYTES)
         .map_err(|_| SurfaceError::Authentication)?;
     while value
         .last()
@@ -1636,12 +1636,13 @@ fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
     {
         value.pop();
     }
-    let raw = std::mem::take(&mut *value);
-    let value = String::from_utf8(raw).map_err(|_| SurfaceError::Authentication)?;
-    if value.is_empty() {
+    let text = std::str::from_utf8(&value).map_err(|_| SurfaceError::Authentication)?;
+    if text.is_empty() {
         Err(SurfaceError::Authentication)
     } else {
-        Ok(Zeroizing::new(value))
+        let mut token = Zeroizing::new(String::with_capacity(crate::MAX_STDIN_TOKEN_BYTES));
+        token.push_str(text);
+        Ok(token)
     }
 }
 
