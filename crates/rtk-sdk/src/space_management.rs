@@ -498,11 +498,7 @@ impl Endpoint {
                 check_thread_retention(&record.policy, value)?;
             }
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = space::ThreadAnnouncement {
-                thread,
-                title,
-                retention,
-            };
+            let announcement = space::ThreadAnnouncement { thread, title };
             ctx.tx.put(
                 crate::store::kind::THREAD,
                 &space::thread_key(space, thread),
@@ -515,14 +511,24 @@ impl Endpoint {
                     &retention,
                 )?;
             }
+            let (name, body) = match retention {
+                Some(retention) => (
+                    space::RETAINED_THREAD_CONTROL,
+                    rtk_codec::to_vec(&space::RetainedThreadAnnouncement {
+                        announcement,
+                        retention,
+                    })?,
+                ),
+                None => (space::THREAD_CONTROL, rtk_codec::to_vec(&announcement)?),
+            };
             crate::outbox::queue(
                 ctx,
                 Compose::new(
                     space,
                     record.main_thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: space::THREAD_CONTROL.into(),
-                        body: rtk_codec::to_vec(&announcement)?,
+                        name: name.into(),
+                        body,
                     }),
                 ),
             )?;
@@ -610,16 +616,25 @@ pub(crate) fn apply_thread(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
+    name: &str,
     body: &[u8],
     message: rtk_types::MessageRef,
     history_only: bool,
 ) -> Result<()> {
-    let announcement: space::ThreadAnnouncement = rtk_codec::from_slice(body)?;
+    let (announcement, retention) = if name == space::RETAINED_THREAD_CONTROL {
+        let value: space::RetainedThreadAnnouncement = rtk_codec::from_slice(body)?;
+        (value.announcement, Some(value.retention))
+    } else {
+        (
+            rtk_codec::from_slice::<space::ThreadAnnouncement>(body)?,
+            None,
+        )
+    };
     if !history_only {
         if !record.policy.holds(sender, "send") || !record.policy.holds(sender, "read") {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Some(retention) = announcement.retention {
+        if let Some(retention) = retention {
             check_thread_retention(&record.policy, retention)?;
             let key = space::thread_key(record.space, announcement.thread);
             if let Some(previous) = ctx.tx.get::<RetentionClass>(THREAD_RETENTION, &key)?
@@ -630,7 +645,12 @@ pub(crate) fn apply_thread(
             ctx.tx.put(THREAD_RETENTION, &key, &retention)?;
         }
     }
-    space::record_thread(ctx.tx, record.space, body, message)
+    space::record_thread(
+        ctx.tx,
+        record.space,
+        &rtk_codec::to_vec(&announcement)?,
+        message,
+    )
 }
 pub(crate) fn check_send(record: &SpaceRecord, class: &HeaderBurnClass) -> Result<()> {
     if let Some(options) = &record.policy.retention_options

@@ -362,11 +362,12 @@ pub(crate) fn apply_sequenced(
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
-            space::THREAD_CONTROL => {
+            space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
                 if let Err(error) = crate::space_management::apply_thread(
                     ctx,
                     record,
                     sender,
+                    name,
                     bytes,
                     message,
                     history_only,
@@ -1712,7 +1713,7 @@ impl Endpoint {
                         if !matches!(
                             body.payload,
                             Payload::Control(ControlPayload::Domain { ref name, .. })
-                                if name == space::THREAD_CONTROL
+                                if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL
                         ) {
                             return Err(SdkError::Outcome(Outcome::TargetMismatch));
                         }
@@ -2305,9 +2306,9 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
             .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
         let thread = match SealedBody::from_plaintext(&body)?.payload {
             Payload::Control(ControlPayload::Domain { name, body })
-                if name == space::THREAD_CONTROL =>
+                if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
             {
-                rtk_codec::from_slice::<space::ThreadAnnouncement>(&body)?.thread
+                space::decode_thread(&name, &body)?.thread
             }
             _ => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
         };

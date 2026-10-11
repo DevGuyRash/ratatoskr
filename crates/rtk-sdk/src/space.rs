@@ -632,11 +632,27 @@ pub struct SpaceInfo {
 pub(crate) struct ThreadAnnouncement {
     pub thread: ThreadId,
     pub title: String,
-    #[serde(default)]
-    pub retention: Option<RetentionClass>,
 }
 
 pub(crate) const THREAD_CONTROL: &str = "rtk-sdk.thread";
+pub(crate) const RETAINED_THREAD_CONTROL: &str = "rtk-sdk.thread-retention/1";
+
+/// Retention is a versioned control; the original announcement and stored title stay intact.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RetainedThreadAnnouncement {
+    pub announcement: ThreadAnnouncement,
+    pub retention: RetentionClass,
+}
+
+pub(crate) fn decode_thread(name: &str, body: &[u8]) -> Result<ThreadAnnouncement> {
+    match name {
+        THREAD_CONTROL => Ok(rtk_codec::from_slice(body)?),
+        RETAINED_THREAD_CONTROL => {
+            Ok(rtk_codec::from_slice::<RetainedThreadAnnouncement>(body)?.announcement)
+        }
+        _ => Err(Outcome::TargetMismatch.into()),
+    }
+}
 pub(crate) const ADMISSION_CONTROL: &str = "rtk-sdk.admission";
 pub(crate) const ISSUER_INFO: &[u8] = b"ratatoskr.sdk.capability-issuer";
 
@@ -842,7 +858,6 @@ impl Endpoint {
             let announcement = ThreadAnnouncement {
                 thread,
                 title: title.clone(),
-                retention: None,
             };
             ctx.tx
                 .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
