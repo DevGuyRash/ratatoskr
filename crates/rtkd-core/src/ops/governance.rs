@@ -1,6 +1,5 @@
 use super::*;
 use rand_core::RngCore;
-use std::time::Duration;
 
 fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value> {
     crate::api::reported(operation, outcome, None, None)
@@ -583,248 +582,75 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
     let mut bytes = [0; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     let request = rtk_types::RequestId::from_bytes(bytes);
-    let bytes = input.admission_key.ok_or_else(|| {
-        Error::refused(Outcome::PolicyInputStale, "admission key from space card")
-    })?;
-    let generation = input
-        .admission_generation
-        .ok_or_else(|| Error::malformed("admission key generation"))?;
-    let public = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::malformed("admission key"))?;
+    let client = endpoint.sequencer().await?;
+    let key = client
+        .space_join_key(endpoint.endpoint(), input.space)
+        .await
+        .map_err(domain)?;
     let sealed = endpoint
         .endpoint()
-        .prepare_join_request_with_key(
-            input.space,
-            request,
-            rtk_sdk::AdmissionPublicKey {
-                space: input.space,
-                generation,
-                public: rtk_crypto::X25519Public::from_bytes(public),
-            },
-            input.note,
-        )
+        .prepare_join_request_with_key(input.space, request, key, input.note)
         .await
         .map_err(domain)?;
-    let client = endpoint.sequencer().await?;
-    client
-        .join_request(
-            input.space,
-            request,
-            sealed,
-            None,
-            None,
-            Duration::from_secs(15),
-        )
+    let progress = endpoint
+        .endpoint()
+        .queue_join_submission(sealed)
         .await
         .map_err(domain)?;
-    let requester = endpoint.clone();
-    let background = client.clone();
-    tokio::spawn(async move {
-        join_requester_flow(requester, background, input.space, request).await;
-    });
-    crate::api::completed(
-        OperationId::Join,
-        rtk_api::dto::RequestView {
-            space: input.space,
-            request,
-            state: rtk_api::dto::RequestStateView::Submitted,
-            deadline: endpoint
-                .endpoint()
-                .now()
-                .saturating_add(rtk_types::DurationMs::from_days(14)),
-            result: None,
-            outcome: None,
-            accepted: false,
+    crate::api::completed(OperationId::Join, join_view(progress))
+}
+
+fn join_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
+    use rtk_sdk::JoinStatus;
+    rtk_api::dto::RequestView {
+        space: progress.space,
+        request: progress.request,
+        deadline: progress.expires,
+        state: if progress.status == JoinStatus::Pending {
+            rtk_api::dto::RequestStateView::Submitted
+        } else {
+            rtk_api::dto::RequestStateView::OperationallyClosed
         },
-    )
+        outcome: match progress.status.clone() {
+            JoinStatus::Pending | JoinStatus::Admitted => None,
+            JoinStatus::NotAdmitted => Some(Outcome::NotAdmitted),
+            JoinStatus::Failed(outcome) => Some(outcome),
+        },
+        result: None,
+        accepted: progress.status == JoinStatus::Admitted,
+    }
+}
+
+pub async fn join_read(
+    context: &DispatchContext,
+    input: &rtk_api::dto::RequestRef,
+) -> Result<Option<Value>> {
+    let endpoint = context.endpoint()?;
+    let Some(progress) = endpoint
+        .endpoint()
+        .join_progress(input.request)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(None);
+    };
+    if progress.space != input.space {
+        return Err(Error::refused(Outcome::NotFound, "join request scope"));
+    }
+    Ok(Some(crate::api::completed(
+        OperationId::RequestGet,
+        join_view(progress),
+    )?))
 }
 
 async fn join_approve(
     endpoint: &Arc<EndpointRuntime>,
     input: rtk_api::dto::JoinDecisionRequest,
 ) -> Result<Value> {
-    let info = endpoint
+    endpoint
         .endpoint()
-        .join_request_info(input.request)
+        .queue_join_decision(input.request, input.approve)
         .await
         .map_err(domain)?;
-    if !input.approve {
-        let client = endpoint.sequencer().await?;
-        let _ = client
-            .join_request(
-                info.space,
-                info.request,
-                Vec::new(),
-                Some(b"ratatoskr.join.declined".to_vec()),
-                Some(info.requester),
-                Duration::from_secs(15),
-            )
-            .await
-            .map_err(domain)?;
-        endpoint
-            .endpoint()
-            .finish_join_request(info.request)
-            .await
-            .map_err(domain)?;
-        return crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None);
-    }
-    let handoff = endpoint
-        .endpoint()
-        .approve_join_request(info.request)
-        .await
-        .map_err(domain)?;
-    let client = endpoint.sequencer().await?;
-    client
-        .join_request(
-            info.space,
-            info.request,
-            Vec::new(),
-            Some(rtk_codec::to_vec(&handoff).map_err(domain)?),
-            Some(info.requester),
-            Duration::from_secs(15),
-        )
-        .await
-        .map_err(domain)?;
-    let approver = endpoint.clone();
-    let background = client.clone();
-    tokio::spawn(async move {
-        join_approver_flow(
-            approver,
-            background,
-            info.space,
-            info.request,
-            info.requester,
-        )
-        .await;
-    });
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
-}
-
-async fn join_requester_flow(
-    endpoint: Arc<EndpointRuntime>,
-    client: Arc<rtk_sdk::BrokerClient>,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(14 * 24 * 60 * 60);
-    let mut offer_sent = false;
-    while tokio::time::Instant::now() < deadline {
-        let Ok(Some(bytes)) = client
-            .join_request(
-                space,
-                request,
-                Vec::new(),
-                None,
-                None,
-                Duration::from_secs(5),
-            )
-            .await
-        else {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-        if !offer_sent {
-            let handoff = rtk_codec::from_slice::<rtk_sdk::JoinHandoff>(&bytes);
-            let Ok(rtk_sdk::JoinHandoff::Invitation(invitation)) = handoff else {
-                return;
-            };
-            let Ok(rtk_sdk::JoinHandoff::Offer(offer)) =
-                endpoint.endpoint().answer_join_invitation(invitation).await
-            else {
-                return;
-            };
-            let inviter = offer.invitation.statement.inviter;
-            let Ok(encoded) = rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Offer(offer)) else {
-                return;
-            };
-            if client
-                .join_request(
-                    space,
-                    request,
-                    Vec::new(),
-                    Some(encoded),
-                    Some(inviter),
-                    Duration::from_secs(15),
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            offer_sent = true;
-        } else {
-            let Ok(rtk_sdk::JoinHandoff::Welcome(welcome)) = rtk_codec::from_slice(&bytes) else {
-                return;
-            };
-            if let Err(error) = endpoint.endpoint().accept_join_welcome(welcome).await {
-                eprintln!("join welcome rejected for {request}: {}", error.outcome());
-            }
-            return;
-        }
-    }
-}
-
-async fn join_approver_flow(
-    endpoint: Arc<EndpointRuntime>,
-    client: Arc<rtk_sdk::BrokerClient>,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-    requester: rtk_types::PrincipalId,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(14 * 24 * 60 * 60);
-    while tokio::time::Instant::now() < deadline {
-        let Ok(Some(bytes)) = client
-            .join_request(
-                space,
-                request,
-                Vec::new(),
-                None,
-                None,
-                Duration::from_secs(5),
-            )
-            .await
-        else {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-        let Ok(rtk_sdk::JoinHandoff::Offer(offer)) = rtk_codec::from_slice(&bytes) else {
-            return;
-        };
-        let Ok(pending) = endpoint.endpoint().admit_join_offer(offer).await else {
-            return;
-        };
-        if client
-            .wait_accepted(pending.commit, Duration::from_secs(30))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let Ok(welcome) = endpoint.endpoint().welcome(pending).await else {
-            return;
-        };
-        let Ok(encoded) = rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Welcome(welcome)) else {
-            return;
-        };
-        client
-            .join_request(
-                space,
-                request,
-                Vec::new(),
-                Some(encoded),
-                Some(requester),
-                Duration::from_secs(15),
-            )
-            .await
-            .ok();
-        if let Err(error) = endpoint.endpoint().finish_join_request(request).await {
-            eprintln!(
-                "join request cleanup failed for {request}: {}",
-                error.outcome()
-            );
-        }
-        return;
-    }
 }

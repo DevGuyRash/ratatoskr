@@ -48,10 +48,28 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: gateway::Manager,
+    pub join_driver: tokio::sync::Mutex<Option<rtk_sdk::JoinDriver>>,
     pub changes: watch::Sender<u64>,
 }
 
 impl DispatchContext {
+    pub async fn close_joins(&self) {
+        if let Some(driver) = self.join_driver.lock().await.take() {
+            driver.close().await;
+        }
+    }
+    pub async fn resume_joins(&self) {
+        let mut driver = self.join_driver.lock().await;
+        if driver.is_none()
+            && let Ok(endpoint) = self.endpoint()
+            && let Ok(client) = endpoint.sequencer().await
+        {
+            *driver = Some(rtk_sdk::JoinDriver::start(
+                endpoint.endpoint().clone(),
+                client,
+            ));
+        }
+    }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         for (_, peer) in &self.peers {
             peer.check()?;
@@ -76,8 +94,15 @@ pub async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    context.resume_joins().await;
+    if let Request::RequestGet(input) = &request
+        && let Some(value) = governance::join_read(&context, input).await?
+    {
+        return Ok(value);
+    }
+    let joins = context.clone();
     use OperationId::*;
-    match operation {
+    let result = match operation {
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {
             daemon::dispatch(operation, request, context).await
@@ -169,7 +194,9 @@ pub async fn dispatch(
         Evidence | Explain | Preflight | Rehearse | Pair => {
             diagnostics::dispatch(operation, request, context).await
         }
-    }
+    };
+    joins.resume_joins().await;
+    result
 }
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {

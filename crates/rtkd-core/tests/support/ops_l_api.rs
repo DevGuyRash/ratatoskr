@@ -24,6 +24,7 @@ impl ApiExecutor for Executor {
 
 pub struct Api {
     pub client: LocalClient,
+    context: Arc<DispatchContext>,
     stop: CancellationToken,
     task: Option<tokio::task::JoinHandle<rtkd_core::Result<()>>>,
 }
@@ -59,8 +60,10 @@ impl Api {
             state_dir: path.to_owned(),
             embedded_broker: false,
             gateway: Default::default(),
+            join_driver: Default::default(),
             changes,
         });
+        context.resume_joins().await;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let socket = path.join("api.sock");
@@ -68,7 +71,7 @@ impl Api {
             &socket,
             nix::unistd::geteuid().as_raw(),
             tokens,
-            Arc::new(Executor(context)),
+            Arc::new(Executor(context.clone())),
             &Default::default(),
         )
         .await
@@ -80,6 +83,7 @@ impl Api {
         client.set_token(token.authorization_header());
         Self {
             client,
+            context,
             stop,
             task: Some(task),
         }
@@ -93,6 +97,7 @@ impl Api {
     pub async fn close(mut self) {
         self.stop.cancel();
         self.task.take().unwrap().await.unwrap().unwrap();
+        self.context.close_joins().await;
     }
 }
 impl Drop for Api {

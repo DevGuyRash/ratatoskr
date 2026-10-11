@@ -76,6 +76,7 @@ async fn local_api(
         state_dir: directory.to_owned(),
         embedded_broker: false,
         gateway: Default::default(),
+        join_driver: Default::default(),
         changes,
     });
     let executor = Arc::new(DispatchExecutor { context });
