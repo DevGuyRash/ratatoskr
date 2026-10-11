@@ -1777,6 +1777,14 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
+            let request: wire::JoinCardRead = frame.open()?;
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::JoinCard { reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
             if register.token.len() > 4_096 {

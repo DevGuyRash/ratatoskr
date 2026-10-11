@@ -156,6 +156,9 @@ pub(crate) enum Command {
         recipient: Option<PrincipalId>,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
+    JoinCard {
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
     Evidence {
         caller: Caller,
         event: EvidenceEvent,
@@ -422,6 +425,7 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
+        Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
         Command::Unsubscribe { .. } | Command::LeaseLost => {}
     }
@@ -467,6 +471,10 @@ struct JoinPending {
     phase: JoinPhase,
     /// Handoffs are retained until expiry so a requester can reconnect after receiving a reply.
     responses: BTreeMap<PrincipalId, Vec<u8>>,
+    #[serde(default)]
+    handoffs: BTreeMap<PrincipalId, (PrincipalId, Vec<u8>)>,
+    #[serde(default)]
+    sealed: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -964,6 +972,23 @@ where
                     .join_request(caller, request, sealed, response, recipient)
                     .await;
                 let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::JoinCard { reply } => {
+                let result = if self.policy.visibility == Discoverability::Listed {
+                    self.policy
+                        .card
+                        .as_ref()
+                        .ok_or_else(BrokerError::not_found)
+                        .and_then(|card| {
+                            Ok(Accepted {
+                                seq: None,
+                                data: Some(encode(card)?),
+                            })
+                        })
+                } else {
+                    Err(BrokerError::not_found())
+                };
                 let _ = reply.send(result);
             }
             Command::Evidence {
@@ -2743,13 +2768,12 @@ where
         recipient: Option<PrincipalId>,
     ) -> BrokerResult<Accepted> {
         self.shared.journals.require_not_fail_closed()?;
-        const MAX_JOIN_PENDING: u32 = 1024;
+        let max_pending = self.shared.limits.space_mailbox.min(1024);
         let now = self.now();
         if !self.exists() || self.policy.visibility == Discoverability::Private {
             return Err(BrokerError::not_found());
         }
         if response.is_none() && sealed.is_empty() {
-            self.member(&caller)?;
             if self
                 .shared
                 .is_revoked(caller.principal, caller.device)
@@ -2803,9 +2827,19 @@ where
             let Some(recipient) = recipient else {
                 return Err(BrokerError::refused(Outcome::Malformed));
             };
+            if value.handoffs.get(&caller.principal) == Some(&(recipient, response.clone())) {
+                return Ok(Accepted {
+                    seq: None,
+                    data: None,
+                });
+            }
+            let decline = response == b"ratatoskr.join.declined";
+            value
+                .handoffs
+                .insert(caller.principal, (recipient, response.clone()));
             match value.phase {
                 JoinPhase::AwaitApproval => {
-                    if !self.roster.members.contains_key(&caller.device)
+                    if self.member(&caller).is_err()
                         || !holds(&self.policy.rights_of(caller.principal), rights::ADMIT)
                             && !holds(&self.policy.rights_of(caller.principal), rights::INVITE)
                         || recipient != value.requester
@@ -2816,7 +2850,7 @@ where
                     // The response is opaque to the broker. A decline is still durable in the
                     // requester slot; the requester stops at that terminal handoff, and the
                     // approver cannot overwrite it because the phase has advanced.
-                    value.phase = if response == b"ratatoskr.join.declined" {
+                    value.phase = if decline {
                         JoinPhase::Declined
                     } else {
                         JoinPhase::AwaitOffer
@@ -2829,7 +2863,11 @@ where
                     }
                     value.responses.remove(&caller.principal);
                     value.responses.insert(recipient, response);
-                    value.phase = JoinPhase::AwaitWelcome;
+                    value.phase = if decline {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::AwaitWelcome
+                    };
                 }
                 JoinPhase::AwaitWelcome => {
                     if Some(caller.principal) != value.approver || recipient != value.requester {
@@ -2846,14 +2884,16 @@ where
             let mut active = txn
                 .get(StateTable::Registers, index_key)
                 .await?
-                .map(|bytes| decode::<BTreeMap<RequestId, Timestamp>>(&bytes))
+                .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
                 .transpose()?
                 .unwrap_or_default();
-            if matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined) {
-                active.remove(&request);
-            } else {
-                active.insert(request, value.expires);
-            }
+            active.insert(
+                request,
+                (
+                    value.expires,
+                    !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined),
+                ),
+            );
             txn.put(StateTable::Registers, key, encode(&value)?).await?;
             txn.put(StateTable::Registers, index_key, encode(&active)?)
                 .await?;
@@ -2862,6 +2902,18 @@ where
                 seq: None,
                 data: None,
             });
+        }
+        if let Some(value) = &pending {
+            if value.requester == caller.principal {
+                if !value.sealed.is_empty() && value.sealed != sealed {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                txn.commit().await?;
+                return self
+                    .sequence_join_request(caller.principal, request, sealed)
+                    .await;
+            }
+            return Err(BrokerError::refused(Outcome::CasConflict));
         }
         if self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
             || self.roster.principals().contains(&caller.principal)
@@ -2878,25 +2930,24 @@ where
         if sealed.len() > self.shared.limits.max_frame_bytes / 2 {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        if let Some(value) = &pending {
-            if value.requester == caller.principal {
-                txn.commit().await?;
-                return Ok(Accepted {
-                    seq: None,
-                    data: None,
-                });
-            }
-            return Err(BrokerError::refused(Outcome::CasConflict));
-        }
         let index_key = join_pending_index_key();
         let mut active = txn
             .get(StateTable::Registers, index_key)
             .await?
-            .map(|bytes| decode::<BTreeMap<RequestId, Timestamp>>(&bytes))
+            .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
             .transpose()?
             .unwrap_or_default();
-        active.retain(|_, expires| *expires > now);
-        if active.len() >= MAX_JOIN_PENDING as usize {
+        let expired: Vec<_> = active
+            .iter()
+            .filter(|(_, (expires, _))| *expires <= now)
+            .map(|(request, _)| *request)
+            .collect();
+        for old in expired {
+            txn.delete(StateTable::Registers, join_pending_key(old))
+                .await?;
+            active.remove(&old);
+        }
+        if active.values().filter(|(_, live)| *live).count() >= max_pending {
             return Err(BrokerError::refused(Outcome::Overloaded));
         }
         let value = JoinPending {
@@ -2905,14 +2956,26 @@ where
             expires: now.saturating_add(DurationMs::from_days(14)),
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
+            sealed: sealed.clone(),
         };
         txn.put(StateTable::Registers, key, encode(&value)?).await?;
-        active.insert(request, value.expires);
+        active.insert(request, (value.expires, true));
         txn.put(StateTable::Registers, index_key, encode(&active)?)
             .await?;
         txn.commit().await?;
+        self.sequence_join_request(caller.principal, request, sealed)
+            .await
+    }
+
+    async fn sequence_join_request(
+        &mut self,
+        requester: PrincipalId,
+        request: RequestId,
+        sealed: Vec<u8>,
+    ) -> BrokerResult<Accepted> {
         let notice = Notice::JoinRequest {
-            requester: caller.principal,
+            requester,
             request,
             sealed,
         };

@@ -190,6 +190,19 @@ pub struct SqliteSequencedTxn {
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for SqliteSequencedTxn {
+    async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    &format!("DELETE FROM {} WHERE space_id=?1 AND key=?2", table.name()),
+                    params![space.as_bytes(), key.0],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn append_ciphertext(
         &mut self,
         key: DedupKey,

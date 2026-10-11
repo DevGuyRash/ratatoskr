@@ -57,6 +57,8 @@ pub mod ops {
     pub const POLICY: &str = "space.policy";
     /// [`JoinRequestSubmit`](super::JoinRequestSubmit).
     pub const JOIN_REQUEST: &str = "space.join-request";
+    /// [`JoinCardRead`](super::JoinCardRead).
+    pub const JOIN_CARD: &str = "space.join-card";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -269,6 +271,12 @@ pub struct JoinRequestSubmit {
     pub recipient: Option<rtk_types::PrincipalId>,
 }
 
+/// Read the signed public admission card for a deliberately Listed space (§13.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCardRead {
+    pub space: SpaceId,
+}
+
 /// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
 /// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
 /// signed receipt).
@@ -475,6 +483,7 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);

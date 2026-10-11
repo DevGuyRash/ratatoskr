@@ -281,6 +281,14 @@ pub trait PrimaryStore: Send + Sync {
 /// Methods available on a backend's sequenced transaction.
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
+    /// Remove expired auxiliary state under the same sequencing fence as its updates.
+    fn delete(
+        &mut self,
+        _table: StateTable,
+        _key: DedupKey,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// Appends inside the locked transaction. Its sequence is stable; durability waits for commit.
     fn append_ciphertext(
         &mut self,

@@ -36,6 +36,8 @@ on_both! {
     the_operator_statement_is_signed_and_declares_storage => operator_statement;
     the_operator_statement_is_served_with_its_release_log_inclusion => statement_inclusion;
     feeds_exist_only_for_listed_transparent_spaces => feeds;
+    join_cap_counts_only_live_requests_and_retries_are_idempotent => join_cap;
+    join_polls_do_not_acquire_a_writer_session => join_poll_reads_while_a_writer_is_held;
 }
 
 /// Search the directory over HTTPS; the cards returned.
@@ -649,6 +651,9 @@ async fn join_requests(env: Env) {
     resume(&mut owner, open, 0).await;
     policy_notice(&mut owner).await;
 
+    let plain_id = env.org.identity();
+    let mut plain_member = Client::connect(broker.addr, &env.ca, &plain_id).await;
+    add_members(&mut owner, open, 0, &[&plain_id]).await;
     let closed = SpaceId::from_bytes(random16());
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.visibility = Discoverability::Listed;
@@ -731,6 +736,28 @@ async fn join_requests(env: Env) {
     // to the requester after the submitting session has gone away. A plain member cannot inject
     // or replace the handoff for the same request.
     let request = rtk_types::RequestId::from_bytes([1; 16]);
+    let invalid = JoinRequestSubmit {
+        space: open,
+        request,
+        sealed: Vec::new(),
+        response: Some(vec![9; 32]),
+        recipient: Some(requester_id.principal),
+    };
+    assert_eq!(
+        refused(&plain_member.call(&invalid).await),
+        Outcome::PolicyDenied,
+        "membership alone does not grant admit or invite"
+    );
+    let poll = JoinRequestSubmit {
+        response: None,
+        recipient: None,
+        ..invalid.clone()
+    };
+    assert_eq!(
+        refused(&plain_member.call(&poll).await),
+        Outcome::PolicyDenied,
+        "a foreign member cannot poll another request"
+    );
     let response = vec![7; 32];
     let reply = owner
         .call(&JoinRequestSubmit {
@@ -1305,4 +1332,119 @@ async fn feeds(env: Env) {
     alice.close().await;
     bob.close().await;
     broker.stop().await;
+}
+
+async fn join_cap(env: Env) {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = Arc::new(rtk_env::ManualClock::new(now));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            limits: rtk_broker::config::Limits {
+                space_mailbox: 2,
+                ..Default::default()
+            },
+            rates: RateLimits {
+                join_requests: Rate {
+                    count: 100,
+                    per_ms: 1000,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let requester_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(
+        &owner_id,
+        space,
+        "Join cap",
+        "bounded live airlock",
+    ));
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+        &owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await,
+    )
+    .unwrap();
+    let submit = |n| JoinRequestSubmit {
+        space,
+        request: rtk_types::RequestId::from_bytes([n; 16]),
+        sealed: vec![n; 48],
+        response: None,
+        recipient: None,
+    };
+    for n in [1, 2] {
+        open_or_refusal::<Accepted>(&requester.call(&submit(n)).await).unwrap();
+    }
+    open_or_refusal::<Accepted>(&requester.call(&submit(1)).await)
+        .expect("retry succeeds while at the cap");
+    assert_eq!(
+        refused(&requester.call(&submit(3)).await),
+        Outcome::Overloaded
+    );
+    let decline = JoinRequestSubmit {
+        space,
+        request: submit(1).request,
+        sealed: Vec::new(),
+        response: Some(b"ratatoskr.join.declined".to_vec()),
+        recipient: Some(requester_id.principal),
+    };
+    open_or_refusal::<Accepted>(&owner.call(&decline).await).unwrap();
+    open_or_refusal::<Accepted>(&owner.call(&decline).await)
+        .expect("a repeated decision is idempotent");
+    open_or_refusal::<Accepted>(&requester.call(&submit(3)).await)
+        .expect("decline releases a live slot");
+    // Closing and opening fresh authenticated sessions avoids expiring the session itself.
+    owner.close().await;
+    requester.close().await;
+    clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
+        .expect("expired entries release live slots");
+    requester.close().await;
+    broker.stop().await;
+}
+
+async fn join_poll_reads_while_a_writer_is_held(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let requester_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&owner_id, space, "Read polls", "no writer fence"));
+    let created: rtk_broker::wire::SpaceCreated = open_or_refusal(&owner.call(&SpaceCreate { space, epoch: 0, policy }).await).unwrap();
+    let request = rtk_types::RequestId::from_bytes([82;16]);
+    open_or_refusal::<Accepted>(&requester.call(&JoinRequestSubmit { space, request, sealed: vec![82;48], response: None, recipient: None }).await).unwrap();
+    let reply_bytes = vec![83;32];
+    open_or_refusal::<Accepted>(&owner.call(&JoinRequestSubmit { space, request, sealed: vec![], response: Some(reply_bytes.clone()), recipient: Some(requester_id.principal) }).await).unwrap();
+    async fn exercise<P: rtk_store::PrimaryStore>(primary: P, client: &mut Client, space: SpaceId, request: rtk_types::RequestId, lease: rtk_store::SequencerLease, expected: Vec<u8>) {
+        let writer = primary.sequenced(space, lease).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), client.call(&JoinRequestSubmit { space, request, sealed: vec![], response: None, recipient: None })).await;
+        drop(writer);
+        let response: Accepted = open_or_refusal(&response.expect("a join poll must not acquire the writer session")).unwrap();
+        assert_eq!(response.data, Some(expected));
+    }
+    let lease = rtk_store::SequencerLease::new(created.generation, broker.id);
+    let stores = Stores::main(&env);
+    match env.backend {
+        Backend::Sqlite => exercise(rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(), &mut requester, space, request, lease, reply_bytes).await,
+        Backend::Postgres => exercise(rtk_store_pg::PostgresPrimaryStore::from_pool(env.pg.as_ref().unwrap().pool(&stores.primary, 4)).await.unwrap(), &mut requester, space, request, lease, reply_bytes).await,
+    }
+    owner.close().await; requester.close().await; broker.stop().await;
 }
