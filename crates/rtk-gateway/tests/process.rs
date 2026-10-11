@@ -729,6 +729,30 @@ async fn scenario(mut env: Env) {
     .await
     .unwrap();
     assert!(!handoffs.join("expired.expires").exists());
+    // An invalid bearer path makes a sweep fail. It must not stop the listener or the
+    // periodic refresh task, and a later pass must remove the marker after recovery.
+    std::fs::create_dir(handoffs.join("unremovable")).unwrap();
+    private(
+        &handoffs.join("unremovable.expires"),
+        &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sweep_network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
+    assert_eq!(
+        http(&sweep_network, format!("{origin}/"), None, None, None)
+            .await
+            .status,
+        200,
+        "handoff cleanup failure must leave the gateway serving"
+    );
+    std::fs::remove_dir(handoffs.join("unremovable")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handoffs.join("unremovable.expires").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     stop(child).await;
     let inventory_reader = state.path().join("inventory-reader");
     std::fs::create_dir(&inventory_reader).unwrap();
@@ -830,17 +854,26 @@ async fn scenario(mut env: Env) {
             "missing {name}"
         );
     }
-    let member_label = member.endpoint.space_info(space).await.unwrap();
-    assert!(
-        member_label
-            .label_text
-            .contains("gateway gateway test operator")
-    );
-    assert!(
-        member_label
-            .label_text
-            .contains("A2A workspace \"A2A request/result adapter\" via mirror bridge")
-    );
+    sdk::eventually(&sender.endpoint, || async {
+        !sender
+            .endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let member_label = sender.endpoint.space_info(space).await.unwrap();
+    for recipient in [
+        "gateway gateway test operator",
+        "custodian gateway test operator",
+        "A2A workspace \"A2A request/result adapter\" via mirror bridge",
+    ] {
+        assert!(
+            member_label.label_text.contains(recipient),
+            "missing {recipient}"
+        );
+    }
     drop(gateway_endpoint);
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);
