@@ -1,0 +1,532 @@
+#![allow(dead_code)]
+use rtk_crypto::{
+    FileKeyStore, KeyClass, KeyStore, MachineId, MachineKey, SeededRng, SigningKey, Unlock,
+};
+use rtk_env::{Clock, SystemClock};
+use rtk_kt::{
+    CheckpointNote, Cosignature, KtEntry, LookupIdentifier, LookupResult, MemoryStore, NoteRole,
+    TransparencyLog, TransparencySigningKey, VrfKey,
+};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    Signed,
+};
+use rtk_sdk::{AuthorityFeeds, ChainEntry, PrincipalFacts};
+use rtk_types::{DurationMs, Generation, SpaceId};
+use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use std::{path::Path, sync::Arc, time::Duration};
+
+pub const WAIT: Duration = Duration::from_secs(30);
+pub fn keys(path: &Path) -> Arc<FileKeyStore> {
+    let dir = path.join("endpoint");
+    rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
+    let machine = MachineId::detect().unwrap();
+    let key = MachineKey::load_or_create(&dir.join("machine.key")).unwrap();
+    Arc::new(if dir.join("keys.rce").exists() {
+        FileKeyStore::open(&dir.join("keys.rce"), Unlock::MachineKey(&key), &machine).unwrap()
+    } else {
+        FileKeyStore::create(
+            &dir.join("keys.rce"),
+            Unlock::MachineKey(&key),
+            Default::default(),
+            &machine,
+        )
+        .unwrap()
+    })
+}
+pub async fn until(mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+pub struct Fixture {
+    pub dirs: Vec<tempfile::TempDir>,
+    pub members: Vec<Arc<EndpointRuntime>>,
+    pub space: SpaceId,
+    pub broker: rtk_sdk::local_broker::LocalSequencer,
+    pub address: String,
+    pub working: SigningKey,
+    pub recovery: SigningKey,
+    pub devices: Vec<SigningKey>,
+    pub broker_signer: SigningKey,
+    pub feeds: AuthorityFeeds,
+}
+impl Fixture {
+    pub async fn new() -> Self {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
+        let anchor = a.broker_anchor().await.unwrap();
+        drop(a);
+        let shared = keys(dirs[0].path());
+        let root = shared.signing_key("daemon-org-root").unwrap().unwrap();
+        let working = shared
+            .signing_key("daemon-working-controller")
+            .unwrap()
+            .unwrap();
+        let recovery = shared
+            .signing_key("daemon-recovery-controller")
+            .unwrap()
+            .unwrap();
+        let mut devices = vec![shared.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap()];
+        let shared_keys: Vec<_> = [
+            "daemon-org-root",
+            "daemon-identity-authority",
+            "daemon-release-signer",
+        ]
+        .into_iter()
+        .map(|name| (name, shared.signing_key(name).unwrap().unwrap()))
+        .collect();
+        drop(shared);
+        let directory = dirs[0].path().join("broker");
+        rtk_sdk::local_broker::prepare(&directory, anchor.clone(), 34999).unwrap();
+        let provision = RemoteBrokerProvision {
+            endpoint: "wss://127.0.0.1:1/v1/ws".into(),
+            ca: std::fs::read(directory.join("tls.der")).unwrap(),
+            broker: rtk_sdk::local_broker::key(&directory).unwrap(),
+            anchor: anchor.clone(),
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        };
+        let mut members = vec![Arc::new(
+            EndpointRuntime::open(dirs[0].path()).await.unwrap(),
+        )];
+        for dir in &dirs[1..] {
+            let store = keys(dir.path());
+            for (name, key) in &shared_keys {
+                store.put_signing_key(name, key).unwrap();
+            }
+            drop(store);
+            std::fs::write(dir.path().join("daemon.org"), anchor.org.as_bytes()).unwrap();
+            std::fs::write(
+                dir.path().join("remote-broker.rce"),
+                rtk_codec::to_vec(&provision).unwrap(),
+            )
+            .unwrap();
+            let member = EndpointRuntime::open(dir.path()).await.unwrap();
+            drop(member);
+            let store = keys(dir.path());
+            devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
+            drop(store);
+            members.push(Arc::new(EndpointRuntime::open(dir.path()).await.unwrap()));
+        }
+        let seed = zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
+        let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr.broker.keys/1",
+            &seed,
+            b"ratatoskr.broker.signing",
+            &mut *signing_seed,
+        )
+        .unwrap();
+        let broker_signer =
+            SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
+        assert_eq!(broker_signer.verifying_key(), provision.broker);
+        let now = SystemClock.now();
+        let mut log = TransparencyLog::open(
+            "rtkd/kt",
+            VrfKey::from_secret(&[0x32; 32]),
+            MemoryStore::new(),
+        )
+        .unwrap();
+        let log_key =
+            TransparencySigningKey::from_seed("daemon-kt-log", NoteRole::Log, &[0x31; 32]).unwrap();
+        let mut facts = Vec::new();
+        let mut postures = Vec::new();
+        for member in &members {
+            let identity = member.endpoint().identity().await.unwrap();
+            let cert = identity.certificate.statement.clone();
+            log.append(
+                LookupIdentifier::Principal(member.principal()),
+                KtEntry {
+                    principal: member.principal(),
+                    devices: vec![cert.clone()],
+                    custodian_keys: vec![],
+                    credentials: vec![],
+                    controller_set: None,
+                    attributes: vec![],
+                },
+                now,
+            )
+            .unwrap();
+            let mut checkpoint = CheckpointNote::sign(log.head(), &log_key).unwrap();
+            for seed in [1, 2] {
+                let signer = TransparencySigningKey::from_seed(
+                    format!("daemon-witness-{seed}"),
+                    NoteRole::Witness,
+                    &[seed; 32],
+                )
+                .unwrap();
+                checkpoint = checkpoint
+                    .with_signature(
+                        Cosignature::sign(&signer, &checkpoint, now)
+                            .unwrap()
+                            .to_note_signature(&signer.public_key()),
+                    )
+                    .unwrap();
+            }
+            let LookupResult::Found(lookup) = log
+                .lookup(LookupIdentifier::Principal(member.principal()))
+                .unwrap()
+            else {
+                panic!("recorded identity")
+            };
+            facts.push(PrincipalFacts {
+                credential: identity.credential.clone(),
+                authority: identity.authority,
+                chain: vec![ChainEntry {
+                    certificate: identity.certificate,
+                    signer: member.endpoint().device_key(),
+                }],
+                recovery_key: None,
+                recovery_binding: None,
+                recovery_changes: vec![],
+                removals: vec![],
+                kt: vec![rtk_sdk::KtProof {
+                    checkpoint,
+                    lookup: *lookup,
+                }],
+            });
+            let set = identity
+                .credential
+                .statement
+                .controller_set
+                .as_ref()
+                .unwrap();
+            postures.push(
+                Signed::sign(
+                    rtk_sdk::MemberPosture {
+                        principal: member.principal(),
+                        device: member.device(),
+                        generation: Generation(1),
+                        at: now,
+                        expires: now.saturating_add(DurationMs::from_days(30)),
+                        declaration: rtk_policy::MemberDeclaration {
+                            controller_separation: rtk_types::ControllerSeparation::Cc1,
+                            ..Default::default()
+                        },
+                        controllers: set
+                            .keys()
+                            .iter()
+                            .cloned()
+                            .map(|key| rtk_sdk::ControllerLocation {
+                                key,
+                                separation: rtk_types::ControllerSeparation::Cc1,
+                                on_agent_host: false,
+                            })
+                            .collect(),
+                    },
+                    &root,
+                )
+                .unwrap(),
+            );
+        }
+        let feeds = AuthorityFeeds {
+            revocation_head: Some((
+                rtk_proto::FeedHead {
+                    position: 1,
+                    hash: [1; 32],
+                },
+                now,
+            )),
+            kt_head: Some(rtk_proto::KtTreeHead {
+                tree_size: log.head().size,
+                root_hash: log.head().root,
+            }),
+            kt_at: Some(now),
+            burn_head: Some((
+                rtk_proto::FeedHead {
+                    position: 1,
+                    hash: [2; 32],
+                },
+                now,
+            )),
+            ..Default::default()
+        };
+        for member in &members {
+            for (facts, posture) in facts.iter().zip(&postures) {
+                member
+                    .endpoint()
+                    .record_principal(facts.clone())
+                    .await
+                    .unwrap();
+                member
+                    .endpoint()
+                    .record_posture(posture.clone())
+                    .await
+                    .unwrap();
+            }
+            member
+                .endpoint()
+                .apply_feeds(Signed::sign(feeds.clone(), &broker_signer).unwrap())
+                .await
+                .unwrap();
+            let rules = [
+                ConsentAction::Contact,
+                ConsentAction::Admission,
+                ConsentAction::Dispatch,
+                ConsentAction::Wake,
+                ConsentAction::Secrets,
+                ConsentAction::Mention,
+                ConsentAction::ReplyNotification,
+                ConsentAction::SpacePosture,
+                ConsentAction::Derivatives,
+            ]
+            .into_iter()
+            .map(|action| {
+                ConsentRule::new(
+                    ConsentSubject::Anyone,
+                    action,
+                    ConsentDecision::Allow,
+                    None,
+                    ConsentScope::Global,
+                    Some(now.saturating_add(DurationMs::from_days(30))),
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+            member
+                .endpoint()
+                .configure_consent(
+                    Some(ConsentManifest {
+                        principal: member.principal(),
+                        version: 1,
+                        base_version: None,
+                        rules,
+                        issued_at: now,
+                    }),
+                    Some(rtk_policy::AgentConsentPolicy {
+                        own_org: Some(anchor.org),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            synchronize(
+                member.endpoint(),
+                &broker_signer,
+                &feeds,
+                &directory.join("evidence.db"),
+            )
+            .await;
+        }
+        let space = members[0]
+            .endpoint()
+            .create_space(
+                members[0]
+                    .release_template(rtk_policy::SpaceTemplate::Team)
+                    .unwrap(),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
+            vec![std::fs::read(directory.join("tls.der")).unwrap().into()],
+            zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
+        )
+        .unwrap();
+        let broker = rtk_sdk::local_broker::listen(
+            &directory,
+            &tls,
+            None,
+            Arc::new(SystemClock),
+            ([127, 0, 0, 1], 0).into(),
+        )
+        .await
+        .unwrap();
+        for member in &members {
+            let identity = member.endpoint().identity().await.unwrap();
+            broker
+                .kt_append(
+                    LookupIdentifier::Principal(member.principal()),
+                    KtEntry {
+                        principal: member.principal(),
+                        devices: vec![identity.certificate.statement],
+                        custodian_keys: vec![],
+                        credentials: vec![identity.credential.statement.clone()],
+                        controller_set: identity.credential.statement.controller_set,
+                        attributes: vec![],
+                    },
+                    SystemClock.now(),
+                )
+                .unwrap();
+        }
+        let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
+        for (dir, member) in dirs.iter().zip(&members) {
+            let mut provision = provision.clone();
+            provision.endpoint = address.clone();
+            std::fs::write(
+                dir.path().join("remote-broker.rce"),
+                rtk_codec::to_vec(&provision).unwrap(),
+            )
+            .unwrap();
+            member.start_remote_broker(&address).await.unwrap();
+        }
+        let invitation = members[0]
+            .endpoint()
+            .invite(space, members[1].principal())
+            .await
+            .unwrap();
+        let rtk_sdk::JoinDecision::Offer(offer) = members[1]
+            .endpoint()
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        else {
+            panic!("test manifest allows admission")
+        };
+        let pending = members[0].endpoint().admit(*offer).await.unwrap();
+        members[0]
+            .sequencer()
+            .await
+            .unwrap()
+            .wait_accepted(pending.commit, WAIT)
+            .await
+            .expect("the daemon broker client must deliver a native membership commit");
+        members[1]
+            .endpoint()
+            .accept_welcome(members[0].endpoint().welcome(pending).await.unwrap())
+            .await
+            .unwrap();
+        until(async || {
+            members[1]
+                .endpoint()
+                .create_space_locator(space)
+                .await
+                .is_ok()
+        })
+        .await;
+        Self {
+            dirs,
+            members,
+            space,
+            broker,
+            address,
+            working,
+            recovery,
+            devices,
+            broker_signer,
+            feeds,
+        }
+    }
+    pub async fn publish_card(&self) {
+        let endpoint = self.members[0].endpoint();
+        let client = self.members[0].sequencer().await.unwrap();
+        let id = endpoint
+            .publish_admission_receiver(self.space)
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let id = endpoint.rotate_admission_key(self.space).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        endpoint
+            .publish_admission_card(
+                &client,
+                self.space,
+                "governance join tests".into(),
+                "public HPKE key".into(),
+            )
+            .await
+            .unwrap();
+    }
+    pub async fn close(self) {
+        drop(self.members);
+        self.broker.shutdown().await;
+    }
+}
+
+pub async fn synchronize(
+    endpoint: &rtk_sdk::Endpoint,
+    broker: &SigningKey,
+    feeds: &AuthorityFeeds,
+    evidence_path: &Path,
+) {
+    let state = endpoint.device_state().await.unwrap().statement;
+    let challenge = endpoint.startup_challenge().await.unwrap();
+    endpoint
+        .synchronize_startup(
+            Signed::sign(
+                rtk_sdk::StartupEvidence {
+                    device: state.device,
+                    nonce: challenge.nonce,
+                    generation: state.generation,
+                    at: SystemClock.now(),
+                    epochs: state
+                        .epochs
+                        .into_iter()
+                        .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                            space,
+                            epoch,
+                            queued_handshakes: 0,
+                        })
+                        .collect(),
+                },
+                broker,
+            )
+            .unwrap(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    // The fixture's authority heads have not changed. Endorse them again after startup and
+    // finish the same freshness/evidence gates a restored daemon must finish before admission.
+    let mut feeds = feeds.clone();
+    let now = SystemClock.now();
+    if let Some((_, at)) = &mut feeds.revocation_head {
+        *at = now;
+    }
+    if let Some((_, at)) = &mut feeds.burn_head {
+        *at = now;
+    }
+    feeds.kt_at = Some(now);
+    endpoint
+        .apply_feeds(Signed::sign(feeds, broker).unwrap())
+        .await
+        .unwrap();
+    // Read the serving broker's actual journal, then pass its challenged, authenticated head
+    // through the public replay API. These scenarios have no execution claims.
+    use rtk_store::JournalStore;
+    for space in endpoint.spaces().await.unwrap() {
+        let journal = rtk_store::SqliteJournalStore::open(evidence_path).unwrap();
+        let scope = rtk_proto::Scope::Space(space);
+        let head = journal.head(scope).await.unwrap();
+        let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+        let mut after: u64 = 0;
+        loop {
+            let entries = journal
+                .read_from(scope, after.saturating_add(1), 128)
+                .await
+                .unwrap();
+            let cursor = endpoint.replay_evidence(space, entries).await.unwrap();
+            if cursor.position == head.position {
+                break;
+            }
+            assert!(cursor.position > after, "complete broker evidence replay");
+            after = cursor.position;
+        }
+        endpoint
+            .finish_evidence_replay(
+                Signed::sign(
+                    rtk_sdk::EvidenceHead {
+                        space,
+                        nonce,
+                        head,
+                        at: SystemClock.now(),
+                        claims: Default::default(),
+                    },
+                    broker,
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    endpoint.complete_resync().await.unwrap();
+    endpoint.require_fresh_authority().await.unwrap();
+}

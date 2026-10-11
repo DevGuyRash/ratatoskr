@@ -1,0 +1,1103 @@
+#![cfg(unix)]
+#[path = "support/ops_l_api.rs"]
+mod api;
+#[path = "support/governance.rs"]
+mod support;
+use rtk_api::{dto::*, ops};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome};
+use support::{Fixture, until};
+fn reported<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
+    assert!(
+        matches!(response.reply, Reply::Reported { ref outcome, .. } if *outcome == expected),
+        "expected {expected}, got {response:?}"
+    );
+}
+fn page(space: rtk_types::SpaceId) -> PageRequest {
+    PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 32,
+    }
+}
+fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteRequest {
+    RoleWriteRequest {
+        space,
+        role: "worker".into(),
+        if_generation: Generation(generation),
+        rights: vec![rtk_policy::Right::new(right).unwrap()],
+        parents: vec![],
+        expires: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_mutations_and_reads_use_rights_and_role_versions() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    reported(
+        b.call::<ops::RoleCreate>(&role(f.space, 0, "send")).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::RoleCreate>(&role(f.space, 0, "send")).await,
+        Outcome::DurablyQueued,
+    );
+    let get = RoleRequest {
+        space: f.space,
+        role: "worker".into(),
+    };
+    until(async || {
+        matches!(
+            b.call::<ops::RoleGet>(&get).await.reply,
+            Reply::Completed { .. }
+        )
+    })
+    .await;
+    let initial = api::completed(b.call::<ops::RoleGet>(&get).await);
+    assert_eq!(initial.version, Generation(1));
+    assert_eq!(
+        api::completed(b.call::<ops::RoleList>(&page(f.space)).await).items,
+        vec![initial.clone()]
+    );
+    reported(
+        b.call::<ops::RoleEdit>(&role(f.space, 1, "claim")).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::RoleEdit>(&role(f.space, 2, "claim")).await,
+        Outcome::CasConflict,
+    );
+    reported(
+        a.call::<ops::RoleEdit>(&role(f.space, 1, "claim")).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || matches!(b.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(2))).await;
+    reported(
+        b.call::<ops::RoleReplaceAuthority>(&role(f.space, 2, "send"))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::RoleReplaceAuthority>(&role(f.space, 2, "send"))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || matches!(b.call::<ops::RoleGet>(&get).await.reply, Reply::Completed { result } if result.version == Generation(3))).await;
+    reported(
+        a.call::<ops::RoleGet>(&RoleRequest {
+            space: f.space,
+            role: "missing".into(),
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    assert_eq!(
+        f.members[0]
+            .endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .policy_generation,
+        Generation(1)
+    );
+    // A member can submit opaque control bytes to the broker. Every endpoint still rejects a
+    // signed role control from an editor who lacks role:create; this reaches the receive guard.
+    #[derive(serde::Serialize)]
+    struct RoleControl {
+        space: rtk_types::SpaceId,
+        editor: rtk_types::PrincipalId,
+        issuer: rtk_types::DeviceId,
+        issued_at: rtk_types::Timestamp,
+        role: String,
+        version: Generation,
+        rights: std::collections::BTreeSet<rtk_policy::Right>,
+        parents: Vec<String>,
+        expires: Option<rtk_types::Timestamp>,
+        mutation: rtk_sdk::RoleMutation,
+    }
+    impl rtk_proto::Statement for RoleControl {
+        fn statement_class(&self) -> rtk_crypto::StatementClass {
+            rtk_crypto::StatementClass::new(
+                "ratatoskr.sdk.role-update",
+                rtk_crypto::KeyClass::Device,
+            )
+        }
+    }
+    let signer = &f.devices[1];
+    let forged = rtk_proto::Signed::sign(
+        RoleControl {
+            space: f.space,
+            editor: f.members[1].principal(),
+            issuer: f.members[1].device(),
+            issued_at: f.members[1].endpoint().now(),
+            role: "forged-role".into(),
+            version: Generation(1),
+            rights: [rtk_policy::Right::new("send").unwrap()].into(),
+            parents: vec![],
+            expires: None,
+            mutation: rtk_sdk::RoleMutation::Create,
+        },
+        signer,
+    )
+    .unwrap();
+    let id = f.members[1]
+        .endpoint()
+        .send(rtk_sdk::Compose::new(
+            f.space,
+            f.members[1]
+                .endpoint()
+                .space_info(f.space)
+                .await
+                .unwrap()
+                .main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.role".into(),
+                body: rtk_codec::to_vec(&forged).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.members[1]
+            .sequencer()
+            .await
+            .unwrap()
+            .wait_accepted(id, support::WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    reported(
+        a.call::<ops::RoleGet>(&RoleRequest {
+            space: f.space,
+            role: "forged-role".into(),
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grant_issue_list_and_revoke_refuse_unauthorized_members() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let grant = GrantRequest {
+        space: f.space,
+        principal: f.members[1].principal(),
+        rights: vec![rtk_policy::Right::new("send").unwrap()],
+        expiry: f.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(10)),
+        delegable: false,
+        thread: None,
+        request: None,
+    };
+    reported(
+        b.call::<ops::GrantIssue>(&grant).await,
+        Outcome::PolicyDenied,
+    );
+    let granted = api::completed(a.call::<ops::GrantIssue>(&grant).await);
+    assert_eq!(
+        api::completed(a.call::<ops::GrantList>(&page(f.space)).await).items,
+        vec![granted.clone()]
+    );
+    let revoke = GrantRevokeRequest {
+        space: f.space,
+        capability_ref: granted.capability_ref.clone(),
+    };
+    reported(
+        b.call::<ops::GrantRevoke>(&revoke).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::GrantRevoke>(&revoke).await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        api::completed(a.call::<ops::GrantList>(&page(f.space)).await)
+            .items
+            .is_empty()
+    );
+    let prior = f.members[0]
+        .endpoint()
+        .authority_view(f.space, f.members[0].principal())
+        .await
+        .unwrap()
+        .rights;
+    let mut narrowed = prior.clone();
+    narrowed.remove(&rtk_policy::Right::new("grant:issue").unwrap());
+    let id = f.members[0]
+        .endpoint()
+        .publish_authority(
+            f.space,
+            f.members[0].principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(narrowed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(id, support::WAIT)
+        .await
+        .unwrap();
+    reported(
+        a.call::<ops::GrantIssue>(&grant).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::GrantRevoke>(&GrantRevokeRequest {
+            space: f.space,
+            capability_ref: granted.capability_ref.clone(),
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let andon = |control, raised| AndonRequest {
+        space: f.space,
+        scope: rtk_proto::AndonScope::Space,
+        control,
+        raised,
+    };
+    reported(
+        b.call::<ops::Andon>(&andon(rtk_proto::AndonControl::PauseDispatch, true))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    for (control, raised) in [
+        (rtk_proto::AndonControl::StopExecution, true),
+        (rtk_proto::AndonControl::PauseDispatch, true),
+        (rtk_proto::AndonControl::PauseDispatch, false),
+    ] {
+        reported(
+            a.call::<ops::Andon>(&andon(control, raised)).await,
+            Outcome::DurablyQueued,
+        );
+        until(async || {
+            f.members[1]
+                .endpoint()
+                .andons(f.space)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, held)| {
+                    held.stop_execution
+                        && held.pause_dispatch
+                            == (control == rtk_proto::AndonControl::PauseDispatch && raised)
+                })
+        })
+        .await;
+    }
+    let held = f.members[0].endpoint().andons(f.space).await.unwrap();
+    assert!(
+        held.iter()
+            .any(|(_, v)| v.stop_execution && !v.pause_dispatch)
+    );
+    reported(
+        a.call::<ops::Andon>(&AndonRequest {
+            scope: rtk_proto::AndonScope::Thread(
+                f.members[0]
+                    .endpoint()
+                    .space_info(f.space)
+                    .await
+                    .unwrap()
+                    .main_thread,
+            ),
+            ..andon(rtk_proto::AndonControl::PauseDispatch, true)
+        })
+        .await,
+        Outcome::TargetUnavailable,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let narrow = ConsentNarrowRequest {
+        base_version: 1,
+        changes: vec![ConsentNarrowChange::AddDeny {
+            subject: rtk_proto::ConsentSubject::Anyone,
+            action: rtk_proto::ConsentAction::Derivatives,
+            scope: rtk_proto::ConsentScope::Space(f.space),
+            bridge: None,
+        }],
+    };
+    reported(
+        a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: 99,
+            ..narrow.clone()
+        })
+        .await,
+        Outcome::PolicyInputStale,
+    );
+    reported(
+        a.call::<ops::ConsentNarrow>(&narrow).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .derivative_narrowing(f.space, f.members[0].principal())
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let projection = api::completed(
+        b.call::<ops::ConsentList>(&ConsentRequest {
+            principal: f.members[0].principal(),
+            space: Some(f.space),
+        })
+        .await,
+    )
+    .manifest
+    .decode()
+    .unwrap();
+    assert_eq!(projection.statement.rules.len(), 2); // The initial global derivative allowance and its space restriction.
+    assert!(
+        projection
+            .statement
+            .rules
+            .iter()
+            .all(|r| r.action() == rtk_proto::ConsentAction::Derivatives)
+    );
+    reported(
+        a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: 2,
+            changes: vec![ConsentNarrowChange::ChangeDecision {
+                rule: 9,
+                decision: NarrowDecision::Ask,
+            }],
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ConsentWithdraw>(&ConsentNarrowRequest {
+            base_version: 2,
+            changes: vec![ConsentNarrowChange::WithdrawBridge {
+                target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+                    [88; 16],
+                )),
+                scope: rtk_proto::ConsentScope::Space(f.space),
+            }],
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || matches!(f.members[1].endpoint().derivative_narrowing(f.space, f.members[0].principal()).await.unwrap(), Some(p) if p.statement.version == 3)).await;
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+fn controller(
+    f: &Fixture,
+    body: rtk_proto::ControllerStatementBody,
+    both: bool,
+) -> rtk_proto::SignedControllerStatement {
+    let working = &f.working;
+    let recovery = &f.recovery;
+    let signers = if both {
+        vec![working, recovery]
+    } else {
+        vec![working]
+    };
+    rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal: f.members[0].principal(),
+            body,
+            signed_at: f.members[0].endpoint().now(),
+        },
+        &signers,
+    )
+    .unwrap()
+}
+fn statement(value: &rtk_proto::SignedControllerStatement) -> ControllerStatementRequest {
+    ControllerStatementRequest {
+        statement: Rce::new(value).unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_change_veto_revert_and_statement_types_are_guarded() {
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody as Body};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let change = controller(
+        &f,
+        Body::ControllerChange {
+            base_version: 1,
+            change: ControllerSetChange::SetThresholds {
+                use_threshold: 1,
+                change_threshold: 2,
+            },
+            proposed_at: f.members[0].endpoint().now(),
+        },
+        false,
+    );
+    let mut unsigned = change.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ControllerChange>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        b.call::<ops::ControllerChange>(&statement(&change)).await,
+        Outcome::NotAdmitted,
+    );
+    reported(
+        a.call::<ops::ControllerChange>(&statement(&change)).await,
+        Outcome::DurablyQueued,
+    );
+    let set = api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest {
+            principal: f.members[0].principal(),
+        })
+        .await,
+    );
+    assert_eq!(set.pending.len(), 1);
+    let own_veto = controller(
+        &f,
+        Body::Veto {
+            change: change.digest().unwrap(),
+        },
+        false,
+    );
+    reported(
+        a.call::<ops::ControllerVeto>(&statement(&own_veto)).await,
+        Outcome::PolicyDenied,
+    );
+    let veto = controller(
+        &f,
+        Body::Veto {
+            change: change.digest().unwrap(),
+        },
+        true,
+    );
+    let mut unsigned = veto.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ControllerVeto>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ControllerVeto>(&statement(&veto)).await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        api::completed(
+            a.call::<ops::ControllerGet>(&PrincipalRequest {
+                principal: f.members[0].principal()
+            })
+            .await
+        )
+        .pending
+        .is_empty()
+    );
+    reported(
+        a.call::<ops::ConsentLoosen>(&statement(&change)).await,
+        Outcome::Malformed,
+    );
+    let revert = controller(
+        &f,
+        Body::ControllerChange {
+            base_version: 1,
+            change: ControllerSetChange::SetThresholds {
+                use_threshold: 2,
+                change_threshold: 2,
+            },
+            proposed_at: f.members[0].endpoint().now(),
+        },
+        true,
+    );
+    let mut unsigned = revert.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ControllerRevert>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ControllerRevert>(&statement(&revert)).await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(
+        f.members[0]
+            .endpoint()
+            .controller_set()
+            .await
+            .unwrap()
+            .use_threshold(),
+        2
+    );
+    reported(
+        a.call::<ops::ControllerRevert>(&statement(&revert)).await,
+        Outcome::PolicyDenied,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_controller_mutations_require_signed_controller_authority() {
+    use rtk_proto::ControllerStatementBody as Body;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let thread = f.members[0]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let id = f.members[0]
+        .endpoint()
+        .send(rtk_sdk::Compose::new(
+            f.space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "governed derivative".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let seq = f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(id, support::WAIT)
+        .await
+        .unwrap();
+    let target = f.members[0]
+        .endpoint()
+        .history(f.space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message.seq == seq)
+        .unwrap()
+        .message;
+    let old = f.members[0]
+        .endpoint()
+        .consent_manifest(f.members[0].principal())
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let replacement = rtk_proto::ConsentManifest {
+        version: 2,
+        base_version: Some(1),
+        ..old.clone()
+    };
+    let loosen = controller(&f, Body::ConsentLoosen(replacement.clone()), true);
+    let mut unsigned = loosen.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ConsentLoosen>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        b.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
+        Outcome::NotAdmitted,
+    );
+    reported(
+        a.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
+        Outcome::CasConflict,
+    );
+    let replace = controller(
+        &f,
+        Body::ConsentReplace(rtk_proto::ConsentManifest {
+            version: 3,
+            base_version: Some(2),
+            ..old
+        }),
+        true,
+    );
+    let mut unsigned = replace.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ConsentReplace>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&statement(&replace)).await,
+        Outcome::DurablyQueued,
+    );
+    let opt = controller(
+        &f,
+        Body::BridgeOptIn {
+            target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes(
+                [91; 16],
+            )),
+            space: Some(f.space),
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_days(1)),
+        },
+        true,
+    );
+    let mut unsigned = opt.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ConsentBridgeOptIn>(&statement(&unsigned))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ConsentBridgeOptIn>(&statement(&opt)).await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(
+        f.members[0]
+            .endpoint()
+            .consent_manifest(f.members[0].principal())
+            .await
+            .unwrap()
+            .unwrap()
+            .statement
+            .version,
+        4
+    );
+    let relax = controller(
+        &f,
+        Body::DerivativeRelax {
+            target,
+            policy: Default::default(),
+        },
+        true,
+    );
+    let mut unsigned = relax.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ConsentDerivativeRelax>(&statement(&unsigned))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ConsentDerivativeRelax>(&statement(&relax))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    let answer = controller(
+        &f,
+        Body::AskAnswer {
+            proposal: rtk_types::ProposalId::from_bytes([92; 16]),
+            answer: rtk_proto::AskAnswer::Deny,
+        },
+        true,
+    );
+    let mut unsigned = answer.clone();
+    unsigned.signatures.clear();
+    reported(
+        a.call::<ops::ConsentAnswer>(&statement(&unsigned)).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::ConsentAnswer>(&statement(&answer)).await,
+        Outcome::NotFound,
+    );
+    reported(
+        a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: 4,
+            changes: vec![ConsentNarrowChange::ChangeDecision {
+                rule: 1,
+                decision: NarrowDecision::Ask,
+            }],
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let space = f.members[2]
+        .endpoint()
+        .create_space(
+            f.members[2]
+                .release_template(rtk_policy::SpaceTemplate::Team)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let invitation = f.members[2]
+        .endpoint()
+        .invite(space, f.members[0].principal())
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.members[0]
+            .endpoint()
+            .consider_invitation(invitation)
+            .await
+            .unwrap(),
+        rtk_sdk::JoinDecision::Held { .. }
+    ));
+    let proposal = f.members[0]
+        .endpoint()
+        .airlock()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.space == space)
+        .unwrap()
+        .proposal;
+    let answer = controller(
+        &f,
+        Body::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Deny,
+        },
+        true,
+    );
+    reported(
+        a.call::<ops::ConsentAnswer>(&statement(&answer)).await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        !f.members[0]
+            .endpoint()
+            .airlock()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.space == space)
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_join_offer_notifies_the_requester() {
+    let f = Fixture::new().await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let request = api::completed(
+        c.call::<ops::Join>(&JoinRequest {
+            space: f.space,
+            note: "request with a malformed offer".into(),
+            introduction: None,
+        })
+        .await,
+    )
+    .request;
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_requests(f.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.request == request)
+    })
+    .await;
+    c.close().await;
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request,
+            approve: true,
+            proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let client = f.members[2].sequencer().await.unwrap();
+    let bytes = tokio::time::timeout(support::WAIT, async {
+        loop {
+            if let Some(bytes) = client
+                .join_request(f.space, request, vec![], None, None, support::WAIT)
+                .await
+                .unwrap()
+            {
+                break bytes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rtk_sdk::JoinHandoff::Invitation(invitation) = rtk_codec::from_slice(&bytes).unwrap()
+    else {
+        panic!("approval invitation")
+    };
+    let rtk_sdk::JoinHandoff::Offer(mut offer) = f.members[2]
+        .endpoint()
+        .answer_join_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("requester consent")
+    };
+    // This is not an MLS KeyPackage. The broker transports opaque bytes; the approver must
+    // reject them and durably send the public not-admitted result to the waiting requester.
+    offer.key_package = vec![0];
+    client
+        .join_request(
+            f.space,
+            request,
+            vec![],
+            Some(rtk_codec::to_vec(&rtk_sdk::JoinHandoff::Offer(offer)).unwrap()),
+            Some(f.members[0].principal()),
+            support::WAIT,
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    let progress = f.members[0]
+        .endpoint()
+        .join_progress(request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        progress.status,
+        rtk_sdk::JoinStatus::Failed(Outcome::Malformed)
+    );
+    assert!(
+        f.members[0]
+            .endpoint()
+            .join_requests(f.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !f.members[0]
+            .endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&f.members[2].principal())
+    );
+    a.close().await;
+    c.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
+    let f = Fixture::new().await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let join = JoinRequest {
+        space: f.space,
+        note: "untrusted sealed note".into(),
+        introduction: None,
+    };
+    let first = api::completed(c.call::<ops::Join>(&join).await);
+    assert_eq!(first.state, RequestStateView::Submitted);
+    reported(
+        c.call::<ops::RequestGet>(&RequestRef {
+            space: rtk_types::SpaceId::from_bytes([93; 16]),
+            request: first.request,
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    until(async || {
+        !f.members[0]
+            .endpoint()
+            .join_requests(f.space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    reported(
+        b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request: first.request,
+            approve: false,
+            proposal: None,
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request: first.request,
+            approve: false,
+            proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    assert!(
+        f.members[0]
+            .endpoint()
+            .join_requests(f.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request: first.request,
+            approve: true,
+            proposal: None,
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    let second = api::completed(c.call::<ops::Join>(&join).await);
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .join_requests(f.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.request == second.request)
+    })
+    .await;
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request: second.request,
+            approve: true,
+            proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    a.close().await;
+    b.close().await;
+    c.close().await;
+    // Reopen the actual daemon endpoint files and create fresh Unix API servers. No old loop
+    // owns the exchange after the dispatch contexts and sessions below are released.
+    let mut f = f;
+    f.members.clear();
+    for dir in &f.dirs {
+        // BrokerClient's task set aborts on drop. Wait for those task destructors to release
+        // the exclusive keystore lock before testing startup; never bypass the lock.
+        tokio::time::timeout(support::WAIT, async {
+            let key_dir = dir.path().join("endpoint");
+            let machine = rtk_crypto::MachineId::detect().unwrap();
+            let key = rtk_crypto::MachineKey::load_or_create(&key_dir.join("machine.key")).unwrap();
+            loop {
+                match rtk_crypto::FileKeyStore::open(
+                    &key_dir.join("keys.rce"),
+                    rtk_crypto::Unlock::MachineKey(&key),
+                    &machine,
+                ) {
+                    Ok(store) => {
+                        drop(store);
+                        break;
+                    }
+                    Err(rtk_crypto::KeyStoreError::InUse) => tokio::task::yield_now().await,
+                    Err(error) => panic!("endpoint keystore after shutdown: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("old broker tasks must release the endpoint keystore");
+        let runtime = std::sync::Arc::new(
+            rtkd_core::endpoint::EndpointRuntime::open(dir.path())
+                .await
+                .unwrap(),
+        );
+        runtime.start_remote_broker(&f.address).await.unwrap();
+        support::synchronize(
+            runtime.endpoint(),
+            &f.broker_signer,
+            &f.feeds,
+            &f.dirs[0].path().join("broker/evidence.db"),
+        )
+        .await;
+        f.members.push(runtime);
+    }
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    // The retry resumes the persisted approval; it neither mints a new invitation nor
+    // requires the broker to go backwards to AwaitApproval.
+    let _ = a
+        .call::<ops::JoinApprove>(&JoinDecisionRequest {
+            request: second.request,
+            approve: true,
+            proposal: None,
+        })
+        .await;
+    let admitted = tokio::time::timeout(support::WAIT, async {
+        loop {
+            let progress = api::completed(
+                c.call::<ops::RequestGet>(&RequestRef {
+                    space: f.space,
+                    request: second.request,
+                })
+                .await,
+            );
+            assert!(
+                progress.outcome.is_none(),
+                "join validation failed: {progress:?}"
+            );
+            if progress.accepted {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        admitted.is_ok(),
+        "join stalled: requester={:?}, approver={:?}",
+        f.members[2]
+            .endpoint()
+            .join_progress(second.request)
+            .await
+            .unwrap(),
+        f.members[0]
+            .endpoint()
+            .join_progress(second.request)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        f.members[2]
+            .endpoint()
+            .space_info(f.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&f.members[2].principal())
+    );
+    a.close().await;
+    c.close().await;
+    f.close().await;
+}
