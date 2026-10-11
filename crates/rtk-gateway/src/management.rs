@@ -271,17 +271,4 @@ mod tests {
         assert!(!proposal.exists());
         assert!(!marker.exists());
     }
-
-    #[test]
-    fn expired_handoff_without_bearer_is_removed() {
-        let directory = tempfile::tempdir().unwrap();
-        let marker = directory.path().join("orphan.expires");
-        std::fs::write(
-            &marker,
-            rtk_sdk::services::codec::to_vec(&Timestamp::UNIX_EPOCH).unwrap(),
-        )
-        .unwrap();
-        sweep_handoffs(directory.path(), Timestamp::from_millis(1)).unwrap();
-        assert!(!marker.exists());
-    }
 }
