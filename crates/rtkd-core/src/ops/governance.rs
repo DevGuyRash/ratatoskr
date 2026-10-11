@@ -424,12 +424,7 @@ async fn role_write(
         )
         .await
         .map_err(domain)?;
-    let role = endpoint
-        .endpoint()
-        .role_record(input.space, input.role)
-        .await
-        .map_err(domain)?;
-    crate::api::completed(operation, role_view(role))
+    crate::api::reported(operation, Outcome::DurablyQueued, None, None)
 }
 
 async fn narrow_manifest(
