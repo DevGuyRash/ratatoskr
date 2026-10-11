@@ -187,6 +187,9 @@ pub struct UsePolicy {
     pub relay: Option<RelayPolicy>,
     pub depth: u32,
     pub budget: BudgetPolicy,
+    /// Owner-selected lifetime leakage ceiling. None selects the entropy-derived cap;
+    /// a ceiling is part of the signed policy and can only narrow on relay.
+    pub q_l: Option<u32>,
     pub expires: Timestamp,
     pub reveal: Reveal,
     pub acknowledgments: Acknowledgments,
@@ -202,6 +205,9 @@ impl UsePolicy {
             .map_err(|e| Error::policy(e.reason))?;
         if self.expires <= now || self.uses.is_empty() || self.recipients.is_empty() {
             return Err(Error::policy("expiry, uses and recipients required"));
+        }
+        if self.q_l.is_some_and(|bits| bits > defaults::Q_L_CAP_BITS) {
+            return Err(Error::bound(Param::QL));
         }
         Param::RevocationFeedFreshness
             .check(defaults::Value::Duration(self.revocation_freshness))
@@ -372,10 +378,16 @@ impl UsePolicy {
             (Some(c), Some(p)) => c <= p,
             _ => false,
         };
+        let leakage = match (child.q_l, self.q_l) {
+            (_, None) => true,
+            (Some(child), Some(parent)) => child <= parent,
+            (None, Some(_)) => false,
+        };
         if !immutable
             || !reveal
             || !relay
             || !counts
+            || !leakage
             || child.expires > self.expires
             || child.depth < self.depth
             || child.revocation_freshness > self.revocation_freshness
