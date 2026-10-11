@@ -442,6 +442,11 @@ impl crate::ops::DispatchContext {
 /// substitutes a transport success for an operation outcome. Changes wake SSE readers, which
 /// execute their authorized read again. A closed change feed ends the stream explicitly.
 pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
+// `/v1/authority-feeds` is a private ingestion route, not an authority producer. A deployment's
+// broker feed collector submits its broker-signed revocation/burn/KT snapshot here after
+// replication and on refresh. UID and per-agent token checks select the consuming endpoint;
+// `Endpoint::apply_feeds` verifies the pinned broker signature and monotonic heads. Policy
+// loosening requires fresh inputs. A protective retention hold can execute without this feed.
 
 pub trait ApiExecutor: Send + Sync + 'static {
     fn apply_authority_feeds(

@@ -136,7 +136,6 @@ fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     crate::recovery_evidence::require_ready(ctx)
 }
 fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
@@ -375,6 +374,22 @@ impl Endpoint {
                 next.kt_max_staleness = value;
             }
             let group = options.group.unwrap_or_else(|| record.group.clone());
+            let mut before_hold = record.policy.clone();
+            before_hold.generation = next.generation;
+            before_hold.retention_floor = next.retention_floor;
+            before_hold.retention_ceiling = next.retention_ceiling;
+            let protective = next == before_hold
+                && group == record.group
+                && next.retention_floor >= record.policy.retention_floor
+                && (next.retention_floor > record.policy.retention_floor
+                    || match (next.retention_ceiling, record.policy.retention_ceiling) {
+                        (Some(new), Some(old)) => new <= old,
+                        (Some(_), None) | (None, None) => true,
+                        _ => false,
+                    });
+            if !protective {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            }
             next.policy.history_none = matches!(group.history, rtk_mls::HistoryPolicy::None);
             if group.membership != record.group.membership {
                 return Err(Outcome::PolicyDenied.into());

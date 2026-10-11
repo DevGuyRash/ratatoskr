@@ -256,6 +256,42 @@ async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
     daemon.stop();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protective_legal_hold_works_before_feeds_and_loosening_stays_stale() {
+    let daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let held = completed(
+        daemon
+            .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {
+                space: up.solo.space,
+                if_generation: Generation(1),
+                floor: DurationMs::from_hours(1),
+                ceiling: None,
+            })
+            .await,
+    );
+    assert_eq!(held.generation, Generation(2));
+    let mut update: SpaceUpdateRequest =
+        serde_json::from_value(serde_json::json!({ "space": up.solo.space, "if_generation": 2 }))
+            .unwrap();
+    update.retention = RetentionClass::new(DurationMs::ZERO, None);
+    outcome(
+        daemon.call::<ops::SpaceUpdate>(&update).await,
+        Outcome::PolicyInputStale,
+    );
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::SpaceGet>(&SpaceRequest {
+                    space: up.solo.space
+                })
+                .await
+        )
+        .policy_generation,
+        Generation(2)
+    );
+}
+
 /// The fixture is its own authority producer. Submit signed inputs through the public,
 /// authenticated daemon seam; an acting endpoint cannot fabricate a fresh head itself.
 async fn fresh_authority(daemon: &Daemon) {
