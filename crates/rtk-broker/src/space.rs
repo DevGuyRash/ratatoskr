@@ -2874,7 +2874,11 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                     value.responses.insert(recipient, response);
-                    value.phase = JoinPhase::Complete;
+                    value.phase = if decline {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::Complete
+                    };
                 }
                 JoinPhase::Complete | JoinPhase::Declined => {
                     return Err(BrokerError::refused(Outcome::CasConflict));

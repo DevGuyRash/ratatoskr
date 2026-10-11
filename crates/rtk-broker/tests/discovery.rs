@@ -1427,24 +1427,105 @@ async fn join_poll_reads_while_a_writer_is_held(env: Env) {
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.visibility = Discoverability::Listed;
     policy.join_mode = JoinMode::RequestToJoin;
-    policy.card = Some(space_card(&owner_id, space, "Read polls", "no writer fence"));
-    let created: rtk_broker::wire::SpaceCreated = open_or_refusal(&owner.call(&SpaceCreate { space, epoch: 0, policy }).await).unwrap();
-    let request = rtk_types::RequestId::from_bytes([82;16]);
-    open_or_refusal::<Accepted>(&requester.call(&JoinRequestSubmit { space, request, sealed: vec![82;48], response: None, recipient: None }).await).unwrap();
-    let reply_bytes = vec![83;32];
-    open_or_refusal::<Accepted>(&owner.call(&JoinRequestSubmit { space, request, sealed: vec![], response: Some(reply_bytes.clone()), recipient: Some(requester_id.principal) }).await).unwrap();
-    async fn exercise<P: rtk_store::PrimaryStore>(primary: P, client: &mut Client, space: SpaceId, request: rtk_types::RequestId, lease: rtk_store::SequencerLease, expected: Vec<u8>) {
+    policy.card = Some(space_card(
+        &owner_id,
+        space,
+        "Read polls",
+        "no writer fence",
+    ));
+    let created: rtk_broker::wire::SpaceCreated = open_or_refusal(
+        &owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await,
+    )
+    .unwrap();
+    let request = rtk_types::RequestId::from_bytes([82; 16]);
+    open_or_refusal::<Accepted>(
+        &requester
+            .call(&JoinRequestSubmit {
+                space,
+                request,
+                sealed: vec![82; 48],
+                response: None,
+                recipient: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let reply_bytes = vec![83; 32];
+    open_or_refusal::<Accepted>(
+        &owner
+            .call(&JoinRequestSubmit {
+                space,
+                request,
+                sealed: vec![],
+                response: Some(reply_bytes.clone()),
+                recipient: Some(requester_id.principal),
+            })
+            .await,
+    )
+    .unwrap();
+    async fn exercise<P: rtk_store::PrimaryStore>(
+        primary: P,
+        client: &mut Client,
+        space: SpaceId,
+        request: rtk_types::RequestId,
+        lease: rtk_store::SequencerLease,
+        expected: Vec<u8>,
+    ) {
         let writer = primary.sequenced(space, lease).await.unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(2), client.call(&JoinRequestSubmit { space, request, sealed: vec![], response: None, recipient: None })).await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call(&JoinRequestSubmit {
+                space,
+                request,
+                sealed: vec![],
+                response: None,
+                recipient: None,
+            }),
+        )
+        .await;
         drop(writer);
-        let response: Accepted = open_or_refusal(&response.expect("a join poll must not acquire the writer session")).unwrap();
+        let response: Accepted =
+            open_or_refusal(&response.expect("a join poll must not acquire the writer session"))
+                .unwrap();
         assert_eq!(response.data, Some(expected));
     }
     let lease = rtk_store::SequencerLease::new(created.generation, broker.id);
     let stores = Stores::main(&env);
     match env.backend {
-        Backend::Sqlite => exercise(rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(), &mut requester, space, request, lease, reply_bytes).await,
-        Backend::Postgres => exercise(rtk_store_pg::PostgresPrimaryStore::from_pool(env.pg.as_ref().unwrap().pool(&stores.primary, 4)).await.unwrap(), &mut requester, space, request, lease, reply_bytes).await,
+        Backend::Sqlite => {
+            exercise(
+                rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(),
+                &mut requester,
+                space,
+                request,
+                lease,
+                reply_bytes,
+            )
+            .await
+        }
+        Backend::Postgres => {
+            exercise(
+                rtk_store_pg::PostgresPrimaryStore::from_pool(
+                    env.pg.as_ref().unwrap().pool(&stores.primary, 4),
+                )
+                .await
+                .unwrap(),
+                &mut requester,
+                space,
+                request,
+                lease,
+                reply_bytes,
+            )
+            .await
+        }
     }
-    owner.close().await; requester.close().await; broker.stop().await;
+    owner.close().await;
+    requester.close().await;
+    broker.stop().await;
 }
