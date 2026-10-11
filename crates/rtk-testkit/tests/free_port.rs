@@ -105,6 +105,37 @@ fn pending_server_ports_are_distinct_across_processes() {
     }
     // Every child is still alive and none of its future servers is listening yet.
     assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), ports.len());
+    if let Ok(range) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        && let Ok(bounds) = range
+            .split_whitespace()
+            .map(str::parse::<u16>)
+            .collect::<Result<Vec<_>, _>>()
+        && let [first, last] = bounds.as_slice()
+        && first <= last
+    {
+        let eligible =
+            (u32::from(first.saturating_sub(10_000)) + u32::from(u16::MAX - last)).min(55_536);
+        // With at least 8192 eligible ports, a 512-port window has at most 1/16 of them.
+        // Allow a quarter of the 160 samples there: ample margin for real random draws, but
+        // starting inside the client range and skipping forward clumps about half the draws
+        // at this boundary on a host with the usual 32768..60999 client range.
+        if eligible >= 8192 {
+            let start = if *last == u16::MAX {
+                10_000
+            } else {
+                u32::from(*last) + 1
+            };
+            let clumped = ports
+                .iter()
+                .filter(|&&port| (start..start + 512).contains(&u32::from(port)))
+                .count();
+            assert!(
+                clumped < ports.len() / 4,
+                "allocations clumped at the client-range boundary: {clumped}/{}",
+                ports.len()
+            );
+        }
+    }
     for (mut child, _output) in children {
         drop(child.0.stdin.take());
         assert!(child.0.wait().unwrap().success());

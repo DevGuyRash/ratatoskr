@@ -71,15 +71,22 @@ fn leased_port() -> Option<u16> {
         return None;
     }
 
+    // Randomize among eligible server ports. Starting inside the excluded client range and
+    // skipping forward would concentrate allocations at the first port after that range.
+    let candidates: Vec<u16> = (10_000..=u16::MAX)
+        .filter(|port| !(first..=last).contains(port))
+        .collect();
+    let span = candidates.len() as u32;
+    if span == 0 {
+        return None;
+    }
+
     // Do not key coordination to TMPDIR: concurrent test runners commonly use distinct
     // temporary roots while sharing the loopback network namespace.
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     let directory = std::path::Path::new("/tmp").join(format!("rtk-testkit-port-leases-{uid}"));
     std::fs::create_dir_all(&directory).ok()?;
 
-    const FIRST_SERVER_PORT: u32 = 10_000;
-    const LAST_SERVER_PORT: u32 = u16::MAX as u32;
-    let span = LAST_SERVER_PORT - FIRST_SERVER_PORT + 1;
     let mut rng = OsRng;
     let mut random = [0u8; 4];
     let offset = if rng.try_fill_bytes(&mut random).is_ok() {
@@ -88,8 +95,8 @@ fn leased_port() -> Option<u16> {
         std::process::id()
     } % span;
     for step in 0..span {
-        let port = (FIRST_SERVER_PORT + (offset + step) % span) as u16;
-        if (first..=last).contains(&port) || leases.contains_key(&port) {
+        let port = candidates[((offset + step) % span) as usize];
+        if leases.contains_key(&port) {
             continue;
         }
         let lease = match OpenOptions::new()
