@@ -47,7 +47,6 @@ struct RoleUpdate {
     space: SpaceId,
     editor: PrincipalId,
     issuer: DeviceId,
-    generation: Generation,
     issued_at: Timestamp,
     role: String,
     version: Generation,
@@ -183,11 +182,18 @@ impl Endpoint {
                 RoleMutation::ReplaceAuthority => "role:edit",
             };
             require_right(&record, principal, required)?;
-            if record.policy.generation != expected {
-                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-            }
             validate_role_fields(ctx, space, &role, &parents, expires, ctx.now)?;
             let prior = role_record(ctx, space, &role)?;
+            if matches!(mutation, RoleMutation::Create) && record.policy.generation != expected {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            if matches!(
+                mutation,
+                RoleMutation::Edit | RoleMutation::ReplaceAuthority
+            ) && prior.as_ref().is_none_or(|prior| prior.version != expected)
+            {
+                return Err(SdkError::Outcome(Outcome::CasConflict));
+            }
             let version = match mutation {
                 RoleMutation::Create if prior.is_some() => {
                     return Err(SdkError::Outcome(Outcome::CasConflict));
@@ -201,19 +207,10 @@ impl Endpoint {
             if ctx.tx.exists(kind::ROLE_PENDING, &role_key(space, &role))? {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
-            let generation = Generation(
-                record
-                    .policy
-                    .generation
-                    .0
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-            );
             let update = RoleUpdate {
                 space,
                 editor: principal,
                 issuer: ctx.inner.device,
-                generation,
                 issued_at: ctx.now,
                 role: role.clone(),
                 version,
@@ -224,7 +221,7 @@ impl Endpoint {
             };
             let signed = rtk_proto::Signed::sign(update, ctx.inner.keys.signing())?;
             Ok(AuthorityWrite {
-                generation,
+                generation: version,
                 rights: rights.clone(),
             })
             .and_then(|result| {
@@ -637,25 +634,6 @@ pub(crate) fn apply_role_update(
     };
     if let Err(error) = require_right(record, sender, required) {
         return reject_role_update(ctx, record.space, &update.role, error);
-    }
-    let expected_generation = match record.policy.generation.0.checked_add(1).map(Generation) {
-        Some(generation) => generation,
-        None => {
-            return reject_role_update(
-                ctx,
-                record.space,
-                &update.role,
-                SdkError::Outcome(Outcome::PolicyDenied),
-            );
-        }
-    };
-    if update.generation != expected_generation {
-        return reject_role_update(
-            ctx,
-            record.space,
-            &update.role,
-            SdkError::Outcome(Outcome::PolicyInputStale),
-        );
     }
     if let Err(error) = validate_role_fields(
         ctx,
