@@ -1716,6 +1716,8 @@ where
     }
     Box::pin(authority_removals(pki, &alice, &a, &ingest, &blobs)).await;
     Box::pin(slow_ingest_removal(pki, &alice, &a, &ingest, &blobs)).await;
+    #[cfg(feature = "teams")]
+    Box::pin(teams_files(pki, &alice, &a, &bob, &ingest, &blobs)).await;
     bridge_client.close().await;
     a.close().await;
     b.close().await;
@@ -1998,6 +2000,161 @@ async fn slow_ingest_removal(
     }
 }
 
+#[cfg(feature = "teams")]
+async fn teams_files(
+    pki: &sdk::Pki,
+    member: &sdk::Member,
+    client: &BrokerClient,
+    receiver: &sdk::Member,
+    parent: &rtk_bridges::ingest::Ingest,
+    blobs: &sdk::blobs::Blobs,
+) {
+    use rsa::{
+        signature::{SignatureEncoding, Signer},
+        traits::PublicKeyParts,
+    };
+    let space = Registration::open(parent.store.clone(), parent.registration)
+        .await
+        .unwrap()
+        .config()
+        .space;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::new(dir.path(), space).await;
+    let mut cfg = config(
+        52,
+        space,
+        member.principal,
+        member.device,
+        Mode::Mirror,
+        pki.now(),
+    );
+    cfg.platform = Platform::Teams;
+    let mut guards = checks(member.principal, false);
+    guards.approved_text = Some(cfg.approval_text());
+    let registration = Registration::create(
+        cfg,
+        guards,
+        &milestones(),
+        parent.store.clone(),
+        &journal,
+        pki.now(),
+    )
+    .await
+    .unwrap();
+    member
+        .endpoint
+        .register_ingest_route(rtk_sdk::IngestRoute {
+            registration: registration.config().id,
+            space,
+            thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+            verifier: parent.signer.verifying_key(),
+            source: "teams/team".into(),
+            host_operated: false,
+        })
+        .await
+        .unwrap();
+    let ingest = rtk_bridges::ingest::Ingest {
+        store: parent.store.clone(),
+        identities: rtk_bridges::identity::Identities::new(parent.store.clone()),
+        registration: registration.config().id,
+        signer: parent.signer.clone(),
+    };
+    let key = rsa::RsaPrivateKey::new(&mut rtk_crypto::SeededRng::from_u64(52), 2048).unwrap();
+    let b64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+    let keys = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
+    let verifier = rtk_bridges::ingest::Verifier::Teams(
+        rtk_bridges::ingest::TeamsKeys::from_published_keys(
+            "https://api.botframework.com".into(),
+            "bot-id".into(),
+            &keys,
+        )
+        .unwrap(),
+    );
+    let sec = pki.now().as_millis() / 1000;
+    let claims = serde_json::to_vec(&serde_json::json!({"iss":"https://api.botframework.com","aud":"bot-id","nbf":sec,"exp":sec+3600})).unwrap();
+    let jwt = format!(
+        "{}.{}",
+        b64(br#"{"alg":"RS256","kid":"provider"}"#),
+        b64(&claims)
+    );
+    let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!(
+            "Bearer {jwt}.{}",
+            b64(&signer.sign(jwt.as_bytes()).to_bytes())
+        )
+        .parse()
+        .unwrap(),
+    );
+    for rejected in [false, true] {
+        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
+        let event = verifier
+            .verify(
+                "teams/team",
+                &headers,
+                zeroize::Zeroizing::new(body),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let id = ingest
+            .accept_with_attachments(
+                &member.endpoint,
+                event,
+                "team",
+                pki.now(),
+                space,
+                &TeamsFiles,
+                blobs,
+            )
+            .await
+            .unwrap();
+        client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        let message = member.endpoint.sent_ref(id).await.unwrap();
+        sdk::eventually(&receiver.endpoint, || async {
+            receiver
+                .endpoint
+                .inbox_entry(message)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+        let body = receiver.endpoint.body(message).await.unwrap();
+        let rtk_proto::Payload::External(external) = body.payload else {
+            panic!("Teams file is not external data")
+        };
+        let parsed: rtk_bridges::ingest::InboundMessage =
+            serde_json::from_slice(&external.content).unwrap();
+        assert_eq!(parsed.text, "Teams human text");
+        if rejected {
+            assert!(body.attachments.is_empty());
+            assert_eq!(parsed.attachment_refusals.len(), 1);
+            assert_eq!(
+                parsed.attachment_refusals[0].reason,
+                Outcome::SecretUseDenied {
+                    reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter)
+                }
+            );
+        } else {
+            assert!(parsed.attachment_refusals.is_empty());
+            assert_eq!(
+                receiver
+                    .endpoint
+                    .read_attachment(message, 0, 1024, blobs)
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                b"attachment"
+            );
+        }
+    }
+}
+
 struct DelayedFiles {
     started: tokio::sync::Notify,
     released: tokio::sync::watch::Receiver<bool>,
@@ -2016,6 +2173,24 @@ impl rtk_bridges::ingest::AttachmentSource for DelayedFiles {
             .await
             .map_err(|_| rtk_bridges::Error(Outcome::TargetUnavailable))?;
         Ok(zeroize::Zeroizing::new(b"attachment".to_vec()))
+    }
+}
+#[cfg(feature = "teams")]
+struct TeamsFiles;
+#[cfg(feature = "teams")]
+impl rtk_bridges::ingest::AttachmentSource for TeamsFiles {
+    async fn fetch(
+        &self,
+        file: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        if file.url.starts_with("https://sharepoint.example.test/") {
+            Err(Outcome::SecretUseDenied {
+                reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+            }
+            .into())
+        } else {
+            Ok(zeroize::Zeroizing::new(b"attachment".to_vec()))
+        }
     }
 }
 #[tokio::test]
