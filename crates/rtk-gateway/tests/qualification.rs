@@ -290,11 +290,16 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         .await
         .unwrap();
     auth.register(
-        operator_registration,
+        operator_registration.clone(),
         CapabilityToken::from_bytes(operator_token.0.clone()).unwrap(),
     )
     .await
     .unwrap();
+    let legacy_key = [
+        b"delegate/".as_slice(),
+        rtk_crypto::sha256(&operator_token.0).as_slice(),
+    ]
+    .concat();
     let delegate_endpoint = member.endpoint.delegate(rtk_sdk::DelegateContext::new(
         operator_revoked,
         CapabilityToken::from_bytes(operator_token.0).unwrap(),
@@ -307,6 +312,47 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         .await
         .unwrap();
     auth.revoke(operator_revoked).await.unwrap();
+    // Restore the original registration format from the pre-fix implementation. It did not
+    // distinguish operator revocation from demotion, so requalification must retain its hold.
+    #[derive(serde::Serialize)]
+    struct PriorRegistration {
+        principal: PrincipalId,
+        holder: rtk_crypto::VerifyingKey,
+        signature_key: Option<[u8; 32]>,
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        assistant: Option<Assistant>,
+        services: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct PriorRecord {
+        registration: PriorRegistration,
+        revoked: bool,
+    }
+    let prior = rtk_codec::to_vec(&PriorRecord {
+        registration: PriorRegistration {
+            principal: operator_registration.principal,
+            holder: operator_registration.holder,
+            signature_key: operator_registration.signature_key,
+            space,
+            thread,
+            assistant: operator_registration.assistant,
+            services: operator_registration.services,
+        },
+        revoked: true,
+    })
+    .unwrap();
+    rtk_store::EndpointStore::open(dir.path().join("auth.db"))
+        .unwrap()
+        .with_txn(|tx| {
+            tx.execute(
+                "UPDATE endpoint_kv SET value=?1 WHERE key=?2",
+                rusqlite::params![prior, legacy_key],
+            )
+            .map_err(|_| rtk_store::StoreError::Refused(Outcome::Failed))?;
+            Ok(())
+        })
+        .unwrap();
     clock.advance(DurationMs::from_secs(1));
     classification
         .record(

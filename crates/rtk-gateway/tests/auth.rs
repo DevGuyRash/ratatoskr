@@ -9,6 +9,110 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn original_registry_rows_keep_live_credentials_and_revocation_after_restart() {
+    #[derive(serde::Serialize)]
+    struct PriorRegistration {
+        principal: PrincipalId,
+        holder: rtk_crypto::VerifyingKey,
+        signature_key: Option<[u8; 32]>,
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        assistant: Option<Assistant>,
+        services: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct PriorRecord {
+        registration: PriorRegistration,
+        revoked: bool,
+    }
+    let pki = common::system_pki();
+    let member = common::Member::enroll(&pki, 920, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("auth.db");
+    let store = rtk_store::EndpointStore::open(&path).unwrap();
+    let mut credentials = Vec::new();
+    for (principal, revoked) in [
+        (PrincipalId::from_bytes([101; 16]), false),
+        (PrincipalId::from_bytes([102; 16]), true),
+    ] {
+        let token = member
+            .endpoint
+            .grant_capability(
+                space,
+                member.endpoint.device_key(),
+                [Right::new("read").unwrap()].into(),
+                DurationMs::from_mins(10),
+            )
+            .await
+            .unwrap();
+        let key = [
+            b"delegate/".as_slice(),
+            rtk_crypto::sha256(&token.0).as_slice(),
+        ]
+        .concat();
+        let record = rtk_codec::to_vec(&PriorRecord {
+            registration: PriorRegistration {
+                principal,
+                holder: member.endpoint.device_key(),
+                signature_key: None,
+                space,
+                thread,
+                assistant: None,
+                services: vec!["original configured service".into()],
+            },
+            revoked,
+        })
+        .unwrap();
+        store
+            .with_txn(|tx| {
+                tx.execute(
+                    "INSERT INTO endpoint_kv(key,value) VALUES(?1,?2)",
+                    rusqlite::params![key, record],
+                )
+                .map_err(|_| rtk_store::StoreError::Refused(Outcome::Failed))?;
+                Ok(())
+            })
+            .unwrap();
+        credentials.push((principal, revoked, token.0));
+    }
+    drop(store);
+    let auth = AuthStore::new(
+        rtk_store::EndpointStore::open(&path).unwrap(),
+        pki.pool.clone(),
+        member.endpoint.clone(),
+    );
+    assert_eq!(auth.registrations().await.unwrap().len(), 1);
+    for (principal, revoked, token) in credentials {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token))
+                .parse()
+                .unwrap(),
+        );
+        let result = auth
+            .authenticate(
+                http::Method::POST,
+                "https://gateway.invalid/mcp".parse().unwrap(),
+                headers,
+                Zeroizing::new(Vec::new()),
+            )
+            .await;
+        if revoked {
+            assert_eq!(result.err().unwrap().outcome(), Outcome::PolicyDenied);
+        } else {
+            assert_eq!(result.unwrap().registration.principal, principal);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task_credentials_can_rotate_past_the_live_registration_bound() {
     use rtk_env::{Clock, ManualClock};
     use std::sync::Arc;
@@ -30,7 +134,12 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
         member.endpoint.clone(),
     );
     for index in 0..4097u128 {
-        let lifetime = DurationMs::from_millis(1);
+        member
+            .endpoint
+            .apply_feeds(pki.feeds(index as u64 + 2))
+            .await
+            .unwrap();
+        let lifetime = DurationMs::from_secs(1);
         let token = member
             .endpoint
             .grant_capability(
@@ -56,7 +165,7 @@ async fn task_credentials_can_rotate_past_the_live_registration_bound() {
         )
         .await
         .unwrap();
-        clock.advance(DurationMs::from_millis(2));
+        clock.advance(lifetime);
     }
     assert!(auth.registrations().await.unwrap().is_empty());
     let token = member

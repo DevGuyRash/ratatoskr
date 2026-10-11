@@ -41,11 +41,62 @@ struct Record {
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
-    /// requalification. Older records predate this distinction and default to a demotion hold.
+    /// requalification. Revocations in the original format have no cause and remain held.
     #[serde(default)]
     operator_revoked: bool,
     #[serde(default)]
     revoked_at: Option<Timestamp>,
+}
+// The original durable RCE layout. RCE checks field counts, so serde defaults alone cannot
+// read these rows after adding expiry and revocation metadata.
+#[derive(Deserialize, Serialize)]
+struct LegacyRegistration {
+    principal: PrincipalId,
+    holder: VerifyingKey,
+    signature_key: Option<[u8; 32]>,
+    space: SpaceId,
+    thread: ThreadId,
+    assistant: Option<Assistant>,
+    services: Vec<String>,
+}
+#[derive(Deserialize, Serialize)]
+struct LegacyRecord {
+    registration: LegacyRegistration,
+    revoked: bool,
+}
+fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
+    if let Ok(record) = codec::from_slice(bytes) {
+        return Ok(record);
+    }
+    let old: LegacyRecord =
+        codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+    Ok(Record {
+        registration: DelegateRegistration {
+            principal: old.registration.principal,
+            holder: old.registration.holder,
+            signature_key: old.registration.signature_key,
+            space: old.registration.space,
+            thread: old.registration.thread,
+            assistant: old.registration.assistant,
+            services: old.registration.services,
+            expires: None,
+        },
+        revoked: old.revoked,
+        operator_revoked: old.revoked,
+        revoked_at: None,
+    })
+}
+fn get_record(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+) -> std::result::Result<Option<Record>, StoreError> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM endpoint_kv WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(store_error)?;
+    bytes.map(|bytes| decode_record(&bytes)).transpose()
 }
 #[derive(Clone)]
 pub struct AuthStore {
@@ -116,8 +167,7 @@ fn sweep_records(
             .map_err(store_error)?
     };
     for (key, bytes) in records {
-        let record: Record =
-            codec::from_slice(&bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+        let record = decode_record(&bytes)?;
         let demotion_tombstone_expired = record.revoked
             && !record.operator_revoked
             && record.revoked_at.is_some_and(|at| {
@@ -243,7 +293,7 @@ impl AuthStore {
                     {
                         return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
                     }
-                    if let Some(old) = get::<Record>(tx, &key)? {
+                    if let Some(old) = get_record(tx, &key)? {
                         return if !old.revoked && old.registration == registration {
                             Ok(())
                         } else {
@@ -261,8 +311,7 @@ impl AuthStore {
                         .map_err(store_error)?;
                     let mut count = 0usize;
                     for bytes in rows {
-                        let record: Record = codec::from_slice(&bytes.map_err(store_error)?)
-                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        let record = decode_record(&bytes.map_err(store_error)?)?;
                         if !record.revoked
                             && !record
                                 .registration
@@ -350,8 +399,7 @@ impl AuthStore {
                                 |row| row.get::<_, Vec<u8>>(0)
                             ).map_err(store_error)?;
                             for bytes in rows {
-                                let registration: Record = codec::from_slice(&bytes.map_err(store_error)?)
-                                    .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                                let registration = decode_record(&bytes.map_err(store_error)?)?;
                                 if registration.registration.assistant.as_ref() == Some(&record.assistant)
                                     && !registration.operator_revoked
                                 {
@@ -413,8 +461,7 @@ impl AuthStore {
                         .map_err(store_error)?;
                     for row in rows {
                         let (key, bytes) = row.map_err(store_error)?;
-                        let mut record: Record = codec::from_slice(&bytes)
-                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        let mut record = decode_record(&bytes)?;
                         if record.registration.principal == principal {
                             record.revoked = true;
                             record.revoked_at = Some(now);
@@ -448,8 +495,8 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     let now = clock.now();
-                    let record: Record =
-                        get(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+                    let record =
+                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
                     if record.revoked
                         || record
                             .registration
@@ -502,8 +549,8 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     let now = clock.now();
-                    let record: Record =
-                        get(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+                    let record =
+                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
                     if record.revoked {
                         return Err(StoreError::Refused(Outcome::PolicyDenied));
                     }
@@ -616,8 +663,7 @@ impl AuthStore {
                             .map_err(store_error)?
                     };
                     for (key, bytes) in records {
-                        let mut record: Record = codec::from_slice(&bytes)
-                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        let mut record = decode_record(&bytes)?;
                         if record.registration.principal == principal {
                             record.revoked = true;
                             record.operator_revoked = true;
@@ -653,8 +699,7 @@ impl AuthStore {
                         .map_err(store_error)?;
                     let mut result = Vec::new();
                     for bytes in rows {
-                        let record: Record = codec::from_slice(&bytes.map_err(store_error)?)
-                            .map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+                        let record = decode_record(&bytes.map_err(store_error)?)?;
                         if !record.revoked {
                             result.push(record.registration);
                         }
@@ -696,7 +741,7 @@ impl AuthStore {
                         let value = candidate.strip_prefix("Bearer ").unwrap_or(&candidate);
                         if let Ok(bytes) = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()) {
                             let bytes = Zeroizing::new(bytes);
-                            if let Some(record) = get::<Record>(tx, &credential_key(&bytes))?
+                            if let Some(record) = get_record(tx, &credential_key(&bytes))?
                                 && record.registration.signature_key.is_none()
                             {
                                 principals.insert(record.registration.principal);
