@@ -21,6 +21,54 @@ use rtk_types::{
     WakeLevel,
 };
 
+#[tokio::test]
+async fn an_own_request_capability_cannot_add_rights_the_requester_does_not_hold() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 499, PrincipalKind::Agent).await;
+    let space = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    assert!(
+        member
+            .endpoint
+            .request_capability(space, "send".into(), DurationMs::from_mins(5))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        member
+            .endpoint
+            .request_capability(space, "declassify".into(), DurationMs::from_mins(5))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        member
+            .endpoint
+            .issue_grant(
+                space,
+                member.principal,
+                member.endpoint.device_key(),
+                BTreeSet::from([Right::new("send").unwrap()]),
+                member
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_mins(5)),
+                None,
+                None
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "self authorization does not grant the administrative grant-issuing right"
+    );
+}
+
 /// A forged result from the raw device: it claims to complete `request` in `space` at
 /// generation 1.
 fn forged_result(

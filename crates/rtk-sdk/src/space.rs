@@ -1085,6 +1085,35 @@ impl Endpoint {
         })
         .await
     }
+
+    /// Authorize this device's own request in a space whose issuer it holds. This does not
+    /// issue authority to another principal: the token is limited to rights this requester
+    /// already holds and remains subject to the receiver's current authority intersection.
+    pub async fn request_capability(
+        &self,
+        space: SpaceId,
+        operation: String,
+        lifetime: DurationMs,
+    ) -> Result<rtk_proto::CapabilityRef> {
+        let rights = self
+            .run(move |ctx| {
+                let record = load(ctx.tx, space)?;
+                let principal = ctx.principal()?;
+                let descriptor = ctx.inner.registry.resolve(&operation);
+                if record.policy.creator != principal
+                    || !descriptor
+                        .required_rights
+                        .iter()
+                        .all(|right| record.policy.holds(principal, right.as_str()))
+                {
+                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                Ok(descriptor.required_rights)
+            })
+            .await?;
+        self.grant_capability(space, self.device_key(), rights, lifetime)
+            .await
+    }
 }
 
 /// What changed in a space's membership since this device last acknowledged it.
