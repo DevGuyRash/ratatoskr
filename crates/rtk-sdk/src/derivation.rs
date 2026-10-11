@@ -236,7 +236,7 @@ pub(crate) fn seed_fork(
         let carrier = if manifest.declassified {
             let intent = Signed::sign(
                 rtk_proto::DisclosureIntent {
-                    ledger_id: rtk_types::LedgerId::from_bytes(ctx.random()),
+                    ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
                     attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
                     space: source,
                     object: DisclosedObject::Space,
