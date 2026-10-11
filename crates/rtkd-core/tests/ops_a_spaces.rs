@@ -101,6 +101,45 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
 }
 
 #[tokio::test]
+async fn a_space_created_after_up_is_published_to_the_running_broker() {
+    let daemon = Daemon::start().await;
+    daemon.up().await;
+    let space = completed(daemon.call::<SpaceCreate>(&solo()).await).space;
+    let fixture: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let mut input = fixture["message.send"].clone();
+    input["space"] = serde_json::json!(space);
+    input["text"] = "created after broker attachment".into();
+    input["idempotency_key"] = serde_json::json!(rtk_types::RequestId::from_bytes([139; 16]));
+    let request: MessageSendRequest = serde_json::from_value(input).unwrap();
+    outcome(
+        daemon.call::<MessageSend>(&request).await,
+        Outcome::DurablyQueued,
+    );
+    let search = SearchRequest {
+        space: Some(space),
+        query: request.text.clone(),
+        page: page(Some(space), 10),
+    };
+    let message = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(message) = completed(daemon.call::<MessageSearch>(&search).await)
+                .items
+                .into_iter()
+                .next()
+            {
+                break message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a newly created space is sequenced without another up or restart");
+    assert_eq!(message.text.as_deref(), Some(request.text.as_str()));
+    assert_eq!(message.message.space, space);
+}
+
+#[tokio::test]
 async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutation() {
     let daemon = Daemon::start().await;
     daemon.up().await;

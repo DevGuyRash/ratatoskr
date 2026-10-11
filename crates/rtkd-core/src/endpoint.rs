@@ -287,6 +287,24 @@ impl EndpointRuntime {
         self.device
     }
 
+    /// Publish a newly created local space when this daemon already has a broker session.
+    /// Offline creation remains local; `up` publishes those spaces on the next attachment.
+    pub async fn publish_space(&self, space: rtk_types::SpaceId) -> Result<()> {
+        let session = self.broker.lock().await;
+        if let Some(session) = session.as_ref() {
+            self.endpoint
+                .publish_space(&session.client, space)
+                .await
+                .map_err(|error| assembly(error, "new space publication"))?;
+            session
+                .client
+                .register_endpoint_state()
+                .await
+                .map_err(domain)?;
+        }
+        Ok(())
+    }
+
     /// Public local enrollment trust for a broker role; no endpoint key material is shared.
     pub async fn broker_anchor(&self) -> Result<rtk_sdk::local_broker::TrustAnchor> {
         let identity = self.endpoint.identity().await.map_err(domain)?;
