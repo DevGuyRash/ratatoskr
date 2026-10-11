@@ -556,9 +556,8 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
-                        // A live replacement is also a notice. Cancellation uses an expired,
-                        // empty payload, so it removes the old pin without creating another.
-                        if notice.expiry > ctx.now && record.policy.holds(sender, "notice:post") {
+                        // Cancellation is encoded by an empty payload, independent of clock skew.
+                        if !notice.text.is_empty() && record.policy.holds(sender, "notice:post") {
                             ctx.tx.put_with_secret(
                                 kind::NOTICE,
                                 &seq_key(record.space, message.seq),

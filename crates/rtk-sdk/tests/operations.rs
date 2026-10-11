@@ -447,6 +447,41 @@ async fn introductions_obey_contact_consent_and_remain_in_the_airlock_until_burn
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notice_cancellation_is_independent_of_the_receivers_clock() {
+    let p = Pair::direct(8510).await;
+    let expiry = p.pki.now().saturating_add(DurationMs::from_hours(1));
+    let id = p
+        .alice
+        .endpoint
+        .post_notice(
+            p.space,
+            p.thread,
+            "maintenance".into(),
+            "space".into(),
+            expiry,
+        )
+        .await
+        .unwrap();
+    let pinned = p.delivered(&p.alice, id, &p.bob).await;
+    // This is the cancellation payload observed by an endpoint whose clock lags the sender.
+    let id = p
+        .alice
+        .endpoint
+        .post_notice_superseding(
+            p.space,
+            p.thread,
+            String::new(),
+            "space".into(),
+            expiry,
+            pinned,
+        )
+        .await
+        .unwrap();
+    p.delivered(&p.alice, id, &p.bob).await;
+    assert!(p.bob.endpoint.notices(p.space).await.unwrap().is_empty());
+    p.close().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fabricated_quote_is_refused_before_a_validated_receipt() {
