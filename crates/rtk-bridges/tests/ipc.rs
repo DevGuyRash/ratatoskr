@@ -514,6 +514,166 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
 
 #[cfg(feature = "openpgp")]
 struct MailJournal<'a>(rtk_bridges::registration::EndpointPublisher<'a>);
+
+#[cfg(feature = "openpgp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
+    use rtk_bridges::{registration::*, store::BridgeStore};
+    let pki = sdk::system_pki();
+    let member = sdk::Member::enroll(&pki, 9401, rtk_proto::PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let client = rtk_sdk::BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(sdk::WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
+        pki.pool.clone(),
+    );
+    let mut rng = SeededRng::from_u64(9402);
+    let signer = Arc::new(SigningKey::generate(&mut rng, KeyClass::Device));
+    let config = Config {
+        id: RegistrationId::from_bytes([94; 16]),
+        generation: Generation(1),
+        space,
+        registrant: member.principal,
+        device: member.device,
+        platform: Platform::Email,
+        mode: Mode::Mirror,
+        credential: Some(SecretHandleId::from_bytes([9; 16])),
+        destination_name: "Bridge mailbox".into(),
+        namespace: "bridge@example.test".into(),
+        target: "human@example.test".into(),
+        placement: rtk_labels::inventory::Placement::EndpointLocal,
+        expires: pki.now().saturating_add(DurationMs::from_hours(1)),
+    };
+    let mut evidence = rtk_bridges::platform::Milestones::default();
+    for stage in [
+        rtk_bridges::platform::Stage::NotifyEgress,
+        rtk_bridges::platform::Stage::IngestMirror,
+    ] {
+        evidence
+            .record(rtk_bridges::platform::Milestone {
+                platform: Platform::Email,
+                stage,
+                test_record: "mail native attachment fixture".into(),
+                at: pki.now(),
+            })
+            .unwrap();
+    }
+    let checks = RegistrationChecks {
+        caller: member.principal,
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        approved_text: Some(config.approval_text()),
+        locked: false,
+        private_repository: true,
+    };
+    let registration = Registration::create(
+        config,
+        checks,
+        &evidence,
+        store.clone(),
+        &MailJournal(EndpointPublisher {
+            endpoint: &member.endpoint,
+            client: &client,
+        }),
+        pki.now(),
+    )
+    .await
+    .unwrap();
+    member
+        .endpoint
+        .register_ingest_route(rtk_sdk::IngestRoute {
+            registration: registration.config().id,
+            space,
+            thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+            verifier: signer.verifying_key(),
+            source: "email/bridge@example.test".into(),
+            host_operated: false,
+        })
+        .await
+        .unwrap();
+    let ingest = rtk_bridges::ingest::Ingest {
+        store: store.clone(),
+        identities: rtk_bridges::identity::Identities::new(store),
+        registration: registration.config().id,
+        signer,
+    };
+    let mime = b"From: human@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n--parts\r\nContent-Type: text/plain\r\n\r\nmail text survives\r\n--parts\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=plan.txt\r\n\r\nfile bytes\r\n--parts--\r\n";
+    let request = rtk_custodian::adapter::platform::Request::Mailbox {
+        mailbox: "INBOX".into(),
+        after_uid: 0,
+        uid_validity: Some(42),
+        idle: false,
+    };
+    let (_fixture, transport, server) = bound_fixture("email", vec![(request, serde_json::json!({"uid":1,"uid_validity":42,"mail":data_encoding::BASE64.encode(mime)}))]).await;
+    let event = transport
+        .receive_mail(
+            SecretHandleId::from_bytes([9; 16]),
+            "INBOX".into(),
+            0,
+            Some(42),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let id = ingest
+        .accept_mail(
+            &member.endpoint,
+            event,
+            space,
+            pki.now(),
+            &UnavailableMailBlobs,
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let message = member.endpoint.sent_ref(id).await.unwrap();
+    let body = member.endpoint.body(message).await.unwrap();
+    assert!(body.attachments.is_empty());
+    let rtk_proto::Payload::External(external) = body.payload else {
+        panic!("mail is not external data")
+    };
+    let parsed: rtk_bridges::ingest::InboundMessage =
+        serde_json::from_slice(&external.content).unwrap();
+    assert_eq!(parsed.text.trim(), "mail text survives");
+    assert_eq!(parsed.attachment_refusals.len(), 1);
+    assert_eq!(
+        parsed.attachment_refusals[0].reason,
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        parsed.account.user,
+        rtk_bridges::email::UNAUTHENTICATED_SENDER
+    );
+    server.await.unwrap();
+    client.close().await;
+}
+
+#[cfg(feature = "openpgp")]
+struct UnavailableMailBlobs;
+#[cfg(feature = "openpgp")]
+impl rtk_sdk::BlobTransport for UnavailableMailBlobs {
+    async fn put(&self, _: SpaceId, _: [u8; 32], _: u32, _: Vec<u8>) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
+        Err(Outcome::TargetUnavailable.into())
+    }
+}
 #[cfg(feature = "openpgp")]
 impl rtk_webhooks::registration::RegistrationJournal for MailJournal<'_> {
     async fn declare(&self, payload: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
@@ -562,7 +722,12 @@ async fn bound_fixture(
         rtk_net::Origin::parse("https://api.example.test").unwrap(),
         rtk_custodian::adapter::platform::Profile {
             platform: platform.into(),
-            account: "account".into(),
+            account: if platform == "email" {
+                "bridge@example.test"
+            } else {
+                "account"
+            }
+            .into(),
             gateway: "https://github.com".into(),
             gateway_pin: [0; 32],
         },
