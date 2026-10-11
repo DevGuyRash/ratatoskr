@@ -54,6 +54,7 @@ pub struct ApiCaller {
 tokio::task_local! {
     /// Authenticated caller retained across an executor's asynchronous operation.
     pub(crate) static CALLER: ApiCaller;
+    pub(crate) static TRANSFER_SCOPE: [u8; 32];
 }
 
 /// Bootstrap the first local client's token over an inherited private pipe. Both the caller
@@ -244,7 +245,7 @@ fn one_header<'a>(
 fn authorize<E>(
     state: &Connection<E>,
     headers: &HeaderMap,
-) -> std::result::Result<ApiCaller, StatusCode> {
+) -> std::result::Result<(ApiCaller, [u8; 32]), StatusCode> {
     let authorization = one_header(headers, "authorization")?;
     if let Some(guard) = &state.guard {
         guard
@@ -283,11 +284,22 @@ fn authorize<E>(
             Some(crate::frontend::classify_frontend(source).map_err(|_| StatusCode::FORBIDDEN)?)
         }
     };
-    Ok(ApiCaller {
+    let caller = ApiCaller {
         uid: state.shared.uid,
         token,
         frontend,
-    })
+    };
+    // The token's registry ID may be reused after a restart. Bind staging to the actual
+    // authenticated credential without retaining it; scheme capitalization is immaterial.
+    let credential = authorization
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .get(7..)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let encoded = zeroize::Zeroizing::new(
+        [caller.uid.to_be_bytes().as_slice(), credential.as_bytes()].concat(),
+    );
+    let scope = rtk_crypto::sha256(&encoded);
+    Ok((caller, scope))
 }
 async fn document<E: ApiExecutor>(
     State(state): State<Connection<E>>,
@@ -349,13 +361,17 @@ fn json_response(value: Value) -> Response {
 }
 async fn execute<E: ApiExecutor>(
     state: &Connection<E>,
-    caller: ApiCaller,
+    caller: (ApiCaller, [u8; 32]),
     request: rtk_api::Request,
 ) -> Result<Value> {
     let id = request.operation();
+    let (caller, scope) = caller;
     let result = tokio::time::timeout(
         REQUEST_DEADLINE,
-        CALLER.scope(caller, state.shared.executor.execute(caller, request)),
+        CALLER.scope(
+            caller,
+            TRANSFER_SCOPE.scope(scope, state.shared.executor.execute(caller, request)),
+        ),
     )
     .await;
     let value = match result {
@@ -419,7 +435,7 @@ async fn operation<E: ApiExecutor>(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     // A token may have been revoked while a slow client was uploading its body.
-    if !state.shared.tokens.is_active(caller.token) {
+    if !state.shared.tokens.is_active(caller.0.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let changes = state.shared.executor.changes();
@@ -442,7 +458,7 @@ async fn operation<E: ApiExecutor>(
                 tokio::select! {
                     _ = state.shared.shutdown.cancelled() => Ok(None),
                     changed = changes.changed() => {
-                        if changed.is_err() { Ok(None) } else if state.shared.tokens.is_active(caller.token) {
+                        if changed.is_err() { Ok(None) } else if state.shared.tokens.is_active(caller.0.token) {
                             match spec.decode_request(&arguments) {
                                 Ok(request) => execute(&state, caller, request).await.map(Some),
                                 Err(_) => Err(Error::malformed("SSE request contract")),
@@ -450,7 +466,7 @@ async fn operation<E: ApiExecutor>(
                         } else { Ok(None) }
                     },
                     _ = tokio::time::sleep(STREAM_HEARTBEAT) => {
-                        if state.shared.tokens.is_active(caller.token) {
+                        if state.shared.tokens.is_active(caller.0.token) {
                             return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, caller, false)));
                         }
                         Ok(None)

@@ -127,6 +127,45 @@ async fn transfer_ids_are_scoped_by_authenticated_token_and_missing_resumes_are_
 }
 
 #[tokio::test]
+async fn a_new_registry_token_cannot_inherit_an_upload_from_the_same_numeric_id() {
+    let state = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::open(state.path())
+            .await
+            .unwrap(),
+    );
+    let first = Api::start(state.path(), runtime.clone()).await;
+    let upload = TransferId([22; 16]);
+    completed(
+        first
+            .call::<ops::BlobWrite>(&BlobWriteRequest {
+                upload,
+                offset: 0,
+                data: b"first credential".to_vec(),
+                complete: true,
+            })
+            .await,
+    );
+    first.close().await;
+    // Both registries mint token ID 1, but their authenticated credentials differ.
+    let next = Api::start(state.path(), runtime).await;
+    refused(
+        next.call::<ops::BlobRead>(&BlobReadRequest {
+            upload,
+            offset: 0,
+            length: 1,
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    refused(
+        next.call::<ops::BlobRemove>(&BlobRequest { upload }).await,
+        Outcome::NotFound,
+    );
+    next.close().await;
+}
+
+#[tokio::test]
 async fn expired_abandoned_uploads_are_swept_and_transfer_limits_are_permanent_bounds() {
     let state = tempfile::tempdir().unwrap();
     let runtime = Arc::new(

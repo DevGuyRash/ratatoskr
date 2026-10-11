@@ -27,11 +27,9 @@ fn hex(id: TransferId) -> String {
 }
 
 fn namespace(context: &DispatchContext) -> Result<PathBuf> {
-    let caller = crate::api::CALLER
-        .try_with(|caller| *caller)
+    let digest = crate::api::TRANSFER_SCOPE
+        .try_with(|scope| *scope)
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "authenticated transfer caller"))?;
-    // TokenId is non-secret. Include the OS account as well as the per-client identity.
-    let digest = rtk_crypto::sha256(format!("{}:{:?}", caller.uid, caller.token).as_bytes());
     let owner: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(context.state_dir.join("transfers").join(owner))
 }
