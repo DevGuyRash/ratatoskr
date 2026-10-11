@@ -287,6 +287,7 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp) {
         high_value: false,
         require_charged: false,
         require_attested: false,
+        q_l: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -428,7 +429,8 @@ fn import_metadata(up: &UpResult) -> SecretMetadataInput {
     metadata["display_name"] = "direct import regression".into();
     metadata["origin"] = "import".into();
     metadata["value_len"] = 32.into();
-    metadata["policy"]["q_l"] = serde_json::Value::Null;
+    metadata["declared_entropy_bits"] = 128.into();
+    metadata["policy"]["q_l"] = serde_json::json!(16);
     metadata["policy"]["budget"] = serde_json::json!({"mode":"none"});
     metadata["policy"]["require_charged"] = false.into();
     metadata["policy"]["acknowledgments"] = serde_json::json!(["acknowledged: reveal-equivalent"]);
@@ -519,7 +521,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
 }
 
 #[tokio::test]
-async fn import_preparation_refuses_unrepresentable_policy_and_recipient_intent() {
+async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let Reply::Completed { result: up } = daemon
@@ -539,19 +541,18 @@ async fn import_preparation_refuses_unrepresentable_policy_and_recipient_intent(
     };
     let base = import_metadata(&up);
     let mut input = base.clone();
-    input.policy.q_l = Some(16);
-    let response = daemon
+    input.policy.q_l = Some(defaults::Q_L_CAP_BITS + 1);
+    let error = daemon
         .client
         .call::<ops::SecretPut>(&SecretPutRequest { metadata: input }, DEADLINE)
         .await
-        .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
-            ..
+        .unwrap_err();
+    assert_eq!(
+        error.outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
         }
-    ));
+    );
     let mut input = base;
     input.recipients.clear();
     let response = daemon

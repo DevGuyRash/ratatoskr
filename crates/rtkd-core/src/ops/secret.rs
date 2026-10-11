@@ -261,7 +261,6 @@ fn policy_from_input(
     if !input.policy.bound_uses.is_empty()
         || !input.policy.veiled_uses.is_empty()
         || input.policy.adapter_domain.is_some()
-        || input.policy.q_l.is_some()
     {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
@@ -440,6 +439,7 @@ fn policy_from_input(
         high_value: input.policy.high_value,
         require_charged: input.policy.require_charged,
         require_attested: input.policy.require_attested,
+        q_l: input.policy.q_l,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     };
     policy.validate(now).map_err(domain)?;
