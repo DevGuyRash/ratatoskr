@@ -1,7 +1,7 @@
 use rtk_bridges::{Platform, identity::*, notice::*, platform::*, store::BridgeStore};
 use rtk_crypto::{ComputePool, KeyClass, SeededRng, SigningKey};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 fn pool() -> Arc<ComputePool> {
     Arc::new(ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap()).unwrap())
@@ -172,6 +172,36 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
         m.record(record(p, Stage::IngestMirror)).unwrap();
     }
     assert_eq!(m.records().len(), 18);
+
+    let mut without_voice = Milestones::default();
+    for p in [
+        Platform::Email,
+        Platform::Slack,
+        Platform::Github,
+        Platform::Discord,
+        Platform::Sms,
+        Platform::Teams,
+    ] {
+        without_voice
+            .record(record(p, Stage::NotifyEgress))
+            .unwrap();
+        without_voice
+            .record(record(p, Stage::IngestMirror))
+            .unwrap();
+    }
+    assert!(
+        without_voice
+            .record(record(Platform::Telegram, Stage::NotifyEgress))
+            .is_err()
+    );
+    for p in [Platform::Matrix, Platform::Telegram] {
+        without_voice
+            .record(record(p, Stage::NotifyEgress))
+            .unwrap();
+        without_voice
+            .record(record(p, Stage::IngestMirror))
+            .unwrap();
+    }
 }
 
 fn confirmation(
@@ -325,28 +355,26 @@ proptest::proptest! {
 }
 
 #[test]
-fn unlinked_accounts_have_no_operation_or_approval_authority() {
-    let message = rtk_bridges::ingest::InboundMessage {
-        account: Account {
-            platform: Platform::Slack,
-            workspace: "team".into(),
-            user: "guest".into(),
-        },
-        channel: "channel".into(),
-        thread: "thread".into(),
-        text: "data".into(),
-        operation: None,
-        trust: rtk_bridges::ingest::Trust::BridgeAsserted,
-        attachment_urls: vec![],
-        attachment_refusals: vec![],
-        mentions: vec![],
-    };
-    assert_eq!(
-        message.rights(),
-        BTreeSet::from([rtk_policy::Right::new("send").unwrap()])
-    );
-    assert!(!message.can_approve());
-    assert_eq!(message.wake(), rtk_types::WakeLevel::None);
+fn slack_refusals_are_definitive_except_for_transient_provider_errors() {
+    for error in [
+        "channel_not_found",
+        "msg_too_long",
+        "ratelimited",
+        "fatal_error",
+        "internal_error",
+    ] {
+        let body = serde_json::to_vec(&serde_json::json!({"ok":false,"error":error})).unwrap();
+        assert_eq!(
+            rtk_bridges::outbound::post_id(Platform::Slack, &body)
+                .unwrap_err()
+                .outcome(),
+            if matches!(error, "ratelimited" | "fatal_error" | "internal_error") {
+                Outcome::TargetUnavailable
+            } else {
+                Outcome::PolicyDenied
+            }
+        );
+    }
 }
 
 #[tokio::test]

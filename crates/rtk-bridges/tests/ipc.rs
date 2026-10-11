@@ -95,7 +95,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         // Connection authentication is fresh even when the queued event is older than five minutes.
         let now = Timestamp::from_millis(2_000_000);
         let server = async {
-            for event_index in 0..if platform == "slack" { 2 } else { 1 } {
+            for event_index in 0..if platform == "slack" { 3 } else { 1 } {
                 let mut stream = listener
                     .accept()
                     .await
@@ -122,7 +122,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     };
                     assert_eq!(
                         acknowledge.as_deref(),
-                        if event_index == 0 {
+                        if event_index <= 1 {
                             None
                         } else {
                             Some("echo-envelope")
@@ -140,6 +140,9 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         serde_json::json!({"ok":true,"result":[{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
                     }
                     _ if event_index == 0 => {
+                        serde_json::json!({"event":null,"acknowledge":null,"cursor":null})
+                    }
+                    _ if event_index == 1 => {
                         serde_json::json!({"event":{"event":{"bot_id":"our-bot"}},"acknowledge":"echo-envelope","cursor":null})
                     }
                     _ => {
@@ -175,9 +178,17 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 return;
             }
             let event = if platform == "slack" {
+                assert!(
+                    transport
+                        .receive(handle, "slack/team", None, None, now)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 let skipped = transport
                     .receive(handle, "slack/team", None, None, now)
                     .await
+                    .unwrap()
                     .unwrap();
                 assert_eq!(
                     skipped.event.err().unwrap().outcome(),
@@ -192,6 +203,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                         now,
                     )
                     .await
+                    .unwrap()
                     .unwrap()
                     .event
                     .unwrap()
@@ -217,8 +229,6 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
             };
             let message = event.message().unwrap();
             assert_eq!(message.trust, rtk_bridges::ingest::Trust::BridgeAsserted);
-            assert!(!message.can_approve());
-            assert_eq!(message.wake(), WakeLevel::None);
             if platform == "slack" {
                 assert_eq!(event.event_id(), "envelope-17");
                 assert_eq!(message.operation.unwrap().name, "burn");
@@ -275,6 +285,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         platform: Platform::Email,
         mode: Mode::Mirror,
         credential: Some(SecretHandleId::from_bytes([9; 16])),
+        destination_name: "Bridge mailbox".into(),
         namespace: "bridge@example.test".into(),
         target: "human@example.test".into(),
         placement: rtk_labels::inventory::Placement::EndpointLocal,

@@ -472,7 +472,7 @@ impl Delivery {
     pub fn deletion_notice(platform: Platform, at: Timestamp) -> String {
         let minutes = at.as_millis() / 60_000;
         format!(
-            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed.",
+            "copied to {} at {:02}:{:02}; deletion requested, not guaranteed. The request covers the message; attachments may remain.",
             platform.display_name(),
             (minutes / 60) % 24,
             minutes % 60
@@ -768,7 +768,18 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         let Some(credential) = self.registration.config.credential else {
             return failed(Outcome::CapabilityAbsent);
         };
-        let result = self.transport.send(credential, request, permit).await;
+        let mut result = self.transport.send(credential, request, permit).await;
+        if let CallResult::Done(response) = &result
+            && self.registration.config.platform == Platform::Slack
+            && let Err(outcome) = slack_response_outcome(&response.body)
+        {
+            result = match outcome {
+                Outcome::TargetUnavailable | Outcome::OutcomeUnknown { .. } => {
+                    CallResult::Ambiguous(response.clone())
+                }
+                _ => CallResult::Refused(response.clone()),
+            };
+        }
         worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
         if let CallResult::Done(response) = &result
             && !matches!(self.delivery.body, Body::Delete { .. })
@@ -807,8 +818,8 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
         return Ok(None);
     }
     let json: serde_json::Value = serde_json::from_slice(body).map_err(malformed)?;
-    if platform == Platform::Slack && json.get("ok") != Some(&serde_json::Value::Bool(true)) {
-        return Err(Outcome::TargetUnavailable.into());
+    if platform == Platform::Slack {
+        slack_response_outcome(body).map_err(Error::from)?;
     }
     let value = match platform {
         Platform::Slack => json.get("ts"),
@@ -827,4 +838,24 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     };
     crate::store::check_id(&id)?;
     Ok(Some(id))
+}
+
+fn slack_response_outcome(body: &[u8]) -> core::result::Result<(), Outcome> {
+    let json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| Outcome::OutcomeUnknown { reason: None })?;
+    if json.get("ok") == Some(&serde_json::Value::Bool(true)) {
+        return Ok(());
+    }
+    if json.get("ok") != Some(&serde_json::Value::Bool(false)) {
+        return Err(Outcome::OutcomeUnknown { reason: None });
+    }
+    let retryable = matches!(
+        json.get("error").and_then(serde_json::Value::as_str),
+        Some("ratelimited" | "fatal_error" | "internal_error")
+    );
+    Err(if retryable {
+        Outcome::TargetUnavailable
+    } else {
+        Outcome::PolicyDenied
+    })
 }
