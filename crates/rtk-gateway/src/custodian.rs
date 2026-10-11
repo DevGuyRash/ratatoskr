@@ -62,8 +62,7 @@ impl CustodianProcess {
                 .try_into()
                 .map_err(|_| Error::from(Outcome::Malformed))?,
         );
-        let token = ipc::TokenRegistry::new()
-            .mint(&mut crypto::SeededRng::from_seed(*gate_seed))
+        let (_, token) = rtk_sdk::services::bootstrap_ipc_token(&gate_seed)
             .map_err(|e| Error::from(e.outcome()))?;
         let mut child = tokio::process::Command::new(executable)
             .arg("custodian")
@@ -193,23 +192,19 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
         .read_exact(seed.as_mut())
         .await
         .map_err(|_| Error::from(Outcome::PolicyDenied))?;
-    let gates = ipc::TokenRegistry::new();
     let gate_seed = Zeroizing::new(
         seed[..32]
             .try_into()
             .map_err(|_| Error::from(Outcome::Malformed))?,
     );
-    gates
-        .mint(&mut crypto::SeededRng::from_seed(*gate_seed))
-        .map_err(|e| Error::from(e.outcome()))?;
-    let ingests = ipc::TokenRegistry::new();
+    let (gates, _) =
+        rtk_sdk::services::bootstrap_ipc_token(&gate_seed).map_err(|e| Error::from(e.outcome()))?;
     let ingest_seed = Zeroizing::new(
         seed[32..]
             .try_into()
             .map_err(|_| Error::from(Outcome::Malformed))?,
     );
-    let ingest = ingests
-        .mint(&mut crypto::SeededRng::from_seed(*ingest_seed))
+    let (ingests, ingest) = rtk_sdk::services::bootstrap_ipc_token(&ingest_seed)
         .map_err(|e| Error::from(e.outcome()))?;
     drop(seed);
     let creators = custodian::serve::CreatorTokens::default();

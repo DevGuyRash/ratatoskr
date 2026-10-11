@@ -196,6 +196,17 @@ impl RngCore for SeedRng {
 
 impl CryptoRng for SeedRng {}
 
+/// Reconstruct one private IPC token on both ends of an inherited bootstrap pipe. The caller
+/// supplies a fresh 32-byte CSPRNG draw for this token only; all retained copies are zeroizing.
+#[cfg(feature = "gateway")]
+pub fn bootstrap_ipc_token(
+    entropy: &Zeroizing<[u8; 32]>,
+) -> std::result::Result<(rtk_ipc::TokenRegistry, rtk_ipc::ClientToken), rtk_ipc::IpcError> {
+    let registry = rtk_ipc::TokenRegistry::new();
+    let token = registry.mint(&mut SeedRng::new(entropy))?;
+    Ok((registry, token))
+}
+
 /// Reconstruct the admission HPKE key from its shared, zeroizing seed.
 pub(crate) fn agreement_from_seed(seed: &Zeroizing<[u8; 32]>) -> X25519Secret {
     X25519Secret::generate(&mut SeedRng::new(seed))

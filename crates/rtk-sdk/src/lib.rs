@@ -48,6 +48,7 @@
 /// same implementations the SDK builds on; no daemon implementation is linked.
 #[cfg(feature = "gateway")]
 pub mod services {
+    pub use crate::keys::bootstrap_ipc_token;
     pub use rtk_api as api;
     pub use rtk_broker::gateway as gateway_protocol;
     pub use rtk_codec as codec;
