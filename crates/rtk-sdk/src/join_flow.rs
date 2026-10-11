@@ -24,12 +24,13 @@ pub struct JoinProgress {
     pub expires: Timestamp,
     pub status: JoinStatus,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum AfterSend {
     Offer,
     Welcome,
     Complete,
     Declined,
+    Failed(Outcome),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Phase {
@@ -177,6 +178,10 @@ impl Endpoint {
             .await?;
         for flow in flows {
             let request = flow.progress.request;
+            let requester = match &flow.phase {
+                Phase::Offer { requester } | Phase::Commit { requester, .. } => Some(*requester),
+                _ => None,
+            };
             let result = self.advance_join(client, flow).await;
             if let Err(error) = result {
                 let outcome = error.outcome();
@@ -199,9 +204,18 @@ impl Endpoint {
                             {
                                 JoinStatus::NotAdmitted
                             } else {
-                                JoinStatus::Failed(outcome)
+                                JoinStatus::Failed(outcome.clone())
                             };
-                            terminal(ctx, &mut flow, status)?;
+                            if let Some(recipient) = requester {
+                                flow.phase = Phase::Send {
+                                    recipient,
+                                    payload: DECLINED.to_vec(),
+                                    next: AfterSend::Failed(outcome),
+                                };
+                                store(ctx, &flow)?;
+                            } else {
+                                terminal(ctx, &mut flow, status)?;
+                            }
                         }
                         Ok(())
                     })
@@ -259,6 +273,10 @@ impl Endpoint {
                     }
                     AfterSend::Declined => {
                         flow.progress.status = JoinStatus::NotAdmitted;
+                        Phase::Done
+                    }
+                    AfterSend::Failed(outcome) => {
+                        flow.progress.status = JoinStatus::Failed(outcome.clone());
                         Phase::Done
                     }
                 };
@@ -339,11 +357,7 @@ impl Endpoint {
                 if let crate::OutboxStatus::Failed(outcome) =
                     self.outbox_status(pending.commit).await?
                 {
-                    return self
-                        .run_changed(move |ctx| {
-                            terminal(ctx, &mut flow, JoinStatus::Failed(outcome))
-                        })
-                        .await;
+                    return Err(outcome.into());
                 }
                 let welcome = self.welcome(pending).await?;
                 flow.phase = Phase::Send {
