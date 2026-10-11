@@ -491,7 +491,9 @@ async fn run_owned(
                 _ = interval.tick() => {
                     let directory = handoffs.clone();
                     let now = feed_endpoint.now();
-                    feed_pool.submit(move || crate::management::sweep_handoffs(&directory, now))?.await??;
+                    if let Ok(pending) = feed_pool.submit(move || crate::management::sweep_handoffs(&directory, now)) {
+                        let _ = pending.await;
+                    }
                     // Failed refreshes never fabricate freshness or demote assistants. The
                     // SDK's gates close operations when the signed inputs lapse.
                     let _ = refresh_feeds(

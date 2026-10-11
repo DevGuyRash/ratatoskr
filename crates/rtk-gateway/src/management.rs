@@ -211,6 +211,7 @@ pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(Outcome::Failed.into()),
     };
+    let mut removed = false;
     for entry in entries {
         let entry = entry.map_err(|_| Error::from(Outcome::Failed))?;
         let path = entry.path();
@@ -232,15 +233,21 @@ pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
         };
         let token = directory.join(token);
         match std::fs::remove_file(token) {
-            Ok(()) => {}
+            Ok(()) => removed = true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(Outcome::Failed.into()),
         }
-        std::fs::remove_file(path).map_err(|_| Error::from(Outcome::Failed))?;
+        match std::fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Outcome::Failed.into()),
+        }
     }
-    std::fs::File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| Error::from(Outcome::Failed))?;
+    if removed {
+        std::fs::File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| Error::from(Outcome::Failed))?;
+    }
     Ok(())
 }
 
@@ -262,6 +269,19 @@ mod tests {
         .unwrap();
         sweep_handoffs(directory.path(), Timestamp::from_millis(1)).unwrap();
         assert!(!proposal.exists());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn expired_handoff_without_bearer_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("orphan.expires");
+        std::fs::write(
+            &marker,
+            rtk_sdk::services::codec::to_vec(&Timestamp::UNIX_EPOCH).unwrap(),
+        )
+        .unwrap();
+        sweep_handoffs(directory.path(), Timestamp::from_millis(1)).unwrap();
         assert!(!marker.exists());
     }
 }
