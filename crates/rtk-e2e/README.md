@@ -1,6 +1,6 @@
 # Staging end-to-end tests
 
-The user's acceptance rule is: “Each row's test must fail if the behaviour it proves is broken.” The change scope is: “fix only integration breakage.” These tests therefore keep missing required behavior as failing assertions; a refusal, a smaller workload, or a component test is not a passing canonical scenario or a workload certification.
+The current assignment is: “Make the canonical scenario pass end to end on SQLite and PostgreSQL, fixing the defects in their OWNING crates on this branch” and “Never weaken an e2e assertion to make it pass.” Existing acceptance assertions remain in force. A prerequisite, refusal, or smaller workload does not establish the complete canonical effect/restore matrix.
 
 Run `cargo test -p rtk-e2e --no-fail-fast`. PostgreSQL is required. `rtk-testkit::bin_path` builds the actual CLI, daemon, broker, gateway, MCP, media and forwarder executables with the locked workspace. The tests use real Unix IPC, pinned TLS 1.3 on loopback, SQLite, and PostgreSQL. SDK/PKI fixtures provision trusted test identities and documents through public APIs; they do not replace the processes under test. Process guards bound waits, capture stdout/stderr, terminate owned process groups, reap children and remove temporary state.
 
@@ -10,7 +10,26 @@ Run `cargo test -p rtk-e2e --no-fail-fast`. PostgreSQL is required. `rtk-testkit
 
 At the staging implementation's validation, 13 tests passed and 8 failed: enrollment/remote-broker prerequisites on both stores, secret ingestion, three cold-start recovery cases, and two detections of the same sealed-label wording defect. The suite deliberately does not ignore these tests. See the worktree's `staging-report.md` in its Git directory for the final commands, results, commits and owner defects.
 
-## Coverage of the 22 owned feature-map rows
+## Current canonical composition and CI workloads
+
+The canonical tests now assert operator-provisioned first-device enrollment, remote TLS attachment and display-name publication, a new space published after attachment, message/reply delivery and restart, scoped requests with fenced claims/results, an initiating endpoint's burn, and a native web locator with a content-free static page on both stores. All participants attach to one broker; cross-principal MLS membership and the complete E1/E2/E3 exchange still need composition. The actual validation results and fix commits belong in the worktree Git directory's `canon-report.md`.
+
+The direct-import assertion remains in force. A requested lower leakage ceiling is not representable in the current custodian policy bundle, so preparation refuses it instead of silently discarding it. An ordinary direct import remains pending until independent activation; the CLI preserves that outcome and actual custodian refusals. Successful `rtk run --secret` remains missing while the managed proxy/use lifecycle is unassembled and the user-install custodian reports SC-3. This is a product gap, not passing secret-use evidence.
+
+`tests/support/workloads.rs` drives the standalone executable over WSS/HTTPS on both stores. Its PKI fixtures use org-enrolled agent certificates and correctly framed opaque broker inputs. These scenarios prove broker sequencing, queues and wake annotations; native MLS decryption and activation need additional composition. Release throughput and p99 targets must be measured on release hardware with native agents and the complete services enabled.
+
+| Workload | CI scenario | PRD §15.3 release-hardware benchmark |
+|---|---|---|
+| W1 | `w1_ci_fleet_{sqlite,postgres}`: four active clients, eight dormant recipients, three spaces, 36 × 4 KiB messages; exact delivery order and one stored ciphertext per sequence. | 300 active/5,000 dormant agents; 200 spaces; 20 messages/s aggregate; 4 KiB median. Tier-A wake p99 < 1 s and broker acceptance p99 < 50 ms. |
+| W2 | `w2_ci_hot_space_{sqlite,postgres}`: 40 × 16 KiB messages, an HTTPS laggard, queue bound 8, ordered cursor catch-up and independent quiet-space acceptance samples. | 300 members; 50 messages/s; 16 KiB; 10% lagging ten minutes. Bounded broker memory, catch-up, and other-space p99 at most twice baseline. |
+| W3 | `w3_ci_churn_{sqlite,postgres}`: six join/leave cycles; typed `epoch-stale`, resend and deduplication at the same sequence. | 50 joins/leaves per minute in a 200-member space; every stale-epoch message refused and resent without silent loss. |
+| W4 | `w4_ci_wake_coalescing_{sqlite,postgres}`: six recipients/four burst messages; one granted wake per recipient and every message delivered. Native activation/cap/overload remains missing. | 500 agents woken within one second; coalescing/budgets, activation concurrency cap and typed `overloaded`. |
+| W5 | Existing journal crash/replay/loss cases; actual executor PB1–PB5, E1/E2/E3 effects and older-backup composition remain missing. | Full §21.3 matrix under every fault class, including older-backup E3 restore and authority append/application crashes. No E1 loss/duplication, no conforming E2 duplication, visible ambiguous E3, committed revocations retained, independent-journal acknowledgment p99 measured/published. |
+| W6 | Native locator serving is composed. Mixed ping/egress, mirror bridge, notify, live-link and failing-sink workload remains missing because those daemon services are unassembled. | 200 ping webhooks (50 slow/failing), 20 rate-limited mirror bridges, 200 notify registrations, 1,000 fetches/minute against 20 live links. Breakers isolate failures, sequencing p99 unchanged within noise, link limits hold. |
+| W7 | Still missing: replicated-PG fleet/failover and duplicate-lease workload. | Three brokers; PG primary/two synchronous standbys; 20,000 dormant/2,000 active agents; 2,000 spaces; 500 messages/s; broker/primary kills and duplicate lease. Acceptance p99 < 100 ms; no acknowledged loss; displaced writes fenced or serialized correctly. |
+| W8 | Still missing: qualified SC-2 secret-use fleet and overhead/projection measurements. | 200 agents × five uses/s, half bound HTTP/half contained header; 20 sequenced-budget secrets. Bound/contained overhead p99 < 5 ms for none/partitioned budgets; sequenced overhead and scrub/projection cost published. |
+
+## Original coverage of the 22 owned feature-map rows
 
 “Still missing” means the entire row is not proven, even when one component has a passing test. None of these partial runs grants runtime, workload, interop, or operational evidence status.
 

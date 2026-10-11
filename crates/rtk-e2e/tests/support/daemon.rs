@@ -291,7 +291,25 @@ async fn canonical(backend: super::common::Backend) {
         String::from_utf8_lossy(&broker_process.stdout()),
         String::from_utf8_lossy(&broker_process.stderr())
     );
-    let space = up_results[0].solo.space;
+    assert_eq!(up_results.len(), 3);
+    let space = completed(
+        a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            name: "template.solo".into(),
+            template: "template.solo".parse().unwrap(),
+            confidentiality: rtk_types::Confidentiality::Sealed,
+            discoverability: rtk_types::Discoverability::Private,
+            required_capabilities: Vec::new(),
+            retention: None,
+            policy: None,
+            profile: CryptoProfile::Standard,
+            history_policy: HistoryPolicy::ReShare,
+            archive_custodians: Vec::new(),
+            witnesses: None,
+            kt_max_staleness: None,
+        })
+        .await,
+    )
+    .space;
     let sent = a
         .call::<ops::MessageSend>(&MessageSendRequest {
             space,
@@ -337,6 +355,90 @@ async fn canonical(backend: super::common::Backend) {
         .text,
         message.text
     );
+    let reply = MessageSendRequest {
+        space,
+        thread: Some(message.thread),
+        text: "canonical remote reply".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([62; 16]),
+        reply_to: Some(message.message),
+        quote: None,
+        mentions: Vec::new(),
+        refs: Vec::new(),
+        attachments: Vec::new(),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    assert!(matches!(
+        a.call::<ops::MessageSend>(&reply).await.reply,
+        Reply::Reported {
+            outcome: Outcome::DurablyQueued,
+            ..
+        }
+    ));
+    let replied = wait_message(&a, space, "canonical remote reply").await;
+    assert_eq!(replied.reply_to, Some(message.message));
+    let located = completed(
+        a.call::<ops::Locate>(&LocateRequest {
+            target: rtk_proto::LocatorTarget {
+                space,
+                kind: rtk_proto::LocatorKind::Message,
+                seq: replied.message.seq,
+                header_digest: replied.message.header_digest,
+            },
+            web: true,
+        })
+        .await,
+    );
+    let link = located
+        .url
+        .expect("remote attachment supplies the locator origin");
+    assert!(
+        link.starts_with(&format!("https://{address}/r#")),
+        "a locator uses the broker origin, not its WSS path"
+    );
+    assert_eq!(
+        completed(
+            a.call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                locator: located.locator
+            })
+            .await
+        )
+        .message,
+        replied.message
+    );
+    let page = super::common::Https::new(address, &env.ca)
+        .request("GET", "/r", Vec::new(), &[])
+        .await;
+    assert_eq!(page.status, 200);
+    assert!(
+        !page
+            .body
+            .windows(reply.text.len())
+            .any(|bytes| bytes == reply.text.as_bytes()),
+        "the static handle page contains no message content"
+    );
+    request_lifecycle(&a, space, message.thread).await;
+    let burned = completed(
+        a.call::<ops::Burn>(&BurnRequest {
+            message: message.message,
+        })
+        .await,
+    );
+    assert!(burned.seq > message.message.seq);
+    assert!(matches!(
+        a.call::<ops::MessageRead>(&MessageRequest {
+            message: message.message
+        })
+        .await
+        .reply,
+        Reply::Reported {
+            outcome: Outcome::TargetBurned,
+            ..
+        }
+    ));
     let reply = super::common::Https::new(address, &env.ca)
         .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
         .await;
@@ -344,6 +446,70 @@ async fn canonical(backend: super::common::Backend) {
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&reply.body).unwrap();
     assert!(cards.iter().any(|card| card.statement.name == "agent A"));
+}
+
+async fn request_lifecycle(
+    daemon: &Daemon,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+) {
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    let request = rtk_types::RequestId::from_bytes([63; 16]);
+    let submitted = completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                space,
+                thread,
+                request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"canonical request"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline,
+                wake: rtk_types::WakeLevel::None,
+                targets: vec![],
+                idempotency_key: request,
+            })
+            .await,
+    );
+    assert_eq!(submitted.request, request);
+    assert_eq!(submitted.state, RequestStateView::Submitted);
+    assert!(!submitted.accepted);
+    let claim = completed(
+        daemon
+            .call::<ops::Claim>(&ClaimRequest {
+                space,
+                request,
+                generation: None,
+                lease: rtk_sdk::CLAIM_LEASE,
+            })
+            .await,
+    );
+    let result = completed(
+        daemon
+            .call::<ops::Result>(&ResultRequest {
+                space,
+                generation: claim.generation,
+                result: ResultInput {
+                    request,
+                    status: rtk_proto::ResultStatus::Completed,
+                    output: serde_json::json!({"text":"canonical result"}),
+                },
+            })
+            .await,
+    );
+    assert_eq!(result.state, RequestStateView::OperationallyClosed);
+    assert!(result.result.is_some());
+    assert!(!result.accepted, "a completed result is not acceptance");
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::RequestGet>(&RequestRef { space, request })
+                .await
+        ),
+        result
+    );
 }
 async fn wait_message(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> MessageView {
     tokio::time::timeout(WAIT, async {

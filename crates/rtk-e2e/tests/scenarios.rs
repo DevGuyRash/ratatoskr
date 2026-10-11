@@ -12,3 +12,5 @@ mod journals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 mod support;
+#[path = "support/workloads.rs"]
+mod workloads;
