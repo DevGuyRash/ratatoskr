@@ -103,3 +103,26 @@ fn rehearsal_failure_reports_seed_and_missing_prerequisite() {
     assert!(reason.contains("H-CNT-2 seed 1"));
     assert!(reason.contains("Federation coordinator"));
 }
+
+#[test]
+fn bridged_dm_reports_its_catalogue_dependency() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .args([
+            "--json",
+            "dm",
+            "--from-bridged",
+            "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(value["reply"]["outcome"], "target-unavailable");
+    assert!(
+        value["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("rtk-api DmRequest")
+    );
+}

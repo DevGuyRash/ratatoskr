@@ -521,7 +521,7 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         return Ok(Invocation::new(OperationId::Dm, json_arguments(Some(raw))?));
     }
     if args.target.is_none() && args.from_bridged.is_some() {
-        return Err(SurfaceError::CapabilityAbsent);
+        return Err(SurfaceError::TargetUnavailable);
     }
     let target = args.target.as_deref().ok_or(SurfaceError::Malformed)?;
     let target = match parse_id::<PrincipalId>(target) {
@@ -1722,7 +1722,13 @@ where
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
         Err((operation, error)) => {
-            let value = reported(operation, error.outcome(), Some("command arguments"));
+            let reason = if operation == OperationId::Dm && error == SurfaceError::TargetUnavailable
+            {
+                "rtk-api DmRequest requires a target for --from-bridged; spec 04 §6.11"
+            } else {
+                "command arguments"
+            };
+            let value = reported(operation, error.outcome(), Some(reason));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
