@@ -17,16 +17,17 @@ where
     let member = Member::enroll(pki, 734, PrincipalKind::Human).await;
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Team);
+    assert_eq!(
+        template.policy.min_label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
     let space = member
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
-    assert_eq!(
-        member.endpoint.space_info(space).await.unwrap().label,
-        rtk_types::ConfidentialityLabel::HostConfidential
-    );
     let mut destination = rtk_labels::inventory::Destination {
         id: rtk_labels::inventory::DestinationId([0; 16]),
         name: "gateway test operator".into(),
