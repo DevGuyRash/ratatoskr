@@ -839,7 +839,15 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
             }),
         )
     };
+    refuse(
+        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        Outcome::LeavePending,
+    );
     let leave = b.request_space_leave(space).await.unwrap();
+    refuse(
+        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        Outcome::LeavePending,
+    );
     assert_eq!(
         b.space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Leaving

@@ -1088,8 +1088,14 @@ pub(crate) fn apply_leave(
         .filter(|member| member.principal == sender)
         .map(|member| member.device)
         .collect();
-    if expected != request.devices || sender == ctx.principal()? {
+    if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if sender == ctx.principal()? {
+        crate::outbox::cancel_space_sends(ctx, record.space)?;
+        let mut record = space::load(ctx.tx, record.space)?;
+        record.state = crate::SpaceState::Leaving;
+        return space::store(ctx.tx, &record);
     }
     let key = rtk_codec::to_vec(&(record.space, sender))?;
     ctx.tx.put("incoming-space-leave", &key, &request)

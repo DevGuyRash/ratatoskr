@@ -489,34 +489,54 @@ async fn remove(
     principal: rtk_types::PrincipalId,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if principal == endpoint.principal() {
+        let info = endpoint
+            .endpoint()
+            .space_info(space)
+            .await
+            .map_err(domain)?;
+        if info.state == rtk_sdk::SpaceState::Removed {
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            );
+        }
+        if info.state != rtk_sdk::SpaceState::Leaving {
+            let outbox = endpoint
+                .endpoint()
+                .request_space_leave(space)
+                .await
+                .map_err(domain)?;
+            if let Ok(client) = endpoint.sequencer().await {
+                client.flush();
+                match client
+                    .wait_accepted(outbox, std::time::Duration::from_secs(20))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+                    Err(error) => return Err(domain(error)),
+                }
+            }
+        }
+        return crate::api::reported(
+            operation,
+            Outcome::LeavePending,
+            None,
+            Some(
+                "PRD §12.4: sending and processing stopped; another member commits the self-remove",
+            ),
+        );
+    }
     let devices = endpoint
         .endpoint()
         .managed_member_devices(space, principal, true)
         .await
         .map_err(domain)?;
     let client = endpoint.sequencer().await?;
-    if principal == endpoint.principal() {
-        let outbox = endpoint
-            .endpoint()
-            .request_space_leave(space)
-            .await
-            .map_err(domain)?;
-        client.flush();
-        match client
-            .wait_accepted(outbox, std::time::Duration::from_secs(20))
-            .await
-        {
-            Ok(_) => {}
-            Err(error) if error.outcome() == Outcome::DurablyQueued => {}
-            Err(error) => return Err(domain(error)),
-        }
-        return crate::api::reported(
-            operation,
-            Outcome::LeavePending,
-            None,
-            Some("PRD §7.4: another member must commit the Remove of this signing leaf"),
-        );
-    }
     let generation = endpoint
         .endpoint()
         .space_info(space)

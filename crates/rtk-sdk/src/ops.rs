@@ -303,7 +303,7 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
-            crate::space_management::LEAVE_CONTROL if !history_only => {
+            crate::space_management::LEAVE_CONTROL if !own && !history_only => {
                 crate::space_management::apply_leave(ctx, record, sender, bytes)?;
             }
             crate::space_management::CONTROL if !history_only => {
