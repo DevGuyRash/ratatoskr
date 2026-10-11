@@ -247,17 +247,27 @@ pub async fn dispatch(
             )
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
-            let Some(manifest) = endpoint
-                .endpoint()
-                .consent_manifest(input.principal)
-                .await
-                .map_err(domain)?
-            else {
+            let manifest = if let Some(space) = input.space {
+                endpoint
+                    .endpoint()
+                    .derivative_narrowing(space, input.principal)
+                    .await
+                    .map_err(domain)?
+            } else {
+                None
+            };
+            let manifest = if manifest.is_some() {
+                manifest
+            } else {
+                endpoint
+                    .endpoint()
+                    .consent_manifest(input.principal)
+                    .await
+                    .map_err(domain)?
+            };
+            let Some(manifest) = manifest else {
                 return crate::api::reported(operation, Outcome::NotFound, None, None);
             };
-            // The endpoint currently stores the principal projection globally. A requested
-            // space is therefore an authorization selector, not a second manifest store.
-            let _ = input.space;
             crate::api::completed(
                 operation,
                 rtk_api::dto::ConsentView {
@@ -328,7 +338,6 @@ pub async fn dispatch(
                 .narrow_consent(manifest)
                 .await
                 .map_err(domain)?;
-            publish_derivative_narrowings(&endpoint, &input).await?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ConsentWithdraw, Request::ConsentWithdraw(input)) => {
@@ -338,7 +347,6 @@ pub async fn dispatch(
                 .narrow_consent(manifest)
                 .await
                 .map_err(domain)?;
-            publish_derivative_narrowings(&endpoint, &input).await?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ConsentLoosen, Request::ConsentLoosen(input))
@@ -385,42 +393,6 @@ pub async fn dispatch(
         }
         _ => unavailable(operation, "governance operation mismatch"),
     }
-}
-
-async fn publish_derivative_narrowings(
-    endpoint: &Arc<EndpointRuntime>,
-    input: &rtk_api::dto::ConsentNarrowRequest,
-) -> Result<()> {
-    use rtk_api::dto::ConsentNarrowChange;
-    let mut spaces = std::collections::BTreeSet::new();
-    for change in &input.changes {
-        let scope = match change {
-            ConsentNarrowChange::AddDeny { action, scope, .. }
-                if *action == rtk_proto::ConsentAction::Derivatives =>
-            {
-                Some(scope)
-            }
-            ConsentNarrowChange::WithdrawBridge { scope, .. } => Some(scope),
-            _ => None,
-        };
-        if let Some(scope) = scope {
-            match scope {
-                rtk_proto::ConsentScope::Space(space)
-                | rtk_proto::ConsentScope::Thread(space, _) => {
-                    spaces.insert(*space);
-                }
-                rtk_proto::ConsentScope::Global => {}
-            }
-        }
-    }
-    for space in spaces {
-        endpoint
-            .endpoint()
-            .publish_derivative_consent(space, rtk_proto::DerivativeValue::Deny)
-            .await
-            .map_err(domain)?;
-    }
-    Ok(())
 }
 
 fn role_view(role: rtk_sdk::RoleRecord) -> rtk_api::dto::RoleView {
