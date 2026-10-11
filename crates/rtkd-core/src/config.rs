@@ -107,6 +107,12 @@ struct RawConfig {
     bounds: BTreeMap<Param, String>,
     loopback: LoopbackConfig,
     agent: Option<AgentConfig>,
+    trust: TrustConfig,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TrustConfig {
+    release_signers: Vec<rtk_crypto::VerifyingKey>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,8 +201,24 @@ impl DaemonConfig {
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
+    pub fn release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
+        &self.0.trust.release_signers
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        if self.0.trust.release_signers.len() > 32
+            || self
+                .0
+                .trust
+                .release_signers
+                .iter()
+                .map(|key| key.to_bytes())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.0.trust.release_signers.len()
+        {
+            return Err(Error::malformed("release signer pins"));
+        }
         if self.0.credentials.len() > 128 || self.0.bounds.len() > Param::ALL.len() {
             return Err(Error::malformed("configuration collection bound"));
         }

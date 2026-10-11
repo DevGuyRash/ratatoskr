@@ -24,6 +24,7 @@ impl Endpoint {
         &self,
         artifact: Signed<DistributionArtifact>,
         digest: [u8; 32],
+        release_signers: Vec<rtk_crypto::VerifyingKey>,
     ) -> Result<()> {
         self.run(move |ctx| {
             let value = &artifact.statement;
@@ -31,10 +32,7 @@ impl Endpoint {
                 || value.sha256 != digest
                 || value.not_before > ctx.now
                 || value.expires <= ctx.now
-                || !ctx
-                    .inner
-                    .trust
-                    .release_signers
+                || !release_signers
                     .iter()
                     .any(|key| artifact.verify(key).is_ok())
             {

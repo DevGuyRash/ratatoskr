@@ -321,24 +321,20 @@ async fn fresh_authority(daemon: &Daemon) {
 }
 
 async fn signed_distribution(daemon: &Daemon, correct_digest: bool) {
-    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
-    let key_dir = daemon.state.path().join("endpoint");
-    let temporary = tempfile::tempdir().unwrap();
-    std::fs::copy(key_dir.join("keys.rce"), temporary.path().join("keys.rce")).unwrap();
-    std::fs::copy(
-        key_dir.join("keys.rce.params"),
-        temporary.path().join("keys.rce.params"),
-    )
-    .unwrap();
-    let machine = MachineId::detect().unwrap();
-    let wrap = MachineKey::load_or_create(&key_dir.join("machine.key")).unwrap();
-    let store = FileKeyStore::open(
-        &temporary.path().join("keys.rce"),
-        Unlock::MachineKey(&wrap),
-        &machine,
-    )
-    .unwrap();
-    let key = store.signing_key("daemon-release-signer").unwrap().unwrap();
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(8231),
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let mut config: toml::Value =
+        toml::from_str(&completed(daemon.call::<ops::ConfigGet>(&Empty {}).await).toml).unwrap();
+    config["trust"]["release_signers"] = toml::Value::try_from(vec![key.verifying_key()]).unwrap();
+    completed(
+        daemon
+            .call::<ops::ConfigSet>(&ConfigDocument {
+                toml: toml::to_string(&config).unwrap(),
+            })
+            .await,
+    );
     use rtk_env::Clock;
     let now = rtk_env::SystemClock.now();
     let digest = if correct_digest {

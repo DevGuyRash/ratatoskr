@@ -106,7 +106,13 @@ pub async fn dispatch(
             context
                 .endpoint()?
                 .endpoint()
-                .verify_distribution_artifact(artifact, digest)
+                .verify_distribution_artifact(
+                    artifact,
+                    digest,
+                    crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?
+                        .release_signers()
+                        .to_vec(),
+                )
                 .await
                 .map_err(domain)?;
             if input.system {
