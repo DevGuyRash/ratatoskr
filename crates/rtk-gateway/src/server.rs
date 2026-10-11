@@ -756,47 +756,6 @@ fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::retryable_accept;
-    use std::io::ErrorKind;
-
-    #[test]
-    fn transient_accept_failures_are_retried() {
-        for kind in [
-            ErrorKind::ConnectionAborted,
-            ErrorKind::ConnectionReset,
-            ErrorKind::Interrupted,
-            ErrorKind::WouldBlock,
-            ErrorKind::TimedOut,
-        ] {
-            assert!(retryable_accept(&std::io::Error::from(kind)));
-        }
-        assert!(!retryable_accept(&std::io::Error::from(
-            ErrorKind::InvalidInput
-        )));
-        for errno in [
-            nix::errno::Errno::EPROTO,
-            nix::errno::Errno::EMFILE,
-            nix::errno::Errno::ENFILE,
-            nix::errno::Errno::ENOBUFS,
-            nix::errno::Errno::ENOMEM,
-        ] {
-            assert!(retryable_accept(&std::io::Error::from_raw_os_error(
-                errno as i32
-            )));
-        }
-        for errno in [
-            nix::errno::Errno::EBADF,
-            nix::errno::Errno::EINVAL,
-            nix::errno::Errno::ENOTSOCK,
-        ] {
-            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(
-                errno as i32
-            )));
-        }
-    }
-}
 fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
     let kind = read.payload.kind();
     let text = match read.payload {
@@ -903,4 +862,46 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
         return Err(Outcome::Malformed.into());
     }
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retryable_accept;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn transient_accept_failures_are_retried() {
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(retryable_accept(&std::io::Error::from(kind)));
+        }
+        assert!(!retryable_accept(&std::io::Error::from(
+            ErrorKind::InvalidInput
+        )));
+        for errno in [
+            nix::errno::Errno::EPROTO,
+            nix::errno::Errno::EMFILE,
+            nix::errno::Errno::ENFILE,
+            nix::errno::Errno::ENOBUFS,
+            nix::errno::Errno::ENOMEM,
+        ] {
+            assert!(retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
+        }
+        for errno in [
+            nix::errno::Errno::EBADF,
+            nix::errno::Errno::EINVAL,
+            nix::errno::Errno::ENOTSOCK,
+        ] {
+            assert!(!retryable_accept(&std::io::Error::from_raw_os_error(
+                errno as i32
+            )));
+        }
+    }
 }
