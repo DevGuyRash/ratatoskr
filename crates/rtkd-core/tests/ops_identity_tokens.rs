@@ -828,6 +828,13 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
     b.accept_welcome(a.welcome(pending).await.unwrap())
         .await
         .unwrap();
+    for delivery in &receipts.log {
+        if delivery.annotation.statement.space == space
+            && delivery.annotation.statement.seq > b.space_info(space).await.unwrap().cursor
+        {
+            b.process_delivery(delivery.clone()).await.unwrap();
+        }
+    }
     let thread = b.space_info(space).await.unwrap().main_thread;
     let text = |value: &str| {
         rtk_sdk::Compose::new(
@@ -905,17 +912,20 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
         ConfidentialityLabel::HostConfidential
     );
     let thread = a.space_info(source).await.unwrap().main_thread;
-    let id = a
-        .send(rtk_sdk::Compose::new(
-            source,
-            thread,
-            rtk_proto::Payload::Text(rtk_proto::TextPayload {
-                text: "selected fork content".into(),
-                supersedes: None,
-            }),
-        ))
+    a.publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
         .await
         .unwrap();
+    receipts.drain(a, None).await;
+    let mut compose = rtk_sdk::Compose::new(
+        source,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "selected fork content".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    let id = a.send(compose).await.unwrap();
     receipts.drain(a, None).await;
     let reference = a.sent_ref(id).await.unwrap();
     let rights = ["read", "send", "project"]
