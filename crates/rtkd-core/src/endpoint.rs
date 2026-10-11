@@ -374,11 +374,11 @@ impl EndpointRuntime {
     /// Stop only the broker child and session this endpoint started.
     pub async fn stop_embedded_broker(&self) -> Result<()> {
         let mut slot = self.broker.lock().await;
-        if slot.as_ref().is_some_and(|session| session.child.is_some()) {
-            if let Some(session) = slot.take() {
-                let _ = session.client.stop().await;
-                drop(session);
-            }
+        if slot.as_ref().is_some_and(|session| session.child.is_some())
+            && let Some(session) = slot.take()
+        {
+            let _ = session.client.stop().await;
+            drop(session);
         }
         Ok(())
     }
