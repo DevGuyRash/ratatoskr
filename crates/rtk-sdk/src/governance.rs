@@ -40,7 +40,6 @@ pub struct RoleRecord {
     pub rights: BTreeSet<Right>,
     pub parents: Vec<String>,
     pub expires: Option<Timestamp>,
-    pub editor: PrincipalId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +48,7 @@ struct RoleUpdate {
     editor: PrincipalId,
     issuer: DeviceId,
     generation: Generation,
+    issued_at: Timestamp,
     role: String,
     version: Generation,
     rights: BTreeSet<Right>,
@@ -98,8 +98,6 @@ pub struct GrantRecord {
     pub rights: BTreeSet<Right>,
     pub expiry: Timestamp,
     pub capability: CapabilityRef,
-    pub thread: Option<rtk_types::ThreadId>,
-    pub request: Option<rtk_types::RequestId>,
     pub revoked: bool,
 }
 
@@ -188,7 +186,7 @@ impl Endpoint {
             if record.policy.generation != expected {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
-            validate_role_fields(ctx, space, &role, &parents, expires)?;
+            validate_role_fields(ctx, space, &role, &parents, expires, ctx.now)?;
             let prior = role_record(ctx, space, &role)?;
             let version = match mutation {
                 RoleMutation::Create if prior.is_some() => {
@@ -216,6 +214,7 @@ impl Endpoint {
                 editor: principal,
                 issuer: ctx.inner.device,
                 generation,
+                issued_at: ctx.now,
                 role: role.clone(),
                 version,
                 rights: rights.clone(),
@@ -239,7 +238,6 @@ impl Endpoint {
                         rights,
                         parents,
                         expires,
-                        editor: principal,
                     },
                 )?;
                 crate::outbox::queue(
@@ -335,8 +333,6 @@ impl Endpoint {
                     rights,
                     expiry,
                     capability: capability.clone(),
-                    thread,
-                    request,
                     revoked: false,
                 },
             )?;
@@ -396,7 +392,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut records = Vec::new();
             for (_key, record) in ctx.tx.scan::<GrantRecord>(kind::GRANT, space.as_bytes())? {
-                if record.space == space {
+                if record.space == space && !record.revoked {
                     records.push(record);
                 }
             }
@@ -576,12 +572,26 @@ fn role_record(ctx: &Ctx<'_>, space: SpaceId, role: &str) -> Result<Option<RoleR
         .or(ctx.tx.get(kind::ROLE, &role_key(space, role))?))
 }
 
+fn reject_role_update(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    role: &str,
+    error: SdkError,
+) -> Result<()> {
+    // A locally queued role is only a speculative projection. Once its signed control is
+    // rejected by the member validation path, remove that projection so a later retry can use
+    // the real role/version rather than a permanent phantom.
+    ctx.tx.delete(kind::ROLE_PENDING, &role_key(space, role))?;
+    Err(error)
+}
+
 fn validate_role_fields(
     ctx: &Ctx<'_>,
     space: SpaceId,
     role: &str,
     parents: &[String],
     expires: Option<Timestamp>,
+    at: Timestamp,
 ) -> Result<()> {
     let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
     if parents.len() > 32
@@ -592,7 +602,10 @@ fn validate_role_fields(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    if expires.is_some_and(|expires| expires <= ctx.now) {
+    if at > ctx.now {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    if expires.is_some_and(|expires| expires <= at) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     for parent in parents {
@@ -622,35 +635,57 @@ pub(crate) fn apply_role_update(
         RoleMutation::Create => "role:create",
         RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",
     };
-    require_right(record, sender, required)?;
-    if update.generation
-        != Generation(
-            record
-                .policy
-                .generation
-                .0
-                .checked_add(1)
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-        )
-    {
-        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    if let Err(error) = require_right(record, sender, required) {
+        return reject_role_update(ctx, record.space, &update.role, error);
     }
-    validate_role_fields(
+    let expected_generation = match record.policy.generation.0.checked_add(1).map(Generation) {
+        Some(generation) => generation,
+        None => {
+            return reject_role_update(
+                ctx,
+                record.space,
+                &update.role,
+                SdkError::Outcome(Outcome::PolicyDenied),
+            );
+        }
+    };
+    if update.generation != expected_generation {
+        return reject_role_update(
+            ctx,
+            record.space,
+            &update.role,
+            SdkError::Outcome(Outcome::PolicyInputStale),
+        );
+    }
+    if let Err(error) = validate_role_fields(
         ctx,
         record.space,
         &update.role,
         &update.parents,
         update.expires,
-    )?;
+        update.issued_at,
+    ) {
+        return reject_role_update(ctx, record.space, &update.role, error);
+    }
     let prior = ctx
         .tx
         .get::<RoleRecord>(kind::ROLE, &role_key(record.space, &update.role))?;
     match update.mutation {
         RoleMutation::Create if prior.is_some() => {
-            return Err(SdkError::Outcome(Outcome::CasConflict));
+            return reject_role_update(
+                ctx,
+                record.space,
+                &update.role,
+                SdkError::Outcome(Outcome::CasConflict),
+            );
         }
         RoleMutation::Edit | RoleMutation::ReplaceAuthority if prior.is_none() => {
-            return Err(SdkError::Outcome(Outcome::NotFound));
+            return reject_role_update(
+                ctx,
+                record.space,
+                &update.role,
+                SdkError::Outcome(Outcome::NotFound),
+            );
         }
         _ => {}
     }
@@ -658,10 +693,14 @@ pub(crate) fn apply_role_update(
         Generation(prior.version.0.saturating_add(1))
     });
     if update.version != expected_version {
-        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        return reject_role_update(
+            ctx,
+            record.space,
+            &update.role,
+            SdkError::Outcome(Outcome::PolicyInputStale),
+        );
     }
-    let mut next = record.clone();
-    next.policy.generation = update.generation;
+    let next = record.clone();
     ctx.tx.put(
         kind::ROLE,
         &role_key(record.space, &update.role),
@@ -672,7 +711,6 @@ pub(crate) fn apply_role_update(
             rights: update.rights.clone(),
             parents: update.parents.clone(),
             expires: update.expires,
-            editor: update.editor,
         },
     )?;
     ctx.tx

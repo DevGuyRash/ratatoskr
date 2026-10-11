@@ -447,6 +447,11 @@ pub struct Invitation {
     pub note: Option<String>,
     /// The creator's statement of the space's policy.
     pub policy_statement: Signed<PolicyStatement>,
+    /// Capability revocation identifiers known before this invitation was signed. They are
+    /// carried into a later member's local authority marks before that member can authorize a
+    /// request (§4.10, §13.9).
+    #[serde(default)]
+    pub revoked_grants: Vec<Vec<u8>>,
 }
 
 const INVITATION: StatementClass =
@@ -1655,6 +1660,13 @@ pub(crate) fn invite(
         expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
         note: None,
         policy_statement: record.policy_statement.clone(),
+        revoked_grants: ctx
+            .tx
+            .scan::<()>(kind::GRANT_REVOKED, &[])?
+            .into_iter()
+            .map(|(id, ())| id)
+            .take(4096)
+            .collect(),
     };
     Ok(Signed::sign(invitation, ctx.inner.keys.signing())?)
 }
@@ -1680,6 +1692,13 @@ fn propose_direct(
         expires: ctx.now.saturating_add(rtk_types::defaults::AIRLOCK_WINDOW),
         note,
         policy_statement: planned.statement.clone(),
+        revoked_grants: ctx
+            .tx
+            .scan::<()>(kind::GRANT_REVOKED, &[])?
+            .into_iter()
+            .map(|(id, ())| id)
+            .take(4096)
+            .collect(),
     };
     ctx.tx
         .put(kind::DIRECT_PROPOSAL, planned.space.as_bytes(), &planned)?;
@@ -1822,6 +1841,18 @@ fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDec
     verify_invitation(ctx, &invitation)?;
     if invitation.statement.invitee != me {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if invitation.statement.revoked_grants.len() > 4096
+        || invitation
+            .statement
+            .revoked_grants
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 128)
+    {
+        return Err(SdkError::Outcome(Outcome::Malformed));
+    }
+    for id in &invitation.statement.revoked_grants {
+        ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
     }
     burn_lapsed_airlock(ctx)?;
     let previous: Option<AirlockEntry> = ctx

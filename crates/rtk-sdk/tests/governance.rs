@@ -88,7 +88,7 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
         .write_role(
             space,
             "auditor".into(),
-            Generation(2),
+            Generation(1),
             BTreeSet::from([Right::new("inspect").unwrap()]),
             vec!["worker".into()],
             None,
@@ -111,6 +111,58 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
             .parents,
         vec!["worker".to_owned()]
     );
+
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_write_does_not_block_a_later_member_join() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9111, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9112, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9113, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+
+    alice
+        .endpoint
+        .write_role(
+            space,
+            "worker".into(),
+            Generation(1),
+            BTreeSet::from([Right::new("send").unwrap()]),
+            Vec::new(),
+            None,
+            RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_record(space, "worker".into())
+            .await
+            .is_ok()
+    })
+    .await;
+
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    assert!(matches!(
+        carol.endpoint.consider_invitation(invitation).await,
+        Ok(rtk_sdk::JoinDecision::Offer(_))
+    ));
 
     a.close().await;
     b.close().await;
