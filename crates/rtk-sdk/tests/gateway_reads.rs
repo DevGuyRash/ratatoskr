@@ -126,6 +126,42 @@ where
         Err(error) => error,
     };
     assert_eq!(host_error.outcome(), Outcome::PolicyDenied);
+    let host_party: rtk_types::OperatingParty = "host operator".parse().unwrap();
+    let host_parties = BTreeSet::from([host_party.clone()]);
+    let mut host_destination = inventories[0].declaration.statement.destinations[0].clone();
+    host_destination.name = "gateway host operator".into();
+    host_destination.placement = rtk_labels::inventory::Placement::Service {
+        operator: Some(host_party),
+        infrastructure: Some("host infrastructure".parse().unwrap()),
+    };
+    host_destination.id = host_destination.expected_id().unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .publish_gateway_inventory(space, vec![host_destination.clone()], host_parties.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied,
+        "a host gateway cannot join a host-confidential configuration through its declaration"
+    );
+    let sealed = member
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let declaration = member
+        .endpoint
+        .publish_gateway_inventory(sealed, vec![host_destination], host_parties.clone())
+        .await
+        .unwrap();
+    client.wait_accepted(declaration, WAIT).await.unwrap();
+    let host_inventory = member.endpoint.gateway_inventories(sealed).await.unwrap();
+    assert_eq!(host_inventory[0].host_parties, host_parties);
+    host_inventory[0]
+        .declaration
+        .verify(&member.endpoint.device_key())
+        .unwrap();
     let wrong_reference = rtk_types::MessageRef {
         header_digest: HeaderDigest::from_bytes([91; 32]),
         ..message

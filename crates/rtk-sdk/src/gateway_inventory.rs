@@ -29,6 +29,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
+            if !host_parties.is_empty()
+                && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }

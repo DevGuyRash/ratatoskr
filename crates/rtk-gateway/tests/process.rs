@@ -1585,6 +1585,25 @@ async fn scenario(mut env: Env) {
     .await
     .unwrap();
     stop(child).await;
+    // A host-operated declaration cannot be installed into this host-confidential space.
+    let mut host_declaration = config.declaration.as_ref().unwrap().statement.clone();
+    host_declaration.host_operator = host_declaration.operator.clone();
+    config.declaration = Some(Signed::sign(host_declaration, &controller).unwrap());
+    config
+        .delegates
+        .retain(|delegate| delegate.token_file == path("no-claim.token"));
+    json(&path("config.json"), &config);
+    let host = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("run")
+        .arg(path("config.json"))
+        .output()
+        .await
+        .unwrap();
+    assert!(!host.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&host.stderr).unwrap()["outcome"],
+        "policy-denied"
+    );
     sender_client.close().await;
     broker.stop().await;
 }
