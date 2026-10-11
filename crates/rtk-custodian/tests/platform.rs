@@ -710,10 +710,11 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     reason: Some(SecretUseDeniedReason::OutsideAdapter)
                 })
             ));
-            assert!(matches!(
-                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await,
-                Err(_)
-            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
         }
         gate.close().await;
     }
