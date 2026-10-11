@@ -338,7 +338,7 @@ async fn gateway_management(backend: Backend) {
     assert!(matches!(
         revoked.reply,
         Reply::Reported {
-            outcome: rtk_types::Outcome::TargetUnavailable,
+            outcome: rtk_types::Outcome::OutcomeUnknown { reason: None },
             reason: Some(reason),
             ..
         } if reason == "delegate revoked locally; sequenced revocation receipt unavailable"
