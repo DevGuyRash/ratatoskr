@@ -4,7 +4,8 @@ use common::{Member, WAIT};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{AuthorityRules, BrokerClient, SpaceKind};
-use rtk_types::{ConfidentialityLabel, HasOutcome, Outcome};
+use rtk_types::{ConfidentialityLabel, HasOutcome, OperatingParty, Outcome};
+use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy() {
@@ -40,6 +41,39 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     assert_eq!(
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
+    );
+    let inventory_space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let host_operator: OperatingParty = "default-build host".parse().unwrap();
+    let mut destination = rtk_labels::inventory::Destination {
+        id: rtk_labels::inventory::DestinationId([0; 16]),
+        name: "default-build gateway".into(),
+        kind: rtk_labels::inventory::DestinationKind::Gateway,
+        placement: rtk_labels::inventory::Placement::Service {
+            operator: Some(host_operator.clone()),
+            infrastructure: Some("default-build host account".parse().unwrap()),
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let inventory = alice
+        .endpoint
+        .publish_gateway_inventory(
+            inventory_space,
+            vec![destination],
+            BTreeSet::from([host_operator]),
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(inventory, WAIT).await.unwrap();
+    let inventory_info = alice.endpoint.space_info(inventory_space).await.unwrap();
+    assert_eq!(inventory_info.label, ConfidentialityLabel::Sealed);
+    assert!(
+        inventory_info
+            .label_text
+            .contains("host-operated default-build gateway")
     );
     let team = alice
         .endpoint

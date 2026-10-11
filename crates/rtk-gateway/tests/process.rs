@@ -830,6 +830,17 @@ async fn scenario(mut env: Env) {
             "missing {name}"
         );
     }
+    let member_label = member.endpoint.space_info(space).await.unwrap();
+    assert!(
+        member_label
+            .label_text
+            .contains("gateway gateway test operator")
+    );
+    assert!(
+        member_label
+            .label_text
+            .contains("A2A workspace \"A2A request/result adapter\" via mirror bridge")
+    );
     drop(gateway_endpoint);
     let child = start(&path("config.json")).await;
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[port]);

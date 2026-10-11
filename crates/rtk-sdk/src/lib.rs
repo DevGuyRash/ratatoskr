@@ -94,10 +94,8 @@ mod endpoint;
 mod error;
 mod evidence;
 mod facts;
-#[cfg(feature = "gateway")]
 mod gateway_inventory;
 mod governance;
-#[cfg(feature = "gateway")]
 pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
