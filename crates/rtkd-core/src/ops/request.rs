@@ -21,11 +21,29 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
-            let capability = input
-                .capability_ref
-                .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "request capability"))?
-                .decode()
-                .map_err(|_| Error::malformed("request capability"))?;
+            let capability = match input.capability_ref {
+                Some(capability) => capability
+                    .decode()
+                    .map_err(|_| Error::malformed("request capability"))?,
+                None => {
+                    let now = endpoint.endpoint().now();
+                    if input.deadline <= now {
+                        return Err(Error::refused(Outcome::TimedOut, "request deadline"));
+                    }
+                    endpoint
+                        .endpoint()
+                        .request_capability(
+                            input.space,
+                            input.operation.clone(),
+                            input
+                                .deadline
+                                .saturating_since(now)
+                                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                        )
+                        .await
+                        .map_err(domain)?
+                }
+            };
             let args = rtk_codec::to_vec(&input.args)
                 .map_err(|_| Error::malformed("request arguments"))?;
             let audience = if input.targets.is_empty() {
@@ -79,17 +97,27 @@ pub async fn dispatch(
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
             crate::api::completed(operation, view(snapshot))
         }
-        (OperationId::Claim | OperationId::ClaimRenew, Request::Claim(input)) => {
+        (OperationId::Claim, Request::Claim(input))
+        | (OperationId::ClaimRenew, Request::ClaimRenew(input)) => {
+            if input.lease != rtk_sdk::CLAIM_LEASE {
+                return unavailable(operation, "custom claim lease is not supported by the SDK");
+            }
             let snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, input.request)
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let generation = input
-                .generation
-                .or_else(|| snapshot.claim.and_then(|claim| claim.1.next()))
-                .unwrap_or(Generation(1));
+            let generation = input.generation.unwrap_or_else(|| {
+                if operation == OperationId::ClaimRenew {
+                    snapshot.claim.map_or(Generation(1), |claim| claim.1)
+                } else {
+                    snapshot
+                        .claim
+                        .and_then(|claim| claim.1.next())
+                        .unwrap_or(Generation(1))
+                }
+            });
             let client = endpoint.sequencer().await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
@@ -113,14 +141,21 @@ pub async fn dispatch(
                     .await
                     .map_err(domain)?;
             }
-            let at = endpoint.endpoint().now();
+            let current = endpoint
+                .endpoint()
+                .request_snapshot(input.space, input.request)
+                .await
+                .map_err(domain)?
+                .and_then(|request| request.claim)
+                .filter(|claim| claim.0 == endpoint.device() && claim.1 == generation)
+                .ok_or_else(|| Error::refused(Outcome::Fenced, "claim projection"))?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::ClaimResult {
                     request: input.request,
                     executor: endpoint.principal(),
                     generation,
-                    expires: at.saturating_add(input.lease),
+                    expires: current.2.saturating_add(rtk_sdk::CLAIM_LEASE),
                 },
             )
         }
@@ -131,6 +166,12 @@ pub async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
+            if !snapshot
+                .claim
+                .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == input.generation)
+            {
+                return Err(Error::refused(Outcome::Fenced, "result claim generation"));
+            }
             let output = rtk_codec::to_vec(&input.result.output)
                 .map_err(|_| Error::malformed("request result"))?;
             let outbox = endpoint
@@ -173,13 +214,13 @@ fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
             rtk_api::dto::RequestStateView::OperationallyClosed,
             None,
             Some(message),
-            true,
+            false,
         ),
         Some((ResultStatus::Failed(outcome), message)) => (
             rtk_api::dto::RequestStateView::OperationallyClosed,
             Some(outcome),
             Some(message),
-            true,
+            false,
         ),
     };
     rtk_api::dto::RequestView {

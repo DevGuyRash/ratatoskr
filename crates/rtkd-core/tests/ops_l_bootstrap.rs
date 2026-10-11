@@ -230,3 +230,76 @@ async fn request_reads_are_typed_and_missing_requests_do_not_fabricate_success()
         }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance() {
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    let space = up.solo.space;
+    let threads = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space), 10))
+            .await,
+    );
+    let thread = threads.items[0].thread;
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    let request = RequestId::from_bytes([138; 16]);
+    let submitted = completed(
+        daemon
+            .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                space,
+                thread,
+                request,
+                operation: "send".into(),
+                args: serde_json::json!({"text":"request regression"}),
+                capability_ref: None,
+                parent_request: None,
+                deadline,
+                wake: rtk_types::WakeLevel::None,
+                targets: vec![],
+                idempotency_key: request,
+            })
+            .await,
+    );
+    assert_eq!(submitted.request, request);
+    assert_eq!(submitted.state, RequestStateView::Submitted);
+    assert!(!submitted.accepted);
+    let claim = ClaimRequest {
+        space,
+        request,
+        generation: None,
+        lease: rtk_sdk::CLAIM_LEASE,
+    };
+    let held = completed(daemon.call::<ops::Claim>(&claim).await);
+    assert_eq!(held.generation, rtk_types::Generation(1));
+    let renewed = completed(daemon.call::<ops::ClaimRenew>(&claim).await);
+    assert_eq!(renewed.generation, held.generation);
+    assert!(renewed.expires >= held.expires);
+    let mut result = ResultRequest {
+        space,
+        generation: rtk_types::Generation(2),
+        result: ResultInput {
+            request,
+            status: rtk_proto::ResultStatus::Completed,
+            output: serde_json::json!({"done":true}),
+        },
+    };
+    outcome(daemon.call::<ops::Result>(&result).await, Outcome::Fenced);
+    result.generation = held.generation;
+    let closed = completed(daemon.call::<ops::Result>(&result).await);
+    assert_eq!(closed.state, RequestStateView::OperationallyClosed);
+    assert!(closed.result.is_some());
+    assert!(
+        !closed.accepted,
+        "a result is not requester acceptance (PRD §6.5)"
+    );
+    daemon.restart().await;
+    daemon.up().await;
+    let reopened = completed(
+        daemon
+            .call::<ops::RequestGet>(&RequestRef { space, request })
+            .await,
+    );
+    assert_eq!(reopened, closed);
+}
