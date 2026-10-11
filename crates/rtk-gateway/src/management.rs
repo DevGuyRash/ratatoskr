@@ -67,7 +67,6 @@ impl Parent {
                 Err(error) => return Err(Error::from(error.outcome())),
             };
             let request = Request::from_json(&bytes).map_err(|e| Error::from(e.outcome()))?;
-            sweep_handoffs(&state.join("delegate-handoffs"), gateway.endpoint.now())?;
             let operation = request.operation();
             let result = match request {
                 Request::GatewayStart(input) => {
@@ -88,7 +87,7 @@ impl Parent {
                         // The SDK persists the local hold but has no principal-journal receipt.
                         // Do not invent the generation/sequence required by Committed.
                         Ok(()) => Err(Error::new(
-                            Outcome::TargetUnavailable,
+                            Outcome::OutcomeUnknown { reason: None },
                             "delegate revoked locally; sequenced revocation receipt unavailable",
                         )),
                         Err(error) => Err(error),
@@ -169,15 +168,6 @@ async fn create(
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             crate::custodian::secure_dir(&directory)?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(directory.join(proposal.to_string()))
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| Error::from(Outcome::Failed))?;
             let mut expiry_file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -189,6 +179,17 @@ async fn create(
             expiry_file
                 .write_all(&expiry_bytes)
                 .and_then(|()| expiry_file.sync_all())
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            // Commit the expiry marker before the bearer so a crash cannot strand a token
+            // that the expiry sweep cannot identify.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(proposal.to_string()))
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
                 .map_err(|_| Error::from(Outcome::Failed))?;
             std::fs::File::open(directory)
                 .and_then(|dir| dir.sync_all())
@@ -204,7 +205,7 @@ async fn create(
     .map_err(|_| Error::from(Outcome::Malformed))
 }
 
-fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
+pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -230,9 +231,16 @@ fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
             continue;
         };
         let token = directory.join(token);
-        std::fs::remove_file(token).map_err(|_| Error::from(Outcome::Failed))?;
+        match std::fs::remove_file(token) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Outcome::Failed.into()),
+        }
         std::fs::remove_file(path).map_err(|_| Error::from(Outcome::Failed))?;
     }
+    std::fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| Error::from(Outcome::Failed))?;
     Ok(())
 }
 

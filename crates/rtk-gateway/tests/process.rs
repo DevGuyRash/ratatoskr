@@ -71,6 +71,26 @@ async fn stop(mut child: tokio::process::Child) {
             .success()
     );
 }
+async fn managed_call(
+    input: &mut tokio::process::ChildStdin,
+    output: &mut tokio::process::ChildStdout,
+    request: rtk_sdk::services::api::Request,
+) -> serde_json::Value {
+    let operation = request.operation();
+    let bytes = serde_json::to_vec(&request).unwrap();
+    rtk_sdk::services::ipc::write_frame(input, &bytes, rtk_sdk::services::api::dto::MAX_JSON_BYTES)
+        .await
+        .unwrap();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(55),
+        rtk_sdk::services::ipc::read_frame(output, rtk_sdk::services::api::dto::MAX_JSON_BYTES),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    operation.spec().validate_response(&bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
 async fn http(
     network: &rtk_net::Network,
     url: String,
@@ -587,6 +607,27 @@ async fn scenario(mut env: Env) {
         0,
         "snapshot directory must be private"
     );
+    let handoffs = state.path().join("delegate-handoffs");
+    std::fs::create_dir(&handoffs).unwrap();
+    std::fs::set_permissions(&handoffs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    private(&handoffs.join("expired"), &[1, 2, 3]);
+    private(
+        &handoffs.join("expired.expires"),
+        &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
+    );
+    private(
+        &handoffs.join("retrieved.expires"),
+        &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
+    );
+    assert_eq!(
+        std::fs::metadata(state.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0,
+        "snapshot directory must be private"
+    );
     let declaration = config.declaration.take();
     json(&path("config.json"), &config);
     let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
@@ -605,6 +646,14 @@ async fn scenario(mut env: Env) {
     config.declaration = declaration;
     json(&path("config.json"), &config);
     let child = start(&path("config.json")).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handoffs.join("expired").exists() || handoffs.join("retrieved.expires").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!handoffs.join("expired.expires").exists());
     stop(child).await;
     let inventory_reader = state.path().join("inventory-reader");
     std::fs::create_dir(&inventory_reader).unwrap();
@@ -1050,6 +1099,120 @@ async fn scenario(mut env: Env) {
     config.links.clear();
     json(&path("config.json"), &config);
     stop(child).await;
+    config.custodian_device = Some(member.device);
+    json(&path("config.json"), &config);
+    let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("managed")
+        .arg(path("config.json"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = managed.stdin.take().unwrap();
+    let mut output = managed.stdout.take().unwrap();
+    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
+    let started = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::GatewayStart(dto::GatewayRequest {
+            operator: "gateway test operator".into(),
+            infrastructure: "gateway account".into(),
+            custodian: member.device,
+            listen: config.listen,
+        }),
+    )
+    .await;
+    assert_eq!(started["reply"]["status"], "completed", "{started}");
+    let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
+    let created = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
+            principal: created_principal,
+            class: rtk_types::DelegateClass::Gd,
+            space,
+            rights: vec![rtk_policy::Right::new("read").unwrap()],
+            expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
+        }),
+    )
+    .await;
+    assert_eq!(created["reply"]["status"], "completed", "{created}");
+    let proposal = created["reply"]["result"]["credential_proposal"]
+        .as_str()
+        .unwrap();
+    let credential_file = handoffs.join(proposal);
+    assert_eq!(
+        std::fs::metadata(&credential_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let credential = Zeroizing::new(std::fs::read(&credential_file).unwrap());
+    let created_header = Zeroizing::new(format!(
+        "Bearer {}",
+        data_encoding::BASE64URL_NOPAD.encode(&credential)
+    ));
+    // The trusted receiver consumes its handoff immediately; the runtime sweep also handles
+    // missing bearer files left with an expiry marker.
+    std::fs::remove_file(&credential_file).unwrap();
+    std::fs::remove_file(handoffs.join(format!("{proposal}.expires"))).unwrap();
+    let accepted = http(
+        &network,
+        format!("{origin}/v1/operations/message.read"),
+        Some(serde_json::json!({"message":source})),
+        Some(&created_header),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&accepted.body).unwrap()["reply"]["status"],
+        "completed"
+    );
+    let revoked = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::DelegateRevoke(dto::PrincipalRequest {
+            principal: created_principal,
+        }),
+    )
+    .await;
+    assert_eq!(revoked["reply"]["outcome"], "outcome-unknown");
+    assert!(
+        revoked["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("revoked locally")
+    );
+    let denied = http(
+        &network,
+        format!("{origin}/v1/operations/message.read"),
+        Some(serde_json::json!({"message":source})),
+        Some(&created_header),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.body).unwrap()["outcome"],
+        "policy-denied"
+    );
+    let stopped = managed_call(
+        &mut input,
+        &mut output,
+        ManagementRequest::GatewayStop(dto::Empty {}),
+    )
+    .await;
+    assert_eq!(stopped["reply"]["status"], "completed");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), managed.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
     let child = start(&path("config.json")).await;
     let replay = http(
         &network,
