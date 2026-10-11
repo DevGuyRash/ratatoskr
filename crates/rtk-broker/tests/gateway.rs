@@ -228,6 +228,22 @@ async fn scenario(env: Env) {
     });
     let ack = client.call_frame(frame).await;
     assert!(!ack.is::<rtk_proto::Refused>());
+    let stale = Signed::sign(
+        rtk_broker::gateway::DeviceState {
+            device: identity.device,
+            generation: 6,
+            epochs: vec![(space, 0)],
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.register".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&stale).unwrap(),
+    });
+    assert!(!client.call_frame(frame).await.is::<rtk_proto::Refused>());
     let query = Signed::sign(
         rtk_broker::gateway::StartupQuery {
             nonce: [17; 32],
@@ -391,6 +407,60 @@ async fn scenario(env: Env) {
             .outcome,
         Outcome::NotFound
     );
+    let outsider_evidence = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [33; 32],
+            after: 0,
+        },
+        &outsider.key,
+    )
+    .unwrap();
+    let frame = outsider_client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&outsider_evidence).unwrap(),
+    });
+    assert_eq!(
+        outsider_client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    // A member with read authority still cannot inspect another gateway's declaration or
+    // create a link in another creator's name.
+    add_members(&mut client, space, 0, &[&outsider]).await;
+    for (op, body) in [
+        (
+            rtk_broker::gateway::INSPECT,
+            rtk_codec::to_vec(&lookup).unwrap(),
+        ),
+        (
+            rtk_broker::gateway::CREATE,
+            rtk_codec::to_vec(&creation).unwrap(),
+        ),
+    ] {
+        let frame = outsider_client.corr_frame(Frame {
+            cap: "link.l3".parse().unwrap(),
+            op: op.into(),
+            corr: 0,
+            body,
+        });
+        assert_eq!(
+            outsider_client
+                .call_frame(frame)
+                .await
+                .open::<rtk_proto::Refused>()
+                .unwrap()
+                .outcome,
+            Outcome::NotFound,
+            "{op}"
+        );
+    }
     outsider_client.close().await;
     let request = rtk_links::gateway::ReadRequest {
         link: declaration.link,
