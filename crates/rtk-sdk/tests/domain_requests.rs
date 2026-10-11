@@ -197,7 +197,20 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             .unwrap();
         client.wait_accepted(message, WAIT).await.unwrap();
         let target = alice.endpoint.sent_ref(message).await.unwrap();
-        assert!(matches!(alice.endpoint.visible_message(target).await.unwrap().payload, rtk_proto::Payload::Text(payload) if payload.text == "native burn receipt"));
+        let request = alice.endpoint.request_burn(target).await.unwrap();
+        let annotation = client.burn(request.clone()).await.unwrap();
+        annotation.verify(&pki.broker.verifying_key()).unwrap();
+        assert_eq!(annotation.statement.space, target.space);
+        assert!(annotation.statement.seq > target.seq);
+        assert_eq!(
+            alice.endpoint.body(target).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        let repeated = client.burn(request).await.unwrap();
+        assert_eq!(
+            repeated, annotation,
+            "journal deduplication preserves the original burn sequence"
+        );
     }
     client.close().await;
     broker.shutdown().await;

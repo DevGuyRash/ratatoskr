@@ -414,13 +414,47 @@ impl BrokerClient {
         Ok(accepted.data)
     }
 
-    /// Submit a signed burn request to the authority path of the attached broker.
-    pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_broker::wire::Accepted> {
-        self.request(
-            &rtk_broker::wire::BurnSubmit { request },
-            Duration::from_secs(10),
-        )
+    /// Submit a signed burn request, then wait for its independently authenticated sequence
+    /// annotation. The broker returns an authority-journal acknowledgment, not `Accepted`.
+    /// Only after both observations does this endpoint erase its controlled local copy.
+    pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
+        let target = request.statement.target;
+        let authorization = rtk_proto::BurnAuthorization::Explicit(request.clone()).digest()?;
+        let ack: rtk_broker::wire::AuthorityAck = self
+            .request(
+                &rtk_broker::wire::BurnSubmit { request },
+                Duration::from_secs(10),
+            )
+            .await?;
+        let endpoint = self.endpoint.clone();
+        let annotation = tokio::time::timeout(Duration::from_secs(10), async move {
+            loop {
+                let found = endpoint
+                    .run(move |ctx| {
+                        if let Some(notice) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
+                            "native-burn-notice",
+                            &crate::store::seq_key(target.space, target.seq),
+                        )? && let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+                            && burn.space == target.space
+                            && burn.seq == target.seq
+                            && burn.header_digest == target.header_digest
+                            && (ack.deduplicated || burn.authorization_ref == authorization)
+                        {
+                            return Ok(Some(notice.annotation));
+                        }
+                        Ok(None)
+                    })
+                    .await?;
+                if let Some(annotation) = found {
+                    return Ok::<_, SdkError>(annotation);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
+        .map_err(|_| SdkError::Outcome(Outcome::OutcomeUnknown { reason: None }))??;
+        self.endpoint.burn_local(target).await?;
+        Ok(annotation)
     }
 
     /// Publish the caller's display name as a signed principal directory card. The broker owns

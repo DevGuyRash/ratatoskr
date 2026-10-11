@@ -108,6 +108,11 @@ pub(crate) fn apply_notice(
                 &crate::store::seq_key(burn.space, burn.seq),
                 burn,
             )?;
+            ctx.tx.put(
+                "native-burn-notice",
+                &crate::store::seq_key(burn.space, burn.seq),
+                &notice,
+            )?;
         }
         rtk_broker::wire::Notice::BudgetSettled { .. }
         | rtk_broker::wire::Notice::JoinRequest { .. } => {}
