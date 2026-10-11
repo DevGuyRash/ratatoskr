@@ -1714,10 +1714,148 @@ where
             assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
         }
     }
+    Box::pin(authority_removals(pki, &alice, &a, &ingest, &blobs)).await;
     Box::pin(slow_ingest_removal(pki, &alice, &a, &ingest, &blobs)).await;
     bridge_client.close().await;
     a.close().await;
     b.close().await;
+}
+
+async fn authority_removals(
+    pki: &sdk::Pki,
+    member: &sdk::Member,
+    client: &BrokerClient,
+    parent: &rtk_bridges::ingest::Ingest,
+    blobs: &sdk::blobs::Blobs,
+) {
+    let space = Registration::open(parent.store.clone(), parent.registration)
+        .await
+        .unwrap()
+        .config()
+        .space;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::new(dir.path(), space).await;
+    let revoke = |target| rtk_proto::AuthorityEvent::Revocation {
+        id: rtk_proto::RevocationId([90; 16]),
+        target,
+        compromised_since: None,
+        at: pki.now(),
+    };
+    for (index, event) in [
+        revoke(rtk_proto::RevocationTarget::Principal(member.principal)),
+        revoke(rtk_proto::RevocationTarget::Device {
+            principal: member.principal,
+            device: member.device,
+        }),
+        rtk_proto::AuthorityEvent::DeviceRemoval {
+            principal: member.principal,
+            device: member.device,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let registration = Registration::create(
+            config(
+                90 + index as u8,
+                space,
+                member.principal,
+                member.device,
+                Mode::Mirror,
+                pki.now(),
+            ),
+            checks(member.principal, false),
+            &milestones(),
+            parent.store.clone(),
+            &journal,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+        member
+            .endpoint
+            .register_ingest_route(rtk_sdk::IngestRoute {
+                registration: registration.config().id,
+                space,
+                thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+                verifier: parent.signer.verifying_key(),
+                source: "slack/team".into(),
+                host_operated: false,
+            })
+            .await
+            .unwrap();
+        let ingest = rtk_bridges::ingest::Ingest {
+            store: parent.store.clone(),
+            identities: rtk_bridges::identity::Identities::new(parent.store.clone()),
+            registration: registration.config().id,
+            signer: parent.signer.clone(),
+        };
+        registration
+            .apply_authority(&revoke(rtk_proto::RevocationTarget::Principal(
+                PrincipalId::from_bytes([99; 16]),
+            )))
+            .await
+            .unwrap();
+        registration
+            .apply_authority(&rtk_proto::AuthorityEvent::DeviceRemoval {
+                principal: member.principal,
+                device: DeviceId::from_bytes([99; 16]),
+            })
+            .await
+            .unwrap();
+        let body = br#"{"event_id":"authority-probe","team_id":"team","event":{"user":"human","channel":"channel","ts":"authority-post","text":"active before revocation"}}"#;
+        let verifier = rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        };
+        let verified = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(body, pki.now()),
+                zeroize::Zeroizing::new(body.to_vec()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let id = ingest
+            .accept(&member.endpoint, verified, "team", pki.now())
+            .await
+            .unwrap();
+        client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        registration.apply_authority(&event).await.unwrap();
+        for attachments in [false, true] {
+            let verified = verifier
+                .verify(
+                    "slack/team",
+                    &slack_headers(body, pki.now()),
+                    zeroize::Zeroizing::new(body.to_vec()),
+                    pki.now(),
+                    &ProviderMac,
+                    &pki.pool,
+                )
+                .await
+                .unwrap();
+            let result = if attachments {
+                ingest
+                    .accept_with_attachments(
+                        &member.endpoint,
+                        verified,
+                        "team",
+                        pki.now(),
+                        space,
+                        &PlainSource,
+                        blobs,
+                    )
+                    .await
+            } else {
+                ingest
+                    .accept(&member.endpoint, verified, "team", pki.now())
+                    .await
+            };
+            assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+        }
+    }
 }
 
 async fn slow_ingest_removal(
