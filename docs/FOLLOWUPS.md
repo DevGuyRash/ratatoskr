@@ -181,3 +181,11 @@ Source: the test-robustness worker's original audit, preserved in `.git/worktree
 | `rtk-calls/processes.rs:640,649` | Active/silent arrival-phase medians must differ by less than 750 µs with an injected 1 ms active-encode cost, inside a 30 s watchdog; this real-process regression detects voice-dependent transmit timing but remains sensitive to OS scheduling and overload. |
 
 The calls transport, denial and media tests use `Instant::now()` as a base for explicit simulated instants; deterministic `ManualClock.advance` inputs and label-state advances are excluded from this list. Locations refer to each crate’s `tests/` directory and the worker’s audited line numbers, except the calls process locations refreshed during wave-4a integration.
+
+## d-svc review dispositions
+
+Source review: `.git/verify-final-d-svc.md`. The service-operation, transfer, diagnostics, directory, notify and approval findings are implemented on `fix/d-svc`; the commit IDs and validation are recorded in `fix2-report.md`.
+
+- **S1 residual interpretation (declined):** `introduction.send` takes a named source space and introduces one known principal to a recipient who is a member of that space. Its no-shared-space direct-message flow is the existing `open_direct` invitation and airlock path (§6.11 and §12.9), so adding a second broker mailbox to this operation would change the DTO's named-space semantics and duplicate that flow.
+
+- **Bridge gate disposition:** `bridge.*` remains `capability-absent` until the evidence manifest contains the §25 E3 `IngestMirror` milestone. Notify egress is independently assembled and does not wait for that milestone.

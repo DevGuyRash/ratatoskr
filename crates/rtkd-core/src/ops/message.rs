@@ -572,6 +572,9 @@ async fn cross_post_endpoint(
             )
         }
         Err(error) if error.outcome() == Outcome::PolicyDenied => {
+            // Cross-post export is ceremony-gated. This call only creates the human approval
+            // proposal; `Endpoint::approve` returns `ceremony-required` until a separated
+            // ceremony client confirms it, so the daemon never self-authorizes the export.
             let approval = endpoint
                 .approval_request(source.space, request)
                 .await
