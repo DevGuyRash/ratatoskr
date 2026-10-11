@@ -56,15 +56,14 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let ceremony_required = membership_grew && human && record.policy.policy.expansion_hold;
-            if let Some(thread) = thread {
-                if thread != record.main_thread
-                    && !ctx.tx.exists(
-                        crate::store::kind::THREAD,
-                        &crate::space::thread_key(space, thread),
-                    )?
-                {
-                    return Err(Outcome::NotFound.into());
-                }
+            if let Some(thread) = thread
+                && thread != record.main_thread
+                && !ctx.tx.exists(
+                    crate::store::kind::THREAD,
+                    &crate::space::thread_key(space, thread),
+                )?
+            {
+                return Err(Outcome::NotFound.into());
             }
             let request = rtk_wake::WakeRequest::new(wake, wake_targets)?;
             request.validate_audience(&info.members)?;

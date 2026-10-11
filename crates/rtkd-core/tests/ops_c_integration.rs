@@ -168,7 +168,6 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
             outcome: Outcome::TargetUnavailable,
             result: None,
             proposal_id: None,
-            reason: _,
             ..
         }
     ));
