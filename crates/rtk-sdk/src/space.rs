@@ -465,7 +465,7 @@ pub struct Invitation {
     #[serde(default)]
     pub revoked_grants: Vec<Vec<u8>>,
     /// A native broker fence; the Welcome's authenticated header confirms it for the newcomer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub broker_generation: Option<Generation>,
     /// A signed request when the approver holds admit rather than initiating an invitation.
     #[serde(default)]
@@ -2365,7 +2365,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
                     &inner.trust,
                     &record_for_check,
                     &policy,
-                    header.statement.policy_generation,
+                    record_for_check.policy.generation,
                     candidate,
                     reference,
                     &consent_signed,
