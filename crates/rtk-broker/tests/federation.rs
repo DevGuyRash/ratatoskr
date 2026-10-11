@@ -1376,9 +1376,10 @@ async fn revocation_priority(env: Env) {
     let space = create_space(&mut alice).await;
     let added = add_members(&mut alice, space, 0, &[&dave]).await;
     const FLOOD: usize = 320;
-    // Keep this barrier at federation::LANE: once message 255 is marked Delivered, the
-    // delivery pump has filled the normal lane before the revocation is submitted. The
-    // remaining messages and the exact in-order assertion below provide the rest of the proof.
+    // Keep this barrier at federation::LANE. The decision for message 255 proves that its
+    // 255 predecessors were handed to the link. Requiring fewer than 128 deliveries before
+    // the revocation below proves that some of those predecessors remained queued; others
+    // may already have reached the wire. A smaller lane may block the pump before this barrier.
     const QUEUED_THROUGH: usize = 256;
     let body = vec![0x5a; 64 * 1024];
     let mut expected = Vec::new();
@@ -1409,8 +1410,8 @@ async fn revocation_priority(env: Env) {
     );
 
     // The first delivery proves that catch-up finished its notices pass. With one-item pages,
-    // the remaining 319 pages may each wait on the 25 ms delivery-retry timer before the first
-    // delivery, so this setup has several seconds of wall-clock margin before WAIT expires.
+    // the remaining 319 pages may each wait on the 25 ms delivery-retry timer: about eight
+    // seconds of real time against WAIT (30 s) and the peer-silence limit (40 s).
     // Then stop reading and freeze time while the remaining catch-up saturates TLS.
     if initial.is_empty() {
         initial.push(fake.recv(WAIT).await.expect("the first catch-up delivery"));
