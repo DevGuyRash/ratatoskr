@@ -16,6 +16,7 @@ async fn unauthorized_carrier(erin_known: bool) {
         consent: Signed<rtk_proto::JoinConsent>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
+        join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
     }
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
@@ -63,6 +64,7 @@ async fn unauthorized_carrier(erin_known: bool) {
         .unwrap();
     let package = KeyPackageRef([77; 32]);
     let forged = Carrier {
+        join_intent: None,
         consent: Signed::sign(
             rtk_proto::JoinConsent {
                 space,
@@ -181,6 +183,7 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
         consent: Signed<rtk_proto::JoinConsent>,
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
+        join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
     }
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
@@ -227,6 +230,7 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
         .policy_generation;
     // The earlier attempt's carrier, byte-for-byte what `admit` produces.
     let earlier = Carrier {
+        join_intent: None,
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
         committer: Signed::sign(
