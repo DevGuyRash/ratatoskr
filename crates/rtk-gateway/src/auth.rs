@@ -31,7 +31,7 @@ pub struct DelegateRegistration {
     pub thread: ThreadId,
     pub assistant: Option<Assistant>,
     pub services: Vec<String>,
-    /// The credential expiry when the trusted provisioner knows it. Legacy file-configured
+    /// The credential expiry when the trusted provisioner knows it. File-configured
     /// delegates may omit it; action-time Biscuit verification still enforces their token.
     #[serde(default)]
     pub expires: Option<Timestamp>,
@@ -41,50 +41,12 @@ struct Record {
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
-    /// requalification. Revocations in the original format have no cause and remain held.
-    #[serde(default)]
+    /// requalification.
     operator_revoked: bool,
-    #[serde(default)]
     revoked_at: Option<Timestamp>,
 }
-// The original durable RCE layout. RCE checks field counts, so serde defaults alone cannot
-// read these rows after adding expiry and revocation metadata.
-#[derive(Deserialize, Serialize)]
-struct LegacyRegistration {
-    principal: PrincipalId,
-    holder: VerifyingKey,
-    signature_key: Option<[u8; 32]>,
-    space: SpaceId,
-    thread: ThreadId,
-    assistant: Option<Assistant>,
-    services: Vec<String>,
-}
-#[derive(Deserialize, Serialize)]
-struct LegacyRecord {
-    registration: LegacyRegistration,
-    revoked: bool,
-}
 fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
-    if let Ok(record) = codec::from_slice(bytes) {
-        return Ok(record);
-    }
-    let old: LegacyRecord =
-        codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
-    Ok(Record {
-        registration: DelegateRegistration {
-            principal: old.registration.principal,
-            holder: old.registration.holder,
-            signature_key: old.registration.signature_key,
-            space: old.registration.space,
-            thread: old.registration.thread,
-            assistant: old.registration.assistant,
-            services: old.registration.services,
-            expires: None,
-        },
-        revoked: old.revoked,
-        operator_revoked: old.revoked,
-        revoked_at: None,
-    })
+    codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
 }
 fn get_record(
     tx: &rusqlite::Transaction<'_>,
@@ -174,7 +136,13 @@ fn sweep_records(
                 now.saturating_since(at)
                     >= rtk_sdk::services::types::defaults::LEDGER_DETAIL_RETENTION
             });
+        let operator_revocation_expired = record.operator_revoked
+            && record
+                .registration
+                .expires
+                .is_some_and(|expires| expires <= now);
         if demotion_tombstone_expired
+            || operator_revocation_expired
             || (!record.revoked
                 && record
                     .registration

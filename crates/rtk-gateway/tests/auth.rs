@@ -9,23 +9,13 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn original_registry_rows_keep_live_credentials_and_revocation_after_restart() {
-    #[derive(serde::Serialize)]
-    struct PriorRegistration {
-        principal: PrincipalId,
-        holder: rtk_crypto::VerifyingKey,
-        signature_key: Option<[u8; 32]>,
-        space: rtk_types::SpaceId,
-        thread: rtk_types::ThreadId,
-        assistant: Option<Assistant>,
-        services: Vec<String>,
-    }
-    #[derive(serde::Serialize)]
-    struct PriorRecord {
-        registration: PriorRegistration,
-        revoked: bool,
-    }
-    let pki = common::system_pki();
+async fn expired_operator_revocations_are_forgotten_without_restoring_authority() {
+    use rtk_env::{Clock, ManualClock};
+    use std::sync::Arc;
+    let clock = Arc::new(ManualClock::new(rtk_types::Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = common::Pki::new(clock.clone());
     let member = common::Member::enroll(&pki, 920, PrincipalKind::Human).await;
     let space = member
         .endpoint
@@ -34,82 +24,98 @@ async fn original_registry_rows_keep_live_credentials_and_revocation_after_resta
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("auth.db");
-    let store = rtk_store::EndpointStore::open(&path).unwrap();
-    let mut credentials = Vec::new();
-    for (principal, revoked) in [
-        (PrincipalId::from_bytes([101; 16]), false),
-        (PrincipalId::from_bytes([102; 16]), true),
-    ] {
-        let token = member
-            .endpoint
-            .grant_capability(
-                space,
-                member.endpoint.device_key(),
-                [Right::new("read").unwrap()].into(),
-                DurationMs::from_mins(10),
-            )
-            .await
-            .unwrap();
-        let key = [
-            b"delegate/".as_slice(),
-            rtk_crypto::sha256(&token.0).as_slice(),
-        ]
-        .concat();
-        let record = rtk_codec::to_vec(&PriorRecord {
-            registration: PriorRegistration {
+    let auth = AuthStore::new(
+        rtk_store::EndpointStore::open(directory.path().join("auth.db")).unwrap(),
+        pki.pool.clone(),
+        member.endpoint.clone(),
+    );
+    let principal = PrincipalId::from_bytes([103; 16]);
+    let token = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_secs(1),
+        )
+        .await
+        .unwrap();
+    auth.register(
+        DelegateRegistration {
+            principal,
+            holder: member.endpoint.device_key(),
+            signature_key: None,
+            space,
+            thread,
+            assistant: None,
+            services: Vec::new(),
+            expires: Some(clock.now().saturating_add(DurationMs::from_secs(1))),
+        },
+        CapabilityToken::from_bytes(token.0.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
+    auth.revoke(principal).await.unwrap();
+    let credential_url = format!(
+        "/l/value?credential={}",
+        data_encoding::BASE64URL_NOPAD.encode(&token.0)
+    )
+    .parse()
+    .unwrap();
+    assert!(auth.reject_url_credentials(&credential_url).await.unwrap());
+    clock.advance(DurationMs::from_secs(1));
+    assert!(auth.registrations().await.unwrap().is_empty());
+    assert!(!auth.reject_url_credentials(&credential_url).await.unwrap());
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0))
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        auth.authenticate(
+            http::Method::POST,
+            "https://gateway.invalid/mcp".parse().unwrap(),
+            headers,
+            Zeroizing::new(Vec::new()),
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
+        Outcome::PolicyDenied
+    );
+    let replacement = member
+        .endpoint
+        .grant_capability(
+            space,
+            member.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.register(
+            DelegateRegistration {
                 principal,
                 holder: member.endpoint.device_key(),
                 signature_key: None,
                 space,
                 thread,
                 assistant: None,
-                services: vec!["original configured service".into()],
+                services: Vec::new(),
+                expires: Some(clock.now().saturating_add(DurationMs::from_mins(1))),
             },
-            revoked,
-        })
-        .unwrap();
-        store
-            .with_txn(|tx| {
-                tx.execute(
-                    "INSERT INTO endpoint_kv(key,value) VALUES(?1,?2)",
-                    rusqlite::params![key, record],
-                )
-                .map_err(|_| rtk_store::StoreError::Refused(Outcome::Failed))?;
-                Ok(())
-            })
-            .unwrap();
-        credentials.push((principal, revoked, token.0));
-    }
-    drop(store);
-    let auth = AuthStore::new(
-        rtk_store::EndpointStore::open(&path).unwrap(),
-        pki.pool.clone(),
-        member.endpoint.clone(),
+            CapabilityToken::from_bytes(replacement.0).unwrap(),
+        )
+        .await
+        .unwrap_err()
+        .outcome(),
+        Outcome::PolicyDenied,
+        "expiry cleanup must preserve the endpoint's permanent operator hold"
     );
-    assert_eq!(auth.registrations().await.unwrap().len(), 1);
-    for (principal, revoked, token) in credentials {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "authorization",
-            format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token))
-                .parse()
-                .unwrap(),
-        );
-        let result = auth
-            .authenticate(
-                http::Method::POST,
-                "https://gateway.invalid/mcp".parse().unwrap(),
-                headers,
-                Zeroizing::new(Vec::new()),
-            )
-            .await;
-        if revoked {
-            assert_eq!(result.err().unwrap().outcome(), Outcome::PolicyDenied);
-        } else {
-            assert_eq!(result.unwrap().registration.principal, principal);
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
