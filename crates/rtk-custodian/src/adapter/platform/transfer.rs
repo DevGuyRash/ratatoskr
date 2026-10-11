@@ -99,7 +99,7 @@ fn slack_response(body: &[u8]) -> Result<()> {
     }
     if matches!(
         json.get("error").and_then(Value::as_str),
-        Some("ratelimited" | "fatal_error" | "internal_error")
+        Some("ratelimited" | "fatal_error" | "internal_error" | "service_unavailable")
     ) {
         return Err(Error::unknown("transient Slack response"));
     }

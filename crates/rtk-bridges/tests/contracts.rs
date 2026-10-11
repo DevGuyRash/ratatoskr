@@ -362,13 +362,17 @@ fn slack_refusals_are_definitive_except_for_transient_provider_errors() {
         "ratelimited",
         "fatal_error",
         "internal_error",
+        "service_unavailable",
     ] {
         let body = serde_json::to_vec(&serde_json::json!({"ok":false,"error":error})).unwrap();
         assert_eq!(
             rtk_bridges::outbound::post_id(Platform::Slack, &body)
                 .unwrap_err()
                 .outcome(),
-            if matches!(error, "ratelimited" | "fatal_error" | "internal_error") {
+            if matches!(
+                error,
+                "ratelimited" | "fatal_error" | "internal_error" | "service_unavailable"
+            ) {
                 Outcome::TargetUnavailable
             } else {
                 Outcome::PolicyDenied

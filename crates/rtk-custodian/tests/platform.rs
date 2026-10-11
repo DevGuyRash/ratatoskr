@@ -383,6 +383,7 @@ async fn slack_definitive_provider_rejections_are_refused() {
         "ratelimited",
         "fatal_error",
         "internal_error",
+        "service_unavailable",
     ] {
         for request in [
             Request::Post {
@@ -440,7 +441,10 @@ async fn slack_definitive_provider_rejections_are_refused() {
                     &env,
                 ))
                 .await;
-            if matches!(error, "ratelimited" | "fatal_error" | "internal_error") {
+            if matches!(
+                error,
+                "ratelimited" | "fatal_error" | "internal_error" | "service_unavailable"
+            ) {
                 assert!(
                     matches!(
                         answer.result,
