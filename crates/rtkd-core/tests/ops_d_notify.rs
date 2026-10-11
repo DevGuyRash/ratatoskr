@@ -22,13 +22,17 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         cadence: DigestCadence::Immediate,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
     };
-    assert!(matches!(
-        api.call::<ops::NotifyAdd>(&input).await.reply,
-        Reply::Reported {
-            outcome: Outcome::PolicyDenied,
-            ..
-        }
-    ));
+    let refused = api.call::<ops::NotifyAdd>(&input).await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
     let identity = runtime.endpoint().identity().await.unwrap();
     runtime
         .endpoint()
@@ -68,6 +72,27 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         .unwrap();
     let registration = completed(api.call::<ops::NotifyAdd>(&input).await);
     assert_eq!(registration.destinations, input.destinations);
+    let explanation = completed(
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Notify(registration.registration),
+            diagram: true,
+        })
+        .await,
+    );
+    assert!(!explanation.registration.as_ref().unwrap().revoked);
+    assert!(explanation.detail.is_some() && explanation.mermaid.is_some());
+    let preflight = completed(
+        api.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Notify(input.clone()),
+            cached_only: true,
+        })
+        .await,
+    );
+    assert_eq!(
+        preflight.registration.unwrap().kind,
+        Some(RegistrationKind::Notify)
+    );
+
     let page = PageRequest {
         space: Some(space),
         cursor: None,
@@ -111,6 +136,14 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
                 rtk_labels::inventory::DestinationKind::Notify { .. }
             ))
     );
+    let removed = completed(
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Notify(registration.registration),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(removed.registration.unwrap().revoked);
     api.close().await;
     drop(runtime);
     server.shutdown().await;

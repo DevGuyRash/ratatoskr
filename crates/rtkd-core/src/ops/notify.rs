@@ -17,6 +17,23 @@ pub(super) fn bridge_milestone_present() -> bool {
     }
 }
 
+pub(super) fn notify_milestone_present(platform: rtk_api::dto::Platform) -> bool {
+    #[cfg(feature = "notify")]
+    {
+        milestones().is_ok_and(|milestones| {
+            milestones.has(
+                enabled::platform(platform),
+                rtk_bridges::platform::Stage::NotifyEgress,
+            )
+        })
+    }
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = platform;
+        false
+    }
+}
+
 pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -38,6 +55,21 @@ pub(super) async fn dispatch(
     #[cfg(feature = "notify")]
     {
         enabled::dispatch(operation, request, context).await
+    }
+}
+
+pub(super) async fn diagnostic(
+    context: &DispatchContext,
+    id: rtk_types::RegistrationId,
+) -> Result<(rtk_api::dto::NotifyView, bool)> {
+    #[cfg(feature = "notify")]
+    {
+        enabled::diagnostic(context, id).await
+    }
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (context, id);
+        Err(Error::absent("notify feature disabled (PRD §22.8)"))
     }
 }
 
@@ -90,6 +122,33 @@ mod enabled {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
+    }
+    pub(super) async fn diagnostic(
+        context: &DispatchContext,
+        id: RegistrationId,
+    ) -> Result<(NotifyView, bool)> {
+        let runtime = context.endpoint()?;
+        let record = records(context)
+            .await?
+            .into_iter()
+            .find(|record| record.owner == runtime.principal() && record.view.registration == id)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
+        let mut removed = record.removed;
+        let client = runtime.sequencer().await?;
+        for destination in &record.view.destinations {
+            let status: rtk_broker::wire::NotifyStatus = client
+                .request(
+                    &rtk_broker::wire::NotifyGet {
+                        space: destination.space,
+                        registration: id,
+                    },
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(domain)?;
+            removed |= status.removed;
+        }
+        Ok((record.view, removed))
     }
     async fn save(context: &DispatchContext, records: &[Record]) -> Result<()> {
         let directory = context.state_dir.join("notify");
