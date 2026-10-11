@@ -242,24 +242,43 @@ async fn scenario(mut env: Env) {
         frame.open::<rtk_proto::Refused>()
     );
     raw.close().await;
-    let connector = rtk_sdk::WssConnector::new(
-        sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
-        rtk_net::Destination::parse(&format!("wss://{}/v1/ws", broker.addr)).unwrap(),
-        rtk_net::Limits::default(),
-    );
-    let client = BrokerClient::start_gateway(member.endpoint.clone(), connector);
+    let connector = || {
+        rtk_sdk::WssConnector::new(
+            sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
+            rtk_net::Destination::parse(&format!("wss://{}/v1/ws", broker.addr)).unwrap(),
+            rtk_net::Limits::default(),
+        )
+    };
+    let client = BrokerClient::start_gateway(member.endpoint.clone(), connector());
     assert_eq!(pki.broker.verifying_key(), broker.key);
     client
         .connected(WAIT)
         .await
         .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
-    let consent = member
+    let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
+    let sender_identity = sender.endpoint.identity().await.unwrap();
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(sender.principal),
+        rtk_kt::KtEntry {
+            principal: sender.principal,
+            devices: vec![sender_identity.certificate.statement.clone()],
+            custodian_keys: Vec::new(),
+            credentials: vec![sender_identity.credential.statement.clone()],
+            controller_set: sender_identity.credential.statement.controller_set.clone(),
+            attributes: Vec::new(),
+        },
+    );
+    sdk::introduce(&member, &sender).await;
+    let sender_client = BrokerClient::start_gateway(sender.endpoint.clone(), connector());
+    sender_client.connected(WAIT).await.unwrap();
+    sdk::join(&pki, &member, &client, &sender, space).await;
+    let consent = sender
         .endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
         .await
         .unwrap();
-    client.wait_accepted(consent, WAIT).await.unwrap();
+    sender_client.wait_accepted(consent, WAIT).await.unwrap();
     let mut hidden = Compose::new(
         space,
         thread,
@@ -272,11 +291,11 @@ async fn scenario(mut env: Env) {
         triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
         hide_until_floor: false,
     });
-    let hidden = member.endpoint.send(hidden).await.unwrap();
-    client.wait_accepted(hidden, WAIT).await.unwrap();
-    let hidden = member.endpoint.sent_ref(hidden).await.unwrap();
+    let hidden = sender.endpoint.send(hidden).await.unwrap();
+    sender_client.wait_accepted(hidden, WAIT).await.unwrap();
+    let hidden = sender.endpoint.sent_ref(hidden).await.unwrap();
     let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
-    let secret = member
+    let secret = sender
         .endpoint
         .send(Compose::new(
             space,
@@ -307,8 +326,8 @@ async fn scenario(mut env: Env) {
         ))
         .await
         .unwrap();
-    client.wait_accepted(secret, WAIT).await.unwrap();
-    let secret = member.endpoint.sent_ref(secret).await.unwrap();
+    sender_client.wait_accepted(secret, WAIT).await.unwrap();
+    let secret = sender.endpoint.sent_ref(secret).await.unwrap();
     let mut compose = Compose::new(
         space,
         thread,
@@ -318,9 +337,13 @@ async fn scenario(mut env: Env) {
         }),
     );
     compose.derivative_policy.snapshot = DerivativeValue::Allow;
-    let source = member.endpoint.send(compose).await.unwrap();
-    client.wait_accepted(source, WAIT).await.unwrap();
-    let source = member.endpoint.sent_ref(source).await.unwrap();
+    let source = sender.endpoint.send(compose).await.unwrap();
+    sender_client.wait_accepted(source, WAIT).await.unwrap();
+    let source = sender.endpoint.sent_ref(source).await.unwrap();
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.inbox_entry(source).await.unwrap().is_some()
+    })
+    .await;
     member
         .endpoint
         .apply_burn_feed(space, Vec::new(), pki.burn_head(space, source.seq))
@@ -477,6 +500,7 @@ async fn scenario(mut env: Env) {
     let path = |name: &str| state.path().join(name);
     json(&path("identity.json"), &identity);
     json(&path("principal.json"), &member.facts);
+    json(&path("sender.json"), &sender.facts);
     json(&path("feeds.json"), &pki.feeds(1));
     json(&path("burn.json"), &pki.burn_head(space, source.seq));
     std::fs::write(path("ca.pem"), env.ca.cert_pem()).unwrap();
@@ -509,7 +533,7 @@ async fn scenario(mut env: Env) {
             profile_threshold: 1,
         },
         identity: path("identity.json"),
-        principals: vec![path("principal.json")],
+        principals: vec![path("principal.json"), path("sender.json")],
         feeds: path("feeds.json"),
         burn_heads: vec![path("burn.json")],
         posture: None,
@@ -1067,6 +1091,7 @@ async fn scenario(mut env: Env) {
     .await
     .unwrap();
     stop(child).await;
+    sender_client.close().await;
     broker.stop().await;
 }
 on_both! { standalone_gateway => scenario; }
