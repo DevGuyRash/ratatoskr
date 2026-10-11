@@ -146,21 +146,38 @@ async fn directory(
         return Err(Error::refused(Outcome::Overloaded, "directory rate limit"));
     }
     if !response.status.is_success() {
-        return Err(Error::refused(Outcome::NotFound, "directory"));
+        return Err(Error::refused(
+            if response.status == http::StatusCode::NOT_FOUND {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            },
+            "directory broker response",
+        ));
     }
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("directory cards"))?;
+    let cards = endpoint
+        .endpoint()
+        .verify_directory_cards(cards)
+        .await
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "directory owner/device authority cannot be verified",
+            )
+        })?;
     let items = cards
         .into_iter()
         .filter(|card| {
             input
                 .page
                 .space
-                .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+                .is_none_or(|space| card.subject == rtk_proto::CardSubject::Space(space))
         })
         .map(|card| {
             Ok(rtk_api::dto::CardResult {
-                card: rtk_api::dto::Rce::new(&card.statement)
+                card: rtk_api::dto::Rce::new(&card)
                     .map_err(|_| Error::malformed("directory card"))?,
             })
         })
