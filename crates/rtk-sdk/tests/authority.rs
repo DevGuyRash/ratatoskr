@@ -506,8 +506,8 @@ async fn a_late_joiner_receives_grant_revocations_before_authorizing() {
         })
         .await
         .unwrap();
-    let id = alice.endpoint.sent_ref(second).await.unwrap();
     a.wait_accepted(second, WAIT).await.unwrap();
+    let id = alice.endpoint.sent_ref(second).await.unwrap();
     eventually(&carol.endpoint, || async {
         carol.endpoint.inbox_entry(id).await.unwrap().is_some()
     })
