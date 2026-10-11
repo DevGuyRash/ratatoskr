@@ -126,7 +126,7 @@ async fn delegate_writes_keep_their_token_attribution_idempotency_and_current_au
         .grant_capability(
             space,
             member.endpoint.device_key(),
-            ["send", "claim"]
+            ["read", "send", "claim"]
                 .into_iter()
                 .map(|right| Right::new(right).unwrap())
                 .collect(),
