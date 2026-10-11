@@ -300,14 +300,38 @@ impl EndpointRuntime {
             state_dir.join("endpoint-bootstrap.rce"),
             rtk_codec::to_vec(&bootstrap).map_err(|_| Error::malformed("endpoint bootstrap"))?,
         )?;
-        Ok(Self {
-            principal: identity.certificate.statement.principal,
-            device: identity.certificate.statement.device,
+        Self::from_endpoint(
             endpoint,
             release,
-            state_dir: state_dir.to_owned(),
-            root: root.verifying_key(),
-            broker: Arc::new(Mutex::new(None)),
+            root.verifying_key(),
+            state_dir.to_owned(),
+            None,
+        )
+        .await
+    }
+
+    /// Assemble the local API around an authenticated SDK endpoint. This is also the
+    /// persistent daemon's construction path; domain drivers do not become test APIs.
+    pub async fn from_endpoint(
+        endpoint: Endpoint,
+        release: SigningKey,
+        root: rtk_crypto::VerifyingKey,
+        state_dir: PathBuf,
+        client: Option<Arc<rtk_sdk::BrokerClient>>,
+    ) -> Result<Self> {
+        let identity = endpoint.identity().await.map_err(domain)?;
+        Ok(Self {
+            principal: identity.certificate.statement.principal,
+            device: endpoint.device(),
+            endpoint,
+            release,
+            state_dir,
+            root,
+            broker: Arc::new(Mutex::new(client.map(|client| BrokerSession {
+                client,
+                child: None,
+                port: None,
+            }))),
         })
     }
 

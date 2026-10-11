@@ -14,7 +14,7 @@ pub async fn dispatch(
 }
 
 /// The endpoint-owned notification operations used by the local API driver.
-pub async fn dispatch_endpoint(
+pub(super) async fn dispatch_endpoint(
     operation: OperationId,
     request: Request,
     endpoint: &rtk_sdk::Endpoint,
@@ -126,14 +126,5 @@ fn queued(
     result: rtk_sdk::Result<rtk_sdk::OutboxId>,
     changes: &tokio::sync::watch::Sender<u64>,
 ) -> Result<Value> {
-    match result {
-        Ok(_) => {
-            changes.send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
-        }
-        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
-            crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
-        }
-        Err(error) => Err(domain(error)),
-    }
+    super::message::queued_changes(operation, result, changes)
 }

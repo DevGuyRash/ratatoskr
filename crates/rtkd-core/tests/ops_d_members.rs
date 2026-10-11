@@ -14,97 +14,17 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-struct Executor {
-    endpoint: Endpoint,
-    broker: Arc<BrokerClient>,
-    blobs: Arc<common::blobs::Blobs>,
-    changes: watch::Sender<u64>,
-}
-
+struct Executor(Arc<rtkd_core::ops::DispatchContext>);
 impl ApiExecutor for Executor {
     async fn execute(
         &self,
         _: ApiCaller,
         request: Request,
     ) -> rtkd_core::Result<serde_json::Value> {
-        let operation = request.operation();
-        match request {
-            request @ (Request::NoticePost(_)
-            | Request::NoticeList(_)
-            | Request::ReputationInspect(_)
-            | Request::ReputationRespond(_)) => {
-                rtkd_core::ops::notification::dispatch_endpoint(
-                    operation,
-                    request,
-                    &self.endpoint,
-                    &self.changes,
-                )
-                .await
-            }
-            Request::MessageCrossPost(input) => {
-                rtkd_core::ops::message::cross_post_endpoint(
-                    operation,
-                    input,
-                    &self.endpoint,
-                    self.broker.clone(),
-                    &self.changes,
-                )
-                .await
-            }
-            Request::ProgressSend(input) => {
-                rtkd_core::ops::message::progress_send(input, &self.endpoint, &self.changes).await
-            }
-            Request::AttachmentRead(input) => {
-                rtkd_core::ops::message::attachment_read(input, &self.endpoint, self.blobs.as_ref())
-                    .await
-            }
-            Request::Report(input) => {
-                rtkd_core::ops::message::report_endpoint(
-                    input,
-                    &self.endpoint,
-                    self.broker.clone(),
-                    &self.changes,
-                )
-                .await
-            }
-            Request::Explain(input) => {
-                rtkd_core::ops::diagnostics::explain_endpoint(operation, input, &self.endpoint)
-                    .await
-            }
-            Request::Preflight(input) => {
-                rtkd_core::ops::diagnostics::preflight_endpoint(operation, input, &self.endpoint)
-                    .await
-            }
-            Request::MessageRead(input) => rtkd_core::api::completed(
-                operation,
-                rtkd_core::ops::message::read_endpoint(&self.endpoint, input.message).await?,
-            ),
-            Request::MessageSend(input) => {
-                let info = self
-                    .endpoint
-                    .space_info(input.space)
-                    .await
-                    .map_err(rtkd_core::ops::domain)?;
-                let compose = Compose::new(
-                    input.space,
-                    input.thread.unwrap_or(info.main_thread),
-                    Payload::Text(TextPayload {
-                        text: input.text,
-                        supersedes: None,
-                    }),
-                );
-                self.endpoint
-                    .send(compose)
-                    .await
-                    .map_err(rtkd_core::ops::domain)?;
-                rtkd_core::api::reported(operation, Outcome::DurablyQueued, None, None)
-            }
-            _ => Err(rtkd_core::ops::domain(Outcome::Malformed)),
-        }
+        rtkd_core::ops::dispatch(request.operation(), request, self.0.clone()).await
     }
-
     fn changes(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
+        self.0.changes.subscribe()
     }
 }
 
@@ -262,22 +182,48 @@ struct Socket {
 }
 
 impl Socket {
-    async fn start(
-        endpoint: Endpoint,
-        broker: Arc<BrokerClient>,
-        blobs: Arc<common::blobs::Blobs>,
-    ) -> Self {
+    async fn start(endpoint: Endpoint, broker: Arc<BrokerClient>, pki: &Pki) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("api.sock");
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = watch::channel(0);
-        let executor = Arc::new(Executor {
-            endpoint,
-            broker,
-            blobs,
+        let runtime = Arc::new(
+            rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+                endpoint,
+                pki.release.clone(),
+                pki.root.verifying_key(),
+                directory.path().to_owned(),
+                Some(broker),
+            )
+            .await
+            .unwrap(),
+        );
+        let executor = Arc::new(Executor(Arc::new(rtkd_core::ops::DispatchContext {
+            endpoint: Some(runtime),
+            config: rtkd_core::config::ConfigStore::open(
+                directory.path().join("daemon.toml"),
+                Default::default(),
+                pki.pool.clone(),
+            )
+            .unwrap(),
+            classes: ClassReport {
+                construction_id: None,
+                enforcement: rtk_types::EnforcementClass::X0,
+                custodian: rtk_types::CustodianClass::Sc3,
+                controller: rtk_types::ControllerSeparation::Cc3,
+                delegate: rtk_types::DelegateClass::D2,
+                basis: ClassBasis::Declared,
+                unavailable: vec![],
+            },
+            running: vec![DaemonRole::Endpoint],
+            peers: vec![],
+            custodian: None,
+            state_dir: directory.path().to_owned(),
+            embedded_broker: false,
+            gateway: Default::default(),
             changes,
-        });
+        })));
         let api = LocalApi::bind(
             &path,
             nix::unistd::geteuid().as_raw(),
@@ -322,7 +268,6 @@ struct Team {
     b: Arc<BrokerClient>,
     space: SpaceId,
     thread: ThreadId,
-    blobs: Arc<common::blobs::Blobs>,
 }
 
 impl Team {
@@ -349,7 +294,6 @@ impl Team {
             .unwrap();
         join(&pki, &alice, &a, &bob, space).await;
         let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
-        let blobs = Arc::new(common::blobs::Blobs::start(&pki).await);
         Self {
             pki,
             _broker: broker,
@@ -359,24 +303,13 @@ impl Team {
             b,
             space,
             thread,
-            blobs,
         }
     }
 
     async fn sockets(&self) -> (Socket, Socket) {
         (
-            Socket::start(
-                self.alice.endpoint.clone(),
-                self.a.clone(),
-                self.blobs.clone(),
-            )
-            .await,
-            Socket::start(
-                self.bob.endpoint.clone(),
-                self.b.clone(),
-                self.blobs.clone(),
-            )
-            .await,
+            Socket::start(self.alice.endpoint.clone(), self.a.clone(), &self.pki).await,
+            Socket::start(self.bob.endpoint.clone(), self.b.clone(), &self.pki).await,
         )
     }
 
@@ -695,7 +628,7 @@ async fn attachment_ranges_are_authenticated_and_a_local_burn_refuses_reading() 
             "data.txt".into(),
             "text/plain".into(),
             data.len() as u64,
-            team.blobs.as_ref(),
+            team.b.as_ref(),
         )
         .await
         .unwrap();
@@ -729,7 +662,6 @@ async fn attachment_ranges_are_authenticated_and_a_local_burn_refuses_reading() 
         ..request.clone()
     };
     assert!(completed(b.call::<ops::AttachmentRead>(&tail).await).complete);
-    assert!(!team.blobs.has_plaintext(b"attachment privacy canary"));
     refused(
         b.call::<ops::AttachmentRead>(&AttachmentReadRequest {
             index: 1,

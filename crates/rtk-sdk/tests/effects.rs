@@ -1568,7 +1568,15 @@ async fn approval_revocation_stops_before_commit_and_reports_false_after_commit(
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
-    assert_eq!(t.bob.endpoint.revoke_approval(approval_message, &t.b).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        t.bob
+            .endpoint
+            .revoke_approval(approval_message, &t.b)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     assert!(
         t.carol
             .endpoint
