@@ -260,6 +260,55 @@ async fn scenario(mut env: Env) {
         .await
         .unwrap();
     client.wait_accepted(consent, WAIT).await.unwrap();
+    let mut hidden = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "view once must not block later delivery".into(),
+            supersedes: None,
+        }),
+    );
+    hidden.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let hidden = member.endpoint.send(hidden).await.unwrap();
+    client.wait_accepted(hidden, WAIT).await.unwrap();
+    let hidden = member.endpoint.sent_ref(hidden).await.unwrap();
+    let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+    let secret = member
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Secret(rtk_proto::SecretPayload {
+                handle: rtk_types::SecretHandle::new(
+                    rtk_types::SecretHandleId::from_bytes([93; 16]),
+                    "inbox secret handle".into(),
+                    rtk_types::SecretKind::Token,
+                    Vec::new(),
+                    None,
+                    pki.now().saturating_add(DurationMs::from_mins(20)),
+                    Vec::new(),
+                ),
+                envelopes: vec![rtk_proto::SecretEnvelope {
+                    device: member.device,
+                    custodian_key: custodian.public_key(),
+                    envelope: rtk_crypto::hpke_seal(
+                        &custodian.public_key(),
+                        b"inbox fixture",
+                        b"",
+                        b"opaque fixture value",
+                    )
+                    .unwrap(),
+                }],
+                policy: vec![1, 2, 3],
+            }),
+        ))
+        .await
+        .unwrap();
+    client.wait_accepted(secret, WAIT).await.unwrap();
+    let secret = member.endpoint.sent_ref(secret).await.unwrap();
     let mut compose = Compose::new(
         space,
         thread,
@@ -672,6 +721,35 @@ async fn scenario(mut env: Env) {
         assert_eq!(again.status, if index == 1 { 404 } else { 200 });
     }
     let read_args = serde_json::json!({"message":source});
+    let inbox = http(
+        &network, format!("{origin}/v1/operations/inbox"),
+        Some(serde_json::json!({"page":{"space":space,"cursor":null,"limit":128},"wait":0,"mentioned":false,"replied_to":false})),
+        Some(&bearer_header), None,
+    ).await;
+    let inbox: serde_json::Value = serde_json::from_slice(&inbox.body).unwrap();
+    assert_eq!(inbox["reply"]["status"], "completed", "{inbox}");
+    let page = &inbox["reply"]["result"];
+    assert!(
+        page["next_cursor"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= source.seq.0
+    );
+    let messages = page["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["message"] == serde_json::to_value(source).unwrap())
+    );
+    for skipped in [hidden, secret] {
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["message"] == serde_json::to_value(skipped).unwrap())
+        );
+    }
     let read = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
