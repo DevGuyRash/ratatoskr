@@ -192,6 +192,27 @@ async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
     assert!(broker.running.contains(&DaemonRole::Broker));
     let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
     assert!(status.running.contains(&DaemonRole::Broker));
+    let stopped = completed(
+        daemon
+            .call::<ops::DaemonStop>(&DaemonRequest {
+                role: DaemonRole::Broker,
+            })
+            .await,
+    );
+    assert!(!stopped.running.contains(&DaemonRole::Broker));
+    assert!(
+        !completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await)
+            .running
+            .contains(&DaemonRole::Broker)
+    );
+    let restarted = completed(
+        daemon
+            .call::<ops::DaemonStart>(&DaemonRequest {
+                role: DaemonRole::Broker,
+            })
+            .await,
+    );
+    assert!(restarted.running.contains(&DaemonRole::Broker));
     outcome(
         daemon
             .call::<ops::Install>(&InstallRequest { system: false })

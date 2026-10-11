@@ -75,12 +75,7 @@ pub async fn dispatch(
                     peer.stop().await?;
                 }
                 rtk_api::dto::DaemonRole::Broker => {
-                    if context.endpoint()?.sequencer().await.is_ok() {
-                        return Err(Error::refused(
-                            Outcome::TargetUnavailable,
-                            "endpoint-owned broker shutdown requires the endpoint lifecycle API",
-                        ));
-                    }
+                    context.endpoint()?.stop_embedded_broker().await?;
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
