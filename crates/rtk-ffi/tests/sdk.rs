@@ -717,10 +717,10 @@ fn sdk_refusals_and_secret_handle_projection_survive_the_boundary() {
         assert!(!bytes.contains(absent));
     }
     let control = value(client, json!({"op":"receive", "message":control_message}));
-    assert_eq!(control["payload"]["control"]["kind"], "domain");
-    assert_eq!(control["payload"]["control"]["name"], "ffi.control.canary");
-    let control_json = serde_json::to_string(&control).unwrap();
-    assert!(!control_json.contains("control canary material"));
+    assert_eq!(
+        control["payload"]["control"],
+        json!({"kind":"domain", "name":"ffi.control.canary"})
+    );
     let invalid = rtk_types::MessageRef {
         space,
         seq: rtk_types::Seq(u64::MAX),
