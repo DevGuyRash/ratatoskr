@@ -543,10 +543,10 @@ impl Custodian {
                         )
                     }
                     "github" => {
+                        text = text.replace('@', "@\u{200b}");
                         for uploaded in &uploads {
                             text.push_str(&format!("\n{}", field(uploaded, "/url")?));
                         }
-                        text = text.replace('@', "@\u{200b}");
                         (
                             format!(
                                 "/repos/{}/issues/{}/comments",
