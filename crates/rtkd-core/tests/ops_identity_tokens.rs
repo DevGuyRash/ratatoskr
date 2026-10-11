@@ -356,7 +356,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         })
         .await,
     );
-    assert_ne!(enroll, revoke);
+    assert_ne!(enroll, rotate);
     refuse(
         api.call::<ops::Recover>(&RecoverRequest {
             principal: PrincipalId::from_bytes([99; 16]),
