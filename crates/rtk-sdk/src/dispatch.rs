@@ -954,6 +954,51 @@ fn next(ctx: &mut Ctx<'_>, mut after: Option<Vec<u8>>) -> Result<Pass> {
     }
 }
 
+pub(crate) fn component(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    part: u64,
+) -> Result<std::result::Result<Dispatched, Outcome>> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    // An agent reading a message is automation: a warning in the space pauses it
+    // (§20), and nothing is consumed meanwhile.
+    let agent = ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
+    if agent
+        && let Some(record) = space::find(ctx.tx, message.space)?
+        && (automation_paused(ctx.tx, ctx.now, &record)?
+            || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
+    {
+        return Ok(Err(Outcome::PolicyDenied));
+    }
+    let refused = match entry.state {
+        InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_) => None,
+        InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
+        InboxState::ViewConsumedUnconfirmed => Some(Outcome::ViewConsumedUnconfirmed),
+        InboxState::Held(ref outcome) => Some(outcome.clone()),
+        InboxState::HistoryOnly => Some(Outcome::BundleStale),
+    };
+    if let Some(outcome) = refused {
+        return Ok(Err(outcome));
+    }
+    match gate(ctx, &entry, true, part)? {
+        Gate::Dispatch(dispatched) => {
+            entry.state = InboxState::Dispatched(dispatched.level);
+            store_entry(ctx.tx, &entry)?;
+            Ok(Ok(*dispatched))
+        }
+        Gate::Settled(state) => {
+            entry.state = state.clone();
+            store_entry(ctx.tx, &entry)?;
+            Ok(Err(match state {
+                InboxState::BurnedBeforeDelivery => Outcome::BurnedBeforeDelivery,
+                InboxState::Held(outcome) => outcome,
+                _ => Outcome::NotVisible,
+            }))
+        }
+    }
+}
+
 impl Endpoint {
     /// The next message whose dispatch level warrants a model run, cleared through every gate.
     /// Entries the gates settle (inbox-only, held, burned) are updated on the way.
@@ -978,50 +1023,9 @@ impl Endpoint {
     }
 
     pub(crate) async fn dispatch_part(&self, message: MessageRef, part: u64) -> Result<Dispatched> {
-        self.run_changed(move |ctx| {
-            crate::recovery_evidence::require_ready(ctx)?;
-            let mut entry =
-                inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            // An agent reading a message is automation: a warning in the space pauses it
-            // (§20), and nothing is consumed meanwhile.
-            let agent =
-                ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
-            if agent
-                && let Some(record) = space::find(ctx.tx, message.space)?
-                && (automation_paused(ctx.tx, ctx.now, &record)?
-                    || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
-            {
-                return Ok(Err(Outcome::PolicyDenied));
-            }
-            let refused = match entry.state {
-                InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_) => None,
-                InboxState::BurnedBeforeDelivery => Some(Outcome::BurnedBeforeDelivery),
-                InboxState::ViewConsumedUnconfirmed => Some(Outcome::ViewConsumedUnconfirmed),
-                InboxState::Held(ref outcome) => Some(outcome.clone()),
-                InboxState::HistoryOnly => Some(Outcome::BundleStale),
-            };
-            if let Some(outcome) = refused {
-                return Ok(Err(outcome));
-            }
-            match gate(ctx, &entry, true, part)? {
-                Gate::Dispatch(dispatched) => {
-                    entry.state = InboxState::Dispatched(dispatched.level);
-                    store_entry(ctx.tx, &entry)?;
-                    Ok(Ok(*dispatched))
-                }
-                Gate::Settled(state) => {
-                    entry.state = state.clone();
-                    store_entry(ctx.tx, &entry)?;
-                    Ok(Err(match state {
-                        InboxState::BurnedBeforeDelivery => Outcome::BurnedBeforeDelivery,
-                        InboxState::Held(outcome) => outcome,
-                        _ => Outcome::NotVisible,
-                    }))
-                }
-            }
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| component(ctx, message, part))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Whether agent automation in `space` is paused until its warning is resolved or the

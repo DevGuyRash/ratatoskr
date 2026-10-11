@@ -67,6 +67,7 @@ pub(crate) fn derived(
     body: Option<&SealedBody>,
 ) -> Result<()> {
     let message = record.reference();
+    crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
     crate::derivation::burn_manifest(tx, message)?;

@@ -14,6 +14,7 @@ pub struct Blobs {
     url: String,
     chunks: Chunks,
     tasks: tokio::task::JoinSet<()>,
+    gets: std::sync::atomic::AtomicUsize,
 }
 impl Blobs {
     pub async fn start(pki: &super::Pki) -> Self {
@@ -86,6 +87,7 @@ impl Blobs {
             url: format!("https://127.0.0.1:{port}"),
             chunks,
             tasks,
+            gets: Default::default(),
         }
     }
     async fn call(
@@ -139,8 +141,26 @@ impl Blobs {
             .values()
             .any(|v| v.windows(text.len()).any(|w| w == text))
     }
+    pub fn reads(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 impl BlobTransport for Blobs {
+    async fn seal(&self, space: SpaceId, hash: [u8; 32], count: u32) -> Result<()> {
+        let chunks = self.chunks.lock().unwrap();
+        let mut digest = rtk_crypto::Sha256Stream::new();
+        for index in 0..count {
+            digest.update(
+                chunks
+                    .get(&(space, hash, index))
+                    .ok_or(rtk_sdk::SdkError::Outcome(Outcome::NotFound))?,
+            );
+        }
+        if digest.finish() != hash {
+            return Err(Outcome::DecryptFailed.into());
+        }
+        Ok(())
+    }
     async fn put(
         &self,
         space: SpaceId,
@@ -152,6 +172,7 @@ impl BlobTransport for Blobs {
         Ok(())
     }
     async fn get(&self, space: SpaceId, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.call("get", space, hash, index, Vec::new()).await
     }
     async fn delete(&self, space: SpaceId, hash: [u8; 32], _: MessageRef) -> Result<()> {

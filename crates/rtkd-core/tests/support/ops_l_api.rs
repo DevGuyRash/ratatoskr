@@ -119,3 +119,61 @@ pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
         reply => panic!("expected completed: {reply:?}"),
     }
 }
+
+pub async fn broker_runtime() -> (
+    tempfile::TempDir,
+    Arc<rtkd_core::endpoint::EndpointRuntime>,
+    rtk_sdk::local_broker::LocalSequencer,
+    rtk_types::SpaceId,
+    rtk_sdk::SpaceInfo,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::open(state.path())
+            .await
+            .unwrap(),
+    );
+    let directory = state.path().join("broker");
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    rtk_sdk::local_broker::prepare(&directory, runtime.broker_anchor().await.unwrap(), port)
+        .unwrap();
+    drop(listener);
+    rtk_sdk::local_broker::provision_identity(
+        &directory,
+        &runtime.endpoint().identity().await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let ca = std::fs::read(directory.join("tls.der")).unwrap();
+    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
+        vec![ca.clone().into()],
+        zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
+    )
+    .unwrap();
+    let server = rtk_sdk::local_broker::listen(
+        &directory,
+        &tls,
+        None,
+        Arc::new(rtk_env::SystemClock),
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .unwrap();
+    let endpoint = format!("wss://127.0.0.1:{}/v1/ws", server.local_addr().port());
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: endpoint.clone(),
+        ca,
+        broker: rtk_sdk::local_broker::key(&directory).unwrap(),
+        anchor: runtime.broker_anchor().await.unwrap(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    let (space, info) = runtime.ensure_solo().await.unwrap();
+    runtime.start_remote_broker(&endpoint).await.unwrap();
+    (state, runtime, server, space, info)
+}

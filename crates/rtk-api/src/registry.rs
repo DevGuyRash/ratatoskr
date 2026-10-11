@@ -254,6 +254,9 @@ impl OperationSpec {
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }
+        if self.id == AttachmentRead {
+            result.push(F::HeaderMismatch);
+        }
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }

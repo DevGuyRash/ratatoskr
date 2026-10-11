@@ -197,7 +197,11 @@ pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<W
     Ok(WssConnector::new(
         network,
         destination,
-        rtk_net::Limits::default(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
     ))
 }
 

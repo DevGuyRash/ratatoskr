@@ -30,7 +30,7 @@
     "schema": "cli.json.approve/2"
   },
   "attachment.read": {
-    "outcomes": "e6fe82c27dfb4b3f4a921237a51df3d46d759ffa56a09df3315d6165b2bc547b",
+    "outcomes": "4482168ec259eab5b9ab430d3243b939de9837c6319e23e8521f66b72f48b0bf",
     "request": "bf3d01ff0650b03ba9f36902e97754001301ce852b19bdee99344cb321ae07a5",
     "response": "0c099820acf82e1370541a4bdcc042579b80372799176adee52fa95f2951c3f1",
     "schema": "cli.json.attachment.read/3"

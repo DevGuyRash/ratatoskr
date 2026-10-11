@@ -15817,6 +15817,7 @@
           "capability-withdrawn",
           "decrypt-failed",
           "failed",
+          "header-mismatch",
           "malformed",
           "not-admitted",
           "not-found",

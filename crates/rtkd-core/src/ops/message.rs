@@ -2,67 +2,6 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
 
-struct BrokerBlobs {
-    client: Arc<rtk_sdk::BrokerClient>,
-}
-
-impl rtk_sdk::BlobTransport for BrokerBlobs {
-    async fn put(
-        &self,
-        space: rtk_types::SpaceId,
-        hash: [u8; 32],
-        index: u32,
-        ciphertext: Vec<u8>,
-    ) -> rtk_sdk::Result<()> {
-        self.client
-            .request(
-                &rtk_broker::blob::BlobPut {
-                    space,
-                    blob: hash,
-                    index,
-                    chunk: ciphertext,
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            .map(|_: rtk_broker::wire::Accepted| ())
-    }
-
-    async fn get(
-        &self,
-        space: rtk_types::SpaceId,
-        hash: [u8; 32],
-        index: u32,
-    ) -> rtk_sdk::Result<Vec<u8>> {
-        self.client
-            .request(
-                &rtk_broker::blob::BlobGet {
-                    space,
-                    blob: hash,
-                    index,
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            .map(|chunk: rtk_broker::blob::BlobChunk| chunk.chunk)
-    }
-
-    async fn delete(
-        &self,
-        space: rtk_types::SpaceId,
-        hash: [u8; 32],
-        _message: rtk_types::MessageRef,
-    ) -> rtk_sdk::Result<()> {
-        self.client
-            .request(
-                &rtk_broker::blob::BlobDelete { space, blob: hash },
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            .map(|_: rtk_broker::wire::Accepted| ())
-    }
-}
-
 pub async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -158,10 +97,8 @@ pub async fn dispatch(
             cross_post(operation, input, &endpoint, &context).await
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = BrokerBlobs {
-                client: endpoint.sequencer().await?,
-            };
-            attachment_read(input, endpoint.endpoint(), &blobs).await
+            let blobs = endpoint.sequencer().await?;
+            attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
             search(operation, &endpoint, input).await
@@ -458,8 +395,14 @@ pub async fn attachment_read(
     blobs: &impl rtk_sdk::BlobTransport,
 ) -> Result<Value> {
     require_attachment_read(endpoint, input.message.space).await?;
-    let bytes = endpoint
-        .read_attachment(input.message, input.index as usize, u64::MAX, blobs)
+    let (bytes, size) = endpoint
+        .read_attachment_range(
+            input.message,
+            input.index as usize,
+            input.offset,
+            input.length,
+            blobs,
+        )
         .await
         .map_err(domain)?;
     require_attachment_read(endpoint, input.message.space).await?;
@@ -467,15 +410,12 @@ pub async fn attachment_read(
         .offset
         .checked_add(input.length as u64)
         .ok_or_else(|| Error::malformed("attachment range"))?;
-    if end > bytes.len() as u64 {
-        return Err(Error::refused(Outcome::NotFound, "attachment range"));
-    }
     crate::api::completed(
         OperationId::AttachmentRead,
         rtk_api::dto::AttachmentChunk {
             offset: input.offset,
-            data: bytes[input.offset as usize..end as usize].to_vec(),
-            complete: end == bytes.len() as u64,
+            data: bytes.to_vec(),
+            complete: end == size,
         },
     )
 }
@@ -552,14 +492,12 @@ pub async fn cross_post_endpoint(
     let system = match endpoint.export_system(selection.clone()).await {
         Ok(system) => system,
         Err(error) if error.outcome() == Outcome::CapabilityAbsent => {
-            let blobs = BrokerBlobs {
-                client: client.clone(),
-            };
+            let blobs = client.clone();
             endpoint
                 .export_system_with_blobs(
                     selection.clone(),
                     rtk_proto::MAX_BUNDLE_LEN as u64,
-                    &blobs,
+                    blobs.as_ref(),
                 )
                 .await
                 .map_err(domain)?
