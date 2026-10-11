@@ -1,5 +1,5 @@
-//! Telephony-to-media seam (§6.14, §17.6, B4/E3). rtkd-core connects this authenticated
-//! provider event to rtk-calls; without that component the outcome is capability-absent.
+//! Authenticated telephony events (§6.14, §17.6, B4/E3). Voice registration remains
+//! capability-absent until the daemon has a working telephony-to-rtk-calls media path.
 use crate::{Error, Result};
 use rtk_sdk::{CallResult, EffectPermit};
 use rtk_types::{Outcome, RegistrationId, Timestamp};
@@ -35,6 +35,14 @@ impl VerifiedCall {
             .map_err(crate::error::mapped)?;
         let json: serde_json::Value =
             serde_json::from_slice(&body).map_err(crate::error::malformed)?;
+        if json.pointer("/data/event_type").and_then(|v| v.as_str()) != Some("call.initiated")
+            || json
+                .pointer("/data/payload/direction")
+                .and_then(|v| v.as_str())
+                != Some("incoming")
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let field = |path: &str| -> Result<String> {
             let s = json
                 .pointer(path)
@@ -55,9 +63,8 @@ impl VerifiedCall {
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_codec::to_vec(&self.call).map_err(crate::error::malformed)
     }
-    /// Called by the daemon's ExternalSystem adapter only after its EffectRunner has
-    /// journaled the call and disclosure. The daemon also applies via-bridge contact consent
-    /// and publishes any STT service in the plaintext inventory before constructing the job.
+    /// The daemon supplies the rtk-calls media implementation only after journaling the E3
+    /// call and declaring any speech-recognition recipient.
     pub async fn connect<M: Media>(
         &self,
         registration: RegistrationId,
