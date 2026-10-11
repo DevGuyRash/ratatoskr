@@ -60,6 +60,7 @@ async fn local_api(
         .expect("pool"),
     );
     let (changes, _) = watch::channel(0);
+    let tokens = rtk_ipc::TokenRegistry::new();
     let context = Arc::new(DispatchContext {
         endpoint: Some(endpoint.clone()),
         config: ConfigStore::open(directory.join("daemon.toml"), DaemonConfig::default(), pool)
@@ -72,9 +73,12 @@ async fn local_api(
         embedded_broker: false,
         gateway: Default::default(),
         changes,
+        tokens: tokens.clone(),
+        agents: Default::default(),
+        caller: None,
+        lifecycle: Default::default(),
     });
     let executor = Arc::new(Executor { context });
-    let tokens = rtk_ipc::TokenRegistry::new();
     let token = tokens.mint(&mut rand_core::OsRng).expect("API token");
     let socket = directory.join("rtkd.sock");
     let server = LocalApi::bind(

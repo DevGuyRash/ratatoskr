@@ -60,16 +60,283 @@ pub fn bootstrap_token(
     crate::supervisor::token_from_entropy(seed)
 }
 
+/// Mint a distinct credential for another local agent from the daemon-owned registry. The
+/// caller supplies the cryptographic RNG; this helper never creates a hidden shared credential.
+pub fn mint_agent_token(
+    registry: &TokenRegistry,
+    rng: &mut dyn rand_core::CryptoRngCore,
+) -> Result<rtk_ipc::ClientToken> {
+    registry.mint(rng).map_err(Error::from)
+}
+
+/// Revoke one agent credential. Revocation is idempotent and affects subsequent requests before
+/// their operation is dispatched.
+pub fn revoke_agent_token(registry: &TokenRegistry, token: rtk_ipc::TokenId) {
+    registry.revoke(token);
+}
+
+/// Registry entries bind transport credentials to endpoint identities, never a caller's
+/// principal assertion. Only the bootstrap client administers these entries.
+#[derive(Clone, Default)]
+pub struct AgentDirectory(Arc<tokio::sync::Mutex<AgentState>>);
+#[derive(Default)]
+struct AgentState {
+    owner: Option<TokenId>,
+    agents: std::collections::BTreeMap<
+        rtk_types::PrincipalId,
+        (TokenId, Arc<crate::endpoint::EndpointRuntime>, PathBuf),
+    >,
+}
+impl AgentDirectory {
+    pub fn new(owner: TokenId) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(AgentState {
+            owner: Some(owner),
+            agents: Default::default(),
+        })))
+    }
+    pub async fn is_managed(&self) -> bool {
+        self.0.lock().await.owner.is_some()
+    }
+    pub async fn is_owner(&self, token: TokenId) -> bool {
+        self.0.lock().await.owner == Some(token)
+    }
+    pub async fn endpoint(
+        &self,
+        token: TokenId,
+    ) -> Option<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .find(|entry| entry.0 == token)
+            .map(|entry| (entry.1.clone(), entry.2.clone()))
+    }
+    async fn mint(
+        &self,
+        context: &crate::ops::DispatchContext,
+        caller: ApiCaller,
+    ) -> Result<MintedAgent> {
+        let mut state = self.0.lock().await;
+        if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
+            return Err(Error::denied("agent token administration"));
+        }
+        if state.agents.len() >= 64 {
+            return Err(Error::refused(Outcome::Overloaded, "local agents"));
+        }
+        // The directory name is independent of registry IDs, which restart from one.
+        let mut random = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+        let directory = context
+            .state_dir
+            .join("agents")
+            .join(rtk_types::PrincipalId::from_bytes(random).to_string());
+        let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
+        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
+        let principal = endpoint.principal();
+        let device = endpoint.device();
+        state
+            .agents
+            .insert(principal, (token.id(), endpoint, directory));
+        Ok(MintedAgent {
+            token,
+            principal,
+            device,
+        })
+    }
+    async fn revoke(
+        &self,
+        context: &crate::ops::DispatchContext,
+        caller: ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let mut state = self.0.lock().await;
+        if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
+            return Err(Error::denied("agent token administration"));
+        }
+        if let Some((token, _, _)) = state.agents.remove(&principal) {
+            revoke_agent_token(&context.tokens, token);
+        }
+        Ok(())
+    }
+}
+
+/// Credential transfer at the private local API boundary. Never debug or serialize this type.
+pub struct MintedAgent {
+    pub token: rtk_ipc::ClientToken,
+    pub principal: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+}
+
+/// An issued per-agent credential, received only over authenticated private IPC.
+pub struct AgentCredential {
+    pub principal: rtk_types::PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub authorization: rtk_ipc::BearerToken,
+}
+
+/// Mint through the same local API served by the shipped daemon.
+pub async fn mint_local_agent(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+) -> Result<AgentCredential> {
+    let mut value = local_agent_control(socket, uid, token, "/v1/agents", b"{}".to_vec()).await?;
+    let principal = serde_json::from_value(
+        value
+            .get("principal")
+            .cloned()
+            .ok_or_else(|| Error::malformed("agent credential"))?,
+    )
+    .map_err(|_| Error::malformed("agent principal"))?;
+    let device = serde_json::from_value(
+        value
+            .get("device")
+            .cloned()
+            .ok_or_else(|| Error::malformed("agent credential"))?,
+    )
+    .map_err(|_| Error::malformed("agent device"))?;
+    let authorization = value
+        .get_mut("authorization")
+        .map(Value::take)
+        .and_then(|v| match v {
+            Value::String(text) => Some(zeroize::Zeroizing::new(text)),
+            _ => None,
+        })
+        .ok_or_else(|| Error::malformed("agent token"))?;
+    Ok(AgentCredential {
+        principal,
+        device,
+        authorization: rtk_ipc::BearerToken::from_authorization(authorization)?,
+    })
+}
+pub async fn revoke_local_agent(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    local_agent_control(
+        socket,
+        uid,
+        token,
+        &format!("/v1/agents/{principal}/revoke"),
+        b"{}".to_vec(),
+    )
+    .await?;
+    Ok(())
+}
+async fn local_agent_control(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    payload: Vec<u8>,
+) -> Result<Value> {
+    tokio::time::timeout(REQUEST_DEADLINE, async {
+        let socket = tokio::net::UnixStream::connect(socket).await?;
+        if rtk_ipc::peer_credentials(&socket)?.uid != uid {
+            return Err(Error::denied("local API server uid"));
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "local API connection"))?;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, token.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .map_err(|_| Error::malformed("agent token request"))?;
+        let exchange = async {
+            let response = sender.send_request(request).await.map_err(|_| {
+                Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "agent token response",
+                )
+            })?;
+            if !response.status().is_success() {
+                return Err(Error::denied("agent token administration"));
+            }
+            let bytes = zeroize::Zeroizing::new(
+                to_bytes(Body::new(response.into_body()), 1024)
+                    .await
+                    .map_err(|_| Error::malformed("agent token response"))?
+                    .to_vec(),
+            );
+            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("agent token response"))
+        };
+        tokio::pin!(exchange, driver);
+        tokio::select! { biased; value = &mut exchange => value, _ = &mut driver => exchange.await }
+    })
+    .await
+    .map_err(|_| Error::refused(Outcome::TimedOut, "agent token deadline"))?
+}
+
+impl crate::ops::DispatchContext {
+    pub async fn apply_authority_feeds(
+        &self,
+        caller: ApiCaller,
+        feeds: rtk_proto::Signed<rtk_sdk::AuthorityFeeds>,
+    ) -> Result<()> {
+        if !self.tokens.is_active(caller.token) {
+            return Err(Error::denied("local API token revoked"));
+        }
+        let endpoint = match self.agents.endpoint(caller.token).await {
+            Some((endpoint, _)) => endpoint,
+            None if !self.agents.is_managed().await || self.agents.is_owner(caller.token).await => {
+                self.endpoint()?
+            }
+            None => return Err(Error::denied("local API token has no agent binding")),
+        };
+        endpoint
+            .endpoint()
+            .apply_feeds(feeds)
+            .await
+            .map_err(crate::ops::domain)
+    }
+    pub async fn mint_agent(&self, caller: ApiCaller) -> Result<MintedAgent> {
+        self.agents.mint(self, caller).await
+    }
+    pub async fn revoke_agent(
+        &self,
+        caller: ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        self.agents.revoke(self, caller, principal).await
+    }
+}
+
 /// The surface-to-domain seam. Implementations use the SDK and domain crates; the server never
 /// substitutes a transport success for an operation outcome. Changes wake SSE readers, which
 /// execute their authorized read again. A closed change feed ends the stream explicitly.
+pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
+
 pub trait ApiExecutor: Send + Sync + 'static {
+    fn apply_authority_feeds(
+        &self,
+        _caller: ApiCaller,
+        _feeds: rtk_proto::Signed<rtk_sdk::AuthorityFeeds>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Error::denied("authority feed input")) }
+    }
     fn execute(
         &self,
         caller: ApiCaller,
         request: rtk_api::Request,
     ) -> impl Future<Output = Result<Value>> + Send;
     fn changes(&self) -> watch::Receiver<u64>;
+    fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
+        async { Err(Error::denied("agent token administration")) }
+    }
+    fn revoke_agent(
+        &self,
+        _caller: ApiCaller,
+        _principal: rtk_types::PrincipalId,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Error::denied("agent token administration")) }
+    }
 }
 
 struct Shared<E> {
@@ -204,6 +471,9 @@ async fn connection<
     let shutdown = state.shared.shutdown.clone();
     let router = Router::new()
         .route("/openapi.json", get(document::<E>))
+        .route("/v1/agents", post(mint_agent::<E>))
+        .route("/v1/authority-feeds", post(authority_feeds::<E>))
+        .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
         .route("/v1/operations/{operation}", post(operation::<E>))
         .with_state(state);
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -220,6 +490,65 @@ async fn connection<
             served.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
         }
+    }
+}
+
+async fn mint_agent<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let caller = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    // Tokens are issued only over the UID-checked Unix socket, never to browser code.
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let bytes =
+        match tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 64)).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+    if bytes.as_ref() != b"{}" || !state.shared.tokens.is_active(caller.token) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match state.shared.executor.mint_agent(caller).await {
+        Ok(agent) => {
+            let header = agent.token.authorization_header();
+            let value = serde_json::json!({ "principal": agent.principal, "device": agent.device, "authorization": header.as_str() });
+            let mut response = json_response(value);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            response
+        }
+        Err(error) => match error.outcome() {
+            Outcome::PolicyDenied => StatusCode::FORBIDDEN.into_response(),
+            Outcome::Overloaded => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+    }
+}
+async fn revoke_agent<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    Path(principal): Path<String>,
+    request: Request,
+) -> Response {
+    let caller = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(principal) = principal.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state.shared.executor.revoke_agent(caller, principal).await {
+        Ok(()) => json_response(serde_json::json!({ "status": "completed" })),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
     }
 }
 
@@ -476,4 +805,62 @@ fn sse_frame(value: Value) -> Result<Bytes> {
     rtk_api::encode_sse_response(&response)
         .map(Bytes::from)
         .map_err(|_| Error::malformed("SSE event bounds or contract"))
+}
+
+/// Deliver an authenticated authority snapshot to this caller's endpoint. The SDK checks the
+/// broker signature, head monotonicity and signed observation time; a caller supplies no trust.
+pub async fn sync_local_authority(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    feeds: &rtk_proto::Signed<rtk_sdk::AuthorityFeeds>,
+) -> Result<()> {
+    let artifact =
+        rtk_api::dto::Rce::new(feeds).map_err(|_| Error::malformed("authority feeds"))?;
+    let body = serde_json::to_vec(&artifact).map_err(|_| Error::malformed("authority feeds"))?;
+    let value = local_agent_control(socket, uid, token, "/v1/authority-feeds", body).await?;
+    if let Some(outcome) = value.get("outcome") {
+        return Err(Error::refused(
+            serde_json::from_value(outcome.clone())
+                .map_err(|_| Error::malformed("authority outcome"))?,
+            "authority feeds",
+        ));
+    }
+    Ok(())
+}
+async fn authority_feeds<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let caller = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    let bytes = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        to_bytes(request.into_body(), MAX_JSON_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let artifact: rtk_api::dto::Rce<rtk_proto::Signed<rtk_sdk::AuthorityFeeds>> =
+        match serde_json::from_slice(&bytes) {
+            Ok(artifact) => artifact,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+    let feeds = match artifact.decode() {
+        Ok(feeds) => feeds,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state
+        .shared
+        .executor
+        .apply_authority_feeds(caller, feeds)
+        .await
+    {
+        Ok(()) => json_response(serde_json::json!({ "status": "completed" })),
+        Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
 }

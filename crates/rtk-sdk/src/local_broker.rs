@@ -229,9 +229,9 @@ impl Endpoint {
             let mut record = crate::space::load(ctx.tx, annotation.space)?;
             match &delivery.notice {
                 rtk_broker::wire::Notice::Policy(policy) => {
-                    if annotation.seq != rtk_types::Seq(1)
-                        || record.cursor != rtk_types::Seq(0)
-                        || record.policy.generation != rtk_types::Generation(1)
+                    if (annotation.seq == rtk_types::Seq(1)
+                        && (record.cursor != rtk_types::Seq(0)
+                            || record.policy.generation != rtk_types::Generation(1)))
                         || **policy != initial_policy(&record)?
                     {
                         return Err(Outcome::PolicyDenied.into());
@@ -300,11 +300,14 @@ impl Endpoint {
             .await?;
         let _: rtk_broker::wire::SpaceCreated =
             client.request(&request, Duration::from_secs(10)).await?;
+        self.activate_published_space(space).await?;
         Ok(())
     }
 }
 
-fn initial_policy(record: &crate::space::SpaceRecord) -> Result<rtk_broker::SpacePolicy> {
+pub(crate) fn initial_policy(
+    record: &crate::space::SpaceRecord,
+) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
     policy.lock = match record.group.membership.clone() {
         rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,
@@ -327,5 +330,6 @@ fn initial_policy(record: &crate::space::SpaceRecord) -> Result<rtk_broker::Spac
     };
     policy.visibility = record.policy.policy.discoverability;
     policy.confidentiality = record.policy.policy.confidentiality;
+    policy.generation = record.policy.generation;
     Ok(policy)
 }

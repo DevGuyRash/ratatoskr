@@ -14,6 +14,17 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Mint or revoke an agent's private local API credential using the bootstrap seed on stdin.
+    #[cfg(unix)]
+    Token {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Revoke this agent instead of minting a new identity.
+        #[arg(long)]
+        revoke: Option<rtk_types::PrincipalId>,
+        #[arg(long)]
+        token_stdin: bool,
+    },
     /// Supervise local roles and serve the credential-checked HTTP API.
     Run {
         #[arg(long)]
@@ -94,6 +105,38 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::Token {
+            state_dir,
+            revoke,
+            token_stdin,
+        } => {
+            if !token_stdin {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "token administration requires --token-stdin",
+                ));
+            }
+            let mut seed = zeroize::Zeroizing::new([0; 32]);
+            std::io::stdin().lock().read_exact(&mut *seed)?;
+            let (_, token) = rtkd_core::api::bootstrap_token(seed)?;
+            runtime()?.block_on(async {
+                let socket = state_dir.join("api/rtkd.sock");
+                let uid = nix::unistd::geteuid().as_raw();
+                let header = token.authorization_header();
+                if let Some(principal) = revoke {
+                    rtkd_core::api::revoke_local_agent(&socket, uid, &header, principal).await
+                } else {
+                    let agent = rtkd_core::api::mint_local_agent(&socket, uid, &header).await?;
+                    use std::io::Write;
+                    // Explicit credential handoff on stdout; never tracing, argv or TOML.
+                    let mut output = std::io::stdout().lock();
+                    writeln!(output, "{}", agent.principal)?;
+                    writeln!(output, "{}", agent.authorization.as_str())?;
+                    Ok(())
+                }
+            })
+        }
         Command::Run {
             state_dir,
             config,
@@ -250,10 +293,36 @@ struct Control {
 impl rtkd_core::api::ApiExecutor for Control {
     async fn execute(
         &self,
-        _: rtkd_core::api::ApiCaller,
+        caller: rtkd_core::api::ApiCaller,
         request: rtk_api::Request,
     ) -> Result<serde_json::Value> {
-        rtkd_core::ops::dispatch(request.operation(), request, self.context.clone()).await
+        rtkd_core::ops::dispatch_with_caller(
+            Some(caller),
+            request.operation(),
+            request,
+            self.context.clone(),
+        )
+        .await
+    }
+    async fn apply_authority_feeds(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        feeds: rtkd_core::api::SignedAuthorityFeeds,
+    ) -> rtkd_core::Result<()> {
+        self.context.apply_authority_feeds(caller, feeds).await
+    }
+    async fn mint_agent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+    ) -> Result<rtkd_core::api::MintedAgent> {
+        self.context.mint_agent(caller).await
+    }
+    async fn revoke_agent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        self.context.revoke_agent(caller, principal).await
     }
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.context.changes.subscribe()
@@ -317,6 +386,7 @@ async fn run(
         )?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
         let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
+        let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
             config: config_store,
@@ -331,11 +401,14 @@ async fn run(
             embedded_broker: false,
             gateway: Default::default(),
             changes,
+            tokens: tokens.clone(),
+            agents: rtkd_core::api::AgentDirectory::new(bootstrap.id()),
+            caller: None,
+            lifecycle: Default::default(),
         });
         let executor = Arc::new(Control {
             context: context.clone(),
         });
-        let (tokens, _) = rtkd_core::api::bootstrap_token(seed)?;
         let socket = config
             .socket_directory()
             .map_or_else(|| state_dir.join("api"), PathBuf::from)
@@ -351,7 +424,7 @@ async fn run(
         let mut signal_result = Ok(());
         let api_result = api
             .run(async {
-                signal_result = shutdown_signal().await;
+                tokio::select! { result = shutdown_signal() => signal_result = result, _ = context.lifecycle.shutdown.cancelled() => {} }
             })
             .await;
         context.gateway.shutdown().await;

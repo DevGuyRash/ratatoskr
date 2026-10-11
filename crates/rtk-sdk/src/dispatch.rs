@@ -496,7 +496,7 @@ pub(crate) fn retention_gate(
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
     let decision = copy.evaluate(
-        &record.policy.envelope()?,
+        &crate::space_management::thread_envelope(ctx.tx, &record, held.header.statement.thread)?,
         &held.header.statement.burn_class,
         ctx.now,
         TriggerFacts::default(),
@@ -620,7 +620,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, annotation.delivered_at));
-    let envelope = record.policy.envelope()?;
+    let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)?;
     let decision = copy.deliver(
         &envelope,
         &header.burn_class,

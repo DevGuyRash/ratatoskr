@@ -9,6 +9,7 @@
 //! family module, where proposal creation and confirmation remain separate typed steps.
 #![cfg(unix)]
 
+use crate::api::ApiCaller;
 use crate::{Error, Result, config::ConfigStore, endpoint::EndpointRuntime};
 use crate::{custody::CustodianPeer, process::ProcessRole};
 use rtk_api::{OperationId, Request};
@@ -38,6 +39,7 @@ pub mod transfer;
 pub mod up;
 
 /// Shared state made available to every family module.
+#[derive(Clone)]
 pub struct DispatchContext {
     pub endpoint: Option<Arc<EndpointRuntime>>,
     pub config: ConfigStore,
@@ -47,12 +49,22 @@ pub struct DispatchContext {
     pub custodian: Option<CustodianPeer>,
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
-    pub gateway: gateway::Manager,
+    pub gateway: Arc<gateway::Manager>,
     pub changes: watch::Sender<u64>,
+    /// The daemon-owned registry is retained for the lifetime of the local API.  Keeping the
+    /// registry here lets operation code mint and revoke distinct agent credentials without
+    /// replacing the registry held by the transport.
+    pub tokens: rtk_ipc::TokenRegistry,
+    /// Per-agent endpoints and the bootstrap token's administration authority.
+    pub agents: crate::api::AgentDirectory,
+    /// Authenticated caller, retained for caller-owned staging and idempotency namespaces.
+    pub caller: Option<ApiCaller>,
+    pub lifecycle: daemon::Lifecycle,
 }
 
 impl DispatchContext {
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
+        self.lifecycle.require_endpoint()?;
         for (_, peer) in &self.peers {
             peer.check()?;
         }
@@ -76,6 +88,81 @@ pub async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    dispatch_with_caller(None, operation, request, context).await
+}
+
+/// Dispatch an authenticated request while retaining the caller identity at the daemon seam.
+/// The legacy three-argument wrapper above is kept for in-process callers that already perform
+/// their own authentication; the real local API executor uses this function.
+pub async fn dispatch_with_caller(
+    caller: Option<ApiCaller>,
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    if let Some(caller) = caller
+        && !context.tokens.is_active(caller.token)
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "local API token revoked",
+        ));
+    }
+    let context = if let Some(caller) = caller {
+        let mut scoped = (*context).clone();
+        scoped.caller = Some(caller);
+        if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+            scoped.endpoint = Some(endpoint);
+            scoped.state_dir = state_dir;
+            scoped.custodian = None;
+        } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "local API token has no agent binding",
+            ));
+        }
+        if matches!(
+            operation,
+            OperationId::ConfigSet
+                | OperationId::Install
+                | OperationId::DaemonStart
+                | OperationId::DaemonStop
+                | OperationId::GatewayStart
+                | OperationId::GatewayStop
+                | OperationId::DelegateCreate
+                | OperationId::DelegateRevoke
+        ) && context.agents.is_managed().await
+            && !context.agents.is_owner(caller.token).await
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "daemon administration",
+            ));
+        }
+        if let Some(frontend) = caller.frontend {
+            let arguments =
+                serde_json::to_value(&request).map_err(|_| Error::malformed("request"))?;
+            if let Some(space) = arguments
+                .get("arguments")
+                .and_then(|args| args.get("space"))
+                .and_then(|value| serde_json::from_value::<rtk_types::SpaceId>(value.clone()).ok())
+            {
+                frontend.require_space(
+                    scoped
+                        .endpoint()?
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?
+                        .label,
+                )?;
+            }
+        }
+        Arc::new(scoped)
+    } else {
+        context
+    };
     use OperationId::*;
     match operation {
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
@@ -175,7 +262,7 @@ pub async fn dispatch(
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         space: info.space,
-        name: info.template.id().to_owned(),
+        name: info.name.clone(),
         confidentiality: info.confidentiality,
         discoverability: info.discoverability,
         label: info.label,

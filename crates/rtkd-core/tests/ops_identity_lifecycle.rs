@@ -1,0 +1,343 @@
+#![cfg(unix)]
+#[path = "support/ops_daemon.rs"]
+mod support;
+use rtk_api::{dto::*, ops};
+use rtk_types::{DurationMs, Generation, Outcome, RetentionClass};
+use support::{Daemon, completed, outcome};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api() {
+    let mut daemon = Daemon::start().await;
+    daemon.up().await;
+    fresh_authority(&daemon).await;
+    let mut create = support::solo();
+    create.name = "project notes".into();
+    let space = completed(daemon.call::<ops::SpaceCreate>(&create).await);
+    assert_eq!(space.name, "project notes");
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::SpaceGet>(&SpaceRequest { space: space.space })
+                .await
+        )
+        .name,
+        "project notes"
+    );
+    let thread = completed(
+        daemon
+            .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                space: space.space,
+                title: "retained discussion".into(),
+                retention: Some(
+                    RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(3))).unwrap(),
+                ),
+            })
+            .await,
+    );
+    completed(
+        daemon
+            .call::<ops::ThreadFollow>(&ThreadRequest {
+                space: space.space,
+                thread: thread.thread,
+            })
+            .await,
+    );
+    completed(
+        daemon
+            .call::<ops::ThreadUnfollow>(&ThreadRequest {
+                space: space.space,
+                thread: thread.thread,
+            })
+            .await,
+    );
+    let list = completed(
+        daemon
+            .call::<ops::ThreadList>(&support::page(Some(space.space), 20))
+            .await,
+    );
+    assert!(
+        list.items
+            .iter()
+            .any(|row| row.thread == thread.thread && row.title == "retained discussion")
+    );
+    outcome(
+        daemon
+            .call::<ops::ThreadFollow>(&ThreadRequest {
+                space: space.space,
+                thread: rtk_types::ThreadId::from_bytes([81; 16]),
+            })
+            .await,
+        Outcome::NotFound,
+    );
+    let envelope = EnvelopeRequest {
+        space: space.space,
+        if_generation: Generation(1),
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap(),
+        allowed_triggers: vec![BurnTriggerKind::AfterDuration],
+        default_burn: None,
+        compact_tombstones: true,
+        force_mls_update: true,
+        reporting: false,
+        auditor: None,
+    };
+    let changed = completed(daemon.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    assert_eq!(changed.generation, Generation(2));
+    assert!(changed.seq.0 > 1);
+    outcome(
+        daemon.call::<ops::SpacePolicySetEnvelope>(&envelope).await,
+        Outcome::PolicyInputStale,
+    );
+    fresh_authority(&daemon).await;
+    let held = completed(
+        daemon
+            .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {
+                space: space.space,
+                if_generation: Generation(2),
+                floor: DurationMs::from_days(14),
+                ceiling: None,
+            })
+            .await,
+    );
+    assert_eq!(held.generation, Generation(3));
+    outcome(
+        daemon
+            .call::<ops::SpaceLegalHoldApply>(&LegalHoldRequest {
+                space: space.space,
+                if_generation: Generation(3),
+                floor: DurationMs::from_days(1),
+                ceiling: None,
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    fresh_authority(&daemon).await;
+    let mut update: SpaceUpdateRequest =
+        serde_json::from_value(serde_json::json!({ "space": space.space, "if_generation": 3 }))
+            .unwrap();
+    update.retention =
+        RetentionClass::new(DurationMs::from_days(14), Some(DurationMs::from_days(20)));
+    let updated = completed(daemon.call::<ops::SpaceUpdate>(&update).await);
+    assert_eq!(updated.policy_generation, Generation(4));
+    let mut bad_envelope = envelope;
+    bad_envelope.if_generation = Generation(4);
+    bad_envelope.allowed_triggers = vec![BurnTriggerKind::AfterAck];
+    bad_envelope.retention = RetentionClass::new(DurationMs::ZERO, None).unwrap();
+    let result = daemon
+        .call::<ops::SpacePolicySetEnvelope>(&bad_envelope)
+        .await;
+    assert!(matches!(
+        result.reply,
+        Reply::Reported {
+            outcome: Outcome::ProhibitedCombination { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::SpaceGet>(&SpaceRequest { space: space.space })
+                .await
+        )
+        .policy_generation,
+        Generation(4)
+    );
+    daemon.restart().await;
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::SpaceGet>(&SpaceRequest { space: space.space })
+                .await
+        )
+        .name,
+        "project notes"
+    );
+    assert_eq!(
+        completed(
+            daemon
+                .call::<ops::SpaceGet>(&SpaceRequest { space: space.space })
+                .await
+        )
+        .policy_generation,
+        Generation(4)
+    );
+    daemon.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
+    let mut daemon = Daemon::start().await;
+    let stopped = completed(
+        daemon
+            .call::<ops::DaemonStop>(&DaemonRequest {
+                role: DaemonRole::Custodian,
+            })
+            .await,
+    );
+    assert!(!stopped.running.contains(&DaemonRole::Custodian));
+    let restarted = completed(
+        daemon
+            .call::<ops::DaemonStart>(&DaemonRequest {
+                role: DaemonRole::Custodian,
+            })
+            .await,
+    );
+    assert!(restarted.running.contains(&DaemonRole::Custodian));
+    let broker = completed(
+        daemon
+            .call::<ops::DaemonStart>(&DaemonRequest {
+                role: DaemonRole::Broker,
+            })
+            .await,
+    );
+    assert!(broker.running.contains(&DaemonRole::Broker));
+    let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(status.running.contains(&DaemonRole::Broker));
+    outcome(
+        daemon
+            .call::<ops::Install>(&InstallRequest { system: false })
+            .await,
+        Outcome::SignatureInvalid,
+    );
+    signed_distribution(&daemon, false).await;
+    outcome(
+        daemon
+            .call::<ops::Install>(&InstallRequest { system: false })
+            .await,
+        Outcome::SignatureInvalid,
+    );
+    signed_distribution(&daemon, true).await;
+    completed(
+        daemon
+            .call::<ops::Install>(&InstallRequest { system: false })
+            .await,
+    );
+    assert!(daemon.state.path().join("bin/rtkd").is_file());
+    completed(
+        daemon
+            .call::<ops::Install>(&InstallRequest { system: false })
+            .await,
+    );
+    outcome(
+        daemon
+            .call::<ops::DaemonStart>(&DaemonRequest {
+                role: DaemonRole::Verifier,
+            })
+            .await,
+        Outcome::NotFound,
+    );
+    completed(
+        daemon
+            .call::<ops::DaemonStop>(&DaemonRequest {
+                role: DaemonRole::Endpoint,
+            })
+            .await,
+    );
+    daemon.stop();
+}
+
+/// The fixture is its own authority producer. Submit signed inputs through the public,
+/// authenticated daemon seam; an acting endpoint cannot fabricate a fresh head itself.
+async fn fresh_authority(daemon: &Daemon) {
+    let seed = zeroize::Zeroizing::new(
+        std::fs::read(daemon.state.path().join("broker/broker.seed")).unwrap(),
+    );
+    let mut key_seed = [0; 32];
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        &seed,
+        b"ratatoskr.broker.signing",
+        &mut key_seed,
+    )
+    .unwrap();
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed(key_seed),
+        rtk_crypto::KeyClass::Broker,
+    );
+    use rtk_env::Clock;
+    let now = rtk_env::SystemClock.now();
+    let feeds = rtk_proto::Signed::sign(
+        rtk_sdk::AuthorityFeeds {
+            revocation_head: Some((
+                rtk_proto::FeedHead {
+                    position: 0,
+                    hash: [0; 32],
+                },
+                now,
+            )),
+            revoked_tokens: vec![],
+            burn_head: Some((
+                rtk_proto::FeedHead {
+                    position: 0,
+                    hash: [0; 32],
+                },
+                now,
+            )),
+            tombstones: vec![],
+            kt_head: Some(rtk_proto::KtTreeHead {
+                tree_size: 0,
+                root_hash: rtk_kt::TransparencyLog::open(
+                    "rtkd/kt",
+                    rtk_kt::VrfKey::from_secret(&[0x32; 32]),
+                    rtk_kt::MemoryStore::new(),
+                )
+                .unwrap()
+                .head()
+                .root,
+            }),
+            kt_at: Some(now),
+        },
+        &key,
+    )
+    .unwrap();
+    rtkd_core::api::sync_local_authority(
+        &daemon.state.path().join("api/rtkd.sock"),
+        nix::unistd::geteuid().as_raw(),
+        &daemon.authorization,
+        &feeds,
+    )
+    .await
+    .unwrap();
+}
+
+async fn signed_distribution(daemon: &Daemon, correct_digest: bool) {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let key_dir = daemon.state.path().join("endpoint");
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::copy(key_dir.join("keys.rce"), temporary.path().join("keys.rce")).unwrap();
+    std::fs::copy(
+        key_dir.join("keys.rce.params"),
+        temporary.path().join("keys.rce.params"),
+    )
+    .unwrap();
+    let machine = MachineId::detect().unwrap();
+    let wrap = MachineKey::load_or_create(&key_dir.join("machine.key")).unwrap();
+    let store = FileKeyStore::open(
+        &temporary.path().join("keys.rce"),
+        Unlock::MachineKey(&wrap),
+        &machine,
+    )
+    .unwrap();
+    let key = store.signing_key("daemon-release-signer").unwrap().unwrap();
+    use rtk_env::Clock;
+    let now = rtk_env::SystemClock.now();
+    let digest = if correct_digest {
+        rtk_crypto::sha256(&std::fs::read(&daemon.binary).unwrap())
+    } else {
+        [17; 32]
+    };
+    let artifact = rtk_proto::Signed::sign(
+        rtk_sdk::installation::DistributionArtifact {
+            executable: "rtkd".into(),
+            sha256: digest,
+            not_before: now,
+            expires: now.saturating_add(DurationMs::from_days(1)),
+        },
+        &key,
+    )
+    .unwrap();
+    std::fs::write(
+        daemon.state.path().join("distribution.rce"),
+        rtk_codec::to_vec(&artifact).unwrap(),
+    )
+    .unwrap();
+}

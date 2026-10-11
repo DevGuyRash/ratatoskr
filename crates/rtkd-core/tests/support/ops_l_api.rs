@@ -36,6 +36,7 @@ impl Api {
             rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
         );
         let (changes, _) = watch::channel(0);
+        let tokens = rtk_ipc::TokenRegistry::new();
         let context = Arc::new(DispatchContext {
             endpoint: Some(runtime),
             config: rtkd_core::config::ConfigStore::open(
@@ -60,8 +61,11 @@ impl Api {
             embedded_broker: false,
             gateway: Default::default(),
             changes,
+            tokens: tokens.clone(),
+            agents: Default::default(),
+            caller: None,
+            lifecycle: Default::default(),
         });
-        let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let socket = path.join("api.sock");
         let server = LocalApi::bind(

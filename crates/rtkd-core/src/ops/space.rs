@@ -69,7 +69,232 @@ pub async fn dispatch(
             let template = template_for(&endpoint, &input.template)?;
             crate::api::completed(operation, template_view(&template)?)
         }
-        _ => unavailable(operation, "space operation assembly"),
+        (OperationId::SpaceUpdate, Request::SpaceUpdate(input)) => {
+            let current = endpoint
+                .endpoint()
+                .managed_group_policy(input.space)
+                .await
+                .map_err(domain)?;
+            let mut group = current.clone();
+            if let Some(required) = input.required_capabilities {
+                group.required = required.into_iter().collect();
+            }
+            if let Some(profile) = input.profile {
+                group.profile = profile_for(profile);
+            }
+            if let Some(history) = input.history_policy {
+                group.history = history_for(
+                    history,
+                    input.archive_custodians.unwrap_or_default(),
+                    input.retention,
+                )?;
+            }
+            let witness_k = if let Some(witnesses) = input.witnesses {
+                group.witness_keys = endpoint
+                    .endpoint()
+                    .management_witnesses(
+                        witnesses.witnesses.into_iter().map(|id| id.0).collect(),
+                        witnesses.threshold.into(),
+                    )
+                    .await
+                    .map_err(domain)?;
+                Some(witnesses.threshold.into())
+            } else {
+                None
+            };
+            let change = rtk_sdk::space_management::PolicyChange {
+                policy: input.policy,
+                confidentiality: input.confidentiality,
+                discoverability: input.discoverability,
+                retention: input.retention,
+                group: (group != current).then_some(group),
+                kt_max_staleness: input.kt_max_staleness,
+                witness_k,
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
+        (OperationId::SpacePolicySetEnvelope, Request::SpacePolicySetEnvelope(input)) => {
+            use rtk_sdk::space_management::{RetentionOptions, TriggerKind};
+            let allowed_triggers = input
+                .allowed_triggers
+                .into_iter()
+                .map(|kind| match kind {
+                    rtk_api::dto::BurnTriggerKind::ViewOnce => TriggerKind::ViewOnce,
+                    rtk_api::dto::BurnTriggerKind::AfterNReads => TriggerKind::AfterNReads,
+                    rtk_api::dto::BurnTriggerKind::AtTime => TriggerKind::AtTime,
+                    rtk_api::dto::BurnTriggerKind::AfterDuration => TriggerKind::AfterDuration,
+                    rtk_api::dto::BurnTriggerKind::AfterAck => TriggerKind::AfterAck,
+                    rtk_api::dto::BurnTriggerKind::OnOperationalClose => {
+                        TriggerKind::OnOperationalClose
+                    }
+                    rtk_api::dto::BurnTriggerKind::OnDisputeClose => TriggerKind::OnDisputeClose,
+                    rtk_api::dto::BurnTriggerKind::OnSpaceClose => TriggerKind::OnSpaceClose,
+                })
+                .collect();
+            let default_burn = rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(input.default_burn),
+                hide_until_floor: false,
+            };
+            let change = rtk_sdk::space_management::PolicyChange {
+                retention: Some(input.retention),
+                retention_options: Some(RetentionOptions {
+                    allowed_triggers,
+                    compact_tombstones: input.compact_tombstones,
+                    force_mls_update: input.force_mls_update,
+                    reporting: input.reporting,
+                }),
+                default_burn: Some(default_burn),
+                auditor: Some(input.auditor),
+                ..Default::default()
+            };
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                change,
+                &endpoint,
+            )
+            .await
+        }
+        (OperationId::SpaceLegalHoldApply, Request::SpaceLegalHoldApply(input)) => {
+            let policy = endpoint
+                .endpoint()
+                .managed_policy(input.space)
+                .await
+                .map_err(domain)?;
+            if input.floor < policy.retention_floor {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "legal hold cannot lower the floor",
+                ));
+            }
+            let ceiling = match (input.ceiling, policy.retention_ceiling) {
+                (Some(value), old) if old.is_none_or(|previous| value >= previous) => {
+                    Some(value.max(input.floor))
+                }
+                (None, Some(old)) => Some(old.max(input.floor)),
+                (None, None) => None,
+                _ => {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "legal hold cannot lower the ceiling",
+                    ));
+                }
+            };
+            let retention = rtk_types::RetentionClass::new(input.floor, ceiling)
+                .ok_or_else(|| Error::malformed("retention envelope"))?;
+            commit_policy(
+                operation,
+                input.space,
+                input.if_generation,
+                rtk_sdk::space_management::PolicyChange {
+                    retention: Some(retention),
+                    ..Default::default()
+                },
+                &endpoint,
+            )
+            .await
+        }
+        (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
+            let invitation = endpoint
+                .endpoint()
+                .invite(input.space, input.principal)
+                .await
+                .map_err(domain)?;
+            let proposal = endpoint
+                .endpoint()
+                .prepare_outgoing_invitation(invitation)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::ProposalView {
+                    proposal: rtk_api::dto::Rce::new(&proposal)
+                        .map_err(|_| Error::malformed("invitation proposal"))?,
+                },
+            )
+        }
+        (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
+            remove(operation, input.space, input.principal, &endpoint).await
+        }
+        (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
+            remove(operation, input.space, endpoint.principal(), &endpoint).await
+        }
+        (OperationId::Dm, Request::Dm(input)) => {
+            let peer = match input.target {
+                rtk_api::dto::PrincipalTarget::Id { principal } => principal,
+                rtk_api::dto::PrincipalTarget::Handle { handle } => endpoint
+                    .endpoint()
+                    .resolve_known_handle(handle)
+                    .await
+                    .map_err(domain)?,
+            };
+            let template = endpoint.release_template(SpaceTemplate::Direct)?;
+            let direct = if let Some(source) = input.from_bridged {
+                endpoint
+                    .endpoint()
+                    .open_direct_from_bridged(source, template)
+                    .await
+            } else {
+                endpoint
+                    .endpoint()
+                    .open_direct(template, peer, input.new, None)
+                    .await
+            }
+            .map_err(domain)?;
+            match direct {
+                rtk_sdk::DirectSpace::Existing(space) => crate::api::completed(
+                    operation,
+                    view(
+                        &endpoint
+                            .endpoint()
+                            .space_info(space)
+                            .await
+                            .map_err(domain)?,
+                    ),
+                ),
+                rtk_sdk::DirectSpace::Proposed { invitation, .. } => {
+                    let proposal = endpoint
+                        .endpoint()
+                        .prepare_outgoing_invitation(*invitation)
+                        .await
+                        .map_err(domain)?;
+                    crate::api::reported(
+                        operation,
+                        Outcome::CeremonyRequired,
+                        Some(proposal.id),
+                        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
+                    )
+                }
+            }
+        }
+        (OperationId::SpaceFork, Request::SpaceFork(input)) => {
+            // The immutable selection is prepared before a destination is materialized.
+            let template = template_for(&endpoint, &input.create.template)?;
+            let options = creation_options(&endpoint, input.create).await?;
+            let proposal = endpoint
+                .endpoint()
+                .prepare_space_fork(input.sources, template, options)
+                .await
+                .map_err(domain)?;
+            crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some(
+                    "PRD §6.6, §7.9 and §6.9: projection requires scoped export authority and approval",
+                ),
+            )
+        }
+        _ => Err(Error::malformed("space operation mismatch")),
     }
 }
 
@@ -122,41 +347,32 @@ async fn create(
     context: &DispatchContext,
 ) -> Result<Value> {
     let template = template_for(endpoint, &input.template)?;
-    // The existing SDK constructor takes only a signed template and a membership kind.
-    // Reject intent it cannot represent before creating anything; never sign edited policies
-    // with the release key or return a view that invents persisted names or requirements.
-    let history = if template.policy.history_none {
-        rtk_api::dto::HistoryPolicy::None
-    } else {
-        rtk_api::dto::HistoryPolicy::ReShare
-    };
-    if input.name != template.template.id()
-        || input.confidentiality != template.policy.confidentiality
-        || input.discoverability != template.policy.discoverability
-        || input
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy != &template.policy)
-        || !input.required_capabilities.is_empty()
-        || input.retention.is_some()
-        || input.profile != rtk_api::dto::CryptoProfile::Standard
-        || input.history_policy != history
-        || !input.archive_custodians.is_empty()
-        || input.witnesses.is_some()
-        || input.kt_max_staleness.is_some()
-    {
-        return unavailable(operation, "SDK space creation options are not assembled");
-    }
+    let options = creation_options(endpoint, input).await?;
     let kind = match template.template {
         SpaceTemplate::Solo => SpaceKind::Solo,
         SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
         _ => SpaceKind::Group,
     };
-    let space = endpoint
-        .endpoint()
-        .create_space(template, kind)
-        .await
-        .map_err(domain)?;
+    let space = if let Ok(client) = endpoint.sequencer().await {
+        let space = endpoint
+            .endpoint()
+            .create_pending_named_space(template, kind, options)
+            .await
+            .map_err(domain)?;
+        endpoint
+            .endpoint()
+            .publish_space(&client, space)
+            .await
+            .map_err(domain)?;
+        client.flush();
+        space
+    } else {
+        endpoint
+            .endpoint()
+            .create_named_space(template, kind, options)
+            .await
+            .map_err(domain)?
+    };
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));
@@ -176,4 +392,185 @@ fn view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     let mut view = super::space_view(info);
     view.required_capabilities = info.required_capabilities.clone();
     view
+}
+
+fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
+    match profile {
+        rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
+        rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
+    }
+}
+fn history_for(
+    history: rtk_api::dto::HistoryPolicy,
+    custodians: Vec<rtk_types::PrincipalId>,
+    retention: Option<rtk_types::RetentionClass>,
+) -> Result<rtk_mls::HistoryPolicy> {
+    Ok(match history {
+        rtk_api::dto::HistoryPolicy::None => rtk_mls::HistoryPolicy::None,
+        rtk_api::dto::HistoryPolicy::ReShare => rtk_mls::HistoryPolicy::ReShare,
+        rtk_api::dto::HistoryPolicy::Archive => rtk_mls::HistoryPolicy::Archive {
+            custodians: custodians.into_iter().collect(),
+            retention: retention
+                .and_then(|value| value.ceiling())
+                .unwrap_or(rtk_types::defaults::BURN_CEILING),
+        },
+    })
+}
+async fn commit_policy(
+    operation: OperationId,
+    space: rtk_types::SpaceId,
+    base: rtk_types::Generation,
+    change: rtk_sdk::space_management::PolicyChange,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    endpoint
+        .endpoint()
+        .check_space_administration(space)
+        .await
+        .map_err(domain)?;
+    let client = endpoint.sequencer().await?;
+    let (outbox, generation) = endpoint
+        .endpoint()
+        .change_space_policy(space, base, change)
+        .await
+        .map_err(domain)?;
+    client.flush();
+    let seq = endpoint
+        .endpoint()
+        .commit_native_change(&client, outbox)
+        .await
+        .map_err(|error| pending_error(operation, error))?;
+    endpoint
+        .endpoint()
+        .publish_managed_policy(&client, space)
+        .await
+        .map_err(domain)?;
+    if operation == OperationId::SpaceUpdate {
+        crate::api::completed(
+            operation,
+            view(
+                &endpoint
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?,
+            ),
+        )
+    } else {
+        crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
+    }
+}
+async fn remove(
+    operation: OperationId,
+    space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let devices = endpoint
+        .endpoint()
+        .managed_member_devices(space, principal, true)
+        .await
+        .map_err(domain)?;
+    let client = endpoint.sequencer().await?;
+    if principal == endpoint.principal() {
+        let outbox = endpoint
+            .endpoint()
+            .request_space_leave(space)
+            .await
+            .map_err(domain)?;
+        client.flush();
+        match client
+            .wait_accepted(outbox, std::time::Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+            Err(error) => return Err(domain(error)),
+        }
+        return crate::api::reported(
+            operation,
+            Outcome::LeavePending,
+            None,
+            Some("PRD §7.4: another member must commit the Remove of this signing leaf"),
+        );
+    }
+    let generation = endpoint
+        .endpoint()
+        .space_info(space)
+        .await
+        .map_err(domain)?
+        .policy_generation;
+    let mut seq = rtk_types::Seq(0);
+    for device in devices {
+        let outbox = endpoint
+            .endpoint()
+            .queue_native_removal(space, device)
+            .await
+            .map_err(domain)?;
+        client.flush();
+        seq = endpoint
+            .endpoint()
+            .commit_native_change(&client, outbox)
+            .await
+            .map_err(|error| pending_error(operation, error))?;
+    }
+    crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
+}
+
+fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {
+    if error.outcome() == Outcome::DurablyQueued {
+        Error::refused(
+            if matches!(
+                operation,
+                OperationId::SpaceLeave | OperationId::SpaceRemove
+            ) {
+                Outcome::LeavePending
+            } else {
+                Outcome::OutcomeUnknown { reason: None }
+            },
+            "broker commit acknowledgment pending",
+        )
+    } else {
+        domain(error)
+    }
+}
+
+async fn creation_options(
+    endpoint: &EndpointRuntime,
+    input: rtk_api::dto::SpaceCreateRequest,
+) -> Result<rtk_sdk::space_management::CreationOptions> {
+    let (witness_k, witness_keys) = if let Some(witnesses) = input.witnesses {
+        let keys = endpoint
+            .endpoint()
+            .management_witnesses(
+                witnesses.witnesses.into_iter().map(|id| id.0).collect(),
+                witnesses.threshold.into(),
+            )
+            .await
+            .map_err(domain)?;
+        (Some(witnesses.threshold.into()), keys)
+    } else {
+        (None, Vec::new())
+    };
+    let group = rtk_mls::GroupPolicy {
+        profile: profile_for(input.profile),
+        history: history_for(
+            input.history_policy,
+            input.archive_custodians,
+            input.retention,
+        )?,
+        required: input.required_capabilities.into_iter().collect(),
+        witness_keys,
+        ..Default::default()
+    };
+    Ok(rtk_sdk::space_management::CreationOptions {
+        name: input.name,
+        policy: input.policy,
+        confidentiality: input.confidentiality,
+        discoverability: input.discoverability,
+        retention: input.retention,
+        group,
+        witness_k,
+        kt_max_staleness: input.kt_max_staleness,
+    })
 }

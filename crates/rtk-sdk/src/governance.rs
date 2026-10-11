@@ -53,7 +53,7 @@ pub enum ControllerWrite {
 
 const CONTROLLER_WINDOW: DurationMs = DurationMs::from_hours(72);
 
-fn current_controller_set(ctx: &Ctx<'_>) -> Result<ControllerSet> {
+pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<ControllerSet> {
     if let Some(set) = ctx.tx.get(kind::CONTROLLER, b"current")? {
         return Ok(set);
     }

@@ -304,8 +304,41 @@ mod unix {
         state: watch::Receiver<RoleState>,
         guard: PeerRequired,
         calls: mpsc::Sender<Call>,
+        enabled: watch::Sender<bool>,
     }
     impl RoleHandle {
+        /// Deliberately stop this owned role, revoke its incarnation credential and await
+        /// cleanup. The supervisor keeps the configured role available for a later start.
+        pub async fn stop(&mut self) -> Result<()> {
+            self.enabled.send_replace(false);
+            loop {
+                if self.state() == RoleState::Stopped {
+                    return Ok(());
+                }
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+        }
+        /// Resume a deliberately stopped role using a fresh authenticated incarnation.
+        pub async fn start(&mut self) -> Result<()> {
+            if self.calls.is_closed() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "supervisor ended",
+                ));
+            }
+            self.enabled.send_replace(true);
+            while self.state() == RoleState::Stopped {
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+            self.wait_running().await?;
+            Ok(())
+        }
         pub fn state(&self) -> RoleState {
             self.state.borrow().clone()
         }
@@ -421,6 +454,7 @@ mod unix {
             let mut handles = BTreeMap::new();
             let mut tasks = JoinSet::new();
             for spec in plan.children {
+                let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
                 let guard = PeerRequired::new();
@@ -432,6 +466,7 @@ mod unix {
                             state,
                             guard: guard.clone(),
                             calls,
+                            enabled,
                         },
                     ),
                 );
@@ -445,6 +480,7 @@ mod unix {
                     guard,
                     receiver,
                     state_directory.clone(),
+                    desired,
                 ));
             }
             Ok(Self {
@@ -651,10 +687,15 @@ mod unix {
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
         state_directory: Option<PathBuf>,
+        mut enabled: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut attempt = 0;
         let mut generation: u32 = 0;
         loop {
+            while !*enabled.borrow() {
+                publish.send_replace(RoleState::Stopped);
+                tokio::select! { biased; _ = cancel.cancelled() => return Ok(()), changed = enabled.changed() => { if changed.is_err() { return Ok(()); } } }
+            }
             publish.send_replace(RoleState::Starting);
             if cancel.is_cancelled() {
                 break;
@@ -689,6 +730,7 @@ mod unix {
                 loop {
                     tokio::select! {biased;
                         _=cancel.cancelled()=>break,
+                        changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
                         _=session.child.0.wait()=>break,
                         _=&mut monitor=>break,
                         call=calls.recv()=>{
@@ -731,6 +773,10 @@ mod unix {
             }
             if cancel.is_cancelled() {
                 break;
+            }
+            if !*enabled.borrow() {
+                attempt = 0;
+                continue;
             }
             if attempt >= restart.max_restarts {
                 publish.send_replace(RoleState::Failed(last_outcome));

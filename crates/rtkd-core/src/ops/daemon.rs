@@ -1,39 +1,204 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
+#[derive(Clone)]
+pub struct Lifecycle {
+    endpoint_running: Arc<AtomicBool>,
+    pub shutdown: tokio_util::sync::CancellationToken,
+}
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            endpoint_running: Arc::new(AtomicBool::new(true)),
+            shutdown: Default::default(),
+        }
+    }
+}
+impl Lifecycle {
+    pub(super) fn require_endpoint(&self) -> Result<()> {
+        if !self.endpoint_running.load(Ordering::Acquire) {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "endpoint stopped",
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub async fn dispatch(
     operation: OperationId,
-    _request: Request,
+    request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    match operation {
-        OperationId::DaemonStatus => {
-            let mut running = context.running.clone();
-            for (role, peer) in &context.peers {
-                if peer.check().is_err() {
-                    let daemon_role = match role {
-                        ProcessRole::Custodian => Some(rtk_api::dto::DaemonRole::Custodian),
-                        ProcessRole::Broker => Some(rtk_api::dto::DaemonRole::Broker),
-                        _ => None,
-                    };
-                    if let Some(role) = daemon_role {
-                        running.retain(|candidate| candidate != &role);
+    if request.operation() != operation {
+        return Err(Error::malformed("daemon operation mismatch"));
+    }
+    match (operation, request) {
+        (OperationId::DaemonStatus, Request::DaemonStatus(_)) => status(operation, &context).await,
+        (OperationId::DaemonStart, Request::DaemonStart(input)) => {
+            match input.role {
+                rtk_api::dto::DaemonRole::Endpoint => context.lifecycle.require_endpoint()?,
+                rtk_api::dto::DaemonRole::Custodian => {
+                    let mut peer = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Custodian)
+                        .map(|(_, handle)| handle.clone())
+                        .ok_or_else(|| Error::refused(Outcome::NotFound, "configured custodian"))?;
+                    peer.start().await?;
+                }
+                rtk_api::dto::DaemonRole::Broker => {
+                    context.endpoint()?.start_embedded_broker().await?
+                }
+                _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
+            }
+            status(operation, &context).await
+        }
+        (OperationId::DaemonStop, Request::DaemonStop(input)) => {
+            match input.role {
+                rtk_api::dto::DaemonRole::Endpoint => {
+                    context
+                        .lifecycle
+                        .endpoint_running
+                        .store(false, Ordering::Release);
+                    context.lifecycle.shutdown.cancel();
+                }
+                rtk_api::dto::DaemonRole::Custodian => {
+                    let mut peer = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Custodian)
+                        .map(|(_, handle)| handle.clone())
+                        .ok_or_else(|| Error::refused(Outcome::NotFound, "configured custodian"))?;
+                    peer.stop().await?;
+                }
+                rtk_api::dto::DaemonRole::Broker => {
+                    if context.endpoint()?.sequencer().await.is_ok() {
+                        return Err(Error::refused(
+                            Outcome::TargetUnavailable,
+                            "endpoint-owned broker shutdown requires the endpoint lifecycle API",
+                        ));
                     }
                 }
+                _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
-            crate::api::completed(
-                operation,
-                rtk_api::dto::DaemonStatus {
-                    running,
-                    classes: context.classes.clone(),
-                },
-            )
+            status(operation, &context).await
         }
-        OperationId::Pair => crate::api::reported(
+        (OperationId::Install, Request::Install(input)) => {
+            let executable = std::env::current_exe()?;
+            let bytes = match tokio::fs::read(context.state_dir.join("distribution.rce")).await {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::refused(
+                        Outcome::SignatureInvalid,
+                        "signed distribution artifact required",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let artifact = rtk_codec::from_slice::<
+                rtk_proto::Signed<rtk_sdk::installation::DistributionArtifact>,
+            >(&bytes)
+            .map_err(|_| Error::refused(Outcome::SignatureInvalid, "distribution artifact"))?;
+            let source = executable.clone();
+            let (digest, source_bytes) = tokio::task::spawn_blocking(move || {
+                std::fs::read(source).map(|bytes| (rtk_crypto::sha256(&bytes), bytes))
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "distribution digest"))??;
+            context
+                .endpoint()?
+                .endpoint()
+                .verify_distribution_artifact(artifact, digest)
+                .await
+                .map_err(domain)?;
+            if input.system {
+                let plan = crate::service::SystemInstall::generate(
+                    &crate::service::SystemInstallRequest {
+                        executable,
+                        roles: vec![ProcessRole::Run, ProcessRole::Custodian],
+                    },
+                )?;
+                // A non-root invocation fails before writes. Privileged activation remains
+                // an explicit OS-consented invocation of the native installer.
+                tokio::task::spawn_blocking(move || plan.apply(std::path::Path::new("/")))
+                    .await
+                    .map_err(|_| Error::refused(Outcome::Failed, "system installation"))??;
+            } else {
+                let directory = context.state_dir.join("bin");
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+                    let target = directory.join("rtkd");
+                    let source = source_bytes;
+                    if target.try_exists()? {
+                        if std::fs::symlink_metadata(&target)?.file_type().is_symlink()
+                            || std::fs::read(&target)? != source
+                        {
+                            return Err(Error::denied(
+                                "installation target is not this distribution",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    use std::io::Write;
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+                    staged.write_all(&source)?;
+                    staged
+                        .as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist_noclobber(&target)
+                        .map_err(|error| Error::from(error.error))?;
+                    std::fs::File::open(directory)?.sync_all()?;
+                    Ok(())
+                })
+                .await
+                .map_err(|_| Error::refused(Outcome::Failed, "user installation"))??;
+            }
+            crate::api::completed(operation, rtk_api::dto::Empty {})
+        }
+        (OperationId::Pair, Request::Pair(_)) => crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,
             None,
             Some("no-vetting-record:cpace"),
         ),
-        _ => unavailable(operation, "daemon role transition assembly"),
+        _ => Err(Error::malformed("daemon operation mismatch")),
     }
+}
+async fn status(operation: OperationId, context: &DispatchContext) -> Result<Value> {
+    let mut running = context.running.clone();
+    if context.lifecycle.require_endpoint().is_err() {
+        running.retain(|role| *role != rtk_api::dto::DaemonRole::Endpoint);
+    }
+    for (role, peer) in &context.peers {
+        let daemon_role = match role {
+            ProcessRole::Custodian => Some(rtk_api::dto::DaemonRole::Custodian),
+            ProcessRole::Broker => Some(rtk_api::dto::DaemonRole::Broker),
+            _ => None,
+        };
+        if let Some(role) = daemon_role {
+            running.retain(|candidate| candidate != &role);
+            if peer.check().is_ok() {
+                running.push(role);
+            }
+        }
+    }
+    running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
+    if let Some(endpoint) = &context.endpoint
+        && endpoint.sequencer().await.is_ok()
+    {
+        running.push(rtk_api::dto::DaemonRole::Broker);
+    }
+    crate::api::completed(
+        operation,
+        rtk_api::dto::DaemonStatus {
+            running,
+            classes: context.classes.clone(),
+        },
+    )
 }

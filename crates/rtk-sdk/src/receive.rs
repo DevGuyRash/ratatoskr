@@ -1441,6 +1441,11 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         // The epoch keys it was sealed under go only when the epoch advances (§8.1).
         if let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_operational()
+            && space_record
+                .policy
+                .retention_options
+                .as_ref()
+                .is_none_or(|options| options.force_mls_update)
         {
             space_record.erasure_pending = true;
             space::store(ctx.tx, &space_record)?;

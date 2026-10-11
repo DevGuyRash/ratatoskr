@@ -11,12 +11,9 @@ pub async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::ThreadCreate, Request::ThreadCreate(input)) => {
-            if input.retention.is_some() {
-                return unavailable(operation, "SDK thread retention override is not assembled");
-            }
             let thread = endpoint
                 .endpoint()
-                .create_thread(input.space, input.title.clone())
+                .create_retained_thread(input.space, input.title.clone(), input.retention)
                 .await
                 .map_err(domain)?;
             context

@@ -96,6 +96,8 @@ mod evidence;
 mod facts;
 mod gateway_inventory;
 mod governance;
+pub mod identity_ops;
+pub mod installation;
 pub use gateway_inventory::GatewayInventory;
 #[cfg(feature = "gateway")]
 mod gateway_read;
@@ -121,6 +123,7 @@ mod reputation;
 mod request;
 mod search;
 mod space;
+pub mod space_management;
 mod store;
 mod verification;
 mod wss;

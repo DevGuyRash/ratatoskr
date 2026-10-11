@@ -303,6 +303,15 @@ pub(crate) fn apply_sequenced(
     }
     match &body.payload {
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::space_management::LEAVE_CONTROL if !history_only => {
+                crate::space_management::apply_leave(ctx, record, sender, bytes)?;
+            }
+            crate::space_management::CONTROL if !history_only => {
+                if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             crate::gateway_inventory::CONTROL => {
                 crate::gateway_inventory::apply(
                     ctx,
@@ -353,7 +362,18 @@ pub(crate) fn apply_sequenced(
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
-            space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
+            space::THREAD_CONTROL => {
+                if let Err(error) = crate::space_management::apply_thread(
+                    ctx,
+                    record,
+                    sender,
+                    bytes,
+                    message,
+                    history_only,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
                 ctx,
                 record.space,
@@ -998,6 +1018,10 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
+            space::require_sendable(&record)?;
+            if !record.policy.holds(me, "read") {
+                return Err(Outcome::PolicyDenied.into());
+            }
             ctx.tx.put(
                 kind::THREAD_SUBSCRIPTION,
                 &subscription_key(space, thread, me),

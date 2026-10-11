@@ -389,7 +389,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         .burn
         .clone()
         .unwrap_or_else(|| record.policy.default_burn.clone());
-    rtk_retention::policy::check_send(&record.policy.envelope()?, &burn_class, ctx.now)?;
+    crate::space_management::check_send(&record, &burn_class)?;
+    rtk_retention::policy::check_send(
+        &crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?,
+        &burn_class,
+        ctx.now,
+    )?;
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
@@ -692,7 +697,12 @@ pub(crate) fn commit_header(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Resu
         wake_targets: BTreeSet::new(),
         budget_claim: None,
         burn_class: HeaderBurnClass::default(),
-        retention_class: record.policy.retention_class(),
+        retention_class: crate::space_management::thread_envelope(
+            ctx.tx,
+            record,
+            record.main_thread,
+        )?
+        .retention,
         effect_class: None,
         idempotency_key: IdempotencyKey(ctx.random()),
         content_commitment: ContentCommitment([0; 32]),
@@ -856,7 +866,8 @@ fn prepare_entry(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: record.policy.retention_class(),
+        retention_class: crate::space_management::thread_envelope(ctx.tx, record, meta.thread)?
+            .retention,
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),
@@ -975,6 +986,11 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if let Some(entry) = &next
+            && crate::space_management::native_commit(ctx.tx, entry.id)?
+        {
+            continue;
+        }
         if let Some(entry) = &next
             && ctx.tx.exists("derived-burn-pending", &entry.id.0)?
         {

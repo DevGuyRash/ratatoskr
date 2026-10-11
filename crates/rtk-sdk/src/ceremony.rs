@@ -32,7 +32,21 @@ use crate::store::{Tx, kind};
 /// The typed decision of a proposal this library owns, one shape per ceremony class. Only these
 /// fields are ever rendered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum TypedDecision {
+    /// An outgoing invitation is a proposal; it carries no Welcome or group key.
+    OutgoingInvitation {
+        invitation: Box<Signed<crate::Invitation>>,
+    },
+    /// Exact source selection for a derived space, awaiting export approval.
+    SpaceFork {
+        sources: Vec<rtk_types::MessageRef>,
+        destination: SpaceId,
+        policy: Box<crate::SpacePolicy>,
+        group: rtk_mls::GroupPolicy,
+    },
+    /// Exact identity mutation awaiting a separated confirmation (§20.1).
+    Identity(crate::identity_ops::IdentityDecision),
     /// CER-2a: a bounded target-side mention-pull allowance.
     MentionPull {
         space: SpaceId,
@@ -45,7 +59,7 @@ pub enum TypedDecision {
     /// CER-6b: sending into a membership that grew under `expansion: hold`.
     DestinationGrowth(GrowthDecision),
     /// CER-3a: answering an `ask` from the airlock with a join.
-    AirlockAsk(AirlockDecision),
+    AirlockAsk(Box<AirlockDecision>),
     /// CER-3b: accepting an introduction.
     IntroductionAccept(IntroductionDecision),
     /// CER-7c: acknowledging a contradiction.
@@ -62,6 +76,9 @@ pub enum TypedDecision {
 impl TypedDecision {
     fn class(&self) -> CeremonyClass {
         match self {
+            TypedDecision::OutgoingInvitation { .. } => CeremonyClass::AirlockAsk,
+            TypedDecision::SpaceFork { .. } => CeremonyClass::HumanApproval,
+            TypedDecision::Identity(decision) => decision.class(),
             TypedDecision::RecoverySetup { .. } => CeremonyClass::FirstDeviceEnrollment,
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
@@ -194,6 +211,21 @@ fn hex(bytes: &[u8]) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        TypedDecision::OutgoingInvitation { invitation } => {
+            let i = &invitation.statement;
+            text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
+        }
+        TypedDecision::SpaceFork {
+            sources,
+            destination,
+            policy,
+            group,
+        } => {
+            text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
+            text.push_str(&render_sources(sources));
+            text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
+        }
+        TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup { key } => {
             text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. Losing every device and this code loses this identity. The code is a bearer secret; anyone holding it can recover the identity. It is never returned through the agent API.\n", proposal.principal, hex(&key.to_bytes())));
         }

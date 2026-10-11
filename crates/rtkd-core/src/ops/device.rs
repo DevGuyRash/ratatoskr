@@ -1,4 +1,5 @@
 use super::*;
+use rtk_sdk::identity_ops::IdentityDecision;
 
 pub async fn dispatch(
     operation: OperationId,
@@ -8,95 +9,129 @@ pub async fn dispatch(
     if request.operation() != operation {
         return Err(Error::malformed("device operation mismatch"));
     }
-    let endpoint = context.endpoint()?;
-    let identity = endpoint.endpoint().identity().await.map_err(domain)?;
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
     match (operation, request) {
-        (OperationId::DeviceGet, Request::DeviceGet(request))
-            if request.device == endpoint.device() =>
-        {
+        (OperationId::DeviceList, Request::DeviceList(input)) => {
+            let devices = endpoint
+                .identity_devices(input.principal)
+                .await
+                .map_err(domain)?;
+            let items = devices
+                .iter()
+                .map(|certificate| {
+                    Ok(rtk_api::dto::DeviceView {
+                        certificate: rtk_api::dto::Rce::new(certificate)
+                            .map_err(|_| Error::malformed("device certificate"))?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::DeviceView {
-                    certificate: rtk_api::dto::Rce::new(&identity.certificate)
-                        .map_err(|_| Error::malformed("device certificate"))?,
-                },
-            )
-        }
-        (OperationId::DeviceList, Request::DeviceList(request)) => {
-            if request.principal != identity.certificate.statement.principal {
-                return unavailable(operation, "device-set service assembly");
-            }
-            let offset = principal_page_offset(&request)?;
-            let item = rtk_api::dto::DeviceView {
-                certificate: rtk_api::dto::Rce::new(&identity.certificate)
-                    .map_err(|_| Error::malformed("device certificate"))?,
-            };
-            let items = (offset == 0).then_some(item).into_iter().collect();
-            crate::api::completed(
-                operation,
-                rtk_api::dto::Page {
+                super::thread::page(
                     items,
-                    next_cursor: None,
-                },
+                    &rtk_api::dto::PageRequest {
+                        space: None,
+                        cursor: input.cursor,
+                        limit: input.limit,
+                    },
+                )?,
             )
         }
-        (OperationId::DeviceGet, Request::DeviceGet(_)) => {
-            unavailable(operation, "device-set service assembly")
-        }
-        (OperationId::Enroll, Request::Enroll(input)) => {
-            if input.new_device
-                || input
-                    .principal
-                    .is_some_and(|principal| principal != endpoint.principal())
-                || input
-                    .org
-                    .is_some_and(|org| org != identity.credential.statement.org)
-            {
-                return crate::api::reported(
-                    operation,
-                    Outcome::PolicyDenied,
-                    None,
-                    Some("device admission ceremony channel"),
-                );
-            }
-            endpoint.set_display_name(input.display_name)?;
-            let proposal = endpoint
-                .endpoint()
-                .prepare_recovery_handoff()
+        (OperationId::DeviceGet, Request::DeviceGet(input)) => {
+            let certificate = endpoint
+                .identity_certificate(input.device)
                 .await
                 .map_err(domain)?;
             crate::api::completed(
                 operation,
+                rtk_api::dto::DeviceView {
+                    certificate: rtk_api::dto::Rce::new(&certificate)
+                        .map_err(|_| Error::malformed("device certificate"))?,
+                },
+            )
+        }
+        (OperationId::Enroll, Request::Enroll(input)) => {
+            let identity = endpoint.identity().await.map_err(domain)?;
+            if input.new_device
+                || input.principal.is_some_and(|p| p != runtime.principal())
+                || input
+                    .org
+                    .is_some_and(|o| o != identity.credential.statement.org)
+            {
+                return prepare(
+                    operation,
+                    endpoint,
+                    IdentityDecision::Enroll {
+                        principal: input.principal,
+                        org: input.org,
+                        new_device: input.new_device,
+                    },
+                )
+                .await;
+            }
+            runtime.set_display_name(input.display_name)?;
+            let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+            crate::api::completed(
+                operation,
                 rtk_api::dto::EnrollmentResult {
                     proposal,
-                    device: endpoint.device(),
+                    device: runtime.device(),
                     credential: Some(
                         rtk_api::dto::Rce::new(&identity.credential)
-                            .map_err(|_| Error::malformed("principal credential"))?,
+                            .map_err(|_| Error::malformed("credential"))?,
                     ),
                 },
             )
         }
-        (OperationId::Recover, Request::Recover(_)) => {
-            unavailable(operation, "recovery ceremony channel")
+        (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
+            prepare(
+                operation,
+                endpoint,
+                IdentityDecision::RevokeDevice {
+                    device: input.device,
+                },
+            )
+            .await
         }
-        (OperationId::DeviceRevoke, Request::DeviceRevoke(_))
-        | (OperationId::DeviceRotate, Request::DeviceRotate(_)) => {
-            unavailable(operation, "device admission ceremony channel")
+        (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
+            prepare(
+                operation,
+                endpoint,
+                IdentityDecision::RotateDevice {
+                    device: input.device,
+                },
+            )
+            .await
+        }
+        (OperationId::Recover, Request::Recover(input)) => {
+            prepare(
+                operation,
+                endpoint,
+                IdentityDecision::Recover {
+                    principal: input.principal,
+                    lost_devices: input.lost_devices,
+                },
+            )
+            .await
         }
         _ => Err(Error::malformed("device operation mismatch")),
     }
 }
 
-fn principal_page_offset(request: &rtk_api::dto::PrincipalPageRequest) -> Result<usize> {
-    if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&request.limit) {
-        return Err(Error::malformed("page limit"));
-    }
-    match request.cursor.as_deref() {
-        None => Ok(0),
-        Some(cursor) if !cursor.is_empty() && cursor.bytes().all(|byte| byte.is_ascii_digit()) => {
-            cursor.parse().map_err(|_| Error::malformed("page cursor"))
-        }
-        Some(_) => Err(Error::malformed("page cursor")),
-    }
+pub(super) async fn prepare(
+    operation: OperationId,
+    endpoint: &rtk_sdk::Endpoint,
+    decision: IdentityDecision,
+) -> Result<Value> {
+    let proposal = endpoint
+        .prepare_identity_decision(decision)
+        .await
+        .map_err(domain)?;
+    crate::api::reported(
+        operation,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some("PRD §20.1: separated identity confirmation required"),
+    )
 }

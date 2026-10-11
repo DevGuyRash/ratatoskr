@@ -37,7 +37,7 @@ rtk-store.workspace = true
 rtk-sdk.workspace = true
 rtk-kt.workspace = true
 axum.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 http.workspace = true
 bytes.workspace = true
@@ -81,3 +81,8 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ops_identity_native_members"
+path = "tests/ops_identity_native_members.rs"
+harness = false
