@@ -5895,6 +5895,7 @@ dependencies = [
 name = "rtk-broker"
 version = "0.1.0"
 dependencies = [
+ "age",
  "bytes",
  "ct-merkle",
  "data-encoding",

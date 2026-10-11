@@ -23,6 +23,7 @@ async fn seed<P, J>(
     space: rtk_types::SpaceId,
     id: &Identity,
     broker: &TestBroker,
+    verb: LinkVerb,
 ) -> (Declaration, Signed<rtk_links::wire::CreateRequest>)
 where
     P: PrimaryStore + JournalApplier,
@@ -36,7 +37,7 @@ where
         space,
         ledger: LedgerId::from_bytes(random16()),
         level: LinkLevel::L3,
-        verb: LinkVerb::View,
+        verb,
         mode: Some(RetrievalMode::Repeatable),
         expiry: Some(now.saturating_add(DurationMs::from_mins(5))),
         uses: None,
@@ -55,7 +56,11 @@ where
         join_target: None,
         guest_threads: BTreeSet::new(),
         enrollment_org: None,
-        receiver: None,
+        receiver: (verb == LinkVerb::Post).then(|| DropReceiver {
+            principal: id.principal,
+            age_recipient: age::x25519::Identity::generate().to_public().to_string(),
+            secret: false,
+        }),
         reader: rtk_types::ReachClass::R1,
         admission_key: None,
     };
@@ -174,6 +179,7 @@ async fn scenario(env: Env) {
                 space,
                 &identity,
                 &broker,
+                LinkVerb::View,
             )
             .await
         }
@@ -195,7 +201,16 @@ async fn scenario(env: Env) {
             )
             .await
             .unwrap();
-            seed(primary, authority, evidence, space, &identity, &broker).await
+            seed(
+                primary,
+                authority,
+                evidence,
+                space,
+                &identity,
+                &broker,
+                LinkVerb::View,
+            )
+            .await
         }
     };
     let frame = client.corr_frame(Frame {
@@ -529,4 +544,206 @@ async fn scenario(env: Env) {
     drop(client);
     broker.stop().await;
 }
-on_both! { l3_normal_handlers => scenario; }
+async fn post_scenario(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let identity = env.org.identity();
+    let mut client = Client::connect_offering(
+        broker.addr,
+        &env.ca,
+        &identity,
+        &["link.l3".parse().unwrap()],
+    )
+    .await;
+    let space = create_space(&mut client).await;
+    let stores = Stores::main(&env);
+    let (declaration, creation) = match env.backend {
+        Backend::Sqlite => {
+            seed(
+                rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap(),
+                rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap(),
+                space,
+                &identity,
+                &broker,
+                LinkVerb::Post,
+            )
+            .await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 8))
+                    .await
+                    .unwrap();
+            let authority = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.authority, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.evidence, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            seed(
+                primary,
+                authority,
+                evidence,
+                space,
+                &identity,
+                &broker,
+                LinkVerb::Post,
+            )
+            .await
+        }
+    };
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::CREATE.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&creation).unwrap(),
+    });
+    assert_eq!(
+        rtk_codec::from_slice::<LinkId>(&client.call_frame(frame).await.body).unwrap(),
+        declaration.link
+    );
+    let deposit = Deposit::seal_external(&declaration, b"external drop-box input").unwrap();
+    let request = PostRequest {
+        request: rtk_types::RequestId::from_bytes(random16()),
+        link: declaration.link,
+        space,
+        deposit_digest: deposit.digest().unwrap(),
+        expiry: declaration.expiry,
+        ip: IpClass::Public,
+    };
+    let ciphertext = b"receiver-screened encrypted message".to_vec();
+    let mut spec = common::Spec::text();
+    spec.kind = rtk_types::Kind::External;
+    let header = common::header(&identity, space, &spec, &ciphertext);
+    let screen = DepositScreen {
+        link: declaration.link,
+        deposit_digest: deposit.digest().unwrap(),
+        receiver: identity.principal,
+        device: identity.device,
+        poster: format!(
+            "link:{}",
+            data_encoding::BASE32_NOPAD.encode(declaration.link.as_bytes())
+        ),
+        importer: None,
+        origin: None,
+        trust_floor: "external".into(),
+        message_digest: rtk_proto::tagged_digest(
+            "ratatoskr.dropbox.message/1",
+            &(&header, &ciphertext),
+        )
+        .unwrap(),
+    };
+    let package = Signed::sign(
+        GatewayPost {
+            claim: Signed::sign(request.clone(), &identity.key).unwrap(),
+            deposit,
+            screened: ScreenedDeposit {
+                receipt: Signed::sign(screen, &identity.key).unwrap(),
+                header,
+                ciphertext,
+            },
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::POST.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&package).unwrap(),
+    });
+    let reply = client.call_frame(frame.clone()).await;
+    assert!(
+        !reply.is::<rtk_proto::Refused>(),
+        "{:?}",
+        reply.open::<rtk_proto::Refused>()
+    );
+    let permit: Signed<rtk_links::gateway::PostPermit> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    assert_eq!(permit.verify(&broker.key).unwrap().request, request);
+    let replay = client.corr_frame(frame);
+    assert_eq!(
+        client
+            .call_frame(replay)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+
+    // A live member and declared gateway loses both read and evidence access when read is
+    // removed from its current role, even though its device/session remains valid.
+    let mut policy = rtk_broker::SpacePolicy::new_private(identity.principal);
+    policy.generation = Generation(2);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .remove(&rtk_policy::Right::new("read").unwrap());
+    let changed = client
+        .call(&rtk_broker::wire::PolicyChange { space, policy })
+        .await;
+    assert!(
+        !changed.is::<rtk_proto::Refused>(),
+        "{:?}",
+        changed.open::<rtk_proto::Refused>()
+    );
+    let query = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [35; 32],
+            after: 0,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    let lookup = Signed::sign(
+        rtk_broker::gateway::LinkLookup {
+            space,
+            link: declaration.link,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: rtk_broker::gateway::INSPECT.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&lookup).unwrap(),
+    });
+    assert_eq!(
+        client
+            .call_frame(frame)
+            .await
+            .open::<rtk_proto::Refused>()
+            .unwrap()
+            .outcome,
+        Outcome::NotFound
+    );
+    client.close().await;
+    broker.stop().await;
+}
+on_both! { l3_normal_handlers => scenario; l3_gateway_post => post_scenario; }
