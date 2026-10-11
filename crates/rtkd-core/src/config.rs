@@ -225,7 +225,7 @@ impl DaemonConfig {
             let url = url::Url::parse(endpoint).map_err(|_| Error::malformed("broker endpoint"))?;
             if !matches!(url.scheme(), "https" | "wss")
                 || url.host_str().is_none()
-                || url.path() != "/"
+                || !(url.path() == "/" || url.scheme() == "wss" && url.path() == "/v1/ws")
                 || !url.username().is_empty()
                 || url.password().is_some()
                 || url.query().is_some()

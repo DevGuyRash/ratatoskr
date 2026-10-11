@@ -8,6 +8,18 @@ use rtk_types::{
 use rtkd_core::{config::*, forms::*, frontend::*, platform::*, process::*, service::*};
 
 #[test]
+fn websocket_broker_configuration_accepts_the_shipped_session_path() {
+    let config =
+        DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/v1/ws\"").unwrap();
+    assert_eq!(config.broker_endpoint(), Some("wss://broker.example/v1/ws"));
+    assert!(DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/other\"").is_err());
+    assert!(
+        DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/v1/ws?token=value\"")
+            .is_err()
+    );
+}
+
+#[test]
 fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.toml");
