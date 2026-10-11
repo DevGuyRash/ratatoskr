@@ -111,13 +111,6 @@ pub struct JoinRequest {
     pub note: String,
     #[schemars(with = "Option<Via<MessageRef>>")]
     pub introduction: Option<MessageRef>,
-    /// The public admission key and generation read from the target space card. A requester is
-    /// not a member and cannot read the endpoint-local admission-key distribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_key: Option<Vec<u8>>,
-    #[schemars(with = "Option<Via<Generation>>")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_generation: Option<Generation>,
 }
 
 /// Approve or decline a pending join request with any required ceremony.

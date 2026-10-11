@@ -241,10 +241,28 @@ impl OperationSpec {
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
             _ => {}
         }
-        if matches!(self.id, Ack | ThreadCreate | StateWrite | Andon | Interrupt
-            | RoleCreate | RoleEdit | RoleReplaceAuthority | GrantRevoke | JoinApprove
-            | ConsentNarrow | ConsentWithdraw | ConsentLoosen | ConsentReplace | ConsentBridgeOptIn
-            | ConsentAnswer | ConsentDerivativeRelax | ControllerChange | ControllerVeto | ControllerRevert) {
+        if matches!(
+            self.id,
+            Ack | ThreadCreate
+                | StateWrite
+                | Andon
+                | Interrupt
+                | RoleCreate
+                | RoleEdit
+                | RoleReplaceAuthority
+                | GrantRevoke
+                | JoinApprove
+                | ConsentNarrow
+                | ConsentWithdraw
+                | ConsentLoosen
+                | ConsentReplace
+                | ConsentBridgeOptIn
+                | ConsentAnswer
+                | ConsentDerivativeRelax
+                | ControllerChange
+                | ControllerVeto
+                | ControllerRevert
+        ) {
             result.push(F::DurablyQueued);
         }
         if matches!(self.id, MessageSend | MessageEdit) {
