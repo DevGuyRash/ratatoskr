@@ -2,6 +2,134 @@
 
 use rtkd_core::endpoint::EndpointRuntime;
 
+#[path = "support/ops_l_api.rs"]
+mod api;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
+    use rtk_api::{dto::*, ops};
+    use rtkd_core::endpoint::{PublicBootstrap, RemoteBrokerProvision};
+    use std::{collections::BTreeSet, sync::Arc};
+    let state = tempfile::tempdir().unwrap();
+    let first = EndpointRuntime::open(state.path()).await.unwrap();
+    let bootstrap: PublicBootstrap =
+        rtk_codec::from_slice(&std::fs::read(state.path().join("endpoint-bootstrap.rce")).unwrap())
+            .unwrap();
+    let broker_state = tempfile::tempdir().unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    rtk_sdk::local_broker::prepare(broker_state.path(), bootstrap.anchor.clone(), port).unwrap();
+    rtk_sdk::local_broker::provision_identity(broker_state.path(), &bootstrap.identity)
+        .await
+        .unwrap();
+    let ca = std::fs::read(broker_state.path().join("tls.der")).unwrap();
+    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
+        vec![ca.clone().into()],
+        zeroize::Zeroizing::new(std::fs::read(broker_state.path().join("tls-key.der")).unwrap()),
+    )
+    .unwrap();
+    let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
+    let broker = rtk_sdk::local_broker::listen(
+        broker_state.path(),
+        &tls,
+        None,
+        clock.clone(),
+        ([127, 0, 0, 1], 0).into(),
+    )
+    .await
+    .unwrap();
+    let address = broker.local_addr();
+    let endpoint = format!("wss://{address}/v1/ws");
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&RemoteBrokerProvision {
+            endpoint: endpoint.clone(),
+            ca: ca.clone(),
+            broker: rtk_sdk::local_broker::key(broker_state.path()).unwrap(),
+            anchor: bootstrap.anchor.clone(),
+            addresses: vec![address.ip()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    drop(first);
+    let runtime = Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
+    let server = api::Api::start(state.path(), runtime.clone()).await;
+    let enrolled = api::completed(
+        server
+            .call::<ops::Enroll>(&EnrollRequest {
+                new_device: false,
+                principal: None,
+                display_name: "remote owner regression".into(),
+                org: Some(bootstrap.anchor.org),
+            })
+            .await,
+    );
+    let credential = enrolled.credential.unwrap().decode().unwrap();
+    assert_eq!(credential.statement.principal_id, runtime.principal());
+    assert_eq!(enrolled.device, runtime.device());
+    let up = api::completed(
+        server
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(endpoint),
+                display_name: None,
+            })
+            .await,
+    );
+    assert!(!up.embedded_broker);
+    assert_eq!(up.principal, credential.statement.principal_id);
+    let origin = rtk_net::Origin::parse(&format!("https://{address}")).unwrap();
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((rtk_net::Protocol::Https, address.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: origin.clone(),
+            addresses: BTreeSet::from([address.ip()]),
+        });
+    let network = rtk_net::Network::new(
+        policy,
+        Arc::new(rtk_net::SystemDns::new().unwrap()),
+        rtk_net::tls::ClientTls::new(
+            rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+            None,
+            None,
+            clock,
+        )
+        .unwrap(),
+    );
+    let response = network
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::GET,
+                rtk_net::Destination::parse(&format!(
+                    "{}/v1/directory?q=remote%20owner",
+                    origin.as_str()
+                ))
+                .unwrap(),
+                zeroize::Zeroizing::new(Vec::new()),
+            ),
+            rtk_net::Limits::default(),
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, http::StatusCode::OK);
+    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+        rtk_codec::from_slice(&response.body).unwrap();
+    let card = cards
+        .iter()
+        .find(|card| card.statement.name == "remote owner regression")
+        .unwrap();
+    card.verify(&runtime.endpoint().device_key()).unwrap();
+    server.close().await;
+    drop(runtime);
+    broker.shutdown().await;
+}
+
 #[tokio::test]
 async fn persistent_endpoint_bootstraps_identity_and_idempotent_solo_space() {
     let directory = tempfile::tempdir().unwrap();
