@@ -396,7 +396,10 @@ async fn publish_derivative_narrowings(
     for change in &input.changes {
         let scope = match change {
             ConsentNarrowChange::AddDeny { action, scope, .. }
-                if *action == rtk_proto::ConsentAction::Derivatives => Some(scope),
+                if *action == rtk_proto::ConsentAction::Derivatives =>
+            {
+                Some(scope)
+            }
             ConsentNarrowChange::WithdrawBridge { scope, .. } => Some(scope),
             _ => None,
         };
@@ -613,9 +616,9 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
     let mut bytes = [0; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     let request = rtk_types::RequestId::from_bytes(bytes);
-    let bytes = input
-        .admission_key
-        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "admission key from space card"))?;
+    let bytes = input.admission_key.ok_or_else(|| {
+        Error::refused(Outcome::PolicyInputStale, "admission key from space card")
+    })?;
     let generation = input
         .admission_generation
         .ok_or_else(|| Error::malformed("admission key generation"))?;
@@ -758,9 +761,6 @@ async fn join_requester_flow(
         if !offer_sent {
             let handoff = rtk_codec::from_slice::<rtk_sdk::JoinHandoff>(&bytes);
             let Ok(rtk_sdk::JoinHandoff::Invitation(invitation)) = handoff else {
-                if matches!(handoff, Ok(rtk_sdk::JoinHandoff::Declined)) {
-                    tracing::info!(request = %request, "join request declined");
-                }
                 return;
             };
             let Ok(rtk_sdk::JoinHandoff::Offer(offer)) =
@@ -792,7 +792,7 @@ async fn join_requester_flow(
                 return;
             };
             if let Err(error) = endpoint.endpoint().accept_join_welcome(welcome).await {
-                tracing::warn!(request = %request, outcome = %error.outcome(), "join welcome rejected");
+                eprintln!("join welcome rejected for {request}: {}", error.outcome());
             }
             return;
         }
@@ -853,7 +853,10 @@ async fn join_approver_flow(
             .await
             .ok();
         if let Err(error) = endpoint.endpoint().finish_join_request(request).await {
-            tracing::warn!(request = %request, outcome = %error.outcome(), "join request cleanup failed");
+            eprintln!(
+                "join request cleanup failed for {request}: {}",
+                error.outcome()
+            );
         }
         return;
     }
