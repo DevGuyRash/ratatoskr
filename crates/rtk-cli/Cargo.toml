@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 rtk-api.workspace = true
 rtk-codec.workspace = true
+rtk-crypto.workspace = true
 rtk-custodian.workspace = true
 rtk-env.workspace = true
 rtk-ipc.workspace = true
@@ -35,7 +36,7 @@ rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 zeroize.workspace = true
 
 [features]
@@ -50,6 +51,7 @@ optional = true
 workspace = true
 
 [dev-dependencies]
-rtk-net.workspace = true
+age.workspace = true
 rtk-testkit.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true

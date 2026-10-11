@@ -34,7 +34,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "rtk",
     version,
@@ -64,7 +64,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 pub enum Command {
     Up(UpArgs),
     Install(InstallArgs),
@@ -261,11 +261,18 @@ pub struct RehearseArgs {
     pub backend: String,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct OpenArgs {
-    pub url: String,
+    #[arg(value_parser = |text: &str| Ok::<_, String>(Zeroizing::new(text.to_owned())))]
+    pub url: Zeroizing<String>,
     #[arg(long)]
     pub redeem: bool,
+    /// Read the L2 factor from a local file; it never enters a request or process argument.
+    #[arg(long, conflicts_with = "passphrase_stdin")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Read the L2 factor from stdin with terminal echo disabled when interactive.
+    #[arg(long)]
+    pub passphrase_stdin: bool,
 }
 
 #[derive(Args, Debug)]
@@ -333,7 +340,7 @@ pub enum DaemonCommand {
     Status(JsonArgs),
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 pub enum LinkCommand {
     Create(JsonArgs),
     Get(JsonArgs),
@@ -625,14 +632,25 @@ fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation
     {
         return Err(SurfaceError::Malformed);
     }
-    let link = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
-        .ok()
-        .map(|public| public.id());
     let mut invocation = Invocation::new(operation, b"{}".to_vec());
+    let passphrase = if args.passphrase_file.is_some() || args.passphrase_stdin {
+        let mut bytes =
+            read_secret_value_with_capacity(args.passphrase_file.as_deref(), Some(4096))?;
+        while bytes
+            .last()
+            .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+        {
+            bytes.pop();
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| SurfaceError::Malformed)?;
+        Some(rtk_crypto::Passphrase::new(text.to_owned()))
+    } else {
+        None
+    };
     invocation.native_open = Some(NativeOpen {
         url: parsed,
-        link,
         redeem: args.redeem,
+        passphrase,
     });
     Ok(invocation)
 }
@@ -654,7 +672,7 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outco
     rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)
 }
 
-fn native_network(url: &rtk_links::urls::OpenUrl) -> Result<Network, Outcome> {
+fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Network, Outcome> {
     let pinned =
         Destination::parse(url.fragment.origin().as_str()).map_err(|error| error.outcome())?;
     let destination = url.destination().clone();
@@ -667,14 +685,29 @@ fn native_network(url: &rtk_links::urls::OpenUrl) -> Result<Network, Outcome> {
     policy
         .allowed_ports
         .insert((Protocol::Https, destination.port()));
+    let roots = match std::fs::read(state.join("remote-broker.rce")) {
+        Ok(bytes) if bytes.len() <= 128 * 1024 => {
+            let provision: rtkd_core::endpoint::RemoteBrokerProvision =
+                rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+            let https = provision.endpoint.replacen("wss://", "https://", 1);
+            let provisioned = Destination::parse(&https).map_err(|error| error.outcome())?;
+            if provisioned.origin() != pinned.origin() {
+                return Err(Outcome::PolicyDenied);
+            }
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin: pinned.origin().clone(),
+                    addresses: provision.addresses.into_iter().collect(),
+                });
+            rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => rtk_net::tls::TrustRoots::Public,
+        Ok(_) | Err(_) => return Err(Outcome::Malformed),
+    };
     let dns = rtk_net::SystemDns::new().map_err(|error| error.outcome())?;
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Public,
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .map_err(|error| error.outcome())?;
+    let tls = rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(rtk_env::SystemClock))
+        .map_err(|error| error.outcome())?;
     Ok(Network::new(policy, Arc::new(dns), tls))
 }
 
@@ -749,33 +782,32 @@ async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
 ) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
-    let trust = load_native_kt_trust(state_dir)
+    let state = state_dir
+        .map(Path::to_owned)
+        .unwrap_or_else(crate::default_state_dir);
+    let trust = load_native_kt_trust(Some(&state))
         .map_err(|outcome| (outcome, "KT trust anchors".to_owned()))?;
-    let network = native_network(&native.url)
+    let network = native_network(&native.url, &state)
         .map_err(|outcome| (outcome, "native link network".to_owned()))?;
     let mut url = native.url;
     let ciphertext = rtk_links::client::fetch_box(&network, &mut url, native.redeem)
         .await
         .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
-    let link = native.link.or_else(|| {
-        rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
-            .ok()
-            .map(|public| public.id())
-    });
-    let link = link.ok_or((Outcome::Malformed, "link public URL".to_owned()))?;
+    let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
+        .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
+        .id();
     let fragment = url.fragment;
     let origin = fragment.origin().clone();
-    let unverified = tokio::task::spawn_blocking(move || {
-        rtk_links::linkbox::decrypt(&ciphertext, &fragment, None)
-    })
-    .await
-    .map_err(|_| {
-        (
-            Outcome::OutcomeUnknown { reason: None },
-            "link box decrypt".to_owned(),
-        )
-    })?
-    .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?;
+    let compute =
+        rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
+            .map_err(|error| (error.outcome(), "native link compute pool".to_owned()))?;
+    let passphrase = native.passphrase;
+    let unverified = compute
+        .submit(move || rtk_links::linkbox::decrypt(&ciphertext, &fragment, passphrase.as_ref()))
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?
+        .await
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?;
     let (creator, _) = unverified.creator_hint();
     let lookup = native_kt_lookup(&network, &origin, creator).await?;
     let checkpoint = native_kt_checkpoint(&network, &origin).await?;
@@ -783,29 +815,24 @@ async fn native_open(
         return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
     }
     let now = rtk_env::SystemClock.now();
-    let freshness = rtk_kt::evaluate_freshness(
-        &checkpoint,
-        None,
-        &[],
-        &trust.witnesses,
-        now,
-        rtk_types::defaults::KT_MAX_STALENESS,
-        &trust.origin,
-        &trust.log_key,
-    )
-    .map_err(|error| (error.outcome(), "KT freshness".to_owned()))?;
-    let vrf = trust.vrf;
-    tokio::task::spawn_blocking(move || {
-        unverified.verify_online(&freshness, &lookup, vrf, link, now)
-    })
-    .await
-    .map_err(|_| {
-        (
-            Outcome::OutcomeUnknown { reason: None },
-            "link provenance".to_owned(),
-        )
-    })?
-    .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+    compute
+        .submit(move || {
+            let freshness = rtk_kt::evaluate_freshness(
+                &checkpoint,
+                None,
+                &[],
+                &trust.witnesses,
+                now,
+                rtk_types::defaults::KT_MAX_STALENESS,
+                &trust.origin,
+                &trust.log_key,
+            )?;
+            unverified.verify_online(&freshness, &lookup, trust.vrf, link, now)
+        })
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
+        .await
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
 }
 
 fn emit_native_open(
@@ -816,14 +843,17 @@ fn emit_native_open(
     if json_mode {
         let value = serde_json::json!({
             "operation": operation,
-            "schema": operation.spec().schema_id(),
+            "schema": "cli.json.native-link-box/1",
+            "capability": match opened.provenance.statement.level {
+                rtk_types::LinkLevel::L2 => "link.l2",
+                _ => "link.l1",
+            },
             "reply": {
                 "status": "completed",
                 "outcome": null,
                 "result": {
                     "content": opened.content.as_slice(),
-                    "creator": opened.provenance.statement.creator,
-                    "device": opened.provenance.statement.device,
+                    "provenance": opened.provenance,
                 },
                 "proposal_id": null,
                 "retry_after": null,
@@ -1633,7 +1663,8 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let json_requested = args.iter().any(|arg| arg == "--json");
-    let cli = match Cli::try_parse_from(args.clone()) {
+    let hint = operation_hint_from_args(&args);
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             if matches!(
@@ -1645,11 +1676,7 @@ where
                 return code;
             }
             if json_requested {
-                let value = reported(
-                    operation_hint_from_args(&args),
-                    Outcome::Malformed,
-                    Some("command arguments"),
-                );
+                let value = reported(hint, Outcome::Malformed, Some("command arguments"));
                 emit_line(render(&value, true));
                 return response_exit_code(&value);
             }
@@ -2054,16 +2081,22 @@ mod tests {
             rtk_links::urls::PublicLinkUrl::new(origin, rtk_types::LinkId::from_bytes([7; 16]))
                 .unwrap();
         let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
-        let invocation =
-            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen).unwrap();
-        assert_eq!(
-            invocation.native_open.as_ref().unwrap().link,
-            Some(rtk_types::LinkId::from_bytes([7; 16]))
-        );
+        let invocation = open_invocation(
+            &OpenArgs {
+                url: Zeroizing::new(url),
+                redeem: false,
+                passphrase_file: None,
+                passphrase_stdin: false,
+            },
+            OperationId::LinkOpen,
+        )
+        .unwrap();
+        assert!(invocation.native_open.is_some());
+        assert!(!String::from_utf8_lossy(&invocation.arguments).contains('#'));
     }
 
     #[test]
-    fn native_open_accepts_a_shortener_url_before_the_capability_refusal() {
+    fn native_open_accepts_a_shortener_url() {
         let pinned = rtk_net::Origin::parse("https://example.invalid").unwrap();
         let shortener = rtk_net::Origin::parse("https://short.invalid").unwrap();
         let fragment = rtk_links::urls::Fragment::generate(pinned);
@@ -2071,12 +2104,18 @@ mod tests {
             rtk_links::urls::PublicLinkUrl::new(shortener, rtk_types::LinkId::from_bytes([8; 16]))
                 .unwrap();
         let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
-        let invocation =
-            open_invocation(&OpenArgs { url, redeem: false }, OperationId::LinkOpen).unwrap();
-        assert_eq!(
-            invocation.native_open.as_ref().unwrap().link,
-            Some(rtk_types::LinkId::from_bytes([8; 16]))
-        );
+        let invocation = open_invocation(
+            &OpenArgs {
+                url: Zeroizing::new(url),
+                redeem: false,
+                passphrase_file: None,
+                passphrase_stdin: false,
+            },
+            OperationId::LinkOpen,
+        )
+        .unwrap();
+        assert!(invocation.native_open.is_some());
+        assert!(!String::from_utf8_lossy(&invocation.arguments).contains('#'));
     }
 
     #[test]

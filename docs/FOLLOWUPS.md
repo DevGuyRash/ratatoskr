@@ -4,6 +4,10 @@ Minor items left open after opposite-family verification; each names its crate a
 
 ## rtk-cli
 
+Source review: `.git/verify-final-fs-cli.md`.
+
+- **M1 daemon handoff** (`rtkd-core`, secret ingestion): produce the authenticated `SecretIngestPlan` and assemble the durable secret-message handoff after the custodian seals it. `rtk-api` currently exposes only a metadata plan; its completion does not represent message publication. The CLI's direct custodian outcome and socket/UID guards are exercised through the real binary against conforming handoff fixtures; when the daemon path lands, carry the sealed payload and policy into its finalization operation instead of discarding them.
+- **m1 token persistence** (`rtkd-core`): persist and revoke per-client local API credentials through daemon-owned lifecycle operations; CLI/MCP signal cleanup now independently reaps their owned daemon leases.
 - **N7** (`command.rs`, `dm --from-bridged`): the CLI form is named by spec 04 §6.11, but `rtk-api::dto::DmRequest` still requires a `target`; the catalogue owner must make that field optional (or add the bridged-target DTO) before the surface can forward the form. The CLI keeps this as an API dependency rather than returning a silent capability gate.
 
 ## rtk-labels

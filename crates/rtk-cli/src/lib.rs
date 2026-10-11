@@ -74,10 +74,10 @@ impl Drop for DriverTask {
 
 /// Native link opening state kept out of the local API request body. The fragment remains in
 /// this process until the box has been fetched and its provenance has been verified online.
-pub struct NativeOpen {
+pub(crate) struct NativeOpen {
     pub url: rtk_links::urls::OpenUrl,
-    pub link: Option<rtk_types::LinkId>,
     pub redeem: bool,
+    pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
 pub mod command;
@@ -581,7 +581,7 @@ pub struct Invocation {
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
-    pub native_open: Option<NativeOpen>,
+    pub(crate) native_open: Option<NativeOpen>,
 }
 
 impl Invocation {
