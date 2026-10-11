@@ -284,17 +284,28 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
         .grant_capability(
             space,
             member.endpoint.device_key(),
-            [Right::new("read").unwrap()].into(),
+            [Right::new("read").unwrap(), Right::new("send").unwrap()].into(),
             DurationMs::from_mins(10),
         )
         .await
         .unwrap();
     auth.register(
         operator_registration,
-        CapabilityToken::from_bytes(operator_token.0).unwrap(),
+        CapabilityToken::from_bytes(operator_token.0.clone()).unwrap(),
     )
     .await
     .unwrap();
+    let delegate_endpoint = member.endpoint.delegate(rtk_sdk::DelegateContext::new(
+        operator_revoked,
+        CapabilityToken::from_bytes(operator_token.0).unwrap(),
+        member.endpoint.device_key(),
+        true,
+        rtk_types::RequestId::from_bytes([99; 16]),
+    ));
+    let queued = delegate_endpoint
+        .send_text(space, thread, "queued before operator revocation".into())
+        .await
+        .unwrap();
     auth.revoke(operator_revoked).await.unwrap();
     clock.advance(DurationMs::from_secs(1));
     classification
@@ -312,6 +323,23 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     auth.record_classification(classification, trust, update, 1)
         .await
         .unwrap();
+    assert_eq!(
+        delegate_endpoint
+            .send_text(space, thread, "queued before operator revocation".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        !member
+            .endpoint
+            .outbox_batch(128)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == queued)
+    );
     let replacement = member
         .endpoint
         .grant_capability(
