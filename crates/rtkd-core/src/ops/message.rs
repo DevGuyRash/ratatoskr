@@ -224,10 +224,21 @@ pub async fn dispatch(
                 .await,
             &context,
         ),
-        (OperationId::ApprovalRevoke, Request::ApprovalRevoke(_)) => unavailable(
-            operation,
-            "approval consumption and revocation journal assembly",
-        ),
+        (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
+            let client = endpoint.sequencer().await?;
+            let stopped = endpoint
+                .endpoint()
+                .revoke_approval(input.message, &client)
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::completed(
+                operation,
+                rtk_api::dto::ApprovalRevocationResult { stopped },
+            )
+        }
         (OperationId::Report, Request::Report(input)) => {
             report_endpoint(
                 input,

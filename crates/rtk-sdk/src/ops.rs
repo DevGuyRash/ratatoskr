@@ -309,6 +309,15 @@ pub(crate) fn apply_sequenced(
             crate::consent::PUBLISHED_CONTROL if !history_only => {
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
             }
+            crate::approval::REVOKE_CONTROL if !history_only => {
+                crate::approval::record_revocation(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
                 crate::reputation::apply_response(
                     ctx,

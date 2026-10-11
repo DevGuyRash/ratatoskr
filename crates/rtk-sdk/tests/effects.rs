@@ -1523,6 +1523,119 @@ async fn an_operation_needing_approval_runs_only_with_a_named_approvers_approval
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_revocation_stops_before_commit_and_reports_false_after_commit() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(354, PrincipalKind::Human).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let system = HttpSystem::new(
+        loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]),
+        Limits::default(),
+        e2_target(&fake),
+    );
+
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, DEPLOY_E2, 4).await;
+    let runner = EffectRunner::new(t.bob.endpoint.clone());
+    runner
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let ask = t
+        .carol
+        .endpoint
+        .approval_request(t.space, request)
+        .await
+        .unwrap();
+    let approval = t
+        .carol
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            t.pki.now().saturating_add(DurationMs::from_mins(10)),
+        )
+        .await
+        .unwrap();
+    let seq = t.c.wait_accepted(approval, WAIT).await.unwrap();
+    let approval_message = t.carol.endpoint.sent_ref(approval).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert_eq!(t.bob.endpoint.revoke_approval(approval_message, &t.b).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert!(
+        t.carol
+            .endpoint
+            .revoke_approval(approval_message, &t.c)
+            .await
+            .unwrap()
+    );
+    let revoked_through = t.carol.endpoint.space_info(t.space).await.unwrap().cursor;
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= revoked_through
+    })
+    .await;
+    assert_eq!(
+        runner
+            .run(&t.b, t.space, request, &system)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(fake.counts().requests, 0);
+
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, DEPLOY_E2, 5).await;
+    runner
+        .claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let ask = t
+        .carol
+        .endpoint
+        .approval_request(t.space, request)
+        .await
+        .unwrap();
+    let approval = t
+        .carol
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            t.pki.now().saturating_add(DurationMs::from_mins(10)),
+        )
+        .await
+        .unwrap();
+    let seq = t.c.wait_accepted(approval, WAIT).await.unwrap();
+    let approval_message = t.carol.endpoint.sent_ref(approval).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(matches!(
+        runner.run(&t.b, t.space, request, &system).await,
+        Ok(EffectOutcome::Done { .. })
+    ));
+    assert!(
+        !t.carol
+            .endpoint
+            .revoke_approval(approval_message, &t.c)
+            .await
+            .unwrap()
+    );
+    assert_eq!(fake.counts().requests, 1);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated_channel() {
     let _serial = FAILPOINTS.lock().await;
     let t = team(361, PrincipalKind::Human).await;

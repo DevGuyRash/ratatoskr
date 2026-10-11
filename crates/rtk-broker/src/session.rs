@@ -84,7 +84,13 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BUDGET_SETTLE
                 | wire::ops::BUDGET_SETTLED
         ),
-        caps::EVIDENCE_JOURNAL => matches!(op, core_ops::ATTEMPT_APPEND | core_ops::ATTEMPT_ACK),
+        caps::EVIDENCE_JOURNAL => matches!(
+            op,
+            core_ops::ATTEMPT_APPEND
+                | core_ops::ATTEMPT_ACK
+                | wire::ops::APPROVAL_CONSUMPTION
+                | wire::ops::APPROVAL_CONSUMPTION_STATUS
+        ),
         caps::TYPED_OUTCOMES => true,
         AUTHORITY_CAP => true,
         _ => false,
@@ -95,6 +101,9 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
 /// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
 /// read, and ending the session.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
+    if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
+        return true;
+    }
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
@@ -1865,6 +1874,28 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
+            let query: wire::ApprovalConsumptionQuery = frame.open()?;
+            member_of(shared, &caller, query.space).await?;
+            shared
+                .journals
+                .settle(rtk_proto::Scope::Space(query.space))
+                .await?;
+            let consumed = shared
+                .journals
+                .primary
+                .state(
+                    rtk_store::JournalKind::Evidence,
+                    rtk_proto::Scope::Space(query.space),
+                    wire::state_key("approval", &query.approval.0),
+                )
+                .await?
+                .is_some();
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::ApprovalConsumptionStatus { consumed },
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             let burn: wire::BurnSubmit = frame.open()?;
             let space = handle(shared, burn.request.statement.target.space);
@@ -2049,6 +2080,9 @@ where
         }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             frame.open::<AttemptAppend>().ok()?.space
+        }
+        (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
+            frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             frame

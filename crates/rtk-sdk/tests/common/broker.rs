@@ -696,6 +696,43 @@ where
             let append: AttemptAppend = frame.open().ok()?;
             return Some(vec![self.evidence(frame.corr, append).await]);
         }
+        if frame.is::<rtk_broker::wire::ApprovalConsumptionQuery>() {
+            let query: rtk_broker::wire::ApprovalConsumptionQuery = frame.open().ok()?;
+            let head = self
+                .inner
+                .journal
+                .head(Scope::Space(query.space))
+                .await
+                .ok()?;
+            let mut position = 1;
+            let mut consumed = false;
+            while position <= head.position {
+                let entries = self
+                    .inner
+                    .journal
+                    .read_from(Scope::Space(query.space), position, 128)
+                    .await
+                    .ok()?;
+                if entries.is_empty() {
+                    break;
+                }
+                position = entries.last()?.position() + 1;
+                for entry in entries {
+                    if let Ok(EvidenceEvent::Attempt(attempt)) =
+                        EvidenceEvent::from_body(entry.body())
+                    {
+                        consumed |= attempt.approvals().contains(&query.approval);
+                    }
+                }
+            }
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::ApprovalConsumptionStatus { consumed },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<SessionClose>() {
             *end = true;
             return None;

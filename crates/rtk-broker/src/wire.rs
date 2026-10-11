@@ -93,6 +93,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
+    pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
@@ -479,6 +481,25 @@ frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConsumptionQuery {
+    pub space: SpaceId,
+    pub approval: rtk_proto::ApprovalDigest,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConsumptionStatus {
+    pub consumed: bool,
+}
+frame_body!(
+    ApprovalConsumptionQuery,
+    caps::EVIDENCE_JOURNAL,
+    ops::APPROVAL_CONSUMPTION
+);
+frame_body!(
+    ApprovalConsumptionStatus,
+    caps::EVIDENCE_JOURNAL,
+    ops::APPROVAL_CONSUMPTION_STATUS
+);
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
