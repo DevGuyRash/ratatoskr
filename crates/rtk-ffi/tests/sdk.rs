@@ -193,13 +193,56 @@ fn grammar_operations_are_exercised_through_the_c_abi() {
     let received = value(bob_client, json!({"op":"receive", "message":message}));
     assert_eq!(received["payload"]["text"]["text"], "ABI grammar");
     assert!(value(bob_client, json!({"op":"acknowledge", "message":message}),).is_null());
-    let page = value(bob_client, json!({"op":"inbox", "limit":1}));
-    assert_eq!(page.as_array().unwrap().len(), 1);
-    let after = page[0]["message"].clone();
-    let next_page = value(bob_client, json!({"op":"inbox", "limit":1, "after":after}));
-    assert!(next_page.as_array().unwrap().is_empty());
+    let direct_thread = rt
+        .block_on(alice.endpoint.space_info(direct))
+        .unwrap()
+        .main_thread;
+    let mut expected_messages = vec![message];
+    for (space, thread, text) in [
+        (direct, direct_thread, "direct page one"),
+        (group, thread, "group page two"),
+        (direct, direct_thread, "direct page two"),
+        (group, thread, "group page three"),
+    ] {
+        let queued = call(
+            alice_client,
+            json!({"op":"send", "space":space, "thread":thread, "text":text}),
+        );
+        assert_eq!(outcome(&queued), "durably-queued");
+        let outbox: OutboxId = serde_json::from_value(read(queued.value)).unwrap();
+        rt.block_on(alice_driver.wait_accepted(outbox, common::WAIT))
+            .unwrap();
+        let message: MessageRef =
+            serde_json::from_value(value(alice_client, json!({"op":"sent-ref", "id":outbox})))
+                .unwrap();
+        rt.block_on(common::eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        }));
+        expected_messages.push(message);
+    }
+    // The public cursor follows the SDK's space-byte then sequence ordering.
+    expected_messages.sort_by_key(|message| (*message.space.as_bytes(), message.seq));
+    let mut after = None;
+    let mut paged_messages = Vec::new();
+    for page_len in [2, 2, 1, 0] {
+        let page = value(bob_client, json!({"op":"inbox", "limit":2, "after":after}));
+        let entries = page.as_array().unwrap();
+        assert_eq!(entries.len(), page_len);
+        for entry in entries {
+            let message: MessageRef = serde_json::from_value(entry["message"].clone()).unwrap();
+            paged_messages.push(message);
+            after = Some(message);
+        }
+    }
+    assert_eq!(paged_messages, expected_messages);
+    let full_page = value(bob_client, json!({"op":"inbox", "limit":256}));
+    assert_eq!(full_page.as_array().unwrap().len(), expected_messages.len());
     assert_eq!(
         outcome(&call(bob_client, json!({"op":"inbox", "limit":0}))),
+        "malformed"
+    );
+    assert_eq!(
+        outcome(&call(bob_client, json!({"op":"inbox", "limit":257}))),
         "malformed"
     );
 
