@@ -274,8 +274,9 @@ impl SurfaceClient {
         deadline: Duration,
     ) -> Result<Vec<Vec<u8>>, SurfaceError> {
         let mut responses = Vec::new();
-        self.call_stream_to(spec, arguments, deadline, |response| {
+        self.call_stream_to(spec, arguments, deadline, async |response| {
             responses.push(response.to_owned());
+            Ok(())
         })
         .await?;
         Ok(responses)
@@ -292,13 +293,11 @@ impl SurfaceClient {
         mut on_response: F,
     ) -> Result<(), SurfaceError>
     where
-        F: FnMut(&[u8]),
+        F: AsyncFnMut(&[u8]) -> Result<(), SurfaceError>,
     {
         if !spec.streaming {
-            return self
-                .call(spec, arguments, deadline)
-                .await
-                .map(|body| on_response(&body));
+            let body = self.call(spec, arguments, deadline).await?;
+            return on_response(&body).await;
         }
         spec.decode_request(arguments)
             .map_err(|error| match error.outcome() {
@@ -354,7 +353,7 @@ impl SurfaceClient {
                         "response" => {
                             spec.validate_response(event.data.as_bytes())
                                 .map_err(|_| SurfaceError::OutcomeUnknown)?;
-                            on_response(event.data.as_bytes());
+                            on_response(event.data.as_bytes()).await?;
                         }
                         "end" if event.data.trim() == "{}" => saw_end = true,
                         _ => return Err(SurfaceError::OutcomeUnknown),
@@ -951,7 +950,10 @@ mod tests {
                 rtk_api::ops::StateWatch::spec(),
                 &serde_json::to_vec(&request).unwrap(),
                 Duration::from_millis(50),
-                |body| responses.push(body.to_owned()),
+                async |body| {
+                    responses.push(body.to_owned());
+                    Ok(())
+                },
             )
             .await;
         assert_eq!(result.unwrap_err(), SurfaceError::TimedOut);

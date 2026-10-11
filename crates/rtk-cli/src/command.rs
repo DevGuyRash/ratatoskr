@@ -1812,22 +1812,28 @@ where
         return response_exit_code(&value);
     };
     if operation.spec().streaming {
+        use tokio::io::AsyncWriteExt;
         let mut exit_code = 0;
-        let mut emitted = false;
-        let mut malformed_response = false;
+        let mut stdout = tokio::io::stdout();
         let result = match await_with_daemon_shutdown(
             &mut lease,
             client.call_stream_to(
                 operation.spec(),
                 &invocation.arguments,
                 Duration::from_secs(cli.timeout_seconds.max(1)),
-                |body| match serde_json::from_slice::<Value>(body) {
-                    Ok(value) => {
-                        emitted = true;
-                        emit_line(render(&value, cli.json));
-                        exit_code = exit_code.max(response_exit_code(&value));
-                    }
-                    Err(_) => malformed_response = true,
+                async |body| {
+                    let value: Value =
+                        serde_json::from_slice(body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    stdout
+                        .write_all(format!("{}\n", render(&value, cli.json)).as_bytes())
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    stdout
+                        .flush()
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    exit_code = response_exit_code(&value);
+                    Ok(())
                 },
             ),
         )
@@ -1836,20 +1842,10 @@ where
             Ok(result) => result,
             Err(()) => return 130,
         };
-        if malformed_response {
-            let value = reported(
-                operation,
-                Outcome::OutcomeUnknown { reason: None },
-                Some("response"),
-            );
+        if let Err(error) = result {
+            let value = reported(operation, error.outcome(), Some("local client"));
             emit_line(render(&value, cli.json));
-            exit_code = exit_code.max(response_exit_code(&value));
-        } else if let Err(error) = result {
-            exit_code = exit_code.max(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
-            if !emitted {
-                let value = reported(operation, error.outcome(), Some("local client"));
-                emit_line(render(&value, cli.json));
-            }
+            exit_code = response_exit_code(&value);
         }
         if let Some(lease) = lease {
             lease.shutdown().await;

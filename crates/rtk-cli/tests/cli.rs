@@ -56,7 +56,7 @@ fn clap_failures_name_the_requested_catalogue_operation() {
         assert_eq!(value["operation"], expected);
         assert_eq!(
             value["schema"],
-            rtk_api::operation(expected).unwrap().schema_id()
+            rtk_api::operation(expected).unwrap().schema_id().as_str()
         );
     }
 }
