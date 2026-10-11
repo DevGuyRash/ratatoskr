@@ -24,6 +24,8 @@ impl ApiExecutor for Executor {
 
 pub struct Api {
     pub client: LocalClient,
+    tokens: rtk_ipc::TokenRegistry,
+    socket: std::path::PathBuf,
     stop: CancellationToken,
     task: Option<tokio::task::JoinHandle<rtkd_core::Result<()>>>,
 }
@@ -67,7 +69,7 @@ impl Api {
         let server = LocalApi::bind(
             &socket,
             nix::unistd::geteuid().as_raw(),
-            tokens,
+            tokens.clone(),
             Arc::new(Executor(context)),
             &Default::default(),
         )
@@ -76,13 +78,21 @@ impl Api {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         let task = tokio::spawn(async move { server.run(cancel.cancelled()).await });
-        let mut client = LocalClient::new(socket, nix::unistd::geteuid().as_raw());
+        let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
         Self {
             client,
+            tokens,
+            socket,
             stop,
             task: Some(task),
         }
+    }
+    pub fn another_client(&self) -> LocalClient {
+        let token = self.tokens.mint(&mut rand_core::OsRng).unwrap();
+        let mut client = LocalClient::new(&self.socket, nix::unistd::geteuid().as_raw());
+        client.set_token(token.authorization_header());
+        client
     }
     pub async fn call<O: Operation>(&self, request: &O::Request) -> Response<O::Result> {
         self.client

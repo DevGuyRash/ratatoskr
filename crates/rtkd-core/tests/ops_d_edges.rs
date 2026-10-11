@@ -88,7 +88,13 @@ async fn staged_upload_resumes_from_committed_metadata_after_an_uncommitted_suff
     );
     // Reproduce a crash between the data fsync and metadata replacement. The data file has
     // a suffix the caller was never told had committed; the public resume offset stays 3.
-    let directory = daemon.state.path().join("transfers").join("62".repeat(16));
+    let owner = std::fs::read_dir(daemon.state.path().join("transfers"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let directory = owner.join("62".repeat(16));
     std::fs::OpenOptions::new()
         .append(true)
         .open(directory.join("data"))

@@ -51,6 +51,11 @@ pub struct ApiCaller {
     pub frontend: Option<crate::frontend::FrontendClass>,
 }
 
+tokio::task_local! {
+    /// Authenticated caller retained across an executor's asynchronous operation.
+    pub(crate) static CALLER: ApiCaller;
+}
+
 /// Bootstrap the first local client's token over an inherited private pipe. Both the caller
 /// and daemon use the same fresh 32-byte seed; neither puts it in argv or TOML. Additional
 /// clients can be minted by the embedding application through its retained TokenRegistry.
@@ -350,7 +355,7 @@ async fn execute<E: ApiExecutor>(
     let id = request.operation();
     let result = tokio::time::timeout(
         REQUEST_DEADLINE,
-        state.shared.executor.execute(caller, request),
+        CALLER.scope(caller, state.shared.executor.execute(caller, request)),
     )
     .await;
     let value = match result {
