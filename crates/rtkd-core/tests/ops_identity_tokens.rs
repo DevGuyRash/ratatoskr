@@ -146,7 +146,11 @@ fn complete<T: std::fmt::Debug>(response: Response<T>) -> T {
     }
 }
 fn refuse<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
-    assert!(matches!(response.reply, Reply::Reported { outcome, .. } if outcome == expected));
+    assert!(
+        matches!(&response.reply, Reply::Reported { outcome, .. } if *outcome == expected),
+        "expected {expected}, got {:?}",
+        response.reply
+    );
 }
 fn proposal<T: std::fmt::Debug>(response: Response<T>) -> rtk_types::ProposalId {
     match response.reply {
@@ -1102,7 +1106,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             confirmation: Some(Rce::new(&confirmation).unwrap()),
         })
         .await;
-    refuse(result, Outcome::DurablyQueued);
+    assert_eq!(complete(result).generation, Generation(1));
     assert!(a.space_info(destination).await.is_ok());
     assert!(a.proposal(proposal).await.is_err());
     receipts.drain(a, None).await;

@@ -238,7 +238,18 @@ pub async fn dispatch_with_caller(
                     .map_err(domain)?;
                 client.flush();
             }
-            return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            let info = endpoint
+                .endpoint()
+                .space_info(destination)
+                .await
+                .map_err(domain)?;
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            );
         }
     }
     use OperationId::*;
