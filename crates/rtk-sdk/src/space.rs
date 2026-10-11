@@ -2552,7 +2552,17 @@ pub(crate) fn commit_accepted(
         }
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
-            if *device == me.device || matches!(record.group.membership, MembershipLock::Pair(..)) {
+            let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
+                match facts::principal_of(ctx.tx, *device) {
+                    Some(principal) => crate::space_management::self_remove_requested(
+                        ctx.tx, space, principal, *device,
+                    )?,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if *device == me.device || leaving_direct {
                 record.state = SpaceState::Removed;
             }
         }
@@ -2677,11 +2687,20 @@ pub(crate) fn record_commit(
         }
     }
     let me = ctx.inner.device;
-    if summary.self_removed
-        || summary.removes.iter().any(|r| r.device == me)
-        || (!summary.removes.is_empty()
-            && matches!(record.group.membership, MembershipLock::Pair(..)))
-    {
+    let mut leaving_direct = false;
+    if matches!(record.group.membership, MembershipLock::Pair(..)) {
+        for removed in &summary.removes {
+            if let Some(principal) = facts::principal_of(ctx.tx, removed.device) {
+                leaving_direct |= crate::space_management::self_remove_requested(
+                    ctx.tx,
+                    space,
+                    principal,
+                    removed.device,
+                )?;
+            }
+        }
+    }
+    if summary.self_removed || summary.removes.iter().any(|r| r.device == me) || leaving_direct {
         record.state = SpaceState::Removed;
     }
     record.cursor = record.cursor.max(seq);
