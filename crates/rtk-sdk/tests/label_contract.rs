@@ -58,11 +58,39 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         },
     };
     destination.id = destination.expected_id().unwrap();
+    let mut destinations = vec![destination];
+    for (name, kind) in [
+        (
+            "default-build custodian operator",
+            rtk_labels::inventory::DestinationKind::SecretCustodian {
+                class: rtk_types::CustodianClass::Sc3,
+            },
+        ),
+        (
+            "default-build A2A adapter",
+            rtk_labels::inventory::DestinationKind::Bridge {
+                mode: rtk_proto::BridgeMode::Mirror,
+                platform: "A2A".into(),
+            },
+        ),
+    ] {
+        let mut destination = rtk_labels::inventory::Destination {
+            id: rtk_labels::inventory::DestinationId([0; 16]),
+            name: name.into(),
+            kind,
+            placement: rtk_labels::inventory::Placement::Service {
+                operator: Some("independent operator".parse().unwrap()),
+                infrastructure: Some("independent account".parse().unwrap()),
+            },
+        };
+        destination.id = destination.expected_id().unwrap();
+        destinations.push(destination);
+    }
     let inventory = alice
         .endpoint
         .publish_gateway_inventory(
             inventory_space,
-            vec![destination],
+            destinations,
             BTreeSet::from([host_operator]),
         )
         .await
@@ -75,6 +103,17 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
             .label_text
             .contains("host-operated default-build gateway")
     );
+    for recipient in [
+        "Members declare that content in this space reaches:",
+        "default-build gateway",
+        "default-build custodian operator",
+        "A2A workspace \"default-build A2A adapter\" via mirror bridge",
+    ] {
+        assert!(
+            inventory_info.label_text.contains(recipient),
+            "missing {recipient}"
+        );
+    }
     let team = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
