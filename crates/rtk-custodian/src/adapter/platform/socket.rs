@@ -52,6 +52,7 @@ async fn receive(socket: &mut WebSocket) -> Result<Value> {
     }
     Err(fixed_error())
 }
+const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
 impl Custodian {
     pub(super) async fn platform_socket(
         &self,
@@ -103,7 +104,17 @@ impl Custodian {
                 .map_err(|_| fixed_error())?;
             session.pending = None;
         }
-        let body = session.events.recv().await.ok_or_else(fixed_error)??;
+        let body =
+            match tokio::time::timeout(std::time::Duration::from_secs(15), session.events.recv())
+                .await
+            {
+                Ok(Some(body)) => body?,
+                Ok(None) => return Err(fixed_error()),
+                Err(_) => NO_EVENT.to_vec(),
+            };
+        if body.as_slice() == NO_EVENT {
+            return Ok((super::Session::Socket(session), body));
+        }
         if plan.platform == "slack" {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fixed_error())?;
             let id = json
