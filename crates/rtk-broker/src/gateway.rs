@@ -452,13 +452,12 @@ where
 }
 
 fn relevant_claims(
-    claims: impl IntoIterator<Item = (SpaceId, rtk_store::SeqClaim)>,
-    space: SpaceId,
+    claims: impl IntoIterator<Item = rtk_store::SeqClaim>,
     executor: rtk_types::DeviceId,
 ) -> std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation> {
     let mut relevant = std::collections::BTreeMap::new();
-    for (claim_space, claim) in claims {
-        if claim_space == space && claim.closed_at.is_none() && claim.executor == executor {
+    for claim in claims {
+        if claim.closed_at.is_none() && claim.executor == executor {
             relevant
                 .entry(claim.request)
                 .and_modify(|generation: &mut rtk_types::Generation| {
@@ -521,11 +520,7 @@ where
             .await?;
         let claims = tx.claims().await?;
         drop(tx);
-        relevant_claims(
-            claims.into_iter().map(|claim| (query.space, claim)),
-            query.space,
-            request.caller.device,
-        )
+        relevant_claims(claims, request.caller.device)
     } else {
         std::collections::BTreeMap::new()
     };
@@ -566,54 +561,68 @@ mod tests {
     use super::relevant_claims;
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_store::SeqClaim;
-    use rtk_types::{DeviceId, EffectClass, Generation, RequestId, SpaceId, Timestamp};
+    use rtk_types::{DeviceId, EffectClass, Generation, RequestId, Timestamp};
 
     #[test]
     fn closed_claim_history_does_not_overload_evidence_summary() {
-        let space = SpaceId::from_bytes([1; 16]);
         let executor = DeviceId::from_bytes([2; 16]);
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
         let mut claims = Vec::with_capacity(4098);
         for index in 0..4097u64 {
             let mut request = [0; 16];
             request[..8].copy_from_slice(&index.to_be_bytes());
-            claims.push((
-                space,
-                SeqClaim {
-                    request: RequestId::from_bytes(request),
-                    generation: Generation(1),
-                    executor,
-                    executor_key: key,
-                    effect_class: EffectClass::E1,
-                    claimable_at: Timestamp::UNIX_EPOCH,
-                    closed_at: Some(Timestamp::from_millis(1)),
-                },
-            ));
+            claims.push(SeqClaim {
+                request: RequestId::from_bytes(request),
+                generation: Generation(1),
+                executor,
+                executor_key: key,
+                effect_class: EffectClass::E1,
+                claimable_at: Timestamp::UNIX_EPOCH,
+                closed_at: Some(Timestamp::from_millis(1)),
+            });
         }
-        assert!(relevant_claims(claims, space, executor).is_empty());
+        assert!(relevant_claims(claims, executor).is_empty());
     }
 
     #[test]
     fn active_claim_history_is_filtered_to_the_calling_executor_without_a_count_cap() {
-        let space = SpaceId::from_bytes([3; 16]);
         let executor = DeviceId::from_bytes([4; 16]);
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
         let claims = (0..4097u64).map(|index| {
             let mut request = [0; 16];
             request[..8].copy_from_slice(&index.to_be_bytes());
-            (
-                space,
-                SeqClaim {
-                    request: RequestId::from_bytes(request),
-                    generation: Generation(1),
-                    executor,
-                    executor_key: key,
-                    effect_class: EffectClass::E1,
-                    claimable_at: Timestamp::UNIX_EPOCH,
-                    closed_at: None,
-                },
-            )
+            SeqClaim {
+                request: RequestId::from_bytes(request),
+                generation: Generation(1),
+                executor,
+                executor_key: key,
+                effect_class: EffectClass::E1,
+                claimable_at: Timestamp::UNIX_EPOCH,
+                closed_at: None,
+            }
         });
-        assert_eq!(relevant_claims(claims, space, executor).len(), 4097);
+        assert_eq!(relevant_claims(claims, executor).len(), 4097);
+    }
+
+    #[test]
+    fn active_claims_drop_foreign_executor_even_at_a_newer_generation() {
+        let executor = DeviceId::from_bytes([6; 16]);
+        let foreign = DeviceId::from_bytes([7; 16]);
+        let key = SigningKey::generate(&mut OsRng, KeyClass::Device).verifying_key();
+        let request = RequestId::from_bytes([8; 16]);
+        let own = SeqClaim {
+            request,
+            generation: Generation(1),
+            executor,
+            executor_key: key,
+            effect_class: EffectClass::E1,
+            claimable_at: Timestamp::UNIX_EPOCH,
+            closed_at: None,
+        };
+        let mut foreign_claim = own.clone();
+        foreign_claim.executor = foreign;
+        foreign_claim.generation = Generation(2);
+        let claims = relevant_claims([own, foreign_claim], executor);
+        assert_eq!(claims, [(request, Generation(1))].into());
     }
 }

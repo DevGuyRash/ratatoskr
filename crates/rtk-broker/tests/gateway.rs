@@ -119,6 +119,30 @@ where
         )
         .await
         .unwrap();
+    let mut evidence_head = evidence.head(scope).await.unwrap();
+    for index in 0..130u8 {
+        let event = EvidenceEvent::ApprovalConsumption(rtk_proto::ApprovalConsumption {
+            approval: rtk_proto::ApprovalDigest([index; 32]),
+            request_id: rtk_types::RequestId::from_bytes([index; 16]),
+            consumer: id.device,
+            time: now,
+        });
+        let outcome = evidence
+            .append_cas(
+                scope,
+                evidence_head.position + 1,
+                SequencerLease::new(Generation(1), broker.id),
+                evidence_head.hash,
+                event.dedup_key().unwrap(),
+                event.to_body().unwrap(),
+            )
+            .await
+            .unwrap();
+        evidence_head = match outcome {
+            rtk_store::AppendOutcome::Committed(head) => head,
+            rtk_store::AppendOutcome::Deduplicated(entry) => entry.head(),
+        };
+    }
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
     ledger
         .replay(
@@ -296,13 +320,40 @@ async fn scenario(env: Env) {
     let answer = client.call_frame(frame).await;
     let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
     assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [18; 32]);
+    assert!(evidence.head.statement.claims.is_empty());
+    assert_eq!(evidence.entries.len(), 128);
+    assert_eq!(evidence.entries.last().unwrap().position(), 128);
+    assert!(
+        rtk_broker::gateway::evidence_event(&evidence.entries[0])
+            .unwrap()
+            .is_some()
+    );
+    let query = Signed::sign(
+        rtk_broker::gateway::SyncRequest {
+            space,
+            nonce: [19; 32],
+            after: 128,
+        },
+        &identity.key,
+    )
+    .unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: "gateway.evidence".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&query).unwrap(),
+    });
+    let answer = client.call_frame(frame).await;
+    let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [19; 32]);
     let mut request = [0; 16];
     request[..8].copy_from_slice(&4097u64.to_be_bytes());
     assert_eq!(
         evidence.head.statement.claims,
         [(rtk_types::RequestId::from_bytes(request), Generation(1))].into()
     );
-    assert_eq!(evidence.entries.len(), 1);
+    assert_eq!(evidence.entries.len(), 3);
+    assert_eq!(evidence.entries.first().unwrap().position(), 129);
     assert!(
         rtk_broker::gateway::evidence_event(&evidence.entries[0])
             .unwrap()
