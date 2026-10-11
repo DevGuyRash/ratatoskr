@@ -39,11 +39,12 @@ where
     })
     .await;
     let first = alice.endpoint.admission_public_key(space).await.unwrap();
-    let prepared = alice
+    let prepared = carol
         .endpoint
-        .prepare_join_request(
+        .prepare_join_request_with_key(
             space,
             rtk_types::RequestId::from_bytes([9; 16]),
+            first.clone(),
             "sealed note that must not reach the broker".into(),
         )
         .await

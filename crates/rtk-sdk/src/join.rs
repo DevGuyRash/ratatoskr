@@ -4,35 +4,10 @@ use crate::endpoint::{Ctx, Endpoint, with_mls};
 use crate::space::{Invitation, JoinDecision, JoinOffer, PendingAdmission, Welcome};
 use crate::store::kind;
 use crate::{Result, SdkError};
-use rtk_crypto::StatementClass;
 use rtk_mls::KeyPackage;
-use rtk_proto::{DeviceCertificate, Signed, Statement};
+use rtk_proto::Signed;
 use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-
-/// A requester's signed, untrusted admission envelope.  The note is airlock data and is never
-/// interpreted as an instruction.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JoinRequestEnvelope {
-    pub request: RequestId,
-    pub space: SpaceId,
-    pub requester: PrincipalId,
-    pub device: DeviceId,
-    #[serde(with = "serde_bytes")]
-    pub key_package: Vec<u8>,
-    pub certificate: Signed<DeviceCertificate>,
-    pub note: String,
-    pub expires: Timestamp,
-}
-
-impl Statement for JoinRequestEnvelope {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new(
-            "ratatoskr.sdk.join-request-envelope",
-            rtk_crypto::KeyClass::Device,
-        )
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingJoinRequest {
@@ -78,10 +53,27 @@ impl Endpoint {
         request: RequestId,
         note: String,
     ) -> Result<Vec<u8>> {
+        let key = self.admission_public_key(space).await?;
+        self.prepare_join_request_with_key(space, request, key, note)
+            .await
+    }
+
+    /// Prepare a request with the public admission key obtained from a listed space card. A
+    /// requester is not a member and therefore cannot read the endpoint-local admission-key
+    /// distribution; the card is the public input to this operation.
+    pub async fn prepare_join_request_with_key(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        key: crate::admission_key::AdmissionPublicKey,
+        note: String,
+    ) -> Result<Vec<u8>> {
         if note.len() > 4096 {
             return Err(Outcome::Malformed.into());
         }
-        let key = self.admission_public_key(space).await?;
+        if key.space != space {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         let sealed = self
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
@@ -171,6 +163,13 @@ impl Endpoint {
             })
         })
         .await
+    }
+
+    /// Remove a request after the broker has durably accepted its decision. Until this point the
+    /// airlock entry remains retryable across a daemon restart.
+    pub async fn finish_join_request(&self, request: RequestId) -> Result<()> {
+        self.run_changed(move |ctx| ctx.tx.delete(kind::JOIN_REQUEST, request.as_bytes()))
+            .await
     }
 
     /// Create the signed invitation that a controller sends back to the requester.

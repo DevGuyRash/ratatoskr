@@ -168,7 +168,7 @@ pub use governance::{AuthorityWrite, ControllerWrite, RoleMutation, RoleRecord};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use join::{JoinHandoff, JoinRequestEnvelope, JoinRequestInfo};
+pub use join::{JoinHandoff, JoinRequestInfo};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{

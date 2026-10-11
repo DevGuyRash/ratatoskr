@@ -254,9 +254,9 @@ impl Endpoint {
                     request,
                     sealed,
                 } => {
-                    // Notice contents are untrusted airlock data. A member without an admission
-                    // right, a stale key, or a malformed ciphertext must be skipped while the
-                    // broker cursor still advances; it must never wedge the authenticated session.
+                    // Notice contents are untrusted airlock data. Do not acknowledge a request
+                    // whose ciphertext cannot be opened: the broker must redeliver it after the
+                    // admission key or authority facts are repaired.
                     if *requester != record.policy.creator
                         && let Ok(sealed_request) =
                             rtk_codec::from_slice::<crate::join::SealedJoinRequest>(sealed)
@@ -264,7 +264,9 @@ impl Endpoint {
                         && sealed_request.sealed.key.space == annotation.space
                         && sealed_request.sealed.requester == *requester
                     {
-                        let _ = crate::join::open_and_store_join_request(ctx, sealed_request);
+                        crate::join::open_and_store_join_request(ctx, sealed_request)?;
+                    } else if *requester != record.policy.creator {
+                        return Err(Outcome::Malformed.into());
                     }
                     record.cursor = record.cursor.max(annotation.seq);
                     crate::space::store(ctx.tx, &record)?;
