@@ -114,6 +114,78 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
     let text = pair["result"]["content"][0]["text"].as_str().unwrap();
     let pair_response: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(pair_response["reply"]["outcome"], "capability-absent");
+
+    input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"daemon_status\",\"arguments\":{}}}\n")
+        .await
+        .unwrap();
+    line.clear();
+    output.read_line(&mut line).await.unwrap();
+    let mcp_status: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mcp_status_text = mcp_status["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_status_response: serde_json::Value = serde_json::from_str(mcp_status_text).unwrap();
+    assert_eq!(mcp_status_response["operation"], response["operation"]);
+    assert_eq!(
+        mcp_status_response["reply"]["status"],
+        response["reply"]["status"]
+    );
+    assert_eq!(mcp_status["result"]["isError"], false);
+
+    let message_args = serde_json::json!({
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "text": "hello",
+        "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    });
+    let cli_message = Command::new(&rtk)
+        .args([
+            "--json",
+            "send",
+            "--space",
+            "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--text",
+            "hello",
+            "--idempotency-key",
+            "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ])
+        .env_clear()
+        .env("RTK_API_SOCKET", &daemon.socket)
+        .env("RTK_API_TOKEN", &daemon.authorization)
+        .output()
+        .await
+        .unwrap();
+    let cli_message_value: serde_json::Value = serde_json::from_slice(&cli_message.stdout).unwrap();
+    assert_eq!(cli_message_value["operation"], "message.send");
+    assert!(cli_message_value["reply"]["outcome"].is_string());
+
+    let message_call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "message_send", "arguments": message_args}
+    });
+    input
+        .write_all(format!("{}\n", message_call).as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    output.read_line(&mut line).await.unwrap();
+    let mcp_message: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mcp_message_text = mcp_message["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let mcp_message_response: serde_json::Value = serde_json::from_str(mcp_message_text).unwrap();
+    assert_eq!(
+        mcp_message_response["operation"],
+        cli_message_value["operation"]
+    );
+    assert_eq!(
+        mcp_message_response["reply"]["outcome"],
+        cli_message_value["reply"]["outcome"]
+    );
+    assert_eq!(
+        mcp_message["result"]["isError"],
+        cli_message.status.code().unwrap_or(6) != 0 && cli_message.status.code() != Some(8)
+    );
     let _ = process.kill().await;
     let _ = daemon.child.kill().await;
 }

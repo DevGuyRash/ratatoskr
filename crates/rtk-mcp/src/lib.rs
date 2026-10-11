@@ -110,21 +110,17 @@ impl McpServer {
         } else {
             match &self.client {
                 Some(client) if spec.streaming => {
-                    match client
-                        .call_stream(spec, &bytes, Duration::from_secs(60))
-                        .await
-                    {
-                        Ok(responses) => {
-                            let values = responses
-                                .into_iter()
-                                .map(|bytes| {
-                                    serde_json::from_slice(&bytes).map_err(|_| {
-                                        (-32_700, "invalid daemon response".to_owned())
-                                    })
-                                })
-                                .collect::<Result<Vec<Value>, _>>()?;
-                            return Ok(tool_results(values));
-                        }
+                    let mut values = Vec::new();
+                    let result = client
+                        .call_stream_to(spec, &bytes, Duration::from_secs(60), |body| {
+                            if let Ok(value) = serde_json::from_slice(body) {
+                                values.push(value);
+                            }
+                        })
+                        .await;
+                    match result {
+                        Ok(()) => return Ok(tool_results(values)),
+                        Err(_error) if !values.is_empty() => return Ok(tool_results(values)),
                         Err(error) => reported(spec.id, error.outcome(), Some("local client")),
                     }
                 }
@@ -243,7 +239,12 @@ pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
     let input = BufReader::new(tokio::io::stdin());
     let mut input = input;
     let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
-    while let Some(line) = read_bounded_line(&mut input).await? {
+    loop {
+        let line = tokio::select! {
+            line = read_bounded_line(&mut input) => line?,
+            _ = shutdown_signal() => break,
+        };
+        let Some(line) = line else { break };
         let response = match line {
             Ok(line) => server.handle(&line).await,
             Err(error) => Some(rpc_error(None, -32_700, error)),
@@ -258,20 +259,56 @@ pub async fn run_stdio(server: McpServer) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Run the HTTP MCP edge. OAuth is checked before JSON parsing; local API peer credentials and
-/// its bearer token remain a separate, mandatory hop.
-pub async fn run_http(
-    server: McpServer,
-    listen: std::net::SocketAddr,
-    oauth_token: Option<Zeroizing<String>>,
-) -> std::io::Result<()> {
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let Ok(mut interrupt) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        else {
+            return;
+        };
+        let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        else {
+            return;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Bind the HTTP MCP edge on a loopback address. OAuth is checked before JSON parsing; local API
+/// peer credentials and its bearer token remain a separate, mandatory hop.
+pub async fn bind_http(listen: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     if !listen.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "HTTP MCP must listen on a loopback address",
         ));
     }
-    let listener = TcpListener::bind(listen).await?;
+    TcpListener::bind(listen).await
+}
+
+/// Run the HTTP MCP edge on an already bound listener. Keeping the listener as an input lets the
+/// process boundary and its per-connection failure behavior be exercised without another bind.
+pub async fn run_http(
+    server: McpServer,
+    listener: TcpListener,
+    oauth_token: Option<Zeroizing<String>>,
+) -> std::io::Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HTTP MCP must listen on a loopback address",
+        ));
+    }
+    let host = listener.local_addr()?.to_string();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -287,12 +324,13 @@ pub async fn run_http(
                 }
                 let server = server.clone();
                 let token = oauth_token.clone();
-                let host = listen.to_string();
+                let host = host.clone();
                 tasks.spawn(async move {
                     serve_http_connection(stream, server.for_http(), token, host).await
                 });
             }
             _ = tokio::signal::ctrl_c() => break,
+            _ = shutdown_signal() => break,
         }
     }
     tasks.shutdown().await;
@@ -443,8 +481,53 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+async fn read_bounded_line<R>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8>, String>>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    let mut too_large = false;
+    loop {
+        let buffer = reader.fill_buf().await?;
+        if buffer.is_empty() {
+            if line.is_empty() && !too_large {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            if !too_large {
+                let content_len = line.len().saturating_add(newline);
+                if content_len > MAX_RPC_BYTES {
+                    too_large = true;
+                } else {
+                    line.extend_from_slice(&buffer[..newline]);
+                }
+            }
+            reader.consume(newline + 1);
+            break;
+        }
+        if !too_large {
+            let remaining = MAX_RPC_BYTES.saturating_sub(line.len());
+            if buffer.len() > remaining {
+                too_large = true;
+            } else {
+                line.extend_from_slice(buffer);
+            }
+        }
+        let consumed = buffer.len();
+        reader.consume(consumed);
+    }
+    if too_large {
+        return Ok(Some(Err("message too large".to_owned())));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(Ok(line)))
+}
+
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
@@ -610,6 +693,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_http_keeps_accepting_after_a_connection_error() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test address");
+        let task = tokio::spawn(run_http(
+            McpServer::new(None),
+            listener,
+            Some(Zeroizing::new("Bearer test".to_owned())),
+        ));
+        let garbage = request(address, b"GARBAGE\r\n\r\n").await;
+        assert!(String::from_utf8_lossy(&garbage).starts_with("HTTP/1.1 400"));
+        assert!(!task.is_finished());
+        let valid = http_request(
+            address,
+            Method::POST,
+            "/mcp",
+            &address.to_string(),
+            Some("Bearer test"),
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::OK);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn http_rejects_oversized_messages_before_dispatch() {
         let (address, task) = start_http().await;
         let body = vec![b'x'; MAX_RPC_BYTES + 1];
@@ -650,52 +760,6 @@ mod tests {
         );
         assert_eq!(result["isError"], false);
     }
-}
-
-async fn read_bounded_line<R>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8>, String>>>
-where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    let mut too_large = false;
-    loop {
-        let buffer = reader.fill_buf().await?;
-        if buffer.is_empty() {
-            if line.is_empty() && !too_large {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
-            if !too_large {
-                let content_len = line.len().saturating_add(newline);
-                if content_len > MAX_RPC_BYTES {
-                    too_large = true;
-                } else {
-                    line.extend_from_slice(&buffer[..newline]);
-                }
-            }
-            reader.consume(newline + 1);
-            break;
-        }
-        if !too_large {
-            let remaining = MAX_RPC_BYTES.saturating_sub(line.len());
-            if buffer.len() > remaining {
-                too_large = true;
-            } else {
-                line.extend_from_slice(buffer);
-            }
-        }
-        let consumed = buffer.len();
-        reader.consume(consumed);
-    }
-    if too_large {
-        return Ok(Some(Err("message too large".to_owned())));
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Ok(Some(Ok(line)))
 }
 
 /// Build the local client used by the binary. Tool discovery remains available without it.

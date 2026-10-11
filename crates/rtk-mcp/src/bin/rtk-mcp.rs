@@ -54,7 +54,10 @@ fn main() {
                 }
             };
         let result = if options.http {
-            rtk_mcp::run_http(server, options.listen, oauth).await
+            match rtk_mcp::bind_http(options.listen).await {
+                Ok(listener) => rtk_mcp::run_http(server, listener, oauth).await,
+                Err(error) => Err(error),
+            }
         } else {
             rtk_mcp::run_stdio(server).await
         };
