@@ -125,9 +125,16 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
     );
     let mut create = solo();
     create.name = "requested name must not disappear".into();
-    outcome(
-        daemon.call::<SpaceCreate>(&create).await,
-        Outcome::TargetUnavailable,
+    let named = completed(daemon.call::<SpaceCreate>(&create).await);
+    assert_eq!(named.name, create.name);
+    assert_eq!(
+        completed(
+            daemon
+                .call::<SpaceGet>(&SpaceRequest { space: named.space })
+                .await
+        )
+        .name,
+        create.name
     );
     let mut apply = solo();
     apply.required_capabilities = vec!["rtk.cap.unsupported-space-option/1".parse().unwrap()];
@@ -141,6 +148,6 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
         completed(daemon.call::<SpaceList>(&page(None, 10)).await)
             .items
             .len(),
-        1
+        2
     );
 }

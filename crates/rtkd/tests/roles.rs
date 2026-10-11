@@ -83,7 +83,7 @@ async fn local_api_reference_groups_round_trip_after_up_and_broker_dies_with_par
     assert!(matches!(
         handle.reply,
         rtk_api::dto::Reply::Reported {
-            outcome: Outcome::NotFound,
+            outcome: Outcome::TargetUnavailable,
             ..
         }
     ));

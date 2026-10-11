@@ -49,7 +49,7 @@ async fn device_reads_are_limited_to_the_assembled_local_device_set() {
                 limit: 10,
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -57,7 +57,7 @@ async fn device_reads_are_limited_to_the_assembled_local_device_set() {
                 device: DeviceId::from_bytes([0x92; 16]),
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::NotFound,
     );
     outcome(
         daemon

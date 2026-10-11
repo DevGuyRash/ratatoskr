@@ -96,7 +96,7 @@ async fn local_threads_page_follow_unfollow_and_persist() {
         daemon.call::<ThreadList>(&malformed).await,
         Outcome::Malformed,
     );
-    outcome(
+    let retained = completed(
         daemon
             .call::<ThreadCreate>(&ThreadCreateRequest {
                 space,
@@ -104,12 +104,12 @@ async fn local_threads_page_follow_unfollow_and_persist() {
                 retention: Some(Default::default()),
             })
             .await,
-        Outcome::TargetUnavailable,
     );
+    assert_eq!(retained.title, "override");
     assert_eq!(
         completed(daemon.call::<ThreadList>(&page(Some(space), 10)).await)
             .items
             .len(),
-        3
+        4
     );
 }
