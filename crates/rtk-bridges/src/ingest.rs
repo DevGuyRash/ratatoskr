@@ -553,7 +553,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
-        registration.admit(now).await?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, prepared)
             .await
@@ -630,7 +630,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
-        registration.admit(now).await?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(event, vec![])
             .await
@@ -1302,7 +1302,7 @@ impl Ingest {
             &self.signer,
         )
         .map_err(mapped)?;
-        registration.admit(now).await?;
+        let _handoff = registration.admit(now).await?;
         endpoint
             .ingest_attachments(signed, files)
             .await

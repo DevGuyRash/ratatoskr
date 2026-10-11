@@ -1714,9 +1714,171 @@ where
             assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
         }
     }
+    Box::pin(slow_ingest_removal(pki, &alice, &a, &ingest, &blobs)).await;
     bridge_client.close().await;
     a.close().await;
     b.close().await;
+}
+
+async fn slow_ingest_removal(
+    pki: &sdk::Pki,
+    member: &sdk::Member,
+    client: &BrokerClient,
+    parent: &rtk_bridges::ingest::Ingest,
+    blobs: &sdk::blobs::Blobs,
+) {
+    let space = Registration::open(parent.store.clone(), parent.registration)
+        .await
+        .unwrap()
+        .config()
+        .space;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::new(dir.path(), space).await;
+    for removed in [false, true] {
+        let registration = Registration::create(
+            config(
+                if removed { 96 } else { 95 },
+                space,
+                member.principal,
+                member.device,
+                Mode::Mirror,
+                pki.now(),
+            ),
+            checks(member.principal, false),
+            &milestones(),
+            parent.store.clone(),
+            &journal,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+        member
+            .endpoint
+            .register_ingest_route(rtk_sdk::IngestRoute {
+                registration: registration.config().id,
+                space,
+                thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+                verifier: parent.signer.verifying_key(),
+                source: "slack/team".into(),
+                host_operated: false,
+            })
+            .await
+            .unwrap();
+        let ingest = rtk_bridges::ingest::Ingest {
+            store: parent.store.clone(),
+            identities: rtk_bridges::identity::Identities::new(parent.store.clone()),
+            registration: registration.config().id,
+            signer: parent.signer.clone(),
+        };
+        let (release, released) = tokio::sync::watch::channel(false);
+        let source = DelayedFiles {
+            started: tokio::sync::Notify::new(),
+            released,
+            calls: Default::default(),
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"event_id":if removed {"removed-fetch"} else {"duplicate-fetch"},"team_id":"team","event":{"user":"human","channel":"channel","ts":"slow-file-post","text":"slow file","files":[{"name":"plan.txt","url":"https://files.example.test/plan"}]}})).unwrap();
+        let verifier = rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        };
+        let first = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(&body, pki.now()),
+                zeroize::Zeroizing::new(body.clone()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let retry = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(&body, pki.now()),
+                zeroize::Zeroizing::new(body),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let control = async {
+            source.started.notified().await;
+            if removed {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    registration.remove(&journal),
+                )
+                .await;
+                release.send_replace(true);
+                result
+                    .expect("removal must not wait for a file download")
+                    .unwrap();
+            } else {
+                tokio::task::yield_now().await;
+                release.send_replace(true);
+            }
+        };
+        let (first, retry, ()) = tokio::join!(
+            ingest.accept_with_attachments(
+                &member.endpoint,
+                first,
+                "team",
+                pki.now(),
+                space,
+                &source,
+                blobs
+            ),
+            ingest.accept_with_attachments(
+                &member.endpoint,
+                retry,
+                "team",
+                pki.now(),
+                space,
+                &source,
+                blobs
+            ),
+            control
+        );
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        if removed {
+            assert_eq!(first.unwrap_err().outcome(), Outcome::PolicyDenied);
+            assert_eq!(retry.unwrap_err().outcome(), Outcome::PolicyDenied);
+            assert!(
+                member
+                    .endpoint
+                    .ingest_receipt(ingest.registration, "removed-fetch".into())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            let id = first.unwrap();
+            assert_eq!(retry.unwrap(), id);
+            client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        }
+    }
+}
+
+struct DelayedFiles {
+    started: tokio::sync::Notify,
+    released: tokio::sync::watch::Receiver<bool>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl rtk_bridges::ingest::AttachmentSource for DelayedFiles {
+    async fn fetch(
+        &self,
+        _: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        self.released
+            .clone()
+            .wait_for(|ready| *ready)
+            .await
+            .map_err(|_| rtk_bridges::Error(Outcome::TargetUnavailable))?;
+        Ok(zeroize::Zeroizing::new(b"attachment".to_vec()))
+    }
 }
 #[tokio::test]
 async fn registration_creation_rejects_each_policy_and_evidence_guard() {
