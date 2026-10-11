@@ -191,7 +191,7 @@ impl Endpoint {
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
                 format!("space:{}", space.to_bare_string()),
-                format!("principal:{principal}"),
+                format!("space:{}", space.to_bare_string()),
                 holder.to_bytes(),
                 rights,
                 ctx.now,

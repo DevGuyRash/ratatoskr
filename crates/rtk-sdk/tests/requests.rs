@@ -159,6 +159,21 @@ async fn a_result_closes_only_its_own_spaces_request_from_the_claim_holder_case<
         bob.endpoint.space_info(one).await.unwrap().cursor >= seq
     })
     .await;
+    assert!(
+        bob.endpoint
+            .request_snapshot(one, request)
+            .await
+            .unwrap()
+            .is_some(),
+        "receiver request status: {:?}",
+        bob.endpoint
+            .history(one)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.message.seq == seq)
+            .map(|entry| entry.status)
+    );
     let snapshot = alice
         .endpoint
         .request_snapshot(one, request)
