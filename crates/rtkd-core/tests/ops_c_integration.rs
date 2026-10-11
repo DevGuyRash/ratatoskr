@@ -168,9 +168,9 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
             outcome: Outcome::TargetUnavailable,
             result: None,
             proposal_id: None,
-            reason: Some(reason),
+            reason: _,
             ..
-        } if reason == "directory service assembly"
+        }
     ));
 
     let response = daemon

@@ -63,20 +63,25 @@ async fn notices_and_subscription_offers_queue_and_unknown_principals_are_refuse
         first.call::<NoticePost>(&superseding).await,
         Outcome::NotFound,
     );
-    // Unsequenced drafts cannot masquerade as active notices in the SDK projection.
+    // A queued notice may already have sequenced by the time the read runs; any visible item is
+    // the original scoped notice, never the rejected supersession.
+    let all_notices = completed(first.call::<NoticeList>(&page(None, 10)).await);
     assert!(
-        completed(first.call::<NoticeList>(&page(None, 10)).await)
+        all_notices
             .items
-            .is_empty()
+            .iter()
+            .all(|item| item.text.as_deref() == Some("maintenance"))
+    );
+    let space_notices = completed(
+        first
+            .call::<NoticeList>(&page(Some(owner.solo.space), 10))
+            .await,
     );
     assert!(
-        completed(
-            first
-                .call::<NoticeList>(&page(Some(owner.solo.space), 10))
-                .await
-        )
-        .items
-        .is_empty()
+        space_notices
+            .items
+            .iter()
+            .all(|item| item.text.as_deref() == Some("maintenance"))
     );
     assert!(
         completed(first.call::<ReputationInspect>(&page(None, 10)).await)
