@@ -10,7 +10,9 @@ use rtk_links::{
     machine::*,
 };
 use rtk_proto::{EvidenceEvent, Frame, LedgerId, Scope, Signed};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
+use rtk_store::{
+    ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease,
+};
 use rtk_types::{DurationMs, Generation, LinkId, Outcome, Seq};
 use std::collections::BTreeSet;
 
@@ -128,11 +130,27 @@ where
     )
     .unwrap();
     let request = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
-    let _ = (
-        primary,
-        authority,
-        SequencerLease::new(Generation(1), broker.id),
-    );
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await
+        .unwrap();
+    for index in 0..4098u64 {
+        let mut request = [0; 16];
+        request[..8].copy_from_slice(&index.to_be_bytes());
+        tx.put_claim(rtk_store::SeqClaim {
+            request: rtk_types::RequestId::from_bytes(request),
+            generation: Generation(1),
+            executor: id.device,
+            executor_key: id.key.verifying_key(),
+            effect_class: rtk_types::EffectClass::E1,
+            claimable_at: now,
+            closed_at: (index < 4097).then_some(now),
+        })
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let _ = authority;
     (declaration, request)
 }
 async fn scenario(env: Env) {
@@ -247,6 +265,12 @@ async fn scenario(env: Env) {
     let answer = client.call_frame(frame).await;
     let evidence: rtk_broker::gateway::EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
     assert_eq!(evidence.head.verify(&broker.key).unwrap().nonce, [18; 32]);
+    let mut request = [0; 16];
+    request[..8].copy_from_slice(&4097u64.to_be_bytes());
+    assert_eq!(
+        evidence.head.statement.claims,
+        [(rtk_types::RequestId::from_bytes(request), Generation(1))].into()
+    );
     assert_eq!(evidence.entries.len(), 1);
     assert!(
         rtk_broker::gateway::evidence_event(&evidence.entries[0])

@@ -514,12 +514,15 @@ where
         .last()
         .is_none_or(|entry| entry.position() >= head.position);
     let claims = if final_page {
+        let mut tx = shared
+            .journals
+            .primary
+            .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
+            .await?;
+        let claims = tx.claims().await?;
+        drop(tx);
         relevant_claims(
-            shared
-                .journals
-                .primary
-                .claims_since(rtk_types::Timestamp::UNIX_EPOCH)
-                .await?,
+            claims.into_iter().map(|claim| (query.space, claim)),
             query.space,
             request.caller.device,
         )
