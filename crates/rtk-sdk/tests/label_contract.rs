@@ -47,6 +47,15 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .space_info(inventory_space)
+            .await
+            .unwrap()
+            .label,
+        ConfidentialityLabel::HostConfidential
+    );
     let host_operator: OperatingParty = "default-build host".parse().unwrap();
     let mut destination = rtk_labels::inventory::Destination {
         id: rtk_labels::inventory::DestinationId([0; 16]),
