@@ -421,3 +421,27 @@ fn compact_per_operation_schema_digests() {
     }).collect();
     golden("operation-digests.json", &rows);
 }
+
+#[test]
+fn governance_mutations_can_report_their_durable_queue_status() {
+    use rtk_api::OperationId::*;
+    for operation in [
+        RoleCreate,
+        RoleEdit,
+        RoleReplaceAuthority,
+        GrantRevoke,
+        JoinApprove,
+        ConsentNarrow,
+        ConsentWithdraw,
+        ConsentLoosen,
+        ConsentReplace,
+        ConsentBridgeOptIn,
+        ConsentAnswer,
+        ConsentDerivativeRelax,
+        ControllerChange,
+        ControllerVeto,
+        ControllerRevert,
+    ] {
+        assert!(operation.spec().allows(&Outcome::DurablyQueued));
+    }
+}

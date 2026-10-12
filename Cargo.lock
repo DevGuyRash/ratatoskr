@@ -962,6 +962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "charset"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1f927b07c74ba84c7e5fe4db2baeb3e996ab2688992e39ac68ce3220a677c7e"
+dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1165,6 +1175,12 @@ dependencies = [
  "pastey",
  "rand 0.10.3",
 ]
+
+[[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpp_demangle"
@@ -2111,6 +2127,20 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "encoding_rs"
+version = "0.8.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
 
 [[package]]
 name = "enum_dispatch"
@@ -3884,6 +3914,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "mailparse"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60819a97ddcb831a5614eb3b0174f3620e793e97e09195a395bfa948fd68ed2f"
+dependencies = [
+ "charset",
+ "data-encoding",
+ "quoted_printable",
+]
+
+[[package]]
 name = "maplit"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4076,6 +4117,12 @@ dependencies = [
  "tagptr",
  "uuid",
 ]
+
+[[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "ndk-context"
@@ -5230,6 +5277,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "49.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5317,6 +5375,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "quoted_printable"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478e0585659a122aa407eb7e3c0e1fa51b1d8a870038bd29f0cf4a8551eea972"
 
 [[package]]
 name = "r-efi"
@@ -5679,6 +5743,7 @@ dependencies = [
  "pkcs1",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
@@ -5729,6 +5794,7 @@ dependencies = [
  "rtk-labels",
  "rtk-policy",
  "rtk-proto",
+ "rtk-secrets",
  "rtk-types",
  "schemars",
  "serde",
@@ -5775,11 +5841,62 @@ dependencies = [
 [[package]]
 name = "rtk-bridges"
 version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "deadpool-postgres",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mailparse",
+ "pgp",
+ "proptest",
+ "pulldown-cmark",
+ "rsa",
+ "rtk-broker",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-custodian",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-ipc",
+ "rtk-kt",
+ "rtk-labels",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-sdk",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rtk-webhooks",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-broker"
 version = "0.1.0"
 dependencies = [
+ "age",
  "bytes",
  "ct-merkle",
  "data-encoding",
@@ -5799,6 +5916,8 @@ dependencies = [
  "rtk-env",
  "rtk-identity",
  "rtk-kt",
+ "rtk-labels",
+ "rtk-links",
  "rtk-mls",
  "rtk-net",
  "rtk-policy",
@@ -5809,6 +5928,7 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "rtk-wake",
+ "rtk-webhooks",
  "rusqlite",
  "rustls",
  "serde",
@@ -5854,6 +5974,38 @@ dependencies = [
 [[package]]
 name = "rtk-cli"
 version = "0.1.0"
+dependencies = [
+ "age",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix 0.30.1",
+ "rand_core 0.6.4",
+ "rtk-api",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-custodian",
+ "rtk-env",
+ "rtk-harness",
+ "rtk-ipc",
+ "rtk-kt",
+ "rtk-links",
+ "rtk-net",
+ "rtk-proto",
+ "rtk-testkit",
+ "rtk-types",
+ "rtkd-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-codec"
@@ -5906,6 +6058,8 @@ dependencies = [
  "data-encoding",
  "deadpool-postgres",
  "ed25519-dalek 2.2.0",
+ "futures",
+ "hmac 0.13.0",
  "hpke-rs",
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
@@ -5934,6 +6088,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "ssh-key 0.6.7",
  "stringprep",
@@ -5944,6 +6099,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tokio-tungstenite",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "url",
@@ -5967,6 +6123,64 @@ dependencies = [
 [[package]]
 name = "rtk-e2e"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ct-merkle",
+ "data-encoding",
+ "deadpool-postgres",
+ "futures",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix 0.30.1",
+ "proc-macro2",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "rcgen",
+ "reqwest",
+ "rtk-api",
+ "rtk-broker",
+ "rtk-calls",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-custodian",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-gateway",
+ "rtk-identity",
+ "rtk-kt",
+ "rtk-labels",
+ "rtk-links",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-sdk",
+ "rtk-secrets",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rtk-webhooks",
+ "rtkd-core",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "syn 2.0.119",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml 0.9.12+spec-1.1.0",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-env"
@@ -6004,10 +6218,97 @@ dependencies = [
 [[package]]
 name = "rtk-ffi"
 version = "0.1.0"
+dependencies = [
+ "deadpool-postgres",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "rtk-api",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-ipc",
+ "rtk-kt",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-sdk",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rtkd-core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-gateway"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ct-merkle",
+ "data-encoding",
+ "deadpool-postgres",
+ "futures",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix 0.30.1",
+ "proptest",
+ "rcgen",
+ "rtk-broker",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-delivery",
+ "rtk-env",
+ "rtk-identity",
+ "rtk-kt",
+ "rtk-labels",
+ "rtk-links",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-sdk",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
+ "rtk-types",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-harness"
@@ -6156,6 +6457,25 @@ dependencies = [
 [[package]]
 name = "rtk-mcp"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix 0.30.1",
+ "rand_core 0.6.4",
+ "rtk-api",
+ "rtk-cli",
+ "rtk-testkit",
+ "rtk-types",
+ "rtkd-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "rtk-mls"
@@ -6266,6 +6586,7 @@ dependencies = [
 name = "rtk-sdk"
 version = "0.1.0"
 dependencies = [
+ "biscuit-auth",
  "data-encoding",
  "deadpool-postgres",
  "futures",
@@ -6274,34 +6595,44 @@ dependencies = [
  "hyper",
  "hyper-util",
  "proptest",
+ "rcgen",
+ "rtk-api",
  "rtk-broker",
  "rtk-codec",
  "rtk-crypto",
+ "rtk-custodian",
  "rtk-delivery",
  "rtk-env",
+ "rtk-explain",
  "rtk-identity",
+ "rtk-ipc",
  "rtk-kt",
  "rtk-labels",
+ "rtk-links",
  "rtk-mls",
  "rtk-net",
  "rtk-policy",
  "rtk-proto",
  "rtk-retention",
+ "rtk-secrets",
  "rtk-store",
  "rtk-store-pg",
  "rtk-testkit",
  "rtk-types",
  "rtk-wake",
+ "rtk-webhooks",
  "rusqlite",
  "rustls",
  "serde",
  "serde_bytes",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "zeroize",
 ]
@@ -6381,6 +6712,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "memchr",
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -6496,27 +6828,91 @@ dependencies = [
 [[package]]
 name = "rtkd"
 version = "0.1.0"
+dependencies = [
+ "clap",
+ "memchr",
+ "nix 0.30.1",
+ "rand_core 0.6.4",
+ "rtk-api",
+ "rtk-broker",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-custodian",
+ "rtk-env",
+ "rtk-ipc",
+ "rtk-kt",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-secrets",
+ "rtk-testkit",
+ "rtk-types",
+ "rtkd-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "zeroize",
+]
 
 [[package]]
 name = "rtkd-core"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "bytes",
+ "data-encoding",
+ "deadpool-postgres",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "landlock",
  "mdns-sd",
  "nix 0.30.1",
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rtk-api",
+ "rtk-authority",
+ "rtk-bridges",
+ "rtk-broker",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-custodian",
+ "rtk-delivery",
  "rtk-env",
+ "rtk-explain",
+ "rtk-identity",
  "rtk-ipc",
+ "rtk-kt",
  "rtk-labels",
+ "rtk-links",
+ "rtk-mls",
+ "rtk-net",
+ "rtk-policy",
+ "rtk-proto",
+ "rtk-retention",
+ "rtk-sdk",
+ "rtk-secrets",
+ "rtk-store",
+ "rtk-store-pg",
+ "rtk-testkit",
  "rtk-types",
+ "rustix",
+ "rtk-wake",
+ "rtk-webhooks",
+ "rustls",
  "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "url",
@@ -9377,9 +9773,15 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "proptest",
+ "rtk-codec",
+ "rtk-crypto",
+ "rtk-labels",
+ "rtk-types",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
 ]

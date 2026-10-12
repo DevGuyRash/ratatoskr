@@ -67,6 +67,7 @@ pub(crate) fn derived(
     body: Option<&SealedBody>,
 ) -> Result<()> {
     let message = record.reference();
+    crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
     crate::derivation::burn_manifest(tx, message)?;
@@ -85,10 +86,10 @@ pub(crate) fn derived(
         payload: rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { name, body }),
         ..
     }) = body
-        && name == crate::space::THREAD_CONTROL
+        && (name == crate::space::THREAD_CONTROL || name == crate::space::RETAINED_THREAD_CONTROL)
     {
         // Titles written before the source index existed still participate in erasure.
-        let announcement: crate::space::ThreadAnnouncement = rtk_codec::from_slice(body)?;
+        let announcement = crate::space::decode_thread(name, body)?;
         let title_key = crate::space::thread_key(message.space, announcement.thread);
         if !tx.exists(kind::THREAD_TITLE_SOURCE, &title_key)? {
             tx.delete(kind::THREAD, &title_key)?;

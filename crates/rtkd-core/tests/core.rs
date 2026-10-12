@@ -8,6 +8,18 @@ use rtk_types::{
 use rtkd_core::{config::*, forms::*, frontend::*, platform::*, process::*, service::*};
 
 #[test]
+fn websocket_broker_configuration_accepts_the_shipped_session_path() {
+    let config =
+        DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/v1/ws\"").unwrap();
+    assert_eq!(config.broker_endpoint(), Some("wss://broker.example/v1/ws"));
+    assert!(DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/other\"").is_err());
+    assert!(
+        DaemonConfig::from_toml("broker_endpoint = \"wss://broker.example/v1/ws?token=value\"")
+            .is_err()
+    );
+}
+
+#[test]
 fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.toml");
@@ -271,6 +283,14 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         assert_eq!(remote.sc.class, CustodianClass::Sc1);
         assert_eq!(remote.sc.basis, Basis::Declared);
         let json = serde_json::to_value(&remote).unwrap();
+        assert_eq!(json["construction_id"], "remote-use-api");
+        assert_eq!(json["sc"]["construction_id"], "remote-use-api");
+        assert_eq!(json["x"]["construction_id"], "local-api-gate");
+        assert_eq!(
+            json["cc"]["construction_id"],
+            "separate-controller-device-or-service"
+        );
+        assert_eq!(json["delegate"]["construction_id"], "remote-scoped-gateway");
         for class in ["sc", "x", "cc", "delegate"] {
             assert_eq!(
                 json[class]["basis"], "declared",
@@ -385,7 +405,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
 }
 
 #[test]
-fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
+fn systemd_generation_stages_text_and_installation_requires_root_before_mutation() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
     let roles = vec![
@@ -411,7 +431,11 @@ fn systemd_generation_stages_text_and_installation_refuses_without_mutation() {
     for result in [install.apply(&root), install.uninstall(&root)] {
         assert_eq!(
             result.unwrap_err().outcome().to_string(),
-            "capability-absent"
+            if cfg!(target_os = "linux") {
+                "policy-denied"
+            } else {
+                "capability-absent"
+            }
         );
     }
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);

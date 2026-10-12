@@ -1026,6 +1026,82 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)
     }
+
+    /// Migrate a locally issued enrollment into its durable authority. The configured
+    /// operator signs the exact record; existing principals can never be overwritten.
+    pub async fn adopt_principal(
+        &self,
+        command: Signed<OperatorCommand<PrincipalRecord>>,
+    ) -> Result<()> {
+        let mut tx = self.begin_kt().await?;
+        let record = self.operator(&command, &mut tx).await?;
+        let principal = record.enrollment.credential.statement.principal_id;
+        rtk_identity::verify_principal_credential(
+            &record.enrollment.credential,
+            &record.authority_certificate,
+            &self.root,
+            self.clock.now(),
+        )?;
+        if record.authority_certificate.key != self.config.authority.key
+            || record.revoked
+            || !record.revoked_devices.is_empty()
+            || record.devices.is_empty()
+            || record.devices.len() > 256
+            || record.devices.first() != Some(&record.enrollment.certificate)
+            || record.enrollment.certificate.statement.principal != principal
+        {
+            return Err(denied());
+        }
+        let set = self.device_set(&record)?.ok_or_else(denied)?;
+        if set.principal() != principal {
+            return Err(denied());
+        }
+        if self.db.raw(key("principal", &principal)?).await?.is_some() {
+            return Ok(());
+        }
+        for device in &record.devices {
+            let id = device.statement.device;
+            if device.statement.principal != principal
+                || device.statement.issued_at > self.clock.now()
+                || self.db.raw(key("device", &id)?).await?.is_some()
+                || self
+                    .db
+                    .raw(key("device-public-key", &device.statement.device_key)?)
+                    .await?
+                    .is_some()
+            {
+                return Err(denied());
+            }
+            tx.changes
+                .push(self.db.change(key("device", &id)?, &principal).await?);
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("device-public-key", &device.statement.device_key)?,
+                        &principal,
+                    )
+                    .await?,
+            );
+        }
+        self.stage_kt(
+            &mut tx,
+            vec![(
+                rtk_kt::LookupIdentifier::Principal(principal),
+                crate::transparency::entry(&record),
+            )],
+        )
+        .await?;
+        tx.changes.push(
+            self.db
+                .change(key("principal", &principal)?, &record)
+                .await?,
+        );
+        tx.notifications
+            .push(AuthorityNotification::Enrolled(Box::new(
+                record.enrollment.clone(),
+            )));
+        self.commit_kt(tx).await
+    }
     // The identity crate has no cross-principal first-admission constructor yet (M5).
     // Reuse its chain validator for the first-admission forms it can represent.
     pub(crate) fn device_set(

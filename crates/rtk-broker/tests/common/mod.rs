@@ -1996,6 +1996,7 @@ pub fn commit(
     let header = header(id, space, &spec, b"commit");
     let mls = mls_private(space, epoch, 3, &header.aad().unwrap(), b"commit");
     MembershipCommit {
+        device_generation: 0,
         header,
         mls,
         adds: adds.iter().map(|id| id.certificate.clone()).collect(),
@@ -2526,9 +2527,19 @@ pub fn write_config_for(
             )
         }
     };
+    let bootstrap_kt = std::fs::read_dir(state)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("kt-bootstrap-")
+                .then(|| format!("\"{name}\""))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\
-         [state]\ndir = \"{state}\"\n\
+         [state]\ndir = \"{state}\"\nbootstrap_kt = [{bootstrap_kt}]\n\
          {stores}\
          [trust]\nanchors = [{anchors}]\n\
          [operator]\noperator = \"Example Operator\"\njurisdiction = \"EU\"\n\
@@ -2539,7 +2550,7 @@ pub fn write_config_for(
          backup_retention_days = 30\nlegal_demand_policy = \"published\"\n\
          transparency_report_cadence = \"yearly\"\n\
          [limits]\ncompute_threads = 2\n\
-         {extra}\n",
+        {extra}\n",
         state = state.display(),
     );
     let path = state.join("broker.toml");
@@ -2564,7 +2575,11 @@ impl Process {
         command
             .arg("-c")
             .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-            .arg(env!("CARGO_BIN_EXE_rtk-broker"));
+            .arg(
+                option_env!("CARGO_BIN_EXE_rtk-broker")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
+            );
         if restore {
             command.arg("--restore");
         }
@@ -2618,12 +2633,16 @@ impl Process {
     pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
-                .arg(config)
-                .env("RUST_LOG", "warn")
-                .env_remove("RTK_FAILPOINTS")
-                .kill_on_drop(true)
-                .output(),
+            tokio::process::Command::new(
+                option_env!("CARGO_BIN_EXE_rtk-broker")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
+            )
+            .arg(config)
+            .env("RUST_LOG", "warn")
+            .env_remove("RTK_FAILPOINTS")
+            .kill_on_drop(true)
+            .output(),
         )
         .await
         .expect("the broker exits within the wait")

@@ -464,7 +464,9 @@ impl Custodian {
             .verify(device_key)
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
         let ceremony = statement.decision == rtk_proto::CeremonyDecision::Confirm
-            && statement.rendered == activation_digest(handle, pending.version, creator.principal)
+            && (statement.rendered
+                == activation_digest(handle, pending.version, creator.principal)
+                || statement.rendered == activation_grant_digest(&pending.bundle.policy))
             && statement.channel != rtk_proto::CeremonyChannel::SharedShell
             && pending.principal == creator.principal;
         let lineage = self
@@ -707,6 +709,7 @@ impl Custodian {
                 },
                 |txn, durable, grants| {
                     let fp = Fingerprint::from_hmac(fingerprint);
+                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let mut verifier = txn
                         .verifier
                         .take()
@@ -721,6 +724,10 @@ impl Custodian {
                         now,
                     )?;
                     txn.verifier = Some(verifier);
+                    if let Some(ledger) = txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                    {
+                        crate::accept::apply_policy_cap(ledger, policy, new_lineage)?;
+                    }
                     if let (RegistrationResult::ImportedPendingActivation, Some(staged)) =
                         (&result, &staged)
                     {
@@ -858,6 +865,17 @@ pub fn activation_digest(
             &(handle, version, principal),
         )
         .unwrap_or([0; 32]),
+    )
+}
+
+/// Activation with the exact D4 grants rendered at the confirming device. The complete
+/// owner-signed policy binds the recipient, generation, destinations, uses and lifetime.
+pub fn activation_grant_digest(
+    policy: &rtk_secrets::policy::UsePolicy,
+) -> rtk_proto::RenderedDigest {
+    rtk_proto::RenderedDigest(
+        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", policy)
+            .unwrap_or([0; 32]),
     )
 }
 

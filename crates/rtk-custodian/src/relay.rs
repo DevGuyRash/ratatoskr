@@ -183,6 +183,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: None,
                         handle: call.request.handle,
                         event: LedgerEvent::Relay {
                             to: call.request.recipient.custodian_key,

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    CHARGE_E2, Member, NOTIFY_E3, Pki, WAIT, direct_space, eventually, introduce, loopback_network,
-    port_of,
+    CHARGE_E2, Member, NOTIFY_E3, Pki, WAIT, direct_space, eventually, introduce, join,
+    loopback_network, port_of,
 };
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_net::Limits;
@@ -357,6 +357,185 @@ async fn prose_never_unlocks_a_tool_and_only_a_typed_request_with_its_token_does
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_governance_grant_revoke_reaches_every_member_authority_check() {
+    let s = setup(Arc::new(SystemClock), 3651).await;
+    let mut grant_rules = s
+        .alice
+        .endpoint
+        .authority_view(s.space, s.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    grant_rules.insert(Right::new("grant:issue").unwrap());
+    let authority = s
+        .alice
+        .endpoint
+        .publish_authority(
+            s.space,
+            s.alice.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(grant_rules),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.a.wait_accepted(authority, WAIT).await.unwrap();
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, typed) = request(&s, CHARGE_E2, capability.clone(), args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+
+    s.alice
+        .endpoint
+        .revoke_grant(s.space, capability)
+        .await
+        .unwrap();
+    eventually(&s.bob.endpoint, || async {
+        matches!(
+            s.bob
+                .endpoint
+                .authorize_tool(typed, CHARGE_E2.into(), args.clone())
+                .await,
+            Err(SdkError::Outcome(Outcome::PolicyDenied))
+        )
+    })
+    .await;
+    s.a.close().await;
+    s.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_joiner_receives_grant_revocations_before_authorizing() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 3661, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 3662, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 3663, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let (first, _) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: CHARGE_E2.into(),
+            args: args.clone(),
+            capability: capability.clone(),
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(first, WAIT).await.unwrap();
+    let id = alice.endpoint.sent_ref(first).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(id).await.unwrap().is_some()
+    })
+    .await;
+    bob.endpoint
+        .authorize_tool(id, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .revoke_grant(space, capability.clone())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        matches!(
+            bob.endpoint
+                .authorize_tool(id, CHARGE_E2.into(), args.clone())
+                .await,
+            Err(SdkError::Outcome(Outcome::PolicyDenied))
+        )
+    })
+    .await;
+    join(&pki, &alice, &a, &carol, space).await;
+    c.flush();
+    let (second, _) = alice
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: CHARGE_E2.into(),
+            args: args.clone(),
+            capability,
+            deadline: alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([carol.principal]),
+        })
+        .await
+        .unwrap();
+    a.wait_accepted(second, WAIT).await.unwrap();
+    let id = alice.endpoint.sent_ref(second).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.inbox_entry(id).await.unwrap().is_some()
+            || alice.endpoint.denial(id).await.unwrap().is_some()
+    })
+    .await;
+    if carol.endpoint.inbox_entry(id).await.unwrap().is_some() {
+        assert_eq!(
+            carol
+                .endpoint
+                .authorize_tool(id, CHARGE_E2.into(), args)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    } else {
+        assert_eq!(
+            alice.endpoint.denial(id).await.unwrap(),
+            Some(Outcome::PolicyDenied)
+        );
+    }
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_authority_is_refused_before_any_byte_reaches_the_external_system() {
     let s = setup(Arc::new(SystemClock), 143).await;
     let ca = TestCa::new();
@@ -662,4 +841,80 @@ async fn narrowing_snapshot_applies_without_posture() {
     assert_eq!(info.policy_generation, Generation(2));
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_principal_grant_can_be_bound_to_another_active_device_but_not_a_foreign_one() {
+    let mut s = setup(Arc::new(SystemClock), 3671).await;
+    let phone = s.alice.link_device(&s.pki, 3673).await;
+    introduce(&s.alice, &s.bob).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = s
+        .alice
+        .endpoint
+        .grant_capability(
+            s.space,
+            phone.endpoint.device_key(),
+            [Right::new(CHARGE_E2).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (_, message) = request(&s, CHARGE_E2, capability, args.clone()).await;
+    s.bob
+        .endpoint
+        .authorize_tool(message, CHARGE_E2.into(), args.clone())
+        .await
+        .unwrap();
+    let capability = s
+        .alice
+        .endpoint
+        .grant_capability(
+            s.space,
+            s.bob.endpoint.device_key(),
+            [Right::new(CHARGE_E2).unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let thread = s
+        .alice
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let (id, _) = s
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: s.space,
+            thread,
+            op: CHARGE_E2.into(),
+            args,
+            capability,
+            deadline: s
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [s.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    s.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = s.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&s.alice.endpoint, || async {
+        s.alice.endpoint.denial(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        s.alice.endpoint.denial(message).await.unwrap(),
+        Some(Outcome::PolicyDenied)
+    );
+    s.a.close().await;
+    s.b.close().await;
 }

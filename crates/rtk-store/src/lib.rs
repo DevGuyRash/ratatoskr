@@ -259,6 +259,15 @@ pub trait PrimaryStore: Send + Sync {
         from: Seq,
         max: usize,
     ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send;
+    /// Read one non-sequenced register without taking the space writer session. This is for
+    /// bounded, opaque polling paths whose state is still fenced by the owning actor.
+    fn read_register(
+        &self,
+        _space: SpaceId,
+        _key: DedupKey,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
 
     /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.
@@ -272,6 +281,14 @@ pub trait PrimaryStore: Send + Sync {
 /// Methods available on a backend's sequenced transaction.
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
+    /// Remove expired auxiliary state under the same sequencing fence as its updates.
+    fn delete(
+        &mut self,
+        _table: StateTable,
+        _key: DedupKey,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// Appends inside the locked transaction. Its sequence is stable; durability waits for commit.
     fn append_ciphertext(
         &mut self,

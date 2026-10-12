@@ -242,6 +242,7 @@ async fn exact_ceremony_and_build_refusals() {
         .client()
         .call::<ops::Confirm>(
             &ConfirmRequest {
+                secret_grants: Vec::new(),
                 confirmation: None,
                 proposal,
             },

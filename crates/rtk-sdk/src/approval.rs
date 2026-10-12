@@ -32,6 +32,155 @@ use crate::space::SpaceRecord;
 use crate::store::{Tx, kind};
 
 pub(crate) const CEREMONY_CONTROL: &str = "rtk-sdk.ceremony";
+pub(crate) const REVOKE_CONTROL: &str = "rtk-sdk.approval-revoke";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Revocation {
+    approval: Signed<Approval>,
+    message: MessageRef,
+    device: DeviceId,
+    at: Timestamp,
+}
+
+impl rtk_proto::Statement for Revocation {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.sdk.approval-revoke",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+
+impl crate::Endpoint {
+    /// Withdraw this principal's approval before its durable consumption. A false result
+    /// tells the approver that the observed commit point has already passed (§6.9).
+    pub async fn revoke_approval(
+        &self,
+        message: MessageRef,
+        client: &crate::BrokerClient,
+    ) -> Result<bool> {
+        let digest = self
+            .run(move |ctx| {
+                let approvals: Vec<(Vec<u8>, HeldApproval)> =
+                    ctx.tx.scan(kind::APPROVAL, message.space.as_bytes())?;
+                let approval = approvals
+                    .into_iter()
+                    .map(|(_, approval)| approval)
+                    .find(|approval| approval.message == message)
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                if approval.principal != ctx.principal()? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(approval.approval.digest()?)
+            })
+            .await?;
+        let query = rtk_broker::wire::ApprovalConsumptionQuery {
+            space: message.space,
+            approval: digest,
+        };
+        let status: rtk_broker::wire::ApprovalConsumptionStatus = client
+            .request(&query, std::time::Duration::from_secs(30))
+            .await?;
+        if status.consumed {
+            return Ok(false);
+        }
+        let id = self
+            .run_changed(move |ctx| {
+                let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .filter(|held| held.reference() == message)
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let approvals: Vec<(Vec<u8>, HeldApproval)> =
+                    ctx.tx.scan(kind::APPROVAL, message.space.as_bytes())?;
+                let approval = approvals
+                    .into_iter()
+                    .map(|(_, approval)| approval)
+                    .find(|approval| approval.message == message)
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                if approval.principal != ctx.principal()? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let digest = approval.approval.digest()?;
+                if consumed(ctx.tx, &digest)? {
+                    return Ok(None);
+                }
+                if ctx.tx.exists(kind::APPROVAL_REVOKED, &digest.0)? {
+                    return ctx.tx.get("approval-revoke-outbox", &digest.0);
+                }
+                ApprovalBook::default().revoke(
+                    &approval.approval,
+                    &crate::evidence::historical_key(ctx, approval.device)?,
+                    ctx.now,
+                    rtk_types::DurationMs::ZERO,
+                )?;
+                let revocation = Signed::sign(
+                    Revocation {
+                        approval: approval.approval,
+                        message,
+                        device: ctx.inner.device,
+                        at: ctx.now,
+                    },
+                    ctx.inner.keys.signing(),
+                )?;
+                let body = rtk_codec::to_vec(&revocation)?;
+                let id = crate::outbox::queue(
+                    ctx,
+                    crate::Compose::new(
+                        message.space,
+                        held.header.statement.thread,
+                        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                            name: REVOKE_CONTROL.into(),
+                            body,
+                        }),
+                    ),
+                )?;
+                ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;
+                ctx.tx.put("approval-revoke-outbox", &digest.0, &id)?;
+                Ok(Some(id))
+            })
+            .await?;
+        if let Some(id) = id {
+            client
+                .wait_accepted(id, std::time::Duration::from_secs(30))
+                .await?;
+        }
+        let status: rtk_broker::wire::ApprovalConsumptionStatus = client
+            .request(&query, std::time::Duration::from_secs(30))
+            .await?;
+        Ok(!status.consumed)
+    }
+}
+
+pub(crate) fn record_revocation(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: DeviceId,
+    bytes: &[u8],
+) -> Result<()> {
+    let revocation: Signed<Revocation> = rtk_codec::from_slice(bytes)?;
+    let value = revocation.verify(&facts::device_key(ctx.tx, ctx.now, sender, device)?)?;
+    if value.device != device
+        || value.approval.statement.approver_principal != sender
+        || value.message.space != space
+        || value.approval.statement.space_id != space
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let approvals: Vec<(Vec<u8>, HeldApproval)> = ctx.tx.scan(kind::APPROVAL, space.as_bytes())?;
+    let approval = approvals
+        .into_iter()
+        .map(|(_, approval)| approval)
+        .find(|approval| approval.message == value.message && approval.approval == value.approval)
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    value
+        .approval
+        .verify(&crate::evidence::historical_key(ctx, approval.device)?)?;
+    let digest = value.approval.digest()?;
+    if !consumed(ctx.tx, &digest)? {
+        ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;
+    }
+    Ok(())
+}
 
 /// An approval as this endpoint holds it: the signed statement and the device that sent it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,6 +353,9 @@ fn evaluate(
         let Ok(digest) = approval.approval.digest() else {
             continue;
         };
+        if ctx.tx.exists(kind::APPROVAL_REVOKED, &digest.0)? {
+            continue;
+        }
         if selected.is_some_and(|set| !set.contains(&digest)) {
             continue;
         }

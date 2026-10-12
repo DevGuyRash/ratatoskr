@@ -12,6 +12,55 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+rtk-sdk.workspace = true
+rtkd-core.workspace = true
+rtk-api.workspace = true
+rtk-types.workspace = true
+rtk-store.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+rtk-crypto.workspace = true
+rtk-env.workspace = true
+rtk-codec.workspace = true
+rtk-delivery.workspace = true
+rtk-retention.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-net.workspace = true
+rtk-kt.workspace = true
+rtk-store-pg.workspace = true
+rtk-testkit.workspace = true
+rtk-ipc.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+http.workspace = true
+zeroize.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-util = { workspace = true, features = ["codec"] }
+
+[[example]]
+name = "c_fixture"
+path = "tests/support/c_fixture.rs"
+crate-type = ["staticlib"]
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "warn"
+todo = "warn"

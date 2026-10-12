@@ -402,7 +402,7 @@ where
         keys,
         leases,
         clock.clone(),
-        tls_config(config, clock)?,
+        tls_config(config, clock.clone())?,
         config.server.listen,
         operator_statement(&config.operator),
         push,
@@ -427,9 +427,41 @@ where
     let broker = match federation(config)? {
         Some(settings) => broker.federation(settings),
         None => broker,
+    };
+    // Decode every operator file before opening the listener. A conflicting persisted entry
+    // can still be found only after loading the hosted log; that failure must stop the broker.
+    let entries: Vec<rtk_kt::KtEntry> = config
+        .state
+        .bootstrap_kt
+        .iter()
+        .map(|path| decode(&read(&config.state_path(path))?))
+        .collect::<BrokerResult<_>>()?;
+    let broker = broker.start().await?;
+    let bootstrap = (|| -> BrokerResult<()> {
+        for entry in entries {
+            let principal = entry.principal;
+            match broker.kt_entry(principal) {
+                Some(existing) if existing != entry => {
+                    return Err(BrokerError::Config(
+                        "bootstrap KT entry conflicts with the hosted principal".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    broker.kt_append(
+                        rtk_kt::LookupIdentifier::Principal(principal),
+                        entry,
+                        clock.now(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = bootstrap {
+        broker.shutdown().await;
+        return Err(error);
     }
-    .start()
-    .await?;
     let local_addr = broker.local_addr();
     let broker_id = broker.broker_id();
     let report = broker.restore_report().clone();

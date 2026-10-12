@@ -341,7 +341,14 @@ pub(crate) fn put_sequencer_generation(
 const MARKS: &[u8] = b"marks";
 
 pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
-    Ok(tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default())
+    let mut marks: Marks = tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default();
+    // A local grant revoke is an authority input immediately. It is also retained in the signed
+    // revocation feed when one is available, so every endpoint-side boundary observes the revoke
+    // without waiting for a feed round trip.
+    for (id, ()) in tx.scan::<()>(kind::GRANT_REVOKED, &[])? {
+        marks.revoked.insert(id);
+    }
+    Ok(marks)
 }
 
 pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
@@ -604,6 +611,11 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
     put_marks(ctx.tx, &marks)?;
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
+            ctx.tx.put(
+                "burn-tombstone",
+                &seq_key(notice.space, notice.seq),
+                &tombstone,
+            )?;
             crate::receive::apply_burn_notice(ctx, &notice)?;
             ctx.tx
                 .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;

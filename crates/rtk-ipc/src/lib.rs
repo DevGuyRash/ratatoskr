@@ -278,6 +278,12 @@ impl ClientToken {
 pub struct BearerToken(Zeroizing<String>);
 
 impl BearerToken {
+    /// Import an issued Authorization value at the credential-transfer boundary. Parsing
+    /// validates its shape; only the server's registry can authenticate it.
+    pub fn from_authorization(value: Zeroizing<String>) -> Result<Self, IpcError> {
+        parse_bearer(bearer_payload(&value)?)?;
+        Ok(Self(value))
+    }
     fn new(value: Zeroizing<String>) -> Self {
         Self(value)
     }
@@ -341,6 +347,20 @@ impl TokenRegistry {
         Ok(ClientToken { id, secret })
     }
 
+    /// Restore a credential opened from the daemon's encrypted local store. An occupied ID
+    /// is refused, so restoration can never overwrite the bootstrap owner or another agent.
+    pub fn restore_issued(&self, authorization: &BearerToken) -> Result<TokenId, IpcError> {
+        let (id, secret) = parse_bearer(bearer_payload(authorization.as_str())?)?;
+        let next = id.0.checked_add(1).ok_or(IpcError::TokenRejected)?;
+        let mut state = lock_unpoisoned(&self.state);
+        if id.0 == 0 || state.records.contains_key(&id) {
+            return Err(IpcError::TokenRejected);
+        }
+        state.next_id = state.next_id.max(next);
+        state.records.insert(id, TokenRecord { secret });
+        Ok(id)
+    }
+
     /// Revokes a token. Revocation is idempotent and does not disclose whether an ID existed.
     pub fn revoke(&self, id: TokenId) {
         lock_unpoisoned(&self.state).records.remove(&id);
@@ -367,31 +387,36 @@ impl TokenRegistry {
 
     /// Checks an encoded token value of the form `<id>.<64 lowercase hex characters>`.
     pub fn verify_bearer(&self, value: &str) -> Result<TokenId, IpcError> {
-        let (id_text, secret_text) = value.split_once('.').ok_or(IpcError::TokenRejected)?;
-        if id_text.is_empty()
-            || (id_text.len() > 1 && id_text.starts_with('0'))
-            || !id_text.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Err(IpcError::TokenRejected);
-        }
-        let id = id_text
-            .parse::<u64>()
-            .map(TokenId)
-            .map_err(|_| IpcError::TokenRejected)?;
-        let secret = decode_token_hex(secret_text).ok_or(IpcError::TokenRejected)?;
+        let (id, secret) = parse_bearer(value)?;
         self.verify(id, &*secret).map(|()| id)
     }
 
     /// Checks a complete `Authorization: Bearer ...` header value. The authentication scheme is
     /// matched case-insensitively as required by RFC 9110 §11.1.
     pub fn verify_authorization(&self, header: &str) -> Result<TokenId, IpcError> {
-        const SCHEME: &[u8] = b"Bearer ";
-        let bytes = header.as_bytes();
-        if bytes.len() <= SCHEME.len() || !bytes[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
-            return Err(IpcError::TokenRejected);
-        }
-        self.verify_bearer(&header[SCHEME.len()..])
+        self.verify_bearer(bearer_payload(header)?)
     }
+}
+
+fn bearer_payload(header: &str) -> Result<&str, IpcError> {
+    const SCHEME: &[u8] = b"Bearer ";
+    let bytes = header.as_bytes();
+    if bytes.len() <= SCHEME.len() || !bytes[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
+        return Err(IpcError::TokenRejected);
+    }
+    Ok(&header[SCHEME.len()..])
+}
+fn parse_bearer(value: &str) -> Result<(TokenId, Zeroizing<[u8; CLIENT_TOKEN_BYTES]>), IpcError> {
+    let (id, secret) = value.split_once('.').ok_or(IpcError::TokenRejected)?;
+    if id.is_empty()
+        || (id.len() > 1 && id.starts_with('0'))
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(IpcError::TokenRejected);
+    }
+    let id = TokenId(id.parse().map_err(|_| IpcError::TokenRejected)?);
+    let secret = decode_token_hex(secret).ok_or(IpcError::TokenRejected)?;
+    Ok((id, secret))
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

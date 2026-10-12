@@ -218,6 +218,7 @@ impl Custodian {
             let clause = record.bundle.policy.clause(&request.use_name).ok();
             let entry = UseLedgerEntry {
                 seq: 0,
+                use_class: clause.map(|clause| clause.class),
                 handle: request.handle,
                 event: LedgerEvent::Use,
                 use_name: clause.map_or("unknown-use", |c| c.name.as_str()).to_owned(),
@@ -573,7 +574,7 @@ impl Custodian {
         now: Timestamp,
     ) -> Result<Admitted> {
         let me = self.inner.keys.custodian_id();
-        let custody = self.custody();
+        let default_custody = self.custody();
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
@@ -594,6 +595,18 @@ impl Custodian {
                 .cloned()
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
             let attestation = attestation(&cell, now);
+            let custody = if cell.isolated
+                && cell.kind == crate::state::CellKind::Execution
+                && !cell.destroyed
+                && now < cell.valid_until
+            {
+                rtk_secrets::custody::Custody {
+                    class: rtk_types::CustodianClass::Sc2,
+                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                }
+            } else {
+                default_custody
+            };
             let preflighted = txn.preflight(&passport_key).cloned();
             let mut scratch = PassportBook::default();
             let mut real = txn.passports().clone();
@@ -781,6 +794,7 @@ impl Custodian {
                         keys,
                         UseLedgerEntry {
                             seq: 0,
+                            use_class: Some(prepared.clause.class),
                             handle: request.handle,
                             event: LedgerEvent::Use,
                             use_name: request.use_name.clone(),
@@ -799,6 +813,12 @@ impl Custodian {
                         false,
                     ));
                 }
+                #[cfg(feature = "adapter-platform")]
+                let repeatable = binding.attempt != bound.attempt
+                    && binding.release.is_none()
+                    && matches!(&prepared.plan,Some(Plan::Platform(p)) if p.duplicate_tolerant());
+                #[cfg(not(feature = "adapter-platform"))]
+                let repeatable = false;
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
                     // An interrupted charged call never recomputes an observation. Startup
@@ -813,6 +833,13 @@ impl Custodian {
                     };
                 }
                 let answer = match &binding.stage {
+                    AttemptStage::OutcomeUnknown | AttemptStage::Calling if repeatable => {
+                        // Only a distinct, journaled endpoint attempt can repeat an explicitly
+                        // duplicate-tolerant bridge/notify use. The delivery crate owns its
+                        // stance and the SDK counts duplicates; this is not an adapter retry.
+                        binding.stage = AttemptStage::RetryReady;
+                        None
+                    }
                     AttemptStage::Done {
                         output,
                         echo_detected,
@@ -966,6 +993,7 @@ impl Custodian {
                 Err(e) => {
                     let entry = UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1287,6 +1315,12 @@ impl Custodian {
         let mut plan = prepared.plan.clone().ok_or_else(outside)?;
         for _ in 0..3 {
             let finish = match &plan {
+                #[cfg(feature = "adapter-platform")]
+                Plan::Platform(plan) => {
+                    return self
+                        .execute_platform(plan, &prepared.clause.destination, value, request.handle)
+                        .await;
+                }
                 #[cfg(feature = "adapter-cloud")]
                 Plan::Assertion(_) => return Err(outside()),
                 #[cfg(feature = "adapter-postgres")]
@@ -1478,6 +1512,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1527,6 +1562,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),
@@ -1620,6 +1656,7 @@ impl Custodian {
                     keys,
                     UseLedgerEntry {
                         seq: 0,
+                        use_class: Some(prepared.clause.class),
                         handle: request.handle,
                         event: LedgerEvent::Use,
                         use_name: request.use_name.clone(),

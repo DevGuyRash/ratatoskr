@@ -343,6 +343,147 @@ impl Pair {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn introductions_obey_contact_consent_and_remain_in_the_airlock_until_burned() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    for (index, decision) in [
+        ConsentDecision::Allow,
+        ConsentDecision::Ask,
+        ConsentDecision::Deny,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let clock = ManualClock::new(SystemClock.now());
+        let mut p = Pair::with_clock(Arc::new(clock.clone()), 8500 + index as u64 * 2, None).await;
+        if decision != ConsentDecision::Allow {
+            p.bob
+                .narrow_consent(
+                    &p.pki,
+                    vec![
+                        ConsentRule::new(
+                            ConsentSubject::Anyone,
+                            ConsentAction::Contact,
+                            decision,
+                            None,
+                            ConsentScope::Global,
+                            Some(clock.now().saturating_add(DurationMs::from_days(1))),
+                            false,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    ],
+                    &[
+                        ConsentAction::Admission,
+                        ConsentAction::Dispatch,
+                        ConsentAction::Wake,
+                    ],
+                )
+                .await;
+        }
+        let published = p
+            .bob
+            .endpoint
+            .publish_contact_consent(p.space)
+            .await
+            .unwrap();
+        p.delivered(&p.bob, published, &p.alice).await;
+        let sent = p
+            .alice
+            .endpoint
+            .send_introduction(
+                p.space,
+                p.bob.principal,
+                p.alice.principal,
+                "Please meet this known principal".into(),
+            )
+            .await;
+        if decision == ConsentDecision::Deny {
+            assert_eq!(
+                sent.unwrap_err().outcome(),
+                Outcome::DeclinedByRecipientPolicy
+            );
+            assert!(p.bob.endpoint.introductions().await.unwrap().is_empty());
+            p.close().await;
+            continue;
+        }
+        let reference = p.delivered(&p.alice, sent.unwrap(), &p.bob).await;
+        let held = p.bob.endpoint.introductions().await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].message, reference);
+        assert_eq!(held[0].subject, p.alice.principal);
+        assert_eq!(held[0].note, "Please meet this known principal");
+        assert!(
+            p.bob
+                .endpoint
+                .inbox_entry(reference)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            p.bob.endpoint.dispatch(reference).await.is_err(),
+            "introductions never enter model dispatch"
+        );
+        p.a.close().await;
+        p.b.close().await;
+        p.bob.reopen(&p.pki).await;
+        assert_eq!(
+            p.bob.endpoint.introductions().await.unwrap(),
+            held,
+            "airlock survives restart"
+        );
+        clock.advance(DurationMs::from_days(14).saturating_add(DurationMs::from_millis(1)));
+        assert!(p.bob.endpoint.introductions().await.unwrap().is_empty());
+        assert_eq!(
+            p.bob
+                .endpoint
+                .visible_message(reference)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notice_cancellation_is_independent_of_the_receivers_clock() {
+    let p = Pair::direct(8510).await;
+    let expiry = p.pki.now().saturating_add(DurationMs::from_hours(1));
+    let id = p
+        .alice
+        .endpoint
+        .post_notice(
+            p.space,
+            p.thread,
+            "maintenance".into(),
+            "space".into(),
+            expiry,
+        )
+        .await
+        .unwrap();
+    let pinned = p.delivered(&p.alice, id, &p.bob).await;
+    // This is the cancellation payload observed by an endpoint whose clock lags the sender.
+    let id = p
+        .alice
+        .endpoint
+        .post_notice_superseding(
+            p.space,
+            p.thread,
+            String::new(),
+            "space".into(),
+            expiry,
+            pinned,
+        )
+        .await
+        .unwrap();
+    p.delivered(&p.alice, id, &p.bob).await;
+    assert!(p.bob.endpoint.notices(p.space).await.unwrap().is_empty());
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fabricated_quote_is_refused_before_a_validated_receipt() {
     let p = Pair::direct(3401).await;
     let target = p.text(&p.alice, &p.bob, "actual words").await;

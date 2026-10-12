@@ -70,6 +70,8 @@ pub enum RoleState {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::token_from_entropy;
+#[cfg(unix)]
 pub use unix::{
     ChildBootstrap, RoleContext, RoleHandle, Supervisor, read_child_bootstrap, run_child,
 };
@@ -105,6 +107,8 @@ mod unix {
         role: ProcessRole,
         supervisor_uid: u32,
         supervisor_pid: u32,
+        #[serde(default)]
+        state_directory: Option<PathBuf>,
     }
     pub struct ChildBootstrap {
         metadata: BootstrapMetadata,
@@ -165,7 +169,9 @@ mod unix {
         }
     }
     impl CryptoRng for TokenEntropy {}
-    fn token_from_entropy(bytes: Zeroizing<[u8; 32]>) -> Result<(TokenRegistry, ClientToken)> {
+    pub(crate) fn token_from_entropy(
+        bytes: Zeroizing<[u8; 32]>,
+    ) -> Result<(TokenRegistry, ClientToken)> {
         let registry = TokenRegistry::new();
         let token = registry.mint(&mut TokenEntropy { bytes, consumed: 0 })?;
         Ok((registry, token))
@@ -212,6 +218,11 @@ mod unix {
         /// This incarnation's private supervisor registry, usable by rtk-wasm's host loop. Never
         /// replace it with an agent-facing registry or expose it to guest code.
         pub tokens: TokenRegistry,
+        /// Credential for this incarnation's gate, never an agent-facing credential.
+        pub token: ClientToken,
+        pub state_directory: Option<PathBuf>,
+        pub runtime_directory: PathBuf,
+        pub supervisor_uid: u32,
         pub cancellation: CancellationToken,
         ready: Option<oneshot::Sender<()>>,
     }
@@ -261,6 +272,15 @@ mod unix {
             role: bootstrap.metadata.role,
             channel,
             tokens: tokens.clone(),
+            token: token.clone(),
+            state_directory: bootstrap.metadata.state_directory,
+            runtime_directory: bootstrap
+                .metadata
+                .socket
+                .parent()
+                .ok_or_else(|| Error::malformed("role runtime directory"))?
+                .to_path_buf(),
+            supervisor_uid: bootstrap.metadata.supervisor_uid,
             cancellation: cancellation.clone(),
             ready: Some(ready),
         });
@@ -276,7 +296,7 @@ mod unix {
     }
 
     struct Call {
-        payload: Vec<u8>,
+        payload: Zeroizing<Vec<u8>>,
         reply: oneshot::Sender<Result<Vec<u8>>>,
     }
     #[derive(Clone)]
@@ -284,8 +304,41 @@ mod unix {
         state: watch::Receiver<RoleState>,
         guard: PeerRequired,
         calls: mpsc::Sender<Call>,
+        enabled: watch::Sender<bool>,
     }
     impl RoleHandle {
+        /// Deliberately stop this owned role, revoke its incarnation credential and await
+        /// cleanup. The supervisor keeps the configured role available for a later start.
+        pub async fn stop(&mut self) -> Result<()> {
+            self.enabled.send_replace(false);
+            loop {
+                if self.state() == RoleState::Stopped {
+                    return Ok(());
+                }
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+        }
+        /// Resume a deliberately stopped role using a fresh authenticated incarnation.
+        pub async fn start(&mut self) -> Result<()> {
+            if self.calls.is_closed() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "supervisor ended",
+                ));
+            }
+            self.enabled.send_replace(true);
+            while self.state() == RoleState::Stopped {
+                self.state
+                    .changed()
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "supervisor ended"))?;
+            }
+            self.wait_running().await?;
+            Ok(())
+        }
         pub fn state(&self) -> RoleState {
             self.state.borrow().clone()
         }
@@ -329,7 +382,10 @@ mod unix {
             }
             let (reply, received) = oneshot::channel();
             self.calls
-                .try_send(Call { payload, reply })
+                .try_send(Call {
+                    payload: Zeroizing::new(payload),
+                    reply,
+                })
                 .map_err(|_| Error::refused(Outcome::Overloaded, "role request queue"))?;
             received
                 .await
@@ -346,6 +402,27 @@ mod unix {
             plan: SupervisorPlan,
             restart: RestartPolicy,
             clock: Arc<dyn Clock>,
+        ) -> Result<Self> {
+            Self::start_configured(plan, restart, clock, None)
+        }
+        /// Configure a state directory before readiness. Each role appends its closed role
+        /// name and opens only its own state; no secret value or key crosses this boundary.
+        pub fn start_in(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: PathBuf,
+        ) -> Result<Self> {
+            if !state_directory.is_absolute() {
+                return Err(Error::malformed("role state directory must be absolute"));
+            }
+            Self::start_configured(plan, restart, clock, Some(state_directory))
+        }
+        fn start_configured(
+            plan: SupervisorPlan,
+            restart: RestartPolicy,
+            clock: Arc<dyn Clock>,
+            state_directory: Option<PathBuf>,
         ) -> Result<Self> {
             if !cfg!(any(target_os = "linux", target_os = "macos")) {
                 return Err(Error::absent("authenticated role IPC construction"));
@@ -377,6 +454,7 @@ mod unix {
             let mut handles = BTreeMap::new();
             let mut tasks = JoinSet::new();
             for spec in plan.children {
+                let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
                 let guard = PeerRequired::new();
@@ -388,6 +466,7 @@ mod unix {
                             state,
                             guard: guard.clone(),
                             calls,
+                            enabled,
                         },
                     ),
                 );
@@ -400,6 +479,8 @@ mod unix {
                     publish,
                     guard,
                     receiver,
+                    state_directory.clone(),
+                    desired,
                 ));
             }
             Ok(Self {
@@ -496,6 +577,7 @@ mod unix {
         guard: &PeerRequired,
         deadline: Duration,
         cancel: &CancellationToken,
+        state_directory: Option<&std::path::Path>,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         let socket = directory.path().join("peer.sock");
@@ -529,6 +611,7 @@ mod unix {
             role,
             supervisor_uid: nix::unistd::geteuid().as_raw(),
             supervisor_pid: std::process::id(),
+            state_directory: state_directory.map(std::path::Path::to_path_buf),
         };
         let bytes =
             serde_json::to_vec(&metadata).map_err(|_| Error::malformed("role bootstrap"))?;
@@ -603,10 +686,16 @@ mod unix {
         publish: watch::Sender<RoleState>,
         guard: PeerRequired,
         mut calls: mpsc::Receiver<Call>,
+        state_directory: Option<PathBuf>,
+        mut enabled: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut attempt = 0;
         let mut generation: u32 = 0;
         loop {
+            while !*enabled.borrow() {
+                publish.send_replace(RoleState::Stopped);
+                tokio::select! { biased; _ = cancel.cancelled() => return Ok(()), changed = enabled.changed() => { if changed.is_err() { return Ok(()); } } }
+            }
             publish.send_replace(RoleState::Starting);
             if cancel.is_cancelled() {
                 break;
@@ -619,6 +708,7 @@ mod unix {
                 &guard,
                 restart.start_timeout,
                 &cancel,
+                state_directory.as_deref(),
             )
             .await
             {
@@ -640,6 +730,7 @@ mod unix {
                 loop {
                     tokio::select! {biased;
                         _=cancel.cancelled()=>break,
+                        changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
                         _=session.child.0.wait()=>break,
                         _=&mut monitor=>break,
                         call=calls.recv()=>{
@@ -682,6 +773,10 @@ mod unix {
             }
             if cancel.is_cancelled() {
                 break;
+            }
+            if !*enabled.borrow() {
+                attempt = 0;
+                continue;
             }
             if attempt >= restart.max_restarts {
                 publish.send_replace(RoleState::Failed(last_outcome));

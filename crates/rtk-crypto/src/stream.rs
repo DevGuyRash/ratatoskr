@@ -9,7 +9,9 @@
 
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::generic_array::GenericArray;
-use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
+use chacha20poly1305::aead::stream::{
+    DecryptorBE32, EncryptorBE32, NewStream, StreamBE32, StreamPrimitive,
+};
 use zeroize::Zeroizing;
 
 use crate::aead::AEAD_TAG_LEN;
@@ -152,6 +154,26 @@ impl AttachmentOpener {
             .decrypt_last(ciphertext)
             .map_err(|_| CryptoError::DecryptionFailed)
     }
+}
+
+/// Authenticate one STREAM chunk at its absolute position. The caller must first verify
+/// the complete ciphertext hash from the signed attachment metadata; this function preserves
+/// the STREAM position and final-flag binding without decrypting preceding chunks.
+pub fn open_attachment_chunk(
+    key: &AttachmentKey,
+    index: u32,
+    last: bool,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < AEAD_TAG_LEN
+        || ciphertext.len() > SEALED_CHUNK_SIZE
+        || (!last && ciphertext.len() != SEALED_CHUNK_SIZE)
+    {
+        return Err(CryptoError::DecryptionFailed);
+    }
+    StreamBE32::<ChaCha20Poly1305>::from_aead(key.0.cipher(), &stream_nonce())
+        .decrypt(index, last, ciphertext)
+        .map_err(|_| CryptoError::DecryptionFailed)
 }
 
 /// Seal a whole in-memory attachment; returns its ciphertext chunks and body record.

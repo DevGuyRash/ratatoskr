@@ -1,0 +1,1780 @@
+use super::*;
+
+use rtk_proto::Payload;
+use rtk_sdk::{HistoryStatus, VisibleMessage};
+
+fn diagnostics_unavailable(operation: OperationId, reason: &'static str) -> Result<Value> {
+    crate::api::reported(operation, Outcome::TargetUnavailable, None, Some(reason))
+}
+
+pub async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    match (operation, request) {
+        (OperationId::Pair, Request::Pair(_)) => crate::api::reported(
+            operation,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("no-vetting-record:cpace"),
+        ),
+        (OperationId::Evidence, Request::Evidence(_)) => {
+            let configuration = context.config.get()?.toml;
+            let mut identity = b"rtkd.evidence-manifest/1".to_vec();
+            identity.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+            identity.extend_from_slice(configuration.as_bytes());
+            let manifest =
+                rtk_labels::EvidenceManifest::new(rtk_crypto::sha256(&identity), configuration);
+            crate::api::completed(operation, rtk_api::dto::EvidenceResult { manifest })
+        }
+        (OperationId::Explain, Request::Explain(input)) => {
+            explain(operation, input, &context).await
+        }
+        (OperationId::Preflight, Request::Preflight(input)) => {
+            preflight(operation, input, &context).await
+        }
+        (OperationId::Rehearse, Request::Rehearse(_)) => {
+            diagnostics_unavailable(operation, "rehearsal harness is linked by the CLI surface")
+        }
+        (OperationId::StateRead, Request::StateRead(input))
+        | (OperationId::StateWatch, Request::StateWatch(input)) => {
+            let endpoint = context.endpoint()?;
+            let value = current_value(&endpoint, &input).await?;
+            crate::api::completed(operation, value)
+        }
+        (OperationId::StateWrite, Request::StateWrite(input)) => {
+            let endpoint = context.endpoint()?;
+            let info = endpoint
+                .endpoint()
+                .space_info(input.space)
+                .await
+                .map_err(domain)?;
+            let value = rtk_codec::to_vec(&input.write.value)
+                .map_err(|_| Error::malformed("register value"))?;
+            endpoint
+                .endpoint()
+                .write_register(
+                    input.space,
+                    info.main_thread,
+                    input.write.register,
+                    value,
+                    input.write.if_seq,
+                )
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::StateHistory, Request::StateHistory(input)) => {
+            if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&input.limit) {
+                return Err(Error::malformed("state history limit"));
+            }
+            let endpoint = context.endpoint()?;
+            let mut values = state_values(&endpoint, &input).await?;
+            let next_cursor = if values.len() > input.limit as usize {
+                values.truncate(input.limit as usize);
+                values.last().map(|value| value.seq.0.to_string())
+            } else {
+                None
+            };
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Page {
+                    items: values,
+                    next_cursor,
+                },
+            )
+        }
+        _ => unavailable(operation, "diagnostic operation mismatch"),
+    }
+}
+
+async fn preflight(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let action = input.action.clone();
+    let mut value = if matches!(action, rtk_api::dto::PreflightAction::Send(_)) {
+        preflight_endpoint(operation, input.clone(), endpoint.endpoint()).await?
+    } else {
+        preflight_other(operation, input.clone(), context).await?
+    };
+    if !input.cached_only
+        && let Some(space) = preflight_space(&action)
+    {
+        let client = endpoint.sequencer().await?;
+        let observed = authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
+        if value["reply"]["status"] == "completed" || value["reply"]["result"].is_object() {
+            let snapshot = value["reply"]["result"]["snapshot"].clone();
+            let heads = observed.iter().map(|entry| entry.0).collect::<Vec<_>>();
+            let digest = rtk_crypto::sha256(
+                &rtk_codec::to_vec(&(snapshot, heads))
+                    .map_err(|_| Error::malformed("preflight snapshot"))?,
+            );
+            value["reply"]["result"]["snapshot"] =
+                serde_json::to_value(rtk_api::dto::PolicySnapshotId(digest))
+                    .map_err(|_| Error::malformed("preflight snapshot"))?;
+            value["reply"]["result"]["cached_only"] = Value::Bool(false);
+        }
+    }
+    Ok(value)
+}
+
+/// Endpoint-owned preflight used by the daemon's local API driver.
+async fn preflight_endpoint(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    endpoint: &rtk_sdk::Endpoint,
+) -> Result<Value> {
+    if operation != OperationId::Preflight {
+        return Err(Error::malformed("preflight operation"));
+    }
+
+    let rtk_api::dto::PreflightAction::Send(send) = input.action else {
+        return diagnostics_unavailable(operation, "preflight action mismatch");
+    };
+    let evaluated = endpoint
+        .evaluate_preflight(
+            send.space,
+            rtk_policy::OperationRequest {
+                thread: send.thread,
+                wake_requested: send.wake,
+                ..rtk_policy::OperationRequest::new(
+                    "send",
+                    rtk_codec::to_vec(&send.text)
+                        .map_err(|_| Error::malformed("send preflight"))?,
+                )
+            },
+            rtk_explain::preflight::ActionKind::Send(
+                rtk_wake::WakeRequest::new(send.wake, send.wake_targets.iter().copied())
+                    .map_err(domain)?,
+            ),
+            input.cached_only,
+            None,
+        )
+        .await
+        .map_err(domain)?;
+    let quote = if send.quote.is_some() {
+        Some(
+            send.reply_to
+                .ok_or_else(|| Error::malformed("quote requires reply target"))?,
+        )
+    } else {
+        None
+    };
+    let preview = endpoint
+        .preflight_send(rtk_sdk::SendPreviewInput {
+            space: send.space,
+            thread: send.thread,
+            wake: send.wake,
+            wake_targets: send.wake_targets.into_iter().collect(),
+            burn: send.burn.map(|triggers| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(triggers),
+                hide_until_floor: false,
+            }),
+            quote,
+        })
+        .await
+        .map_err(domain)?;
+    let recipients = preview
+        .info
+        .members
+        .iter()
+        .map(|principal| rtk_api::dto::RecipientPrediction {
+            principal: *principal,
+            reached: rtk_api::dto::Prediction::Unknown,
+            flagged: rtk_api::dto::Prediction::Unknown,
+            wake: None,
+            outcome: Some(Outcome::Unknown),
+        })
+        .collect();
+    crate::api::completed(
+        operation,
+        rtk_api::dto::PreflightResult {
+            snapshot: rtk_api::dto::PolicySnapshotId(preview.snapshot),
+            cached_only: input.cached_only,
+            advisory: true,
+            label: preview.info.label,
+            open_paths: preview.open_paths,
+            label_history: Vec::new(),
+            destinations: preview.destinations,
+            recipients,
+            burn_conflicts: preview.burn_conflicts,
+            registration: None,
+            secrets: Vec::new(),
+            aggregate_rate: None,
+            effect: rtk_types::EffectClass::E1,
+            approval_required: evaluated.effect.required_approvers != 0,
+            ceremony_required: preview.ceremony_required,
+            unavailable: Vec::new(),
+            template_policy: None,
+        },
+    )
+}
+
+async fn explain(
+    operation: OperationId,
+    input: rtk_api::dto::ExplainRequest,
+    context: &Arc<DispatchContext>,
+) -> Result<Value> {
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
+    let target = input.target.clone();
+    let mut value = match &target {
+        rtk_api::dto::ExplainTarget::Bridge(_) => {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("ingest/mirror milestone absent (PRD §25 E3)"),
+            );
+        }
+        rtk_api::dto::ExplainTarget::Revocation(id) => {
+            let client = runtime.sequencer().await?;
+            let mut entries =
+                authority_pages(&client, rtk_proto::Scope::Principal(runtime.principal())).await?;
+            for space in endpoint.spaces().await.map_err(domain)? {
+                entries.extend(authority_pages(&client, rtk_proto::Scope::Space(space)).await?);
+            }
+            let (head, event) = entries.iter().find(|(_, event)| matches!(event, Some(rtk_proto::AuthorityEvent::Revocation { id: held, .. }) if *held == (*id).into()))
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "committed revocation"))?;
+            let Some(rtk_proto::AuthorityEvent::Revocation {
+                id,
+                target,
+                compromised_since,
+                at,
+            }) = event
+            else {
+                return Err(Error::malformed("revocation event"));
+            };
+            let record = rtk_identity::RevocationRecord {
+                id: *id,
+                target: target.clone(),
+                sequenced_at: *at,
+                compromised_since: *compromised_since,
+                journal_position: Some(rtk_types::Seq(head.position)),
+            };
+            let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
+            let report = rtk_explain::explain::RevocationReport::new(record).map_err(domain)?;
+            let item = rtk_explain::explain::Item::Revocation(report);
+            let report = assemble_metadata(endpoint, &item)?;
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(
+                serde_json::to_value(report.detail())
+                    .map_err(|_| Error::malformed("revocation detail"))?,
+            );
+            result.authority = vec![
+                rtk_api::dto::Rce::new(head)
+                    .map_err(|_| Error::malformed("revocation position"))?,
+            ];
+            result.revocation = Some(rtk_api::dto::RevocationTrace { stopped_immediately: [(effects.end_sessions, "sessions"), (effects.fence_claims, "claims"), (effects.revoke_custodian, "custodian uses"),
+                (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
+                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: vec![], readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
+                advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
+            if input.diagram {
+                result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+            }
+            crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Notify(id) => {
+            let (view, revoked) = super::notify::diagnostic(context, *id).await?;
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(serde_json::json!({"notify": view, "revoked": revoked}));
+            result.registration = Some(rtk_api::dto::RegistrationTrace {
+                level: None,
+                kind: Some(rtk_api::dto::RegistrationKind::Notify),
+                mode: Some(rtk_api::dto::RegistrationMode::Notify(view.cadence)),
+                declaration: "recipient-owned fixed schema activity notices".into(),
+                deliveries: vec![],
+                notices: vec![],
+                redemptions: 0,
+                fetches: 0,
+                coarse_ip_classes: vec![],
+                revoked,
+            });
+            let item = rtk_explain::explain::Item::Notify(rtk_explain::explain::NotifyReport {
+                id: *id,
+                registration: registration_report(revoked),
+            });
+            if input.diagram {
+                result.mermaid = Some(
+                    rtk_explain::diagram::mermaid(&assemble_metadata(endpoint, &item)?)
+                        .map_err(domain)?,
+                );
+            }
+            crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Secret(id) => {
+            let panel = secret_panel(context, *id).await?;
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(
+                serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
+            );
+            result.secret = Some(rtk_api::dto::SecretTrace { handle: rtk_api::dto::Rce::new(&panel.handle).map_err(|_| Error::malformed("secret handle"))?,
+                mode: match panel.mode { rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry, rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
+                    rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
+                budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
+                    rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
+                spending: panel.ledger.iter().filter(|entry| matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use) && entry.statement.outcome.is_none()).count() as u64,
+                policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
+                    attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
+                })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
+            let item = secret_item(&panel, endpoint.now())?;
+            let composed = assemble_metadata(endpoint, &item)?;
+            result.detail =
+                Some(serde_json::json!({"composed": composed.detail(), "observed": panel}));
+            if input.diagram {
+                result.mermaid = Some(rtk_explain::diagram::mermaid(&composed).map_err(domain)?);
+            }
+            crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Link(id) => {
+            let client = runtime.sequencer().await?;
+            let mut observed = None;
+            for space in endpoint.spaces().await.map_err(domain)? {
+                match client
+                    .request::<_, rtk_broker::wire::LinkDiagnostic>(
+                        &rtk_broker::wire::LinkDiagnosticRead { space, link: *id },
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await
+                {
+                    Ok(found) => {
+                        observed = Some(found);
+                        break;
+                    }
+                    Err(error)
+                        if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) => {}
+                    Err(error) => return Err(domain(error)),
+                }
+            }
+            let observed = observed.ok_or_else(|| Error::refused(Outcome::NotFound, "link"))?;
+            let declaration: rtk_links::machine::Declaration =
+                rtk_codec::from_slice(&observed.declaration)
+                    .map_err(|_| Error::malformed("link declaration"))?;
+            if declaration.link != *id {
+                return Err(Error::malformed("link diagnostic binding"));
+            }
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(
+                serde_json::json!({"link": declaration, "fetches": observed.fetches, "redemptions": observed.redemptions, "ip_classes": observed.ip_classes, "revoked": observed.revoked}),
+            );
+            result.registration = Some(rtk_api::dto::RegistrationTrace {
+                level: Some(declaration.level),
+                kind: Some(rtk_api::dto::RegistrationKind::Link(declaration.verb)),
+                mode: Some(rtk_api::dto::RegistrationMode::Link(declaration.mode)),
+                declaration: declaration.audience().into(),
+                deliveries: vec![],
+                notices: vec![],
+                redemptions: observed.redemptions,
+                fetches: observed.fetches,
+                coarse_ip_classes: observed
+                    .ip_classes
+                    .iter()
+                    .map(|(class, _)| class.clone())
+                    .collect(),
+                revoked: observed.revoked,
+            });
+            let item = rtk_explain::explain::Item::Link(rtk_explain::explain::LinkReport {
+                id: *id,
+                level: declaration.level,
+                verb: declaration.verb,
+                retrieval: declaration.mode,
+                registration: registration_report(observed.revoked),
+                fetches: Default::default(),
+            });
+            if input.diagram {
+                result.mermaid = Some(
+                    rtk_explain::diagram::mermaid(&assemble_metadata(endpoint, &item)?)
+                        .map_err(domain)?,
+                );
+            }
+            crate::api::completed(operation, result)?
+        }
+        rtk_api::dto::ExplainTarget::Webhook(id) => {
+            let mut selected = None;
+            for (message, sender, device, bytes) in endpoint
+                .diagnostic_controls("webhook-declared".into())
+                .await
+                .map_err(domain)?
+            {
+                let declaration: rtk_webhooks::records::Declared = rtk_codec::from_slice(&bytes)
+                    .map_err(|_| Error::malformed("webhook declaration"))?;
+                let config = &declaration.registration;
+                if config.id == *id
+                    && config.registrant == sender
+                    && config.device == device
+                    && config.space == message.space
+                {
+                    selected = Some((message, declaration));
+                }
+            }
+            let (message, declaration) = selected
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "webhook registration"))?;
+            let config = declaration.registration;
+            let kind = match config.kind {
+                rtk_webhooks::registration::Kind::Ping => rtk_api::dto::WebhookKind::Ping,
+                rtk_webhooks::registration::Kind::Egress => rtk_api::dto::WebhookKind::Egress,
+                rtk_webhooks::registration::Kind::MemberDelivery => {
+                    rtk_api::dto::WebhookKind::MemberDelivery
+                }
+                rtk_webhooks::registration::Kind::Ingest => rtk_api::dto::WebhookKind::Ingest,
+            };
+            let client = runtime.sequencer().await?;
+            let authority =
+                authority_pages(&client, rtk_proto::Scope::Space(message.space)).await?;
+            let revoked = authority.iter().any(|(_, event)| matches!(event, Some(rtk_proto::AuthorityEvent::RegistrationRemoved { registration, .. }) if registration == id));
+            let origin = rtk_net::Destination::parse(&config.sink_url)
+                .map_err(domain)?
+                .origin()
+                .as_str()
+                .to_owned();
+            let mut result = metadata_result(input.target.clone());
+            result.detail = Some(
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": config.expires, "revoked": revoked}),
+            );
+            result.registration = Some(rtk_api::dto::RegistrationTrace {
+                level: None,
+                kind: Some(rtk_api::dto::RegistrationKind::Webhook(kind.clone())),
+                mode: None,
+                declaration: origin,
+                deliveries: vec![],
+                notices: vec![],
+                redemptions: 0,
+                fetches: 0,
+                coarse_ip_classes: vec![],
+                revoked,
+            });
+            let item = rtk_explain::explain::Item::Webhook(rtk_explain::explain::WebhookReport {
+                id: *id,
+                kind: match kind {
+                    rtk_api::dto::WebhookKind::Ping => rtk_explain::preflight::WebhookKind::Ping,
+                    rtk_api::dto::WebhookKind::Egress => {
+                        rtk_explain::preflight::WebhookKind::Egress
+                    }
+                    rtk_api::dto::WebhookKind::MemberDelivery => {
+                        rtk_explain::preflight::WebhookKind::MemberDelivery
+                    }
+                    rtk_api::dto::WebhookKind::Ingest => {
+                        rtk_explain::preflight::WebhookKind::Ingest
+                    }
+                },
+                registration: registration_report(revoked),
+            });
+            if input.diagram {
+                result.mermaid = Some(
+                    rtk_explain::diagram::mermaid(&assemble_metadata(endpoint, &item)?)
+                        .map_err(domain)?,
+                );
+            }
+            crate::api::completed(operation, result)?
+        }
+        _ => explain_endpoint(operation, input.clone(), endpoint).await?,
+    };
+    let space = match target {
+        rtk_api::dto::ExplainTarget::Message(message)
+        | rtk_api::dto::ExplainTarget::Wake(message) => Some(message.space),
+        rtk_api::dto::ExplainTarget::Request(request) => Some(
+            endpoint
+                .request_trace_message(request)
+                .await
+                .map_err(domain)?
+                .space,
+        ),
+        _ => None,
+    };
+    if let Some(space) = space {
+        let client = runtime.sequencer().await?;
+        let entries = authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
+        let heads = entries
+            .iter()
+            .map(|(head, _)| {
+                rtk_api::dto::Rce::new(head).map_err(|_| Error::malformed("authority head"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        value["reply"]["result"]["authority"] =
+            serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
+    }
+    if input.diagram && value["reply"]["result"].is_object() {
+        value["reply"]["result"]["mermaid"] = Value::Null;
+        let diagram =
+            rtk_explain::diagram::metadata_mermaid(&value["reply"]["result"]).map_err(domain)?;
+        value["reply"]["result"]["mermaid"] = Value::String(diagram);
+    }
+    Ok(value)
+}
+fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationReport {
+    rtk_explain::explain::RegistrationReport {
+        state: if revoked {
+            rtk_explain::explain::RegistrationState::Revoked
+        } else {
+            rtk_explain::explain::RegistrationState::Pending
+        },
+        declared_at: None,
+        declaration: vec![],
+        readers: vec![],
+        deliveries: vec![],
+        notices: vec![],
+        redemptions: Default::default(),
+        ledger: vec![],
+        last_attempt: None,
+        revoked_at: None,
+        expiry: None,
+    }
+}
+async fn secret_panel(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+) -> Result<rtk_custodian::lifecycle::Explanation> {
+    let runtime = context.endpoint()?;
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+    match custodian
+        .gate(rtk_custodian::protocol::GateCall::Explain { handle })
+        .await?
+    {
+        rtk_custodian::protocol::GateAnswer::Explained(panel)
+            if panel.policy.creator == runtime.principal()
+                || panel
+                    .policy
+                    .recipients
+                    .iter()
+                    .any(|recipient| recipient.principal == runtime.principal()) =>
+        {
+            Ok(panel)
+        }
+        rtk_custodian::protocol::GateAnswer::Explained(_) => {
+            Err(Error::refused(Outcome::NotFound, "secret metadata access"))
+        }
+        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
+            Err(Error::refused(outcome, "secret metadata"))
+        }
+        _ => Err(Error::malformed("custodian explanation")),
+    }
+}
+/// Endpoint-owned explain used by the daemon's local API driver.
+async fn explain_endpoint(
+    operation: OperationId,
+    input: rtk_api::dto::ExplainRequest,
+    endpoint: &rtk_sdk::Endpoint,
+) -> Result<Value> {
+    if operation != OperationId::Explain {
+        return Err(Error::malformed("explain operation"));
+    }
+
+    let metadata = match &input.target {
+        rtk_api::dto::ExplainTarget::Device(id) => Some(rtk_explain::explain::Target::Device(*id)),
+        rtk_api::dto::ExplainTarget::Controller(id) => {
+            Some(rtk_explain::explain::Target::Controller(*id))
+        }
+        rtk_api::dto::ExplainTarget::Key(id) => {
+            Some(rtk_explain::explain::Target::Key((*id).into()))
+        }
+        rtk_api::dto::ExplainTarget::Consent(id) => {
+            Some(rtk_explain::explain::Target::Consent(*id))
+        }
+        rtk_api::dto::ExplainTarget::Disclosure(id) => {
+            Some(rtk_explain::explain::Target::Disclosure((*id).into()))
+        }
+        rtk_api::dto::ExplainTarget::Bound(parameter) => {
+            Some(rtk_explain::explain::Target::Bound(Some(*parameter)))
+        }
+        _ => None,
+    };
+    if let Some(target) = metadata {
+        let report = endpoint.explain_metadata(target).await.map_err(domain)?;
+        let mut result = metadata_result(input.target.clone());
+        result.detail = Some(
+            serde_json::to_value(report.detail())
+                .map_err(|_| Error::malformed("explain detail"))?,
+        );
+        result.denials = report
+            .trace()
+            .denials
+            .iter()
+            .map(|denial| match denial {
+                rtk_explain::explain::Denial::Outcome(outcome) => rtk_api::dto::DenialTrace {
+                    outcome: outcome.clone(),
+                    published_reason: None,
+                },
+                rtk_explain::explain::Denial::Recipient {
+                    outcome,
+                    revealed_rule,
+                } => rtk_api::dto::DenialTrace {
+                    outcome: outcome.clone(),
+                    published_reason: revealed_rule
+                        .as_ref()
+                        .map(|rule| format!("{} ({:?})", rule.subject, rule.action)),
+                },
+            })
+            .collect();
+        if let rtk_api::dto::ExplainTarget::Controller(_) = input.target {
+            result.controller = Some(rtk_api::dto::ControllerTrace {
+                controller_set: rtk_api::dto::Rce::new(
+                    &endpoint.controller_set().await.map_err(domain)?,
+                )
+                .map_err(|_| Error::malformed("controller set"))?,
+                pending: endpoint
+                    .pending_controller_changes()
+                    .await
+                    .map_err(domain)?,
+                vetoes: vec![],
+                suspect_ranges: vec![],
+            });
+        }
+        if let rtk_api::dto::ExplainTarget::Key(id) = input.target {
+            let set = endpoint.controller_set().await.map_err(domain)?;
+            let key = set
+                .keys()
+                .iter()
+                .find(|key| key.id().is_ok_and(|key| key == id.into()))
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
+            result.key = Some(rtk_api::dto::KeyView {
+                key: id,
+                material: rtk_api::dto::Rce::new(key)
+                    .map_err(|_| Error::malformed("controller key"))?,
+                bindings: vec![],
+                revoked: false,
+                external_status_checked_at: None,
+            });
+        }
+        if input.diagram {
+            result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+        }
+        return crate::api::completed(operation, result);
+    }
+    if let rtk_api::dto::ExplainTarget::JoinRequest(id) = input.target {
+        let held = endpoint.join_request_info(id).await.map_err(|error| {
+            Error::refused(
+                if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) {
+                    Outcome::NotAdmitted
+                } else {
+                    error.outcome()
+                },
+                "join request metadata",
+            )
+        })?;
+        let me = endpoint
+            .identity()
+            .await
+            .map_err(domain)?
+            .credential
+            .statement
+            .principal_id;
+        let authority = endpoint
+            .authority_view(held.space, me)
+            .await
+            .map_err(domain)?;
+        if held.requester != me
+            && !authority
+                .rights
+                .iter()
+                .any(|right| matches!(right.as_str(), "admit" | "invite"))
+        {
+            return Err(Error::refused(
+                Outcome::NotAdmitted,
+                "join request metadata",
+            ));
+        }
+        let item =
+            rtk_explain::explain::Item::JoinRequest(rtk_explain::explain::JoinRequestReport {
+                id,
+                requester: held.requester,
+                status: rtk_explain::explain::JoinRequestStatus::Pending,
+            });
+        let report = assemble_metadata(endpoint, &item)?;
+        let mut result = metadata_result(input.target.clone());
+        result.detail = Some(
+            serde_json::to_value(report.detail())
+                .map_err(|_| Error::malformed("join request metadata"))?,
+        );
+        result.generation = Some(authority.generation);
+        if input.diagram {
+            result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+        }
+        return crate::api::completed(operation, result);
+    }
+    let request_target = match &input.target {
+        rtk_api::dto::ExplainTarget::Request(request) => Some(*request),
+        _ => None,
+    };
+    let message = match &input.target {
+        rtk_api::dto::ExplainTarget::Message(message)
+        | rtk_api::dto::ExplainTarget::Wake(message) => *message,
+        rtk_api::dto::ExplainTarget::Request(request) => endpoint
+            .request_trace_message(*request)
+            .await
+            .map_err(domain)?,
+        rtk_api::dto::ExplainTarget::Locator(locator) => match endpoint
+            .resolve_locator_artifact(locator.decode().map_err(|_| Error::malformed("locator"))?)
+            .await
+            .map_err(domain)?
+        {
+            rtk_sdk::LocatorResolution::Resolved(message) => message,
+            rtk_sdk::LocatorResolution::Superseded { latest, .. } => latest,
+            resolution => {
+                let space = match resolution {
+                    rtk_sdk::LocatorResolution::Space(space)
+                    | rtk_sdk::LocatorResolution::Thread { space, .. } => space,
+                    _ => return Err(Error::refused(Outcome::NotVisible, "locator")),
+                };
+                let info = endpoint.space_info(space).await.map_err(domain)?;
+                let item =
+                    rtk_explain::explain::Item::Locator(rtk_explain::explain::LocatorReport {
+                        id: rtk_explain::explain::LocatorId::from_bytes(rtk_crypto::sha256(
+                            &rtk_codec::to_vec(
+                                &locator.decode().map_err(|_| Error::malformed("locator"))?,
+                            )
+                            .map_err(|_| Error::malformed("locator"))?,
+                        )),
+                        target: None,
+                        resolution: None,
+                    });
+                let report = assemble_metadata(endpoint, &item)?;
+                let mut result = metadata_result(input.target.clone());
+                result.detail = Some(
+                    serde_json::json!({"locator": report.detail(), "resolution": {"space": space}}),
+                );
+                result.generation = Some(info.policy_generation);
+                if input.diagram {
+                    result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+                }
+                return crate::api::completed(operation, result);
+            }
+        },
+        _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
+    };
+    let trace = endpoint.message_trace(message).await.map_err(domain)?;
+    let attempt_records = if let Some(request) = request_target {
+        rtk_sdk::EffectRunner::new(endpoint.clone())
+            .attempt_records(message.space, request)
+            .await
+            .map_err(domain)?
+    } else {
+        Vec::new()
+    };
+    let outcome_records = if let Some(request) = request_target {
+        rtk_sdk::EffectRunner::new(endpoint.clone())
+            .outcome_records(message.space, request)
+            .await
+            .map_err(domain)?
+    } else {
+        Vec::new()
+    };
+    let entry = &trace.entry;
+    let mut lifecycle = vec![rtk_api::dto::TraceStep {
+        stage: rtk_api::dto::TraceStage::Sequenced,
+        at: entry.at,
+        outcome: None,
+    }];
+    let mut denials = Vec::new();
+    match &entry.status {
+        HistoryStatus::Validated | HistoryStatus::Own if trace.received_at != entry.at => {
+            lifecycle.push(rtk_api::dto::TraceStep {
+                stage: if entry.status == HistoryStatus::Own {
+                    rtk_api::dto::TraceStage::Accepted
+                } else {
+                    rtk_api::dto::TraceStage::Validated
+                },
+                at: trace.received_at,
+                outcome: None,
+            });
+        }
+        HistoryStatus::Validated | HistoryStatus::Own => {}
+        HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
+            outcome: outcome.clone(),
+            published_reason: None,
+        }),
+        HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
+            outcome: Outcome::TargetBurned,
+            published_reason: None,
+        }),
+        HistoryStatus::Commit
+        | HistoryStatus::HistoryOnly
+        | HistoryStatus::NotAddressed
+        | HistoryStatus::Withheld => {}
+    }
+    let assembled = endpoint
+        .explain_message(
+            message,
+            matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_)),
+            request_target,
+        )
+        .await
+        .map_err(domain)?;
+    let mermaid = if input.diagram {
+        Some(rtk_explain::diagram::mermaid(&assembled).map_err(domain)?)
+    } else {
+        None
+    };
+    let (stance, reserved) = if let Some(request) = request_target {
+        endpoint
+            .request_diagnostic_policy(message.space, request)
+            .await
+            .map_err(domain)?
+    } else {
+        (None, None)
+    };
+    if let Some(request) = request_target {
+        for (space, held, gap) in endpoint.unknown_effects().await.map_err(domain)? {
+            if space == message.space && held == request && gap {
+                denials.push(rtk_api::dto::DenialTrace {
+                    outcome: Outcome::OutcomeUnknown {
+                        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                    },
+                    published_reason: None,
+                });
+            }
+        }
+    }
+    let settled = if let Some(request) = request_target {
+        endpoint
+            .request_budget_settlement(message.space, request)
+            .await
+            .map_err(domain)?
+    } else {
+        None
+    };
+    let attempts = attempt_records
+        .iter()
+        .map(|record| {
+            Ok(rtk_api::dto::AttemptTrace {
+                record: rtk_api::dto::Rce::new(&record.statement)
+                    .map_err(|_| Error::malformed("attempt record"))?,
+                stance: (record.statement.effect_class == rtk_types::EffectClass::E3)
+                    .then_some(stance.unwrap_or(rtk_types::E3Stance::AtMostOnce)),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let outcomes = outcome_records
+        .iter()
+        .map(|record| {
+            rtk_api::dto::Rce::new(&record.statement)
+                .map_err(|_| Error::malformed("outcome record"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::ExplainResult {
+            target: input.target,
+            detail: Some(
+                serde_json::to_value(assembled.detail())
+                    .map_err(|_| Error::malformed("explain detail"))?,
+            ),
+            lifecycle,
+            wake: Some(rtk_api::dto::WakeTrace {
+                requested: trace.requested,
+                granted: trace.granted,
+                tier: None,
+            }),
+            denials,
+            budgets: reserved
+                .map(|budget| rtk_api::dto::BudgetTrace {
+                    request: budget.request,
+                    reserved: budget.maximum,
+                    settled: settled.as_ref().and_then(|(ledger, settlement)| {
+                        if ledger != &budget.ledger {
+                            None
+                        } else {
+                            match settlement {
+                                rtk_broker::budget::Settlement::Usage { actual }
+                                | rtk_broker::budget::Settlement::Reconcile { actual } => {
+                                    Some(*actual)
+                                }
+                                rtk_broker::budget::Settlement::Ambiguous => None,
+                            }
+                        }
+                    }),
+                    unit: budget.ledger,
+                })
+                .into_iter()
+                .collect(),
+            attempts,
+            outcomes,
+            authority: Vec::new(),
+            burns: endpoint
+                .message_tombstones(message)
+                .await
+                .map_err(domain)?
+                .iter()
+                .map(|tombstone| {
+                    rtk_api::dto::Rce::new(tombstone)
+                        .map_err(|_| Error::malformed("burn tombstone"))
+                })
+                .collect::<Result<_>>()?,
+            delegations: if let Some(request) = request_target {
+                endpoint
+                    .request_diagnostic_lineage(message.space, request)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .map(|(request, principal, role_version, generation)| {
+                        rtk_api::dto::DelegationTrace {
+                            request,
+                            principal,
+                            role_version,
+                            generation,
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
+            generation: Some(trace.generation),
+            role_version: Some(trace.policy_generation),
+            registration: None,
+            secret: None,
+            controller: None,
+            revocation: None,
+            key: None,
+            bounds: Vec::new(),
+            mermaid,
+        },
+    )
+}
+
+fn metadata_result(target: rtk_api::dto::ExplainTarget) -> rtk_api::dto::ExplainResult {
+    rtk_api::dto::ExplainResult {
+        target,
+        detail: None,
+        lifecycle: vec![],
+        wake: None,
+        denials: vec![],
+        budgets: vec![],
+        attempts: vec![],
+        outcomes: vec![],
+        authority: vec![],
+        burns: vec![],
+        delegations: vec![],
+        generation: None,
+        role_version: None,
+        registration: None,
+        secret: None,
+        controller: None,
+        revocation: None,
+        key: None,
+        bounds: vec![],
+        mermaid: None,
+    }
+}
+
+async fn current_value(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    input: &rtk_api::dto::StateReadRequest,
+) -> Result<rtk_api::dto::StateValue> {
+    let current = endpoint
+        .endpoint()
+        .register(input.space, input.register.clone())
+        .await
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "register"))?;
+    let reference = endpoint
+        .endpoint()
+        .register_history_refs(
+            input.space,
+            input.register.clone(),
+            Some(rtk_types::Seq(current.seq.0.saturating_sub(1))),
+            1,
+        )
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .find(|reference| reference.seq == current.seq)
+        .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))?;
+    let message = endpoint
+        .endpoint()
+        .visible_message(reference)
+        .await
+        .map_err(domain)?;
+    state_value(input.space, &input.register, &message)?
+        .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
+}
+
+async fn state_values(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    input: &rtk_api::dto::StateReadRequest,
+) -> Result<Vec<rtk_api::dto::StateValue>> {
+    let mut values = Vec::new();
+    let mut after = input.after;
+    loop {
+        let references = endpoint
+            .endpoint()
+            .register_history_refs(
+                input.space,
+                input.register.clone(),
+                after,
+                input.limit as usize + 1,
+            )
+            .await
+            .map_err(domain)?;
+        if references.is_empty() {
+            break;
+        }
+        for reference in references {
+            after = Some(reference.seq);
+            let message = match endpoint.endpoint().visible_message(reference).await {
+                Ok(message) => message,
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            if let Some(value) = state_value(input.space, &input.register, &message)? {
+                values.push(value);
+                if values.len() > input.limit as usize {
+                    return Ok(values);
+                }
+            }
+        }
+    }
+    values.sort_by_key(|value| value.seq);
+    Ok(values)
+}
+
+fn state_value(
+    space: rtk_types::SpaceId,
+    register: &str,
+    message: &VisibleMessage,
+) -> Result<Option<rtk_api::dto::StateValue>> {
+    let Payload::State(write) = &message.payload else {
+        return Ok(None);
+    };
+    if write.register != register {
+        return Ok(None);
+    }
+    Ok(Some(rtk_api::dto::StateValue {
+        space,
+        register: write.register.clone(),
+        seq: message.message.seq,
+        author: message.author,
+        value: write.value.clone(),
+    }))
+}
+
+fn assemble_metadata(
+    endpoint: &rtk_sdk::Endpoint,
+    item: &rtk_explain::explain::Item,
+) -> Result<rtk_explain::explain::ExplainReport> {
+    rtk_explain::explain::assemble(
+        rtk_explain::SnapshotId(rtk_crypto::sha256(
+            &rtk_codec::to_vec(&item.target()).map_err(|_| Error::malformed("explain target"))?,
+        )),
+        endpoint.now(),
+        rtk_explain::explain::Visibility::Object,
+        item,
+        &Default::default(),
+    )
+    .map_err(domain)
+}
+
+fn preflight_space(action: &rtk_api::dto::PreflightAction) -> Option<rtk_types::SpaceId> {
+    use rtk_api::dto::PreflightAction::*;
+    match action {
+        Send(a) => Some(a.space),
+        Link(a) => Some(a.space),
+        Webhook(a) => Some(a.space),
+        Bridge(a) => Some(a.space),
+        Notify(a) => a.destinations.first().map(|destination| destination.space),
+        Secret(a) => Some(a.metadata.space),
+        SecretUse(a) => Some(a.space),
+        Request(a) => Some(a.space),
+        Space(_) | Template(_) => None,
+    }
+}
+fn evaluated_preflight(
+    report: &rtk_explain::preflight::PreflightReport,
+) -> Result<rtk_api::dto::PreflightResult> {
+    use rtk_explain::preflight::Decision;
+    let outcome = match &report.decision {
+        Decision::Refused(outcome)
+        | Decision::Deferred(outcome)
+        | Decision::Placeholder(outcome) => Some(outcome.clone()),
+        Decision::Unknown(_) => Some(Outcome::Unknown),
+        Decision::ObjectionWindow { .. } => Some(Outcome::CeremonyRequired),
+        Decision::Allowed => None,
+        _ => Some(Outcome::Unknown),
+    };
+    let effect = match &report.effect.classification {
+        Ok(classification) => classification.class(),
+        Err(_) => rtk_types::EffectClass::E3,
+    };
+    Ok(rtk_api::dto::PreflightResult {
+        snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
+        cached_only: matches!(
+            report.source,
+            rtk_explain::preflight::SnapshotSource::CacheOnly
+        ),
+        advisory: true,
+        label: report.labels.decision.label,
+        open_paths: report
+            .labels
+            .decision
+            .open_paths
+            .iter()
+            .map(|path| path.description.clone())
+            .collect(),
+        label_history: report
+            .labels
+            .history
+            .ranges()
+            .iter()
+            .map(|range| rtk_api::dto::LabelHistoryEntry {
+                seq: range.from.seq,
+                label: range.decision.label,
+                reasons: range
+                    .decision
+                    .open_paths
+                    .iter()
+                    .map(|path| path.description.clone())
+                    .collect(),
+            })
+            .collect(),
+        destinations: report
+            .destinations
+            .destinations
+            .iter()
+            .chain(&report.destinations.notify)
+            .map(|destination| destination.destination.clone())
+            .collect(),
+        recipients: report
+            .recipients
+            .iter()
+            .map(|recipient| rtk_api::dto::RecipientPrediction {
+                principal: recipient.principal,
+                reached: match recipient.decision {
+                    Decision::Allowed => rtk_api::dto::Prediction::Yes,
+                    Decision::Refused(_) => rtk_api::dto::Prediction::No,
+                    _ => rtk_api::dto::Prediction::Unknown,
+                },
+                flagged: rtk_api::dto::Prediction::Unknown,
+                wake: recipient.wake.as_ref().map(|wake| wake.granted),
+                outcome: recipient.consent_outcome.clone(),
+            })
+            .collect(),
+        burn_conflicts: report.burn_conflicts.clone(),
+        registration: None,
+        secrets: vec![],
+        aggregate_rate: None,
+        effect,
+        approval_required: report.effect.required_approvers != 0,
+        ceremony_required: report.effect.ceremony_required,
+        unavailable: if let Some(outcome) = outcome {
+            vec![rtk_api::dto::UnavailableGuarantee {
+                capability: "diag.preflight"
+                    .parse()
+                    .map_err(|_| Error::malformed("preflight capability"))?,
+                parameter: None,
+                condition: "current authority and action evaluator".into(),
+                outcome,
+            }]
+        } else {
+            vec![]
+        },
+        template_policy: None,
+    })
+}
+async fn preflight_other(
+    operation: OperationId,
+    input: rtk_api::dto::PreflightRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    use rtk_api::dto::*;
+    use rtk_explain::preflight::ActionKind;
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
+    if let PreflightAction::Space(create)
+    | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
+    {
+        let document = super::space::template_for(&runtime, &create.template)?;
+        let mut document = document;
+        if let Some(policy) = &create.policy {
+            document.policy = policy.clone();
+        }
+        document.policy.confidentiality = create.confidentiality;
+        document.policy.discoverability = create.discoverability;
+        document.validate().map_err(domain)?;
+        if create.profile == CryptoProfile::LongTermConfidential {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("hybrid HPKE unavailable in this build (PRD §7.6)"),
+            );
+        }
+        let preview = document.preview();
+        let snapshot = rtk_crypto::sha256(
+            &rtk_codec::to_vec(&document).map_err(|_| Error::malformed("template preview"))?,
+        );
+        let result = PreflightResult {
+            snapshot: PolicySnapshotId(snapshot),
+            cached_only: input.cached_only,
+            advisory: true,
+            label: preview.earned_label,
+            open_paths: vec![],
+            label_history: vec![],
+            destinations: vec![],
+            recipients: vec![],
+            burn_conflicts: vec![],
+            registration: None,
+            secrets: vec![],
+            aggregate_rate: None,
+            effect: rtk_types::EffectClass::E1,
+            approval_required: false,
+            ceremony_required: false,
+            unavailable: vec![],
+            template_policy: Some(preview.policy),
+        };
+        return crate::api::completed(operation, result);
+    }
+    let space =
+        preflight_space(&input.action).ok_or_else(|| Error::malformed("preflight destinations"))?;
+    let me = runtime.principal();
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let rights = endpoint
+        .authority_view(space, me)
+        .await
+        .map_err(domain)?
+        .rights;
+    let mut registration = None;
+    let mut secrets = Vec::new();
+    let mut capability = None;
+    let (op, args, kind) = match &input.action {
+        PreflightAction::Link(link) => {
+            let request = endpoint
+                .preflight_link_inputs(
+                    space,
+                    link.messages.clone(),
+                    rtk_policy::LinkRequest {
+                        level: link.level,
+                        verb: link.verb,
+                        retrieval: link.mode,
+                        expiry: Some(link.expiry),
+                        ceiling_rights: link.rights.iter().cloned().collect(),
+                        reader: match link.level {
+                            rtk_types::LinkLevel::L0 => rtk_types::ReachClass::R0,
+                            rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => {
+                                rtk_types::ReachClass::R2
+                            }
+                            _ => rtk_types::ReachClass::R1,
+                        },
+                        through_shortener: link.shortener.is_some(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(domain)?;
+            registration = Some(RegistrationPrediction {
+                level: Some(link.level),
+                kind: Some(RegistrationKind::Link(link.verb)),
+                mode: Some(RegistrationMode::Link(link.mode)),
+                readers: link.gateway.into_iter().collect(),
+                disclosure: match link.level {
+                    rtk_types::LinkLevel::L0 => "instructions only",
+                    rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => {
+                        "holders of the age link"
+                    }
+                    _ => "gateway operator and credential holders",
+                }
+                .into(),
+                withheld_authors: vec![],
+                forbidding_rule: None,
+            });
+            (
+                format!("link:create:{:?}", link.level),
+                rtk_codec::to_vec(link),
+                ActionKind::Link(request),
+            )
+        }
+        PreflightAction::Notify(notify) => {
+            for destination in &notify.destinations {
+                endpoint
+                    .check_notify_registration(
+                        destination.space,
+                        format!("{:?}", notify.platform).to_lowercase(),
+                    )
+                    .await
+                    .map_err(domain)?;
+            }
+            if !super::notify::notify_milestone_present(notify.platform) {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CapabilityAbsent,
+                    None,
+                    Some("notify platform milestone absent (PRD §25 E3)"),
+                );
+            }
+            registration = Some(RegistrationPrediction { level: None, kind: Some(RegistrationKind::Notify), mode: Some(RegistrationMode::Notify(notify.cadence.clone())), readers: vec![me],
+                disclosure: "recipient-owned fixed schema activity notices; mention and reply opt-ins derive events from sealed content".into(), withheld_authors: vec![], forbidding_rule: None });
+            (
+                "send".into(),
+                rtk_codec::to_vec(notify),
+                ActionKind::Notify(rtk_delivery::NotifyAuthorization {
+                    registration: Ok(()),
+                    space_policy: Ok(()),
+                    event_opted_in: true,
+                    burn: Ok(()),
+                }),
+            )
+        }
+        PreflightAction::Bridge(_) => {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("ingest/mirror milestone absent (PRD §25 E3)"),
+            );
+        }
+        PreflightAction::Webhook(webhook) => {
+            let right = match webhook.kind {
+                WebhookKind::Ping => "webhook:register:ping",
+                WebhookKind::Egress => "webhook:register:egress",
+                WebhookKind::Ingest => "webhook:register:ingest",
+                WebhookKind::MemberDelivery => "read",
+            };
+            if !rights.iter().any(|held| {
+                rtk_policy::Right::new(right).is_ok_and(|required| held.covers(&required))
+            }) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "webhook registration authority",
+                ));
+            }
+            if webhook.kind == WebhookKind::MemberDelivery
+                && webhook.device != Some(endpoint.device())
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "member delivery ownership",
+                ));
+            }
+            if let Some(url) = &webhook.sink_url {
+                let destination = rtk_net::Destination::parse(url).map_err(domain)?;
+                if destination.protocol() != rtk_net::Protocol::Https {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "webhook HTTPS origin",
+                    ));
+                }
+            }
+            registration = Some(RegistrationPrediction {
+                level: None,
+                kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),
+                mode: Some(RegistrationMode::Webhook(webhook.stance.clone())),
+                readers: webhook.device.map(|_| me).into_iter().collect(),
+                disclosure: if matches!(webhook.kind, WebhookKind::Ping) {
+                    "content-free activity ping"
+                } else {
+                    "the declared webhook recipient keeps what it receives"
+                }
+                .into(),
+                withheld_authors: if webhook.kind == WebhookKind::Egress {
+                    info.members.iter().copied().collect()
+                } else {
+                    vec![]
+                },
+                forbidding_rule: None,
+            });
+            (
+                "webhook:register".into(),
+                rtk_codec::to_vec(webhook),
+                ActionKind::Operation,
+            )
+        }
+        PreflightAction::Request(request) => {
+            if request.deadline <= endpoint.now() {
+                return Err(Error::refused(Outcome::TimedOut, "request deadline"));
+            }
+            capability = request
+                .capability_ref
+                .as_ref()
+                .map(Rce::decode)
+                .transpose()
+                .map_err(|_| Error::malformed("request capability"))?;
+            (
+                request.operation.clone(),
+                rtk_codec::to_vec(&request.args),
+                ActionKind::Operation,
+            )
+        }
+        PreflightAction::Secret(secret) => {
+            let metadata = &secret.metadata;
+            let mut channels = Vec::new();
+            if !metadata.policy.bound_uses.is_empty() {
+                let peer = context
+                    .custodian
+                    .as_ref()
+                    .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+                let rtk_custodian::protocol::GateAnswer::AdapterClasses(classes) = peer
+                    .gate(rtk_custodian::protocol::GateCall::AdapterClasses {
+                        operations: metadata
+                            .policy
+                            .bound_uses
+                            .iter()
+                            .map(|clause| (clause.adapter.clone(), clause.operation.clone()))
+                            .collect(),
+                    })
+                    .await?
+                else {
+                    return Err(Error::malformed("adapter metadata reply"));
+                };
+                if classes.len() != metadata.policy.bound_uses.len() {
+                    return Err(Error::malformed("adapter metadata count"));
+                }
+                for class in classes {
+                    channels.push((
+                        SecretMode::Bound,
+                        class.map(|(class, _)| class),
+                        class.is_none().then_some(Outcome::SecretUseDenied {
+                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+                        }),
+                    ));
+                }
+            }
+            if !metadata.policy.contained_uses.is_empty() {
+                channels.push((
+                    SecretMode::Contained,
+                    Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
+                    None,
+                ));
+            }
+            if !metadata.policy.veiled_uses.is_empty() {
+                channels.push((
+                    SecretMode::Contained,
+                    Some(rtk_types::UseClass::Veiled),
+                    None,
+                ));
+            }
+            if channels.is_empty() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "secret use policy is empty",
+                ));
+            }
+            let evidence = rtk_secrets::custody::CapabilityEvidence {
+                kind: metadata.kind,
+                recognized_kind: None,
+                policy_decrypts: false,
+                policy_mints: false,
+                destination_mints: false,
+                issuer_scope_mints: false,
+                creator_declares_minting: metadata.creator_declares_minting,
+                production: metadata.production,
+            };
+            for (principal, kind, declaration) in endpoint
+                .preflight_recipient_classes(space, metadata.recipients.clone())
+                .await
+                .map_err(domain)?
+            {
+                for (mode, class, grammar) in &channels {
+                    let result = declaration
+                        .as_ref()
+                        .ok_or(Outcome::UnsupportedForRecipient)
+                        .and_then(|declared| {
+                            rtk_secrets::custody::check_recipient(
+                                &evidence,
+                                rtk_secrets::custody::RecipientPath {
+                                    mode: if *mode == SecretMode::Bound {
+                                        rtk_secrets::custody::CarryMode::S2Bound
+                                    } else {
+                                        rtk_secrets::custody::CarryMode::S2Contained
+                                    },
+                                    agent: kind == rtk_proto::PrincipalKind::Agent,
+                                    enforcement: declared.enforcement,
+                                    custody: rtk_secrets::custody::Custody {
+                                        class: declared.custodian,
+                                        basis: rtk_secrets::custody::ClassBasis::Declared,
+                                    },
+                                    veiled: *class == Some(rtk_types::UseClass::Veiled),
+                                    signed_same_host_ack: false,
+                                    require_attested: metadata.policy.require_attested,
+                                },
+                            )
+                            .map_err(|error| error.outcome())
+                        });
+                    secrets.push(SecretPrediction {
+                        principal,
+                        mode: *mode,
+                        use_class: *class,
+                        reveal_equivalent: *class
+                            == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
+                        outcome: result.err().or_else(|| grammar.clone()),
+                    });
+                }
+            }
+            if metadata.policy.expiry <= endpoint.now() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "secret policy expiry",
+                ));
+            }
+            (
+                "send".into(),
+                rtk_codec::to_vec(metadata),
+                ActionKind::Operation,
+            )
+        }
+        PreflightAction::SecretUse(secret) => {
+            let panel = secret_panel(context, secret.handle).await?;
+            let clause = panel
+                .policy
+                .uses
+                .iter()
+                .find(|clause| clause.name == secret.use_name)
+                .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
+            let values = secret
+                .args
+                .as_object()
+                .ok_or_else(|| Error::malformed("secret use parameters"))?;
+            let mut parameters = std::collections::BTreeMap::new();
+            for (name, value) in values {
+                let parameter = if let Some(value) = value.as_i64() {
+                    rtk_secrets::policy::Parameter::Integer(value)
+                } else if let Some(value) = value.as_str() {
+                    rtk_secrets::policy::Parameter::Text(value.into())
+                } else if let Some(value) = value.as_bool() {
+                    rtk_secrets::policy::Parameter::Boolean(value)
+                } else {
+                    return Err(Error::refused(
+                        Outcome::SecretUseDenied {
+                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+                        },
+                        "secret use grammar",
+                    ));
+                };
+                parameters.insert(name.clone(), parameter);
+            }
+            clause.validate_parameters(&parameters).map_err(domain)?;
+            secrets.push(SecretPrediction {
+                principal: me,
+                mode: if matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }) {
+                    SecretMode::Bound
+                } else {
+                    SecretMode::Contained
+                },
+                use_class: Some(clause.class),
+                reveal_equivalent: clause.class
+                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
+                outcome: if panel.revoked || panel.burned || panel.handle.expiry() <= endpoint.now()
+                {
+                    Some(Outcome::PolicyDenied)
+                } else {
+                    None
+                },
+            });
+            (
+                "secret.use".into(),
+                rtk_codec::to_vec(&secret.args),
+                ActionKind::Operation,
+            )
+        }
+        _ => return Err(Error::malformed("preflight action")),
+    };
+    let mut action = rtk_policy::OperationRequest::new(
+        op,
+        args.map_err(|_| Error::malformed("preflight arguments"))?,
+    );
+    if let PreflightAction::Request(request) = &input.action {
+        action.thread = Some(request.thread);
+        action.wake_requested = request.wake;
+    }
+    let report = endpoint
+        .evaluate_preflight(space, action, kind, input.cached_only, capability)
+        .await
+        .map_err(domain)?;
+    let mut result = evaluated_preflight(&report)?;
+    if let (Some(registration), Some(link)) = (&mut registration, &report.link) {
+        registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
+    }
+    result.registration = registration;
+    result.secrets = secrets;
+    crate::api::completed(operation, result)
+}
+
+async fn authority_pages(
+    client: &rtk_sdk::BrokerClient,
+    scope: rtk_proto::Scope,
+) -> Result<Vec<(rtk_proto::JournalHead, Option<rtk_proto::AuthorityEvent>)>> {
+    let mut after = 0;
+    let mut entries = Vec::new();
+    loop {
+        let page: rtk_broker::wire::AuthorityHeads = match scope {
+            rtk_proto::Scope::Space(space) => client
+                .request(
+                    &rtk_broker::wire::AuthorityHeadsRead { space, after },
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(domain)?,
+            rtk_proto::Scope::Principal(principal) => client
+                .request(
+                    &rtk_broker::wire::PrincipalAuthorityHeadsRead { principal, after },
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(domain)?,
+            _ => return Err(Error::malformed("authority diagnostic scope")),
+        };
+        if page.heads.is_empty() {
+            break;
+        }
+        for head in page.heads {
+            if head.scope != scope || head.position <= after {
+                return Err(Error::malformed("authority diagnostic cursor"));
+            }
+            after = head.position;
+            let event = page
+                .events
+                .iter()
+                .find(|(observed, _)| *observed == head)
+                .map(|(_, event)| event.clone());
+            entries.push((head, event));
+        }
+        if entries.len() > 100_000 {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "authority diagnostic size",
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+fn secret_item(
+    panel: &rtk_custodian::lifecycle::Explanation,
+    now: rtk_types::Timestamp,
+) -> Result<rtk_explain::explain::Item> {
+    use rtk_explain::explain::*;
+    let policy = &panel.policy;
+    let guarantee = |id| {
+        rtk_labels::guarantees::evaluate(id, &rtk_labels::Bounds::ok(), &Default::default(), None)
+            .map_err(domain)
+    };
+    let mut spent = std::collections::BTreeMap::new();
+    let mut uses = Vec::new();
+    let mut echoes = Vec::new();
+    for signed in &panel.ledger {
+        let entry = &signed.statement;
+        if entry.echo_detected {
+            echoes.push(EchoRecord {
+                at: entry.at,
+                attempt: entry.attempt,
+            });
+        }
+        let Some(class) = entry.use_class else {
+            continue;
+        };
+        let charge = match entry.stamp {
+            Some(rtk_secrets::budget::SpendStamp::Partitioned { slice, ordinal }) => {
+                UseCharge::Slice {
+                    id: slice.0,
+                    ordinal,
+                }
+            }
+            Some(rtk_secrets::budget::SpendStamp::Sequenced { slot, .. }) => UseCharge::Register {
+                slot: rtk_types::Seq(slot),
+            },
+            _ => UseCharge::Uncounted,
+        };
+        if let Some(stamp) = entry.stamp {
+            spent.insert(
+                rtk_codec::to_vec(&stamp).map_err(|_| Error::malformed("secret spend stamp"))?,
+                match stamp {
+                    rtk_secrets::budget::SpendStamp::Sequenced { uses, .. } => uses,
+                    rtk_secrets::budget::SpendStamp::Partitioned { .. } => 1,
+                    _ => 0,
+                },
+            );
+        }
+        uses.push(SecretUse {
+            at: entry.at,
+            class,
+            destination: None,
+            destination_label: entry.destination.clone(),
+            charge,
+            outcome: entry.outcome.clone().map_or(
+                UseOutcome::Done {
+                    ledger_ordinal: entry.seq,
+                    echo_detected: entry.echo_detected,
+                },
+                UseOutcome::Reported,
+            ),
+            reveal_equivalent: entry.reveal_equivalent,
+            attempt: entry.attempt,
+        });
+    }
+    let opacity = if panel.mode == rtk_secrets::custody::CarryMode::S2Contained {
+        "secrets-opacity-pass-through"
+    } else {
+        "secrets-shared-basis"
+    };
+    Ok(Item::Secret(Box::new(SecretReport {
+        handle: panel.handle.clone(),
+        mode: match panel.mode {
+            rtk_secrets::custody::CarryMode::S1 => rtk_explain::preflight::SecretMode::S1,
+            rtk_secrets::custody::CarryMode::S2Bound => rtk_explain::preflight::SecretMode::S2Bound,
+            rtk_secrets::custody::CarryMode::S2Contained => {
+                rtk_explain::preflight::SecretMode::S2Contained
+            }
+            rtk_secrets::custody::CarryMode::S3 => rtk_explain::preflight::SecretMode::S3,
+        },
+        budget: SecretBudget {
+            mode: match policy.budget.mode {
+                rtk_secrets::budget::BudgetMode::None => SecretBudgetMode::None,
+                rtk_secrets::budget::BudgetMode::Partitioned => SecretBudgetMode::Partitioned,
+                rtk_secrets::budget::BudgetMode::Sequenced => SecretBudgetMode::Sequenced,
+            },
+            count: policy.budget.count,
+            spent: spent.values().copied().sum(),
+            remaining_as_of: now,
+            rates: vec![],
+            aggregate_rate: None,
+        },
+        policy: SecretPolicy {
+            generation: policy.generation,
+            expiry: policy.expires,
+            allowed_uses: panel.handle.uses().to_vec(),
+            destinations: vec![],
+            relay_to: policy
+                .relay
+                .as_ref()
+                .map(|relay| {
+                    relay
+                        .targets
+                        .iter()
+                        .filter_map(|target| match target {
+                            rtk_proto::RelayTarget::Principal(id) => Some(*id),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            max_relay_depth: policy.relay.as_ref().map_or(0, |relay| relay.maximum_depth),
+            reveal: match policy.reveal {
+                rtk_secrets::policy::Reveal::Never => RevealPolicy::Never,
+                rtk_secrets::policy::Reveal::Controller => RevealPolicy::Controller,
+                rtk_secrets::policy::Reveal::HumanRecipient => RevealPolicy::HumanRecipient,
+            },
+        },
+        uses,
+        relays: vec![],
+        creation: panel.creation,
+        importer: panel.importer,
+        echoes,
+        containment: guarantee("secrets-containment")?,
+        opacity: guarantee(opacity)?,
+        use_policy_and_pinning: guarantee("secrets-use-policy-and-destination-pinning")?,
+        budget_guarantee: guarantee("secrets-budgets")?,
+    })))
+}

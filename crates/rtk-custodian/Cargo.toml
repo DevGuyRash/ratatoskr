@@ -23,6 +23,16 @@ adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
+adapter-platform = ["dep:url"]
+adapter-platform-email = ["adapter-platform"]
+adapter-platform-slack = ["adapter-platform"]
+adapter-platform-github = ["adapter-platform"]
+adapter-platform-discord = ["adapter-platform"]
+adapter-platform-sms = ["adapter-platform"]
+adapter-platform-teams = ["adapter-platform"]
+adapter-platform-matrix = ["adapter-platform"]
+adapter-platform-telegram = ["adapter-platform"]
+adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
 # Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
 # canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
 adapter-reference = ["adapter-http"]
@@ -75,6 +85,8 @@ pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 stringprep = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
 hpke-rs = { workspace = true, optional = true }
 hpke-rs-crypto = { workspace = true, optional = true }
 hpke-rs-rust-crypto = { workspace = true, optional = true }
@@ -90,6 +102,8 @@ toml.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+futures = { workspace = true, features = ["std", "async-await"] }
+tokio-tungstenite.workspace = true
 x509-parser.workspace = true
 rtk-testkit.workspace = true
 tempfile.workspace = true

@@ -1,6 +1,6 @@
 //! STREAM attachments and bounded ciphertext transfer (§7.9). Blob adapters authenticate the
 //! endpoint to the broker; they never receive an attachment key or plaintext.
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
 use rtk_proto::Attachment;
@@ -19,6 +19,12 @@ pub trait BlobTransport: Send + Sync {
         hash: [u8; 32],
         index: u32,
         ciphertext: Vec<u8>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn seal(
+        &self,
+        space: SpaceId,
+        hash: [u8; 32],
+        chunks: u32,
     ) -> impl Future<Output = Result<()>> + Send;
     fn get(
         &self,
@@ -77,7 +83,216 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
     }
     Ok(used)
 }
+
+const CACHE: &str = "attachment-ciphertext-cache";
+const VERIFIED: &str = "attachment-ciphertext-verified";
+const RANGE: &str = "attachment-range-progress";
+
+fn cache_key(message: MessageRef, attachment: usize) -> Result<Vec<u8>> {
+    let mut key = crate::store::seq_key(message.space, message.seq);
+    key.extend_from_slice(message.header_digest.as_bytes());
+    key.extend_from_slice(
+        &u32::try_from(attachment)
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+            .to_be_bytes(),
+    );
+    Ok(key)
+}
+
+fn read_gate(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<std::result::Result<(), Outcome>> {
+    let space = crate::space::load(ctx.tx, message.space)?;
+    if !space.policy.holds(ctx.principal()?, "read") {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    crate::dispatch::retention_gate(ctx, message)
+}
+
+fn attachment(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    index: usize,
+) -> Result<std::result::Result<(Attachment, bool), Outcome>> {
+    if let Err(outcome) = read_gate(ctx, message)? {
+        return Ok(Err(outcome));
+    }
+    let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message && held.has_content())
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let mut body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    if index >= body.attachments.len() {
+        return Err(Outcome::NotFound.into());
+    }
+    Ok(Ok((
+        body.attachments.swap_remove(index),
+        held.header.statement.burn_class.is_per_principal(),
+    )))
+}
+
+pub(crate) fn clear_cache(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
+    let prefix = crate::store::seq_key(message.space, message.seq);
+    tx.delete_prefix(CACHE, &prefix)?;
+    tx.delete_prefix(VERIFIED, &prefix)?;
+    tx.delete_prefix(RANGE, &prefix)
+}
 impl Endpoint {
+    /// Verify the complete ciphertext once, retain only ciphertext, and decrypt the STREAM
+    /// chunks covering this bounded range. The cache is erased with the controlled copy.
+    pub async fn read_attachment_range<B: BlobTransport>(
+        &self,
+        message: MessageRef,
+        index: usize,
+        offset: u64,
+        length: u32,
+        blobs: &B,
+    ) -> Result<(Zeroizing<Vec<u8>>, u64)> {
+        if length > 4 * 1024 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let end = offset
+            .checked_add(u64::from(length))
+            .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+        let key = cache_key(message, index)?;
+        let range_key = key.clone();
+        let selected = self
+            .run_changed(move |ctx| {
+                let (attachment, once) = match attachment(ctx, message, index)? {
+                    Ok(attachment) => attachment,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
+                if end > attachment.size {
+                    return Err(Outcome::NotFound.into());
+                }
+                if once && length != 0 {
+                    let (next, ordinal) = ctx
+                        .tx
+                        .get::<(u64, u32)>(RANGE, &range_key)?
+                        .unwrap_or((0, 0));
+                    if next != offset {
+                        return Ok(Err(Outcome::PolicyDenied));
+                    }
+                    let base = u64::try_from(index)
+                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                        .checked_add(1)
+                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                    let part = if ordinal == 0 {
+                        base
+                    } else {
+                        (base << 32) | u64::from(ordinal)
+                    };
+                    if let Err(outcome) = crate::dispatch::component(ctx, message, part)? {
+                        return Ok(Err(outcome));
+                    }
+                    ctx.tx.put(
+                        RANGE,
+                        &range_key,
+                        &(
+                            end,
+                            ordinal
+                                .checked_add(1)
+                                .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                        ),
+                    )?;
+                }
+                Ok(Ok(attachment))
+            })
+            .await?
+            .map_err(SdkError::Outcome)?;
+        let total = selected.size;
+        if length == 0 {
+            return Ok((Zeroizing::new(Vec::new()), total));
+        }
+        let marker = key.clone();
+        let cached = self
+            .run(move |ctx| ctx.tx.get::<[u8; 32]>(VERIFIED, &marker))
+            .await?
+            == Some(selected.sealed.ciphertext_hash);
+        let count = selected.size.max(1).div_ceil(CHUNK_SIZE as u64);
+        if !cached {
+            let mut hash = rtk_crypto::Sha256Stream::new();
+            for chunk in 0..count {
+                let index =
+                    u32::try_from(chunk).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+                let bytes = blobs
+                    .get(message.space, selected.sealed.ciphertext_hash, index)
+                    .await?;
+                let expected = if chunk + 1 == count {
+                    (selected.size - chunk * CHUNK_SIZE as u64) as usize + 16
+                } else {
+                    SEALED_CHUNK_SIZE
+                };
+                if bytes.len() != expected {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
+                hash.update(&bytes);
+                let mut chunk_key = key.clone();
+                chunk_key.extend_from_slice(&index.to_be_bytes());
+                self.run_changed(move |ctx| {
+                    if let Err(outcome) = read_gate(ctx, message)? {
+                        return Ok(Err(outcome));
+                    }
+                    ctx.tx.put(CACHE, &chunk_key, &bytes)?;
+                    Ok(Ok(()))
+                })
+                .await?
+                .map_err(SdkError::Outcome)?;
+            }
+            if hash.finish() != selected.sealed.ciphertext_hash {
+                let prefix = key.clone();
+                self.run(move |ctx| ctx.tx.delete_prefix(CACHE, &prefix))
+                    .await?;
+                return Err(Outcome::DecryptFailed.into());
+            }
+            let marker = key.clone();
+            let digest = selected.sealed.ciphertext_hash;
+            self.run_changed(move |ctx| {
+                if let Err(outcome) = read_gate(ctx, message)? {
+                    return Ok(Err(outcome));
+                }
+                ctx.tx.put(VERIFIED, &marker, &digest)?;
+                Ok(Ok(()))
+            })
+            .await?
+            .map_err(SdkError::Outcome)?;
+        }
+        let first = offset / CHUNK_SIZE as u64;
+        let last = (end - 1) / CHUNK_SIZE as u64;
+        let mut plain = Zeroizing::new(Vec::with_capacity(length as usize));
+        for chunk in first..=last {
+            let index = u32::try_from(chunk).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let mut chunk_key = key.clone();
+            chunk_key.extend_from_slice(&index.to_be_bytes());
+            let bytes: Vec<u8> = self
+                .run(move |ctx| {
+                    ctx.tx
+                        .get(CACHE, &chunk_key)?
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))
+                })
+                .await?;
+            let secret =
+                rtk_crypto::AttachmentKey::from_bytes(*selected.sealed.key.expose_secret());
+            let opened = self
+                .pool
+                .submit(move || {
+                    rtk_crypto::open_attachment_chunk(&secret, index, chunk + 1 == count, &bytes)
+                        .map(Zeroizing::new)
+                })?
+                .await??;
+            let start = offset.saturating_sub(chunk * CHUNK_SIZE as u64) as usize;
+            let stop = usize::try_from((end - chunk * CHUNK_SIZE as u64).min(opened.len() as u64))
+                .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            plain.extend_from_slice(
+                opened
+                    .get(start..stop)
+                    .ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?,
+            );
+        }
+        self.run_changed(move |ctx| read_gate(ctx, message))
+            .await?
+            .map_err(SdkError::Outcome)?;
+        Ok((plain, total))
+    }
     /// Encrypt a reader using a fresh per-attachment STREAM key. Only two plaintext chunks
     /// are resident; an owned anonymous temporary file holds ciphertext during hashing/upload.
     /// `max_bytes` is the caller's upload quota, checked before each additional chunk.
@@ -164,6 +379,9 @@ impl Endpoint {
                 .put(space, attachment.sealed.ciphertext_hash, index, bytes)
                 .await?;
         }
+        blobs
+            .seal(space, attachment.sealed.ciphertext_hash, chunks)
+            .await?;
         Ok(PreparedAttachment { space, attachment })
     }
 
@@ -179,28 +397,14 @@ impl Endpoint {
     ) -> Result<Zeroizing<Vec<u8>>> {
         let (attachment, once) = self
             .run_changed(move |ctx| {
-                if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                    return Ok(Err(outcome));
-                }
-                let held = crate::receive::message(ctx.tx, message.space, message.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                if !held.has_content() {
-                    return Ok(Err(Outcome::NotVisible));
-                }
-                let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let mut body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-                if index >= body.attachments.len() {
-                    return Ok(Err(Outcome::NotFound));
-                }
-                let attachment = body.attachments.swap_remove(index);
+                let (attachment, once) = match attachment(ctx, message, index)? {
+                    Ok(attachment) => attachment,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
                 if attachment.size > max_bytes {
                     return Ok(Err(Outcome::Overloaded));
                 }
-                Ok(Ok((
-                    attachment,
-                    held.header.statement.burn_class.is_per_principal(),
-                )))
+                Ok(Ok((attachment, once)))
             })
             .await?
             .map_err(SdkError::Outcome)?;
@@ -244,9 +448,7 @@ impl Endpoint {
         if plaintext.len() as u64 != attachment.size {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let visible = self
-            .run_changed(move |ctx| crate::dispatch::retention_gate(ctx, message))
-            .await?;
+        let visible = self.run_changed(move |ctx| read_gate(ctx, message)).await?;
         visible.map_err(SdkError::Outcome)?;
         Ok(plaintext)
     }
@@ -324,5 +526,76 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
                 ciphertext_hash: a.sealed.ciphertext_hash,
             },
         },
+    }
+}
+
+impl BlobTransport for crate::BrokerClient {
+    async fn seal(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        chunks: u32,
+    ) -> crate::Result<()> {
+        self.request(
+            &rtk_broker::blob::BlobSeal {
+                space,
+                blob: hash,
+                chunks,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map(|_: rtk_broker::wire::Accepted| ())
+    }
+    async fn put(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        index: u32,
+        ciphertext: Vec<u8>,
+    ) -> crate::Result<()> {
+        self.request(
+            &rtk_broker::blob::BlobPut {
+                space,
+                blob: hash,
+                index,
+                chunk: ciphertext,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map(|_: rtk_broker::wire::Accepted| ())
+    }
+
+    async fn get(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        index: u32,
+    ) -> crate::Result<Vec<u8>> {
+        self.request(
+            &rtk_broker::blob::BlobGet {
+                space,
+                blob: hash,
+                index,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map(|chunk: rtk_broker::blob::BlobChunk| chunk.chunk)
+    }
+
+    async fn delete(
+        &self,
+        space: rtk_types::SpaceId,
+        hash: [u8; 32],
+        _message: rtk_types::MessageRef,
+    ) -> crate::Result<()> {
+        self.request(
+            &rtk_broker::blob::BlobDelete { space, blob: hash },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map(|_: rtk_broker::wire::Accepted| ())
     }
 }

@@ -1,0 +1,735 @@
+//! GD authentication. Bearer values never enter the durable registry; only hashes do.
+//! Signed requests use the adopted RFC 9421 verifier and a transactionally persisted replay cache.
+use crate::{
+    Error, Result,
+    classification::{Assistant, Classification},
+};
+use rtk_sdk::services::{
+    Ed25519VerifyingKey, codec,
+    crypto::{ComputePool, VerifyingKey},
+    http_signatures,
+    policy::{CapabilityToken, OperationRequest},
+    store::{EndpointStore, StoreError},
+    types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp},
+};
+use rtk_sdk::{DelegateContext, Endpoint};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateRegistration {
+    pub principal: PrincipalId,
+    pub holder: VerifyingKey,
+    /// Required HTTP signature key; absent means bearer-class, with its complete rights ceiling.
+    pub signature_key: Option<[u8; 32]>,
+    pub space: SpaceId,
+    pub thread: ThreadId,
+    pub assistant: Option<Assistant>,
+    pub services: Vec<String>,
+    /// The credential expiry when the trusted provisioner knows it. File-configured
+    /// delegates may omit it; action-time Biscuit verification still enforces their token.
+    #[serde(default)]
+    pub expires: Option<Timestamp>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    registration: DelegateRegistration,
+    revoked: bool,
+    /// Operator revocation is permanent and must not be cleared by a later assistant
+    /// requalification.
+    operator_revoked: bool,
+    revoked_at: Option<Timestamp>,
+}
+fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
+    codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
+}
+fn get_record(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+) -> std::result::Result<Option<Record>, StoreError> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM endpoint_kv WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(store_error)?;
+    bytes.map(|bytes| decode_record(&bytes)).transpose()
+}
+#[derive(Clone)]
+pub struct AuthStore {
+    private: EndpointStore,
+    compute: Arc<ComputePool>,
+    endpoint: Endpoint,
+    transitions: Arc<tokio::sync::Mutex<()>>,
+    inflight: Arc<Mutex<BTreeMap<PrincipalId, Weak<tokio::sync::Semaphore>>>>,
+}
+pub struct Authenticated {
+    pub registration: DelegateRegistration,
+    token: CapabilityToken,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl Authenticated {
+    pub fn context(&self, request: RequestId) -> Result<DelegateContext> {
+        Ok(DelegateContext::new(
+            self.registration.principal,
+            CapabilityToken::from_bytes(self.token.to_bytes())
+                .map_err(|e| Error::from(e.outcome()))?,
+            self.registration.holder,
+            self.registration.signature_key.is_none(),
+            request,
+        ))
+    }
+}
+fn store_error(_: rusqlite::Error) -> StoreError {
+    StoreError::Refused(Outcome::JournalUnavailable)
+}
+fn get<T: serde::de::DeserializeOwned + Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+) -> std::result::Result<Option<T>, StoreError> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM endpoint_kv WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(store_error)?;
+    bytes
+        .map(|b| codec::from_slice(&b).map_err(|_| StoreError::Refused(Outcome::Malformed)))
+        .transpose()
+}
+fn put<T: Serialize>(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    value: &T,
+) -> std::result::Result<(), StoreError> {
+    let bytes = codec::to_vec(value).map_err(|_| StoreError::Refused(Outcome::Malformed))?;
+    tx.execute("INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,bytes]).map_err(store_error)?;
+    Ok(())
+}
+fn sweep_records(
+    tx: &rusqlite::Transaction<'_>,
+    now: Timestamp,
+) -> std::result::Result<(), StoreError> {
+    let records = {
+        let mut statement = tx
+            .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(store_error)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(store_error)?
+    };
+    for (key, bytes) in records {
+        let record = decode_record(&bytes)?;
+        let demotion_tombstone_expired = record.revoked
+            && !record.operator_revoked
+            && record.revoked_at.is_some_and(|at| {
+                now.saturating_since(at)
+                    >= rtk_sdk::services::types::defaults::LEDGER_DETAIL_RETENTION
+            });
+        let operator_revocation_expired = record.operator_revoked
+            && record
+                .registration
+                .expires
+                .is_some_and(|expires| expires <= now);
+        if demotion_tombstone_expired
+            || operator_revocation_expired
+            || (!record.revoked
+                && record
+                    .registration
+                    .expires
+                    .is_some_and(|expires| expires <= now))
+        {
+            tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [&key])
+                .map_err(store_error)?;
+        }
+    }
+    Ok(())
+}
+fn credential_key(bytes: &[u8]) -> Vec<u8> {
+    [
+        b"delegate/".as_slice(),
+        rtk_sdk::services::crypto::sha256(bytes).as_slice(),
+    ]
+    .concat()
+}
+fn class_key(assistant: &Assistant) -> Vec<u8> {
+    format!("assistant/{assistant:?}").into_bytes()
+}
+fn classification(
+    tx: &rusqlite::Transaction<'_>,
+    assistant: &Assistant,
+) -> std::result::Result<Classification, StoreError> {
+    Ok(get(tx, &class_key(assistant))?
+        .unwrap_or_else(|| Classification::unexamined(assistant.clone())))
+}
+impl AuthStore {
+    pub fn new(private: EndpointStore, compute: Arc<ComputePool>, endpoint: Endpoint) -> Self {
+        Self {
+            private,
+            compute,
+            endpoint,
+            transitions: Arc::new(tokio::sync::Mutex::new(())),
+            inflight: Default::default(),
+        }
+    }
+    /// Trusted provisioning API. HTTP delegates cannot call it. The SDK verifies scope and
+    /// current member authority, including all token rights for bearer registrations.
+    pub async fn register(
+        &self,
+        registration: DelegateRegistration,
+        token: CapabilityToken,
+    ) -> Result<()> {
+        if registration.services.len() > 32
+            || registration
+                .services
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 1024)
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        if registration.signature_key.is_none() && registration.holder != self.endpoint.device_key()
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if let Some(key) = registration.signature_key {
+            if key != registration.holder.to_bytes() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ed25519VerifyingKey::from_bytes(&key).map_err(|e| Error::from(e.outcome()))?;
+        }
+        let context = DelegateContext::new(
+            registration.principal,
+            CapabilityToken::from_bytes(token.to_bytes()).map_err(|e| Error::from(e.outcome()))?,
+            registration.holder,
+            registration.signature_key.is_none(),
+            RequestId::from_bytes([0; 16]),
+        );
+        let delegated = self.endpoint.delegate(context);
+        let mut allowed = false;
+        for op in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"] {
+            let checked = delegated
+                .authorize(OperationRequest {
+                    space: Some(registration.space),
+                    thread: Some(registration.thread),
+                    ..OperationRequest::new(op, Vec::new())
+                })
+                .await;
+            match checked {
+                Ok(()) => {
+                    allowed = true;
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::PolicyInputStale
+                            | Outcome::PolicyStaleSyncRequired
+                            | Outcome::JournalUnavailable
+                            | Outcome::TargetUnavailable
+                    ) =>
+                {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
+        }
+        if !allowed {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "delegate provisioning authority refused",
+            ));
+        }
+        let private = self.private.clone();
+        let now = self.endpoint.now();
+        let key = credential_key(&token.to_bytes());
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    sweep_records(tx, now)?;
+                    if let Some(assistant) = &registration.assistant
+                        && !classification(tx, assistant)?.permits_delegate(now)
+                    {
+                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
+                    }
+                    if let Some(old) = get_record(tx, &key)? {
+                        return if !old.revoked && old.registration == registration {
+                            Ok(())
+                        } else {
+                            Err(StoreError::Refused(Outcome::PolicyDenied))
+                        };
+                    }
+                    let mut statement = tx
+                        .prepare("SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                        .map_err(store_error)?;
+                    let rows = statement
+                        .query_map(
+                            rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .map_err(store_error)?;
+                    let mut count = 0usize;
+                    for bytes in rows {
+                        let record = decode_record(&bytes.map_err(store_error)?)?;
+                        if !record.revoked
+                            && !record
+                                .registration
+                                .expires
+                                .is_some_and(|expires| expires <= now)
+                        {
+                            count += 1;
+                        }
+                    }
+                    if count >= 4096 {
+                        return Err(StoreError::Refused(Outcome::Overloaded));
+                    }
+                    put(
+                        tx,
+                        &key,
+                        &Record {
+                            registration,
+                            revoked: false,
+                            operator_revoked: false,
+                            revoked_at: None,
+                        },
+                    )
+                })
+            })?
+            .await??;
+        Ok(())
+    }
+    pub async fn classification(&self, assistant: Assistant) -> Result<Classification> {
+        let private = self.private.clone();
+        Ok(self
+            .compute
+            .submit(move || private.with_txn(|tx| classification(tx, &assistant)))?
+            .await??)
+    }
+    /// The trusted release/evidence importer records the examined result; this method is
+    /// deliberately absent from REST/MCP. Failed checks preserve the construction floor.
+    pub async fn record_classification(
+        &self,
+        mut record: Classification,
+        trust: rtk_sdk::ReleaseTrust,
+        release: rtk_sdk::services::kt::ReleaseUpdate,
+        installed: u64,
+    ) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        let clock = self.endpoint.clock();
+        let private = self.private.clone();
+        let qualified = self.compute
+            .submit(move || {
+                let now = clock.now();
+                let digest = rtk_sdk::services::crypto::sha256(
+                    &codec::to_vec(&record).map_err(|_| Error::from(Outcome::Malformed))?,
+                );
+                if release.artifact.digest != digest {
+                    return Err(Error::from(Outcome::SignatureInvalid));
+                }
+                rtk_sdk::services::kt::verify_release_update(
+                    &release,
+                    installed,
+                    &trust.signers,
+                    &trust.witnesses,
+                    None,
+                    now,
+                    trust.max_staleness,
+                    &trust.origin,
+                    &trust.log_key,
+                )
+                .map_err(|e| Error::from(e.outcome()))?;
+                private
+                    .with_txn(|tx| {
+                        let old = classification(tx, &record.assistant)?;
+                        if let Some(demoted) = old.demoted_at {
+                            let reexamined = matches!(record.reach,
+                                crate::classification::Examination::Passed { at, .. } if at > demoted);
+                            if !reexamined {
+                                record.demoted_at = Some(demoted);
+                            }
+                        }
+                        let mut qualified = std::collections::BTreeSet::new();
+                        if record.permits_delegate(now) {
+                            let mut statement = tx.prepare(
+                                "SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2"
+                            ).map_err(store_error)?;
+                            let rows = statement.query_map(
+                                rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                                |row| row.get::<_, Vec<u8>>(0)
+                            ).map_err(store_error)?;
+                            for bytes in rows {
+                                let registration = decode_record(&bytes.map_err(store_error)?)?;
+                                if registration.registration.assistant.as_ref() == Some(&record.assistant)
+                                    && !registration.operator_revoked
+                                {
+                                    qualified.insert(registration.registration.principal);
+                                }
+                            }
+                        }
+                        put(tx, &class_key(&record.assistant), &record)?;
+                        Ok(qualified)
+                    })
+                    .map_err(Error::from)
+            })?
+            .await??;
+        for principal in qualified {
+            // Old bearer hashes remain revoked. A new credential can now be provisioned
+            // for the same delegate identity after a fresh, verified examination.
+            self.endpoint.set_delegate_revoked(principal, false).await?;
+        }
+        Ok(())
+    }
+    pub async fn record_failed_examination(&self, assistant: Assistant) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        let at = self.endpoint.now();
+        let private = self.private.clone();
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let mut record = classification(tx, &assistant)?;
+                    record.reach = crate::classification::Examination::NotShown { at };
+                    put(tx, &class_key(&assistant), &record)
+                })
+            })?
+            .await??;
+        Ok(())
+    }
+    /// Only an authenticated request's observed contract breach calls this. Availability,
+    /// timeout and internal errors must not demote a classification or revoke its token.
+    pub async fn contract_violation(
+        &self,
+        principal: PrincipalId,
+        request: RequestId,
+        reason: &'static str,
+    ) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.endpoint.set_delegate_revoked(principal, true).await?;
+        let private = self.private.clone();
+        let now = self.endpoint.now();
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let mut statement = tx
+                        .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                        .map_err(store_error)?;
+                    let rows = statement
+                        .query_map(
+                            rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                        )
+                        .map_err(store_error)?;
+                    for row in rows {
+                        let (key, bytes) = row.map_err(store_error)?;
+                        let mut record = decode_record(&bytes)?;
+                        if record.registration.principal == principal {
+                            record.revoked = true;
+                            record.revoked_at = Some(now);
+                            if let Some(assistant) = &record.registration.assistant {
+                                let mut c = classification(tx, assistant)?;
+                                c.demote(now);
+                                put(tx, &class_key(assistant), &c)?;
+                            }
+                            put(tx, &key, &record)?;
+                        }
+                    }
+                    let key = [b"violation/".as_slice(), request.as_bytes()].concat();
+                    put(tx, &key, &(principal, request, reason, now))
+                })
+            })?
+            .await??;
+        Ok(())
+    }
+    /// Admit only a live registered credential before buffering its body. The permit is
+    /// held through the response (including a stream); idle delegate entries are discarded.
+    pub(crate) async fn admit(
+        &self,
+        headers: &http::HeaderMap,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let raw = parse_authorization(headers)?;
+        let key = credential_key(&raw);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let principal = self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let now = clock.now();
+                    let record =
+                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+                    if record.revoked
+                        || record
+                            .registration
+                            .expires
+                            .is_some_and(|expiry| expiry <= now)
+                    {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    if let Some(assistant) = &record.registration.assistant
+                        && !classification(tx, assistant)?.permits_delegate(now)
+                    {
+                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
+                    }
+                    Ok(record.registration.principal)
+                })
+            })?
+            .await??;
+        let limit = {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .map_err(|_| Error::from(Outcome::Failed))?;
+            inflight.retain(|_, limit| limit.strong_count() > 0);
+            match inflight.get(&principal).and_then(Weak::upgrade) {
+                Some(limit) => limit,
+                None => {
+                    let limit = Arc::new(tokio::sync::Semaphore::new(4));
+                    inflight.insert(principal, Arc::downgrade(&limit));
+                    limit
+                }
+            }
+        };
+        limit
+            .try_acquire_owned()
+            .map_err(|_| Outcome::Overloaded.into())
+    }
+    pub async fn authenticate(
+        &self,
+        method: http::Method,
+        uri: http::Uri,
+        headers: http::HeaderMap,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<Authenticated> {
+        let raw = parse_authorization(&headers)?;
+        let key = credential_key(&raw);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let result = self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let now = clock.now();
+                    let record =
+                        get_record(tx, &key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+                    if record.revoked {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    if record
+                        .registration
+                        .expires
+                        .is_some_and(|expires| expires <= now)
+                    {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    if let Some(assistant) = &record.registration.assistant
+                        && !classification(tx, assistant)?.permits_delegate(now)
+                    {
+                        return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
+                    }
+                    if let Some(key) = record.registration.signature_key {
+                        let nonce_key = [
+                            b"nonce/".as_slice(),
+                            record.registration.principal.as_bytes(),
+                        ]
+                        .concat();
+                        let snapshot: Option<Vec<u8>> = get(tx, &nonce_key)?;
+                        let mut cache = match snapshot {
+                            Some(s) => http_signatures::ReplayCache::restore(&s, 4096, now),
+                            None => http_signatures::ReplayCache::new(4096),
+                        }
+                        .map_err(|e| StoreError::Refused(e.outcome()))?;
+                        let public = Ed25519VerifyingKey::from_bytes(&key)
+                            .map_err(|e| StoreError::Refused(e.outcome()))?;
+                        http_signatures::verify(
+                            &http_signatures::Request {
+                                method: &method,
+                                uri: &uri,
+                                headers: &headers,
+                                body: &body,
+                            },
+                            &record.registration.principal.to_string(),
+                            public,
+                            http_signatures::Policy::default(),
+                            &mut cache,
+                            now,
+                        )
+                        .map_err(|e| StoreError::Refused(e.outcome()))?;
+                        put(
+                            tx,
+                            &nonce_key,
+                            &cache
+                                .snapshot()
+                                .map_err(|e| StoreError::Refused(e.outcome()))?,
+                        )?;
+                    }
+                    Ok(record.registration)
+                })
+            })?
+            .await??;
+        let token =
+            CapabilityToken::from_bytes(raw.to_vec()).map_err(|e| Error::from(e.outcome()))?;
+        Ok(Authenticated {
+            registration: result,
+            token,
+            _permit: None,
+        })
+    }
+}
+pub fn parse_authorization(headers: &http::HeaderMap) -> Result<Zeroizing<Vec<u8>>> {
+    if headers.get_all(http::header::AUTHORIZATION).iter().count() != 1 {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let value = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(Outcome::PolicyDenied)?;
+    let (scheme, value) = value.split_once(' ').ok_or(Outcome::PolicyDenied)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || value.is_empty() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if value.len() > rtk_sdk::services::policy::MAX_TOKEN_BYTES * 2 {
+        return Err(Outcome::Malformed.into());
+    }
+    let bytes = data_encoding::BASE64URL_NOPAD
+        .decode(value.as_bytes())
+        .map_err(|_| Error::from(Outcome::PolicyDenied))?;
+    if bytes.is_empty() || bytes.len() > rtk_sdk::services::policy::MAX_TOKEN_BYTES {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+impl AuthStore {
+    /// Permanently revoke this principal's registrations and queued delegated operations.
+    pub async fn revoke(&self, principal: PrincipalId) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.endpoint.set_delegate_revoked(principal, true).await?;
+        let private = self.private.clone();
+        let now = self.endpoint.now();
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let records = {
+                        let mut statement = tx
+                            .prepare("SELECT key,value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                            .map_err(store_error)?;
+                        let rows = statement
+                            .query_map(
+                                rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                            )
+                            .map_err(store_error)?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()
+                            .map_err(store_error)?
+                    };
+                    for (key, bytes) in records {
+                        let mut record = decode_record(&bytes)?;
+                        if record.registration.principal == principal {
+                            record.revoked = true;
+                            record.operator_revoked = true;
+                            record.revoked_at = Some(now);
+                            put(tx, &key, &record)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })?
+            .await??;
+        Ok(())
+    }
+
+    pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {
+        let private = self.private.clone();
+        let now = self.endpoint.now();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    sweep_records(tx, now)?;
+                    let mut statement = tx
+                        .prepare(
+                            "SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2 ORDER BY key",
+                        )
+                        .map_err(store_error)?;
+                    let rows = statement
+                        .query_map(
+                            rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .map_err(store_error)?;
+                    let mut result = Vec::new();
+                    for bytes in rows {
+                        let record = decode_record(&bytes.map_err(store_error)?)?;
+                        if !record.revoked {
+                            result.push(record.registration);
+                        }
+                    }
+                    Ok(result)
+                })
+            })?
+            .await??)
+    }
+}
+
+impl AuthStore {
+    /// A bearer in a URL proves possession but violates the R1 contract. Recognize only a
+    /// credential this gateway actually issued; never log, echo or persist the supplied URL.
+    pub async fn reject_url_credentials(&self, uri: &http::Uri) -> Result<bool> {
+        if uri.to_string().len() > 2048 {
+            return Err(Outcome::Malformed.into());
+        }
+        let parsed = url::Url::parse(&format!("https://gateway.invalid{uri}"))
+            .map_err(|_| Error::from(Outcome::Malformed))?;
+        let mut candidates = Vec::new();
+        for (_, value) in parsed.query_pairs() {
+            candidates.push(Zeroizing::new(value.into_owned()));
+        }
+        for value in parsed.path_segments().into_iter().flatten() {
+            // Path segments retain percent escapes; use the URL crate's adopted decoder.
+            let encoded = Zeroizing::new(format!("credential={value}"));
+            if let Some((_, decoded)) = url::form_urlencoded::parse(encoded.as_bytes()).next() {
+                candidates.push(Zeroizing::new(decoded.into_owned()));
+            }
+        }
+        let private = self.private.clone();
+        let principals = self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let mut principals = std::collections::BTreeSet::new();
+                    for candidate in candidates {
+                        let value = candidate.strip_prefix("Bearer ").unwrap_or(&candidate);
+                        if let Ok(bytes) = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()) {
+                            let bytes = Zeroizing::new(bytes);
+                            if let Some(record) = get_record(tx, &credential_key(&bytes))?
+                                && record.registration.signature_key.is_none()
+                            {
+                                principals.insert(record.registration.principal);
+                            }
+                        }
+                    }
+                    Ok(principals)
+                })
+            })?
+            .await??;
+        let found = !principals.is_empty();
+        for principal in principals {
+            let mut id = [0; 16];
+            rtk_sdk::services::crypto::rand_core::RngCore::fill_bytes(
+                &mut rtk_sdk::services::crypto::OsRng,
+                &mut id,
+            );
+            self.contract_violation(principal, RequestId::from_bytes(id), "credential-in-url")
+                .await?;
+        }
+        Ok(found)
+    }
+}

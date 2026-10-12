@@ -12,6 +12,12 @@ const MAX_LABEL_CHARS: usize = 256;
 /// label is quoted and Mermaid-escaped, including labels derived from untrusted display text.
 pub fn mermaid(report: &ExplainReport) -> Result<String, Error> {
     let value = serde_json::to_value(report).map_err(|_| Error(rtk_types::Outcome::Malformed))?;
+    metadata_mermaid(&value)
+}
+
+/// Render an executor's already authorized API metadata with the same local escaping and
+/// output bounds as the tier-1 report. The caller must never supply content or credentials.
+pub fn metadata_mermaid(value: &Value) -> Result<String, Error> {
     let mut output = String::from("flowchart TD\n");
     let mut next = 0;
     if !node(
@@ -19,7 +25,7 @@ pub fn mermaid(report: &ExplainReport) -> Result<String, Error> {
         &mut next,
         None,
         "explanation (edges contain metadata)",
-        &value,
+        value,
     ) {
         output.push_str(&format!(
             "  n{next}[\"Additional metadata omitted - see full JSON report\"]\n  n0 --- n{next}\n"

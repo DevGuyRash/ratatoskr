@@ -129,6 +129,9 @@ pub struct ServerConfig {
 pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
+    /// RCE-encoded principal KT entries installed by an operator before first service use.
+    #[serde(default)]
+    pub bootstrap_kt: Vec<PathBuf>,
 }
 
 /// The primary store.
@@ -552,6 +555,17 @@ transparency_report_cadence = "yearly"
         let config = BrokerConfig::parse(BASE).unwrap();
         assert_eq!(config.lease, LeaseConfig::Single);
         assert_eq!(config.limits, Limits::default());
+        assert!(config.state.bootstrap_kt.is_empty());
+    }
+
+    #[test]
+    fn parses_operator_bootstrap_kt_entries() {
+        let config = BrokerConfig::parse(&BASE.replace(
+            "dir = \"/tmp/rtk\"",
+            "dir = \"/tmp/rtk\"\nbootstrap_kt = [\"first.rce\"]",
+        ))
+        .unwrap();
+        assert_eq!(config.state.bootstrap_kt, vec![PathBuf::from("first.rce")]);
     }
 
     #[test]

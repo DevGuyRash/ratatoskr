@@ -1,0 +1,438 @@
+//! Operation dispatch for the local API.
+//!
+//! Each operation family has one module. The router is deliberately boring: it only selects a
+//! family and never makes a domain decision. A family maps its DTO to the SDK (when its slice is
+//! implemented), converts SDK outcomes through the shared daemon error boundary, and otherwise
+//! returns the exact `target-unavailable` seam named in the implementation report. Streaming
+//! operations reuse the API server's change feed; a family performs one authorized read per SSE
+//! wake and never owns an unbounded producer task. Ceremony operations are routed by the same
+//! family module, where proposal creation and confirmation remain separate typed steps.
+#![cfg(unix)]
+
+use crate::api::ApiCaller;
+use crate::{Error, Result, config::ConfigStore, endpoint::EndpointRuntime};
+use crate::{custody::CustodianPeer, process::ProcessRole};
+use rtk_api::{OperationId, Request};
+use rtk_types::{HasOutcome, Outcome};
+use serde_json::Value;
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::watch;
+
+pub mod call;
+pub mod config;
+pub mod daemon;
+pub mod device;
+pub mod diagnostics;
+pub mod gateway;
+pub mod governance;
+pub mod handle;
+pub mod integration;
+pub mod key;
+pub mod link;
+pub mod message;
+pub mod notification;
+mod notify;
+pub mod request;
+pub mod secret;
+pub mod space;
+pub mod thread;
+pub mod transfer;
+pub mod up;
+
+type JoinSession = (Arc<rtk_sdk::BrokerClient>, rtk_sdk::JoinDriver);
+
+/// Shared state made available to every family module.
+#[derive(Clone)]
+pub struct DispatchContext {
+    pub endpoint: Option<Arc<EndpointRuntime>>,
+    pub config: ConfigStore,
+    pub classes: rtk_api::dto::ClassReport,
+    pub running: Vec<rtk_api::dto::DaemonRole>,
+    pub peers: Vec<(ProcessRole, crate::supervisor::RoleHandle)>,
+    pub custodian: Option<CustodianPeer>,
+    pub state_dir: PathBuf,
+    pub embedded_broker: bool,
+    pub gateway: Arc<gateway::Manager>,
+    pub join_driver:
+        Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, JoinSession>>>,
+    pub changes: watch::Sender<u64>,
+    /// The daemon-owned registry is retained for the lifetime of the local API.  Keeping the
+    /// registry here lets operation code mint and revoke distinct agent credentials without
+    /// replacing the registry held by the transport.
+    pub tokens: rtk_ipc::TokenRegistry,
+    /// Per-agent endpoints and the bootstrap token's administration authority.
+    pub agents: crate::api::AgentDirectory,
+    /// Authenticated caller, retained for caller-owned staging and idempotency namespaces.
+    pub caller: Option<ApiCaller>,
+    pub lifecycle: daemon::Lifecycle,
+}
+
+impl DispatchContext {
+    pub async fn close_joins(&self) {
+        let drivers = std::mem::take(&mut *self.join_driver.lock().await);
+        for (_, (_, driver)) in drivers {
+            driver.close().await;
+        }
+    }
+    pub async fn resume_joins(&self) {
+        let Ok(endpoint) = self.endpoint() else {
+            return;
+        };
+        let mut drivers = self.join_driver.lock().await;
+        let client = endpoint.sequencer().await.ok();
+        if drivers.get(&endpoint.device()).is_some_and(|(bound, _)| {
+            client
+                .as_ref()
+                .is_some_and(|client| Arc::ptr_eq(bound, client))
+        }) {
+            return;
+        }
+        if let Some((_, driver)) = drivers.remove(&endpoint.device()) {
+            driver.close().await;
+        }
+        if let Some(client) = client {
+            let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), client.clone());
+            drivers.insert(endpoint.device(), (client, driver));
+        }
+    }
+    pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
+        self.lifecycle.require_endpoint()?;
+        for (_, peer) in &self.peers {
+            peer.check()?;
+        }
+        self.endpoint
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "endpoint assembly"))
+    }
+}
+
+pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value> {
+    crate::api::reported(operation, Outcome::TargetUnavailable, None, Some(reason))
+}
+
+pub fn domain(error: impl HasOutcome) -> Error {
+    Error::refused(error.outcome(), "daemon operation")
+}
+
+/// Route an exhaustive typed request to exactly one family module.
+pub async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    dispatch_with_caller(None, operation, request, context).await
+}
+
+/// Dispatch an authenticated request while retaining the caller identity at the daemon seam.
+/// The legacy three-argument wrapper above is kept for in-process callers that already perform
+/// their own authentication; the real local API executor uses this function.
+pub async fn dispatch_with_caller(
+    caller: Option<ApiCaller>,
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    if let Some(caller) = caller
+        && !context.tokens.is_active(caller.token)
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "local API token revoked",
+        ));
+    }
+    let context = if let Some(caller) = caller {
+        let mut scoped = (*context).clone();
+        scoped.caller = Some(caller);
+        if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+            scoped.endpoint = Some(endpoint);
+            scoped.state_dir = state_dir;
+            scoped.custodian = None;
+        } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "local API token has no agent binding",
+            ));
+        }
+        if matches!(
+            operation,
+            OperationId::ConfigSet
+                | OperationId::Install
+                | OperationId::DaemonStart
+                | OperationId::DaemonStop
+                | OperationId::GatewayStart
+                | OperationId::GatewayStop
+                | OperationId::DelegateCreate
+                | OperationId::DelegateRevoke
+        ) && context.agents.is_managed().await
+            && !context.agents.is_owner(caller.token).await
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "daemon administration",
+            ));
+        }
+        if let Some(frontend) = caller.frontend {
+            let arguments =
+                serde_json::to_value(&request).map_err(|_| Error::malformed("request"))?;
+            let mut spaces = std::collections::BTreeSet::new();
+            referenced_spaces(&arguments, &mut spaces);
+            let proposal = match &request {
+                Request::ProposalGet(input) => Some(input.proposal),
+                Request::Confirm(input) => Some(input.proposal),
+                _ => None,
+            };
+            if let Some(proposal) = proposal {
+                if let Some(record) = secret::find_proposal(&scoped.state_dir, proposal)? {
+                    if record.creator.principal != scoped.endpoint()?.principal() {
+                        return Err(Error::refused(
+                            Outcome::NotVisible,
+                            "secret activation principal",
+                        ));
+                    }
+                    spaces.insert(record.space);
+                } else {
+                    let pending = scoped
+                        .endpoint()?
+                        .endpoint()
+                        .proposal(proposal)
+                        .await
+                        .map_err(domain)?;
+                    let decision: rtk_sdk::TypedDecision =
+                        rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                    referenced_spaces(
+                        &serde_json::to_value(decision)
+                            .map_err(|_| Error::malformed("proposal decision"))?,
+                        &mut spaces,
+                    );
+                }
+            }
+            if matches!(
+                operation,
+                OperationId::SpaceList
+                    | OperationId::ThreadList
+                    | OperationId::MessageSearch
+                    | OperationId::Inbox
+                    | OperationId::InboxWatch
+                    | OperationId::RoleList
+                    | OperationId::GrantList
+                    | OperationId::LinkList
+                    | OperationId::SecretList
+                    | OperationId::WebhookList
+                    | OperationId::BridgeList
+                    | OperationId::NotifyList
+                    | OperationId::NoticeList
+            ) && spaces.is_empty()
+            {
+                spaces.extend(
+                    scoped
+                        .endpoint()?
+                        .endpoint()
+                        .spaces()
+                        .await
+                        .map_err(domain)?,
+                );
+            }
+            for space in spaces {
+                frontend.require_space(
+                    scoped
+                        .endpoint()?
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?
+                        .label,
+                )?;
+            }
+        }
+        Arc::new(scoped)
+    } else {
+        context
+    };
+    use OperationId::*;
+    if matches!(operation, ProposalGet | Confirm)
+        && let Some(answer) = secret::ceremony(operation, &request, context.clone()).await?
+    {
+        return Ok(answer);
+    }
+    if let Request::Confirm(input) = &request
+        && input.confirmation.is_some()
+    {
+        let endpoint = context.endpoint()?;
+        let proposal = endpoint
+            .endpoint()
+            .proposal(input.proposal)
+            .await
+            .map_err(domain)?;
+        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
+            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?
+        {
+            let confirmation = input
+                .confirmation
+                .as_ref()
+                .ok_or_else(|| Error::malformed("fork confirmation"))?
+                .decode()
+                .map_err(domain)?;
+            endpoint
+                .endpoint()
+                .approve_with_ceremony(input.proposal, confirmation)
+                .await
+                .map_err(domain)?;
+            if let Ok(client) = endpoint.sequencer().await {
+                endpoint
+                    .endpoint()
+                    .publish_space(&client, destination)
+                    .await
+                    .map_err(domain)?;
+                client.flush();
+            }
+            let info = endpoint
+                .endpoint()
+                .space_info(destination)
+                .await
+                .map_err(domain)?;
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            );
+        }
+    }
+    context.resume_joins().await;
+    if let Request::RequestGet(input) = &request
+        && let Some(value) = governance::join_read(&context, input).await?
+    {
+        return Ok(value);
+    }
+    let joins = context.clone();
+    let result = match operation {
+        ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
+        DaemonStart | DaemonStop | DaemonStatus | Install => {
+            daemon::dispatch(operation, request, context).await
+        }
+        Up => up::dispatch(operation, request, context).await,
+        DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
+            device::dispatch(operation, request, context).await
+        }
+        KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
+        HandleIssue | HandleRename | HandleResolve => {
+            handle::dispatch(operation, request, context).await
+        }
+        SpaceCreate
+        | SpaceList
+        | SpaceGet
+        | SpaceUpdate
+        | SpaceLeave
+        | SpaceInvite
+        | SpaceRemove
+        | SpaceFork
+        | SpacePolicySetEnvelope
+        | SpaceLegalHoldApply
+        | Dm
+        | TemplateList
+        | TemplateGet
+        | TemplateApply => space::dispatch(operation, request, context).await,
+        ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
+            thread::dispatch(operation, request, context).await
+        }
+        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
+        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend | NoticePost
+        | NoticeList | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke
+        | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+            Box::pin(message::dispatch(operation, request, context)).await
+        }
+        RequestSubmit | RequestGet | RequestCancel | RequestDispute | RequestResolve
+        | RequestRedrive | Claim | ClaimRenew | ClaimRelease | Result | Accept | Reconcile => {
+            request::dispatch(operation, request, context).await
+        }
+        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
+        | SecretPolicy | SecretRevoke | SecretReveal | Run => {
+            secret::dispatch(operation, request, context).await
+        }
+        RoleList
+        | RoleGet
+        | RoleCreate
+        | RoleEdit
+        | RoleReplaceAuthority
+        | GrantIssue
+        | GrantRevoke
+        | GrantList
+        | ConsentList
+        | ConsentNarrow
+        | ConsentLoosen
+        | ConsentReplace
+        | ConsentBridgeOptIn
+        | ConsentWithdraw
+        | ConsentAnswer
+        | ConsentDerivativeRelax
+        | ControllerGet
+        | ControllerChange
+        | ControllerVeto
+        | ControllerRevert
+        | Approve
+        | Confirm
+        | ProposalGet
+        | Join
+        | JoinApprove
+        | Andon
+        | Interrupt => governance::dispatch(operation, request, context).await,
+        LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
+        | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
+            gateway::dispatch(operation, request, context).await
+        }
+        WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
+        | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
+        | BridgeLink | BridgeConfirm | NotifyAdd | NotifyRemove | NotifyList | DirectorySearch => {
+            integration::dispatch(operation, request, context).await
+        }
+        CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
+        | CallSetSpeakingMode => call::dispatch(operation, request, context).await,
+        BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
+            transfer::dispatch(operation, request, context).await
+        }
+        StateRead | StateWrite | StateHistory | StateWatch => {
+            diagnostics::dispatch(operation, request, context).await
+        }
+        Evidence | Explain | Preflight | Rehearse | Pair => {
+            diagnostics::dispatch(operation, request, context).await
+        }
+    };
+    joins.resume_joins().await;
+    result
+}
+
+fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_types::SpaceId>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if matches!(name.as_str(), "space" | "space_id")
+                    && let Ok(space) = serde_json::from_value::<rtk_types::SpaceId>(value.clone())
+                {
+                    spaces.insert(space);
+                }
+                referenced_spaces(value, spaces);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                referenced_spaces(item, spaces);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
+    rtk_api::dto::SpaceView {
+        space: info.space,
+        name: info.name.clone(),
+        confidentiality: info.confidentiality,
+        discoverability: info.discoverability,
+        label: info.label,
+        policy_generation: info.policy_generation,
+        required_capabilities: Vec::new(),
+    }
+}

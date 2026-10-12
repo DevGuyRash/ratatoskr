@@ -51,18 +51,25 @@ pub(crate) fn hmac_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-pub(crate) struct Sha256Stream(Sha256);
+/// Incremental SHA-256 for bounded authenticated file transfers.
+pub struct Sha256Stream(Sha256);
 
 impl Sha256Stream {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Sha256Stream(Sha256::new())
     }
 
-    pub(crate) fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
 
-    pub(crate) fn finish(self) -> [u8; 32] {
+    pub fn finish(self) -> [u8; 32] {
         self.0.finalize().into()
+    }
+}
+
+impl Default for Sha256Stream {
+    fn default() -> Self {
+        Self::new()
     }
 }

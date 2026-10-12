@@ -1,0 +1,566 @@
+use super::*;
+use rtk_api::dto::{
+    BlobRequest, BlobStatus, BlobWriteRequest, BundleExportRequest, BundleImportRequest,
+    CompletedTransfer, Empty, TransferId,
+};
+use rtk_env::Clock;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const MAX_STAGED: u64 = 256 * 1024 * 1024;
+const MAX_TRANSFERS: usize = 256;
+const MAX_NAMESPACE_BYTES: u64 = MAX_STAGED;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TransferMeta {
+    size: u64,
+    complete: bool,
+    created_at: rtk_types::Timestamp,
+}
+
+fn created_at() -> rtk_types::Timestamp {
+    rtk_env::SystemClock.now()
+}
+
+fn hex(id: TransferId) -> String {
+    id.0.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn namespace(context: &DispatchContext) -> Result<PathBuf> {
+    let digest = crate::api::TRANSFER_SCOPE
+        .try_with(|scope| *scope)
+        .map_err(|_| Error::refused(Outcome::TargetUnavailable, "authenticated transfer caller"))?;
+    let owner: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(context.state_dir.join("transfers").join(owner))
+}
+
+fn paths(context: &DispatchContext, id: TransferId) -> Result<(PathBuf, PathBuf)> {
+    let dir = namespace(context)?.join(hex(id));
+    Ok((dir.join("data"), dir.join("meta")))
+}
+
+async fn load_meta(context: &DispatchContext, id: TransferId) -> Result<Option<TransferMeta>> {
+    let (_, meta) = paths(context, id)?;
+    match tokio::fs::read(meta).await {
+        Ok(bytes) => {
+            let value: TransferMeta = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::malformed("transfer metadata"))?;
+            if value.size > MAX_STAGED {
+                return Err(Error::malformed("transfer metadata size"));
+            }
+            if value
+                .created_at
+                .saturating_add(rtk_types::DurationMs::from_days(1))
+                <= created_at()
+            {
+                let (data, _) = paths(context, id)?;
+                if let Some(directory) = data.parent() {
+                    tokio::fs::remove_dir_all(directory).await?;
+                }
+                return Ok(None);
+            }
+            Ok(Some(value))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn write_meta(context: &DispatchContext, id: TransferId, value: &TransferMeta) -> Result<()> {
+    let (data, meta) = paths(context, id)?;
+    let dir = data
+        .parent()
+        .ok_or_else(|| Error::malformed("transfer path"))?;
+    tokio::fs::create_dir_all(dir).await?;
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::malformed("transfer metadata"))?;
+    let temporary = meta.with_extension("partial");
+    tokio::fs::write(&temporary, bytes).await?;
+    tokio::fs::rename(temporary, meta).await?;
+    Ok(())
+}
+
+fn transfer_bound() -> Error {
+    Error::refused(
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::BundleMaxSize,
+        },
+        "staged transfer quota",
+    )
+}
+
+async fn sweep(root: &Path, now: rtk_types::Timestamp) -> Result<()> {
+    let mut owners = tokio::fs::read_dir(root).await?;
+    while let Some(owner) = owners.next_entry().await? {
+        if !owner.file_type().await?.is_dir() {
+            continue;
+        }
+        let mut uploads = tokio::fs::read_dir(owner.path()).await?;
+        while let Some(upload) = uploads.next_entry().await? {
+            if !upload.file_type().await?.is_dir() {
+                continue;
+            }
+            let at = match tokio::fs::read(upload.path().join("meta")).await {
+                Ok(bytes) => {
+                    serde_json::from_slice::<TransferMeta>(&bytes)
+                        .map_err(|_| Error::malformed("transfer metadata"))?
+                        .created_at
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // An interrupted first write may leave a directory without metadata.
+                    let modified = upload.metadata().await?.modified()?;
+                    let millis = modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| Error::malformed("transfer timestamp"))?
+                        .as_millis();
+                    rtk_types::Timestamp::from_millis(
+                        u64::try_from(millis)
+                            .map_err(|_| Error::malformed("transfer timestamp"))?,
+                    )
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if at.saturating_add(rtk_types::DurationMs::from_days(1)) <= now {
+                tokio::fs::remove_dir_all(upload.path()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn quota(context: &DispatchContext, added_count: usize, added_bytes: u64) -> Result<()> {
+    let mut uploads = tokio::fs::read_dir(namespace(context)?).await?;
+    let mut count = added_count;
+    let mut bytes = added_bytes;
+    while let Some(upload) = uploads.next_entry().await? {
+        if !upload.file_type().await?.is_dir() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        match tokio::fs::metadata(upload.path().join("data")).await {
+            Ok(data) => bytes = bytes.saturating_add(data.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if count > MAX_TRANSFERS {
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "staged transfer count quota",
+        ));
+    }
+    if bytes > MAX_NAMESPACE_BYTES {
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "staged transfer byte quota",
+        ));
+    }
+    Ok(())
+}
+
+async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::refused(Outcome::NotFound, "transfer")
+        } else {
+            Error::from(error)
+        }
+    })?;
+    let end = offset
+        .checked_add(length as u64)
+        .ok_or_else(|| Error::malformed("transfer range"))?;
+    if end > file.metadata().await?.len() {
+        return Err(Error::refused(Outcome::NotFound, "transfer range"));
+    }
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut bytes = vec![0; length as usize];
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    if request.operation() != operation {
+        return Err(Error::malformed("transfer operation mismatch"));
+    }
+    // Contiguous offsets and the data/metadata commit form one operation. In particular,
+    // concurrent API connections must not both append at the same committed offset.
+    static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _operation = TRANSFERS.lock().await;
+    let owner = namespace(&context)?;
+    let directory = context.state_dir.join("transfers");
+    tokio::fs::create_dir_all(&directory).await?;
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
+    sweep(&directory, created_at()).await?;
+    tokio::fs::create_dir_all(&owner).await?;
+    tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
+    match (operation, request) {
+        (OperationId::BlobWrite, Request::BlobWrite(input)) => {
+            write(operation, input, &context).await
+        }
+        (OperationId::BlobRead, Request::BlobRead(input)) => read(operation, input, &context).await,
+        (OperationId::BlobRemove, Request::BlobRemove(input)) => {
+            remove(operation, input, &context).await
+        }
+        (OperationId::BundleExport, Request::BundleExport(input)) => {
+            export(operation, input, &context).await
+        }
+        (OperationId::BundleImport, Request::BundleImport(input)) => {
+            import(operation, input, &context).await
+        }
+        _ => Err(Error::malformed("transfer operation mismatch")),
+    }
+}
+
+async fn write(
+    operation: OperationId,
+    input: BlobWriteRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    if input.data.is_empty() && !input.complete {
+        return Err(Error::malformed("empty transfer chunk"));
+    }
+    let (data, _) = paths(context, input.upload)?;
+    let current = load_meta(context, input.upload).await?;
+    if current.is_none() && input.offset != 0 {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    }
+    let new_transfer = current.is_none();
+    let mut meta = current.unwrap_or(TransferMeta {
+        size: 0,
+        complete: false,
+        created_at: created_at(),
+    });
+    if meta.complete {
+        let end = input.offset.checked_add(input.data.len() as u64);
+        if end.is_some_and(|end| end <= meta.size)
+            && read_range(
+                &data,
+                input.offset,
+                u32::try_from(input.data.len()).map_err(|_| Error::malformed("transfer chunk"))?,
+            )
+            .await?
+                == input.data
+        {
+            return crate::api::completed(
+                operation,
+                BlobStatus {
+                    upload: input.upload,
+                    size: meta.size,
+                    complete: true,
+                },
+            );
+        }
+        return Err(Error::refused(Outcome::CasConflict, "completed transfer"));
+    }
+    if input.offset != meta.size {
+        if input.offset < meta.size {
+            let length =
+                u32::try_from(input.data.len()).map_err(|_| Error::malformed("transfer chunk"))?;
+            let existing = read_range(&data, input.offset, length).await?;
+            if existing == input.data {
+                return crate::api::completed(
+                    operation,
+                    BlobStatus {
+                        upload: input.upload,
+                        size: meta.size,
+                        complete: false,
+                    },
+                );
+            }
+        }
+        return Err(Error::refused(
+            Outcome::CasConflict,
+            "non-contiguous transfer offset",
+        ));
+    }
+    let new_size = meta
+        .size
+        .checked_add(input.data.len() as u64)
+        .ok_or_else(transfer_bound)?;
+    if new_size > MAX_STAGED {
+        return Err(transfer_bound());
+    }
+    quota(context, usize::from(new_transfer), input.data.len() as u64).await?;
+    let dir = data
+        .parent()
+        .ok_or_else(|| Error::malformed("transfer path"))?;
+    tokio::fs::create_dir_all(dir).await?;
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&data)
+        .await?;
+    // A crash after the data fsync and before metadata replacement may leave an uncommitted
+    // suffix. The last committed metadata is authoritative when the caller resumes.
+    file.set_len(meta.size).await?;
+    use tokio::io::AsyncSeekExt;
+    file.seek(std::io::SeekFrom::Start(meta.size)).await?;
+    file.write_all(&input.data).await?;
+    file.sync_all().await?;
+    meta.size = new_size;
+    meta.complete = input.complete;
+    write_meta(context, input.upload, &meta).await?;
+    crate::api::completed(
+        operation,
+        BlobStatus {
+            upload: input.upload,
+            size: meta.size,
+            complete: meta.complete,
+        },
+    )
+}
+
+async fn read(
+    operation: OperationId,
+    input: rtk_api::dto::BlobReadRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let Some(meta) = load_meta(context, input.upload).await? else {
+        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    };
+    if !meta.complete {
+        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
+    }
+    let (data, _) = paths(context, input.upload)?;
+    let bytes = read_range(&data, input.offset, input.length).await?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::AttachmentChunk {
+            offset: input.offset,
+            complete: input.offset + bytes.len() as u64 == meta.size,
+            data: bytes,
+        },
+    )
+}
+
+async fn remove(
+    operation: OperationId,
+    input: BlobRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let (data, _) = paths(context, input.upload)?;
+    let Some(parent) = data.parent() else {
+        return Err(Error::malformed("transfer path"));
+    };
+    match tokio::fs::remove_dir_all(parent).await {
+        Ok(()) => crate::api::completed(operation, Empty {}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::refused(Outcome::NotFound, "transfer"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn export(
+    operation: OperationId,
+    input: BundleExportRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    if input.spaces.is_empty() {
+        return Err(Error::malformed("bundle spaces"));
+    }
+    let endpoint = context.endpoint()?;
+    let mut completed = Vec::new();
+    for (space_index, space) in input.spaces.into_iter().enumerate() {
+        let files: Vec<Vec<u8>> = if input.qr {
+            endpoint
+                .endpoint()
+                .export_qr_with_options(
+                    space,
+                    input.after.unwrap_or(rtk_types::Seq(0)),
+                    input.include_outbox,
+                )
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            endpoint
+                .endpoint()
+                .export_bundle_with_options(
+                    space,
+                    input.after.unwrap_or(rtk_types::Seq(0)),
+                    rtk_proto::MAX_BUNDLE_LEN,
+                    rtk_proto::MAX_BUNDLE_ITEMS,
+                    input.include_outbox,
+                )
+                .await
+                .map_err(domain)?
+        };
+        for (file_index, bytes) in files.into_iter().enumerate() {
+            let digest = rtk_crypto::sha256(
+                &[
+                    b"rtkd.transfer".as_slice(),
+                    space.as_bytes(),
+                    &(space_index as u64).to_be_bytes(),
+                    &(file_index as u64).to_be_bytes(),
+                    &bytes,
+                ]
+                .concat(),
+            );
+            let id = TransferId(
+                digest[..16]
+                    .try_into()
+                    .map_err(|_| Error::malformed("transfer id"))?,
+            );
+            let (data, _) = paths(context, id)?;
+            quota(
+                context,
+                usize::from(load_meta(context, id).await?.is_none()),
+                bytes.len() as u64,
+            )
+            .await?;
+            let dir = data
+                .parent()
+                .ok_or_else(|| Error::malformed("transfer path"))?;
+            tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::write(&data, &bytes).await?;
+            write_meta(
+                context,
+                id,
+                &TransferMeta {
+                    size: bytes.len() as u64,
+                    complete: true,
+                    created_at: created_at(),
+                },
+            )
+            .await?;
+            completed.push(CompletedTransfer {
+                upload: id,
+                size: bytes.len() as u64,
+                complete: true,
+            });
+        }
+    }
+    crate::api::completed(operation, completed)
+}
+
+async fn import(
+    operation: OperationId,
+    input: BundleImportRequest,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let mut qr = None;
+    let mut qr_failed = false;
+    let mut qr_started = None;
+    let mut qr_uploads = Vec::new();
+    let mut result = rtk_api::dto::BundleResult {
+        accepted: 0,
+        history: 0,
+        rejected: 0,
+        outcomes: Vec::new(),
+    };
+    let mut staged = Vec::new();
+    for upload in input.uploads {
+        staged.push((upload, load_meta(context, upload).await?));
+    }
+    let now = created_at();
+    for (upload, meta) in &staged {
+        let Some(meta) = meta else {
+            result.rejected += 1;
+            result.outcomes.push(Outcome::NotFound);
+            continue;
+        };
+        if !meta.complete {
+            result.rejected += 1;
+            result.outcomes.push(Outcome::PolicyDenied);
+            continue;
+        }
+        let (data, _) = paths(context, *upload)?;
+        let bytes = tokio::fs::read(data).await?;
+        match endpoint.endpoint().import_bundle(bytes.clone()).await {
+            Ok(report) => merge_import(&mut result, report),
+            Err(error) if error.outcome() == Outcome::Malformed => {
+                let part = match rtk_proto::QrPart::decode(&bytes) {
+                    Ok(part) => part,
+                    Err(error) => {
+                        result.rejected += 1;
+                        result.outcomes.push(rtk_types::HasOutcome::outcome(&error));
+                        continue;
+                    }
+                };
+                qr_uploads.push(*upload);
+                if qr_failed {
+                    continue;
+                }
+                let started = qr_started.get_or_insert(meta.created_at);
+                let assembly =
+                    qr.get_or_insert_with(|| rtk_proto::QrReassembly::start(&part, *started));
+                match assembly.add(&part, now) {
+                    Ok(Some(bundle)) => {
+                        qr = None;
+                        match endpoint.endpoint().import_bundle(bundle).await {
+                            Ok(report) => merge_import(&mut result, report),
+                            Err(error) => {
+                                result.rejected += 1;
+                                result.outcomes.push(error.outcome());
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        qr = None;
+                        qr_failed = true;
+                        result.rejected += 1;
+                        result.outcomes.push(rtk_types::HasOutcome::outcome(&error));
+                    }
+                }
+            }
+            Err(error) => {
+                result.rejected += 1;
+                result.outcomes.push(error.outcome());
+            }
+        }
+    }
+    let qr_timed_out = qr_started.is_some_and(|started| {
+        now.saturating_since(started) > rtk_types::defaults::BUNDLE_REASSEMBLY_TIMEOUT
+    });
+    if qr.is_some() {
+        result.rejected += 1;
+        result.outcomes.push(if qr_timed_out {
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleReassemblyTimeout,
+            }
+        } else {
+            Outcome::Malformed
+        });
+    }
+    if qr_timed_out {
+        for upload in qr_uploads {
+            let (data, _) = paths(context, upload)?;
+            if let Some(directory) = data.parent() {
+                match tokio::fs::remove_dir_all(directory).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    crate::api::completed(operation, result)
+}
+
+fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {
+    for item in report.items {
+        match item.outcome {
+            None => result.accepted += 1,
+            Some(outcome @ (Outcome::BundleStale | Outcome::OfflineStale)) => {
+                result.history += 1;
+                result.outcomes.push(outcome);
+            }
+            Some(outcome) => {
+                result.rejected += 1;
+                result.outcomes.push(outcome);
+            }
+        }
+    }
+}

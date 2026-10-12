@@ -32,6 +32,41 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OutboxId(pub [u8; 16]);
 
+#[derive(Serialize, Deserialize)]
+struct Submission {
+    intent: [u8; 32],
+    outbox: OutboxId,
+}
+
+/// Atomically bind a surface retry key to the original outbox entry. The surface hashes its
+/// complete canonical intent, so a changed retry cannot silently reuse the first message.
+pub(crate) fn submit_idempotent(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    key: RequestId,
+    intent: [u8; 32],
+    submit: impl FnOnce(&mut Ctx<'_>) -> Result<OutboxId>,
+) -> Result<OutboxId> {
+    let mut at = ctx.inner.device.as_bytes().to_vec();
+    at.extend_from_slice(space.as_bytes());
+    at.extend_from_slice(key.as_bytes());
+    const SUBMISSIONS: &str = "surface-submission";
+    if let Some(previous) = ctx.tx.get::<Submission>(SUBMISSIONS, &at)? {
+        if previous.intent != intent {
+            return Err(Outcome::CasConflict.into());
+        }
+        let entry = load(ctx.tx, previous.outbox)?.ok_or(SdkError::Invalid("submission outbox"))?;
+        if let EntryState::Failed(outcome) = entry.state {
+            return Err(outcome.into());
+        }
+        return Ok(previous.outbox);
+    }
+    let outbox = submit(ctx)?;
+    ctx.tx
+        .put(SUBMISSIONS, &at, &Submission { intent, outbox })?;
+    Ok(outbox)
+}
+
 impl OutboxId {
     pub(crate) fn key(&self) -> IdempotencyKey {
         IdempotencyKey(self.0)
@@ -337,6 +372,9 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
 pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    if let Some(id) = crate::delegate::before(ctx, &compose)? {
+        return Ok(id);
+    }
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
@@ -351,7 +389,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         .burn
         .clone()
         .unwrap_or_else(|| record.policy.default_burn.clone());
-    rtk_retention::policy::check_send(&record.policy.envelope()?, &burn_class, ctx.now)?;
+    crate::space_management::check_send(&record, &burn_class)?;
+    rtk_retention::policy::check_send(
+        &crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?,
+        &burn_class,
+        ctx.now,
+    )?;
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
@@ -374,6 +417,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
         }
     }
     let id = OutboxId(ctx.random());
+    let delegated_capability = crate::delegate::record(ctx, &compose, id)?;
     let franking = FrankingKey::generate(&mut *ctx.rng);
     let mut request = compose.request;
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
@@ -462,7 +506,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
             .burn
             .unwrap_or_else(|| record.policy.default_burn.clone()),
         effect_class,
-        capability_ref: capability,
+        capability_ref: delegated_capability.or(capability),
     };
     let entry = OutboxEntry {
         id,
@@ -532,6 +576,10 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 }
 
 fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> bool {
+    if matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == crate::space_management::LEAVE_CONTROL)
+    {
+        return true;
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::rejoin::READMISSION_CONTROL
     {
@@ -560,6 +608,9 @@ fn held_by_pre_send(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
 
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
+    if crate::delegate::recheck_queued(ctx, &record, entry).is_err() {
+        return Ok(SendGate::Refused);
+    }
     if let Some(right) = space::post_right(&entry.meta.kind)
         && !record.policy.holds(ctx.principal()?, right)
     {
@@ -650,11 +701,16 @@ pub(crate) fn commit_header(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Resu
         wake_targets: BTreeSet::new(),
         budget_claim: None,
         burn_class: HeaderBurnClass::default(),
-        retention_class: record.policy.retention_class(),
+        retention_class: crate::space_management::thread_envelope(
+            ctx.tx,
+            record,
+            record.main_thread,
+        )?
+        .retention,
         effect_class: None,
         idempotency_key: IdempotencyKey(ctx.random()),
         content_commitment: ContentCommitment([0; 32]),
-        policy_generation: record.policy.generation,
+        policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: None,
         prev_link: record.chain_link,
     };
@@ -814,11 +870,12 @@ fn prepare_entry(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: record.policy.retention_class(),
+        retention_class: crate::space_management::thread_envelope(ctx.tx, record, meta.thread)?
+            .retention,
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
         content_commitment: ContentCommitment([0; 32]),
-        policy_generation: record.policy.generation,
+        policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: meta.capability_ref.clone(),
         prev_link: record.chain_link,
     };
@@ -926,13 +983,37 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
     }
     let mut out = Vec::new();
     for space in space::all(ctx.tx)? {
+        crate::space_management::queue_self_removes(ctx, space.space)?;
         erase(ctx, space.space)?;
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
-        if !record.is_operational() {
+        if !record.is_operational() && record.state != space::SpaceState::Leaving {
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if let Some(entry) = &next
+            && let Some(carrier) = ctx
+                .tx
+                .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?
+            && !load(ctx.tx, carrier)?
+                .is_some_and(|entry| matches!(entry.state, EntryState::Accepted { .. }))
+        {
+            continue;
+        }
+        if record.state == space::SpaceState::Leaving {
+            let leave = ctx.tx.get::<OutboxId>(
+                "outgoing-space-leave",
+                &rtk_codec::to_vec(&(space.space, ctx.principal()?))?,
+            )?;
+            if next.as_ref().is_none_or(|entry| Some(entry.id) != leave) {
+                continue;
+            }
+        }
+        if let Some(entry) = &next
+            && crate::space_management::native_commit(ctx.tx, entry.id)?
+        {
+            continue;
+        }
         if let Some(entry) = &next
             && ctx.tx.exists("derived-burn-pending", &entry.id.0)?
         {
@@ -985,6 +1066,23 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
     Ok(out)
 }
 
+pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            unlink_refused(ctx, &entry)?;
+            if matches!(entry.kind, EntryKind::Commit(_)) {
+                crate::space::commit_refused(ctx, &entry)?;
+            }
+            entry.state = EntryState::Failed(Outcome::PolicyDenied);
+            store(ctx.tx, &entry)?;
+        }
+    }
+    Ok(())
+}
+
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
 /// sender chain steps back over it, and every later prepared entry is linked again behind the
 /// last sequenced one. A later commit cannot be relinked (its MLS commit binds its header): it is
@@ -1033,6 +1131,22 @@ impl Endpoint {
     /// [`BrokerClient`](crate::BrokerClient) sends it.
     pub async fn send(&self, compose: Compose) -> Result<OutboxId> {
         self.run_changed(move |ctx| queue(ctx, compose)).await
+    }
+
+    /// Queue a caller-authored message once, including across daemon restarts. `intent` is the
+    /// digest of the complete canonical surface request, including all options and its operation
+    /// name. Reusing `key` in this device and space with another intent returns `cas-conflict`.
+    /// This maps caller retries onto the SDK outbox's immutable wire idempotency key.
+    pub async fn send_idempotent(
+        &self,
+        compose: Compose,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            submit_idempotent(ctx, compose.space, key, intent, |ctx| queue(ctx, compose))
+        })
+        .await
     }
 
     /// Where an outbox entry stands.

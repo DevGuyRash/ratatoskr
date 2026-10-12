@@ -30,7 +30,7 @@ pgp = { workspace = true, optional = true }
 [features]
 default = []
 opaque = ["rtk-crypto/opaque"]
-openpgp = ["rtk-crypto/openpgp", "dep:pgp"]
+openpgp = ["rtk-identity/openpgp", "rtk-crypto/openpgp", "dep:pgp"]
 
 [dev-dependencies]
 ct-merkle.workspace = true

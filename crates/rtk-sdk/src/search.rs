@@ -52,6 +52,18 @@ impl Endpoint {
         query: String,
         limit: usize,
     ) -> Result<Vec<MessageRef>> {
+        self.search_after(space, query, None, limit).await
+    }
+
+    /// Continue an authorized local search strictly after a sequenced message. Burn and read
+    /// gates run again on every page; the cursor conveys no access to content.
+    pub async fn search_after(
+        &self,
+        space: SpaceId,
+        query: String,
+        after: Option<rtk_types::Seq>,
+        limit: usize,
+    ) -> Result<Vec<MessageRef>> {
         if query.len() > 1024 {
             return Err(Outcome::Malformed.into());
         }
@@ -72,7 +84,11 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::Malformed))?
                 .to_vec();
             prefix.extend_from_slice(space.as_bytes());
-            let mut after = None;
+            let mut after = after.map(|seq| {
+                let mut cursor = prefix.clone();
+                cursor.extend_from_slice(&seq.0.to_be_bytes());
+                cursor
+            });
             let mut found = Vec::new();
             loop {
                 let page =

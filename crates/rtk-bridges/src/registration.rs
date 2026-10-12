@@ -1,0 +1,419 @@
+//! Attach/remove are journal-first. The assembler supplies evaluated policy and a sequenced
+//! declaration publisher; neither author consent nor delivery authority is cached here.
+use crate::error::{malformed, mapped};
+use crate::notice::OptIns;
+use crate::platform::{Milestones, Stage};
+use crate::store::{BridgeStore, check_id, key};
+use crate::{Error, Platform, Result};
+use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+use rtk_proto::{AuthorityEvent, BridgeMode, ControlPayload, RegistrationKind};
+use rtk_types::{
+    DeviceId, Generation, Outcome, PrincipalId, RegistrationId, SecretHandleId, SpaceId, Timestamp,
+};
+use rtk_webhooks::registration::RegistrationJournal;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+
+pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cadence {
+    Immediate,
+    Hourly,
+    Daily,
+}
+impl Cadence {
+    pub fn interval(self) -> rtk_types::DurationMs {
+        match self {
+            Self::Immediate => rtk_types::DurationMs::ZERO,
+            Self::Hourly => rtk_types::DurationMs::from_hours(1),
+            Self::Daily => rtk_types::DurationMs::from_days(1),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DigestChoice {
+    EveryMessage,
+    MentionsAndReplies,
+    Summary,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    Notify {
+        opt_ins: OptIns,
+        cadence: Cadence,
+        choice: DigestChoice,
+    },
+    Mirror,
+    RelaySealed,
+}
+impl Mode {
+    pub fn wire(&self) -> BridgeMode {
+        match self {
+            Self::Notify { .. } => BridgeMode::Notify,
+            Self::Mirror => BridgeMode::Mirror,
+            Self::RelaySealed => BridgeMode::RelaySealed,
+        }
+    }
+}
+/// Credential handles and local recipient IDs only; no token or password fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub id: RegistrationId,
+    pub generation: Generation,
+    pub space: SpaceId,
+    pub registrant: PrincipalId,
+    pub device: DeviceId,
+    pub platform: Platform,
+    pub mode: Mode,
+    pub credential: Option<SecretHandleId>,
+    /// Human-readable workspace/repository name for the plaintext-destination declaration.
+    #[serde(default)]
+    pub destination_name: String,
+    /// Stable provider workspace/repository ID used to scope authenticated events.
+    pub namespace: String,
+    pub target: String,
+    pub placement: Placement,
+    pub expires: Timestamp,
+}
+/// Sequenced member-visible declaration. Local platform credential handles are deliberately
+/// absent; they belong only to the endpoint/custodian configuration, never the space feed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Declaration {
+    pub registration: RegistrationId,
+    pub generation: Generation,
+    pub space: SpaceId,
+    pub registrant: PrincipalId,
+    pub device: DeviceId,
+    pub destination: Destination,
+    pub expires: Timestamp,
+    pub approval_text: String,
+}
+impl Config {
+    pub fn approval_text(&self) -> String {
+        match self.mode {
+            Mode::Notify { .. } => format!(
+                "Activity of this space is reported to {} for 1 member (notify).",
+                self.platform.display_name()
+            ),
+            Mode::Mirror => format!("{}: {MIRROR_APPROVAL}", self.platform.display_name()),
+            Mode::RelaySealed => format!(
+                "{} Visible to mail providers: {}.",
+                RELAY_LABEL, UNPROTECTED_FIELDS
+            ),
+        }
+    }
+}
+pub const RELAY_LABEL: &str =
+    "encrypted from the bridge to your key; the bridge operator can read it,";
+pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
+/// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
+pub struct RegistrationChecks {
+    pub caller: PrincipalId,
+    pub authority: core::result::Result<(), Outcome>,
+    pub space_policy: core::result::Result<(), Outcome>,
+    pub approval: core::result::Result<(), Outcome>,
+    /// Exact wording bound by the evaluated standing-scope approval (mirror/relay only).
+    pub approved_text: Option<String>,
+    pub locked: bool,
+    pub private_repository: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Stored {
+    config: Config,
+    removed: bool,
+}
+#[derive(Clone)]
+pub struct Registration {
+    pub(crate) config: Config,
+    pub(crate) store: BridgeStore,
+    lock: Arc<RwLock<bool>>,
+    ingest: Arc<tokio::sync::Mutex<()>>,
+}
+impl Registration {
+    pub async fn create(
+        config: Config,
+        checks: RegistrationChecks,
+        milestones: &Milestones,
+        store: BridgeStore,
+        journal: &impl RegistrationJournal,
+        now: Timestamp,
+    ) -> Result<Self> {
+        config.platform.require(config.credential)?;
+        checks.authority.map_err(Error)?;
+        checks.space_policy.map_err(Error)?;
+        check_id(&config.namespace)?;
+        check_id(&config.target)?;
+        check_id(&config.destination_name)?;
+        if config.expires <= now {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let notify = matches!(config.mode, Mode::Notify { .. });
+        if checks.caller != config.registrant {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !notify {
+            checks.approval.map_err(Error)?;
+            if checks.approved_text.as_deref() != Some(config.approval_text().as_str()) {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            if checks.locked || (config.platform == Platform::Github && !checks.private_repository)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        if !milestones.has(
+            config.platform,
+            if notify {
+                Stage::NotifyEgress
+            } else {
+                Stage::IngestMirror
+            },
+        ) {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        if matches!(config.mode, Mode::RelaySealed)
+            && (config.platform != Platform::Email || !cfg!(feature = "openpgp"))
+        {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        let lock = store.gate(config.id, false)?;
+        let ingest = store.ingest_gate(config.id)?;
+        let reg = Self {
+            config,
+            store,
+            lock,
+            ingest,
+        };
+        if reg.store.get::<Stored>(reg.key()?).await?.is_some() {
+            return Err(Outcome::CasConflict.into());
+        }
+        // Publishing is the assembler's journal-first authority + sealed egress declaration
+        // operation. A failure never makes the local registration usable.
+        journal
+            .declare(&ControlPayload::Domain {
+                name: "rtk-bridges.registration".into(),
+                body: rtk_codec::to_vec(&reg.declaration()?).map_err(malformed)?,
+            })
+            .await
+            .map_err(mapped)?;
+        reg.store
+            .put(
+                reg.key()?,
+                Stored {
+                    config: reg.config.clone(),
+                    removed: false,
+                },
+            )
+            .await?;
+        Ok(reg)
+    }
+    fn key(&self) -> Result<Vec<u8>> {
+        key("registration", &self.config.id)
+    }
+    /// Reconstruct only from this private store after replaying the independent authority feed.
+    pub async fn open(store: BridgeStore, id: RegistrationId) -> Result<Self> {
+        let s: Stored = store
+            .get(key("registration", &id)?)
+            .await?
+            .ok_or(Error(Outcome::NotFound))?;
+        let lock = store.gate(s.config.id, s.removed)?;
+        let ingest = store.ingest_gate(s.config.id)?;
+        Ok(Self {
+            config: s.config,
+            store,
+            lock,
+            ingest,
+        })
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn declaration(&self) -> Result<Declaration> {
+        Ok(Declaration {
+            registration: self.config.id,
+            generation: self.config.generation,
+            space: self.config.space,
+            registrant: self.config.registrant,
+            device: self.config.device,
+            destination: self.destination()?,
+            expires: self.config.expires,
+            approval_text: self.config.approval_text(),
+        })
+    }
+    pub fn destination(&self) -> Result<Destination> {
+        let kind = match self.config.mode {
+            Mode::Notify { opt_ins, .. } => {
+                let mut events = [
+                    "new-message",
+                    "new-member",
+                    "request",
+                    "decision-pending",
+                    "digest",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>();
+                if opt_ins.mention {
+                    events.insert("mention".into());
+                }
+                if opt_ins.reply {
+                    events.insert("reply".into());
+                }
+                DestinationKind::Notify {
+                    platform: self.config.platform.name().into(),
+                    event_types: events,
+                }
+            }
+            _ => DestinationKind::Bridge {
+                platform: self.config.platform.name().into(),
+                mode: self.config.mode.wire(),
+            },
+        };
+        let mut d = Destination {
+            id: DestinationId([0; 16]),
+            name: if self.config.destination_name.is_empty() {
+                self.config.namespace.clone()
+            } else {
+                self.config.destination_name.clone()
+            },
+            kind,
+            placement: self.config.placement.clone(),
+        };
+        d.id = d.expected_id().map_err(mapped)?;
+        Ok(d)
+    }
+    /// A read permit covers the last authorization check through the end of network I/O.
+    /// Detach waits for already admitted calls and prevents queued callers from starting.
+    pub(crate) async fn admit(&self, now: Timestamp) -> Result<OwnedRwLockReadGuard<bool>> {
+        let lock = self.lock.clone().read_owned().await;
+        self.require_live(*lock, now).await?;
+        Ok(lock)
+    }
+    /// Serialize receipt creation without excluding outbound calls. Attachment metadata is
+    /// randomized, so a retry must observe the first SDK receipt before preparing it again.
+    pub(crate) async fn admit_ingest(
+        &self,
+        now: Timestamp,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let ingest = self.ingest.clone().lock_owned().await;
+        // Validate liveness while holding the read lock, then release it before any
+        // attachment/network work. A concurrent authority removal must not be blocked;
+        // callers re-check immediately before committing the SDK handoff.
+        self.admit(now).await?;
+        Ok(ingest)
+    }
+    async fn require_live(&self, removed: bool, now: Timestamp) -> Result<()> {
+        let stored: Stored = self
+            .store
+            .get(self.key()?)
+            .await?
+            .ok_or(Error(Outcome::NotFound))?;
+        if removed || stored.removed || stored.config != self.config || now >= self.config.expires {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+    pub async fn remove(&self, journal: &impl RegistrationJournal) -> Result<()> {
+        let mut removed = self.lock.write().await;
+        let kind = if matches!(self.config.mode, Mode::Notify { .. }) {
+            RegistrationKind::Notify
+        } else {
+            RegistrationKind::Bridge
+        };
+        journal
+            .remove(&AuthorityEvent::RegistrationRemoved {
+                space: self.config.space,
+                registration: self.config.id,
+                kind,
+            })
+            .await
+            .map_err(mapped)?;
+        *removed = true;
+        self.store
+            .put(
+                self.key()?,
+                Stored {
+                    config: self.config.clone(),
+                    removed: true,
+                },
+            )
+            .await
+    }
+    /// Feed removals/revocations are applied before the daemon releases queued work.
+    pub async fn apply_authority(&self, event: &AuthorityEvent) -> Result<()> {
+        let removes = match event {
+            AuthorityEvent::RegistrationRemoved {
+                registration,
+                space,
+                kind,
+            } => {
+                *registration == self.config.id
+                    && *space == self.config.space
+                    && *kind
+                        == if matches!(self.config.mode, Mode::Notify { .. }) {
+                            RegistrationKind::Notify
+                        } else {
+                            RegistrationKind::Bridge
+                        }
+            }
+            AuthorityEvent::DeviceRemoval { principal, device } => {
+                *principal == self.config.registrant && *device == self.config.device
+            }
+            AuthorityEvent::Revocation { target, .. } => match target {
+                rtk_proto::RevocationTarget::Principal(p) => *p == self.config.registrant,
+                rtk_proto::RevocationTarget::Device { principal, device } => {
+                    *principal == self.config.registrant && *device == self.config.device
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if removes {
+            let mut removed = self.lock.write().await;
+            *removed = true;
+            self.store
+                .put(
+                    self.key()?,
+                    Stored {
+                        config: self.config.clone(),
+                        removed: true,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Concrete endpoint half of the broker's registration-journal assembly. The declaration
+/// travels inside MLS and is acknowledged only after the endpoint observes sequencing.
+pub struct EndpointPublisher<'a> {
+    pub endpoint: &'a rtk_sdk::Endpoint,
+    pub client: &'a rtk_sdk::BrokerClient,
+}
+impl rtk_broker::registration::DeclarationPublisher for EndpointPublisher<'_> {
+    async fn publish(
+        &self,
+        space: SpaceId,
+        declaration: &ControlPayload,
+    ) -> rtk_broker::BrokerResult<rtk_types::MessageRef> {
+        use rtk_types::HasOutcome;
+        let convert = |e: rtk_sdk::SdkError| rtk_broker::BrokerError::refused(e.outcome());
+        let info = self.endpoint.space_info(space).await.map_err(convert)?;
+        let id = self
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                info.main_thread,
+                rtk_proto::Payload::Control(declaration.clone()),
+            ))
+            .await
+            .map_err(convert)?;
+        self.client
+            .wait_accepted(id, std::time::Duration::from_secs(30))
+            .await
+            .map_err(convert)?;
+        self.endpoint.sent_ref(id).await.map_err(convert)
+    }
+}

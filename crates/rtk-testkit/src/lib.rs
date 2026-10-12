@@ -40,6 +40,7 @@
 pub mod agents;
 mod bin;
 pub mod canary;
+pub mod credential_api;
 pub mod destinations;
 mod dns;
 mod external;
@@ -54,6 +55,7 @@ mod time;
 mod tls;
 
 pub use bin::bin_path;
+pub use bin::bin_path_with_features;
 pub use dns::FakeDns;
 pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
 pub use pg::{PgCluster, PgNode, Skip};

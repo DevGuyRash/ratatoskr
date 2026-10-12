@@ -26,8 +26,6 @@ allow = [
     "Unicode-DFS-2016",
     "CC0-1.0",
     "Unlicense",
-    "OpenSSL",
-    "CDLA-Permissive-2.0",
     # 0BSD is public-domain-equivalent (the "public domain" class of §22.1).
     "0BSD",
 ]
@@ -39,7 +37,16 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
+    # §22.1 case decision: this pinned Mozilla trust-store data package permits
+    # unrestricted commercial use and redistribution under CDLA-Permissive-2.0.
+    # The license requires retaining its text with redistributed data, has no
+    # share-alike obligation, and imposes no restrictions on program use. rtk-net
+    # consumes webpki-roots directly. Release license collection must include its text.
+    # See docs/DEPENDENCIES.md#webpki-roots; no blanket CDLA allowance.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots@1.0.9" },
 ]
+# The unused OpenSSL allowance was removed: the all-features locked graph has
+# no package requiring it. Adding such a package requires a new license decision.
 
 [bans]
 # ED-22: two versions of one crate fail the check (dev-dependency-only duplicates are not in
@@ -112,7 +119,7 @@ skip = [
     { crate = "rand_chacha@0.3.1", reason = "follows rand 0.8 and rand_core 0.6 beside rand 0.10" },
     { crate = "getrandom@0.2.17", reason = "rand_core 0.6 uses getrandom 0.2; rand 0.10 uses getrandom 0.4" },
     { crate = "chacha20@0.9.1", reason = "chacha20poly1305 0.10 uses chacha20 0.9; rand 0.10 uses chacha20 0.10" },
-    { crate = "syn@2.0.119", reason = "build-time proc macros only: zeroize_derive, curve25519-dalek-derive and zerocopy-derive use syn 2; serde_derive and thiserror-impl use syn 3" },
+    { crate = "syn@2.0.119", reason = "xtask source inspection and zeroize_derive, curve25519-dalek-derive and zerocopy-derive use syn 2; serde_derive and thiserror-impl use syn 3" },
     # rtk-net's optional `ohttp` feature (RFC 9458) brings `hpke` 0.14, OHTTP's own HPKE beside the MLS
     # provider's `hpke-rs`, and with it a newer RustCrypto generation than the one `pgp` 0.21, `opaque-ke` 3,
     # `ssh-key` 0.6, `hpke-rs-rust-crypto` 0.7 and `rtk-crypto` fix; `ohttp` itself takes aead 0.6, aes-gcm 0.11
@@ -189,6 +196,8 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0173", reason = "Unmaintained proc-macro-error2 2.0.1 is a build-time dependency of age 0.11.5 through mandatory i18n-embed-fl 0.9.4 (even with age defaults disabled), and biscuit-auth 6.0.0 through its required datalog-macro/biscuit-quote path. No patched release exists and it is not linked into the shipped runtime. Remove this exception when both adopted dependencies drop or update these paths; see docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2023-0071", reason = "Marvin timing leak in rsa 0.9's private-key operations, with no patched release. rsa comes in through pgp (OpenPGP controller keys, §4.11) and rtk-crypto names it to read a key's modulus size; Ratatoskr only verifies signatures with public keys and never decrypts or signs with an RSA key. Recorded in the rsa entry of docs/DEPENDENCIES.md." },
+    { id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
+    { id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9 belongs to hpke-rs's inactive optional libcrux backend (hpke-rs-libcrux). cargo-auditable lists it from the Cargo metadata graph, but no workspace feature enables that backend and it is compiled into no binary. Remove when hpke-rs-libcrux uses libcrux-kem 0.0.10 or later, or before enabling the backend." },
 ]
 
 [sources]

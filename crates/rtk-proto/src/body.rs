@@ -213,6 +213,14 @@ pub struct TextPayload {
     pub supersedes: Option<MessageRef>,
 }
 
+/// A known-principal introduction (§12.9); carried as canonical RCE in `Payload::Introduction`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionPayload {
+    pub subject: PrincipalId,
+    pub note: String,
+    pub proposed_space: SpaceId,
+}
+
 /// `request{op, args, capability_ref, parent_request}` (§6.4): the operation and its arguments
 /// are sealed here; `capability_ref` and `parent_request` are in the header. Every request has a
 /// deadline.

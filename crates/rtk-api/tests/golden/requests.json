@@ -980,5 +980,9 @@
   },
   "webhook.verify": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "config.get": {},
+  "config.set": {
+    "toml": "[loopback]\nenabled = false\n"
   }
 }

@@ -308,6 +308,55 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             stale,
         })
     }
+    /// Public binding metadata from applied KT and the status monitor, including revocations.
+    /// A stale poll is disclosed by its high-water time and never erases a key from a listing.
+    pub async fn key_bindings(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Vec<(rtk_proto::RoleBinding, bool, Option<Timestamp>)>> {
+        self.db.sync().await?;
+        let record = self.principal(principal).await?;
+        let entry = self.kt_entry(&record).await?;
+        let mut bindings = Vec::new();
+        for attribute in entry.attributes {
+            let rtk_kt::KtAttribute::ExternalKeyRole(binding) = attribute else {
+                continue;
+            };
+            let Ok(bytes) = <[u8; 32]>::try_from(binding.key_fingerprint.as_slice()) else {
+                return Err(denied());
+            };
+            let id = ControllerKeyId(bytes);
+            let Some(watch) = self
+                .db
+                .read::<Watch>(key("monitor", &(principal, id))?)
+                .await?
+            else {
+                continue;
+            };
+            let role = match binding.role.as_str() {
+                "controller" => rtk_proto::BindingRole::Controller,
+                "recovery-signer" => rtk_proto::BindingRole::RecoverySigner,
+                _ => return Err(denied()),
+            };
+            bindings.push((
+                rtk_proto::RoleBinding {
+                    role,
+                    key: watch.registration.key,
+                    validity_start: watch.validity_start,
+                    expiry: watch.expiry,
+                    status_sources: watch
+                        .registration
+                        .sources
+                        .iter()
+                        .map(|source| source.url().to_owned())
+                        .collect(),
+                },
+                binding.revoked_at.is_some(),
+                watch.high_water.map(|value| value.statement.polled_at),
+            ));
+        }
+        Ok(bindings)
+    }
     /// One bounded polling pass; the daemon schedules subsequent calls. No background task is
     /// started here. A forged/malformed/revoked OpenPGP document cannot refresh liveness.
     pub async fn poll_external_key(

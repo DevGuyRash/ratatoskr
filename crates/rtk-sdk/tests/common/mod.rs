@@ -407,6 +407,16 @@ impl Member {
         kind: PrincipalKind,
         feeds: Signed<AuthorityFeeds>,
     ) -> Member {
+        Self::enroll_with_custody(pki, seed, kind, feeds, KeyCustody::PrincipalHeld).await
+    }
+
+    pub async fn enroll_with_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
@@ -433,7 +443,7 @@ impl Member {
                 &claim,
                 principal,
                 ClientClass::Native,
-                KeyCustody::PrincipalHeld,
+                custody,
                 now,
                 Some(claim.device),
             )

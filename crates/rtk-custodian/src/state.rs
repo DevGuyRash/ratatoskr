@@ -73,6 +73,10 @@ pub(crate) struct CellRecord {
     pub valid_until: Timestamp,
     pub fence: u64,
     pub destroyed: bool,
+    /// The authenticated launcher registered this execution only after the Linux user-install
+    /// construction completed. It qualifies this cell, never other same-user callers.
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 /// The two cell kinds.
@@ -193,6 +197,8 @@ pub struct UseLedgerEntry {
     pub seq: u64,
     /// The secret.
     pub handle: SecretHandleId,
+    /// The class admitted for this use; absent for non-use events or an unknown use name.
+    pub use_class: Option<rtk_types::UseClass>,
     /// What happened.
     pub event: LedgerEvent,
     /// The use or relay as the policy names it.

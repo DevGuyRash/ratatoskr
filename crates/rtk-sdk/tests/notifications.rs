@@ -498,3 +498,29 @@ async fn a_view_once_message_held_by_two_devices_of_a_principal_fails_closed() {
     b.close().await;
     p.close().await;
 }
+
+#[tokio::test]
+async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() {
+    use rtk_types::HasOutcome;
+    let pki = common::system_pki();
+    let member = common::Member::enroll(&pki, 8751, rtk_proto::PrincipalKind::Human).await;
+    let mut document = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo);
+    document.policy.notify_allowed = false;
+    let space = member
+        .endpoint
+        .create_space(
+            document.sign(&pki.release).unwrap(),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .check_notify_registration(space, "email".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
+}

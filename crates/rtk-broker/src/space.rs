@@ -150,7 +150,13 @@ pub(crate) enum Command {
     },
     JoinRequest {
         caller: Caller,
+        request: rtk_types::RequestId,
         sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
+    JoinCard {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     Evidence {
@@ -419,6 +425,7 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
+        Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
         Command::Unsubscribe { .. } | Command::LeaseLost => {}
     }
@@ -456,7 +463,30 @@ struct ClaimRecord {
     closed_at: Option<Timestamp>,
 }
 
-fn roster_key() -> rtk_proto::DedupKey {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JoinPending {
+    requester: PrincipalId,
+    approver: Option<PrincipalId>,
+    expires: Timestamp,
+    phase: JoinPhase,
+    /// Handoffs are retained until expiry so a requester can reconnect after receiving a reply.
+    responses: BTreeMap<PrincipalId, Vec<u8>>,
+    #[serde(default)]
+    handoffs: BTreeMap<PrincipalId, (PrincipalId, Vec<u8>)>,
+    #[serde(default)]
+    sealed: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum JoinPhase {
+    AwaitApproval,
+    AwaitOffer,
+    AwaitWelcome,
+    Complete,
+    Declined,
+}
+
+pub(crate) fn roster_key() -> rtk_proto::DedupKey {
     state_key("roster", &[])
 }
 
@@ -466,6 +496,14 @@ fn request_key(request: RequestId) -> rtk_proto::DedupKey {
 
 fn claim_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("claim", request.as_bytes())
+}
+
+fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
+    state_key("join-pending", request.as_bytes())
+}
+
+fn join_pending_index_key() -> rtk_proto::DedupKey {
+    state_key("join-pending-index", &[])
 }
 
 /// The sequencer machine names its holder as a device ID; the broker's holder is its broker ID.
@@ -924,11 +962,33 @@ where
             }
             Command::JoinRequest {
                 caller,
+                request,
                 sealed,
+                response,
+                recipient,
                 reply,
             } => {
-                let result = self.join_request(caller, sealed).await;
+                let result = self
+                    .join_request(caller, request, sealed, response, recipient)
+                    .await;
                 let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::JoinCard { reply } => {
+                let result = if self.policy.visibility == Discoverability::Listed {
+                    self.policy
+                        .card
+                        .as_ref()
+                        .ok_or_else(BrokerError::not_found)
+                        .and_then(|card| {
+                            Ok(Accepted {
+                                seq: None,
+                                data: Some(encode(card)?),
+                            })
+                        })
+                } else {
+                    Err(BrokerError::not_found())
+                };
                 let _ = reply.send(result);
             }
             Command::Evidence {
@@ -964,10 +1024,35 @@ where
         }
         let lease = self.writable().await?;
         let validate = self.session_validation();
+        let declaration = match &event {
+            rtk_proto::AuthorityEvent::RegistrationDeclared {
+                registration,
+                registrant,
+                kind,
+                ..
+            } => Some((*registration, *registrant, *kind)),
+            _ => None,
+        };
         let outcome = self
             .shared
             .journals
-            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
+            .commit_authority(lease, &event, move |tx| {
+                Box::pin(async move {
+                    use rtk_store::ApplyTxn;
+                    validate()?;
+                    if let Some((registration, registrant, kind)) = declaration
+                        && let Some(bytes) = tx
+                            .get(crate::journal::registration_owner_key(registration))
+                            .await?
+                        && decode::<(PrincipalId, rtk_proto::RegistrationKind)>(&bytes)
+                            .map_err(|error| rtk_store::StoreError::Invalid(error.to_string()))?
+                            != (registrant, kind)
+                    {
+                        return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
+                    }
+                    Ok(())
+                })
+            })
             .await?;
         Ok(ack(&outcome))
     }
@@ -1711,7 +1796,14 @@ where
         change: StateChange,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let request = header.request_id;
+        // SDK result messages have their own request/idempotency lineage and name the
+        // work they close through parent_request. Legacy progress transitions name it
+        // directly; both forms must fence the actual work's claim.
+        let request = if header.kind == Kind::Result {
+            header.parent_request.unwrap_or(header.request_id)
+        } else {
+            header.request_id
+        };
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
             .await?
@@ -2692,11 +2784,165 @@ where
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
     /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
     /// receive it as an instruction.
-    async fn join_request(&mut self, caller: Caller, sealed: Vec<u8>) -> BrokerResult<Accepted> {
+    async fn join_request(
+        &mut self,
+        caller: Caller,
+        request: rtk_types::RequestId,
+        sealed: Vec<u8>,
+        response: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
+    ) -> BrokerResult<Accepted> {
         self.shared.journals.require_not_fail_closed()?;
+        let max_pending = self.shared.limits.space_mailbox.min(1024);
         let now = self.now();
         if !self.exists() || self.policy.visibility == Discoverability::Private {
             return Err(BrokerError::not_found());
+        }
+        if response.is_none() && sealed.is_empty() {
+            if self
+                .shared
+                .is_revoked(caller.principal, caller.device)
+                .await?
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let key = join_pending_key(request);
+            let Some(bytes) = self
+                .shared
+                .journals
+                .primary
+                .read_register(self.space, key)
+                .await?
+            else {
+                return Err(BrokerError::not_found());
+            };
+            let value: JoinPending = decode(&bytes)?;
+            if value.expires <= now {
+                return Err(BrokerError::not_found());
+            }
+            if value.requester != caller.principal && value.approver != Some(caller.principal) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            return Ok(Accepted {
+                seq: None,
+                data: value.responses.get(&caller.principal).cloned(),
+            });
+        }
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let key = join_pending_key(request);
+        let mut pending = txn
+            .get(StateTable::Registers, key)
+            .await?
+            .map(|bytes| decode::<JoinPending>(&bytes))
+            .transpose()?;
+        if let Some(value) = &pending
+            && value.expires <= now
+        {
+            pending = None;
+        }
+        if let Some(response) = response {
+            if response.is_empty() || response.len() > self.shared.limits.max_frame_bytes / 2 {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            let Some(mut value) = pending else {
+                return Err(BrokerError::not_found());
+            };
+            let Some(recipient) = recipient else {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            };
+            if value.handoffs.get(&caller.principal) == Some(&(recipient, response.clone())) {
+                return Ok(Accepted {
+                    seq: None,
+                    data: None,
+                });
+            }
+            let decline = response == b"ratatoskr.join.declined";
+            value
+                .handoffs
+                .insert(caller.principal, (recipient, response.clone()));
+            match value.phase {
+                JoinPhase::AwaitApproval => {
+                    if self.member(&caller).is_err()
+                        || !holds(&self.policy.rights_of(caller.principal), rights::ADMIT)
+                            && !holds(&self.policy.rights_of(caller.principal), rights::INVITE)
+                        || recipient != value.requester
+                    {
+                        return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    }
+                    value.approver = Some(caller.principal);
+                    // The response is opaque to the broker. A decline is still durable in the
+                    // requester slot; the requester stops at that terminal handoff, and the
+                    // approver cannot overwrite it because the phase has advanced.
+                    value.phase = if decline {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::AwaitOffer
+                    };
+                    value.responses.insert(recipient, response);
+                }
+                JoinPhase::AwaitOffer => {
+                    if caller.principal != value.requester || Some(recipient) != value.approver {
+                        return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    }
+                    value.responses.remove(&caller.principal);
+                    value.responses.insert(recipient, response);
+                    value.phase = if decline {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::AwaitWelcome
+                    };
+                }
+                JoinPhase::AwaitWelcome => {
+                    if Some(caller.principal) != value.approver || recipient != value.requester {
+                        return Err(BrokerError::refused(Outcome::PolicyDenied));
+                    }
+                    value.responses.insert(recipient, response);
+                    value.phase = if decline {
+                        JoinPhase::Declined
+                    } else {
+                        JoinPhase::Complete
+                    };
+                }
+                JoinPhase::Complete | JoinPhase::Declined => {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+            }
+            let index_key = join_pending_index_key();
+            let mut active = txn
+                .get(StateTable::Registers, index_key)
+                .await?
+                .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
+                .transpose()?
+                .unwrap_or_default();
+            active.insert(
+                request,
+                (
+                    value.expires,
+                    !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined),
+                ),
+            );
+            txn.put(StateTable::Registers, key, encode(&value)?).await?;
+            txn.put(StateTable::Registers, index_key, encode(&active)?)
+                .await?;
+            txn.commit().await?;
+            return Ok(Accepted {
+                seq: None,
+                data: None,
+            });
+        }
+        if let Some(value) = &pending {
+            if value.requester == caller.principal {
+                if !value.sealed.is_empty() && value.sealed != sealed {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                txn.commit().await?;
+                return self
+                    .sequence_join_request(caller.principal, request, sealed)
+                    .await;
+            }
+            return Err(BrokerError::refused(Outcome::CasConflict));
         }
         if self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
             || self.roster.principals().contains(&caller.principal)
@@ -2710,8 +2956,56 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        let notice = Notice::JoinRequest {
+        if sealed.len() > self.shared.limits.max_frame_bytes / 2 {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let index_key = join_pending_index_key();
+        let mut active = txn
+            .get(StateTable::Registers, index_key)
+            .await?
+            .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let expired: Vec<_> = active
+            .iter()
+            .filter(|(_, (expires, _))| *expires <= now)
+            .map(|(request, _)| *request)
+            .collect();
+        for old in expired {
+            txn.delete(StateTable::Registers, join_pending_key(old))
+                .await?;
+            active.remove(&old);
+        }
+        if active.values().filter(|(_, live)| *live).count() >= max_pending {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        let value = JoinPending {
             requester: caller.principal,
+            approver: None,
+            expires: now.saturating_add(DurationMs::from_days(14)),
+            phase: JoinPhase::AwaitApproval,
+            responses: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
+            sealed: sealed.clone(),
+        };
+        txn.put(StateTable::Registers, key, encode(&value)?).await?;
+        active.insert(request, (value.expires, true));
+        txn.put(StateTable::Registers, index_key, encode(&active)?)
+            .await?;
+        txn.commit().await?;
+        self.sequence_join_request(caller.principal, request, sealed)
+            .await
+    }
+
+    async fn sequence_join_request(
+        &mut self,
+        requester: PrincipalId,
+        request: RequestId,
+        sealed: Vec<u8>,
+    ) -> BrokerResult<Accepted> {
+        let notice = Notice::JoinRequest {
+            requester,
+            request,
             sealed,
         };
         let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
@@ -2721,6 +3015,7 @@ where
         let seq = self.sequence_notices(vec![(key, notice)], None).await?;
         Ok(Accepted {
             seq: seq.first().copied(),
+            data: None,
         })
     }
 

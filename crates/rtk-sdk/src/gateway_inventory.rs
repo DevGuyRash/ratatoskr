@@ -1,0 +1,230 @@
+//! §7.5/§17.4: gateway and A2A plaintext recipients are signed, sequenced declarations.
+use crate::endpoint::Ctx;
+use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
+use rtk_crypto::{KeyClass, StatementClass};
+use rtk_labels::inventory::{Destination, EgressDeclaration, SequencedDeclaration};
+use rtk_proto::{Signed, Statement};
+use rtk_types::{HasOutcome, OperatingParty, Outcome, PrincipalId, Seq, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
+const RECORD: &str = "gateway-inventory";
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GatewayInventory {
+    pub declaration: Signed<EgressDeclaration>,
+    pub host_parties: BTreeSet<OperatingParty>,
+}
+impl Statement for GatewayInventory {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.gateway-inventory/1", KeyClass::Device)
+    }
+}
+impl Endpoint {
+    /// Keep notify destinations visible to peers without replacing other egress declarations.
+    pub async fn publish_notify_destination(
+        &self,
+        space: SpaceId,
+        destination: Destination,
+        removed: bool,
+    ) -> Result<OutboxId> {
+        if !matches!(
+            destination.kind,
+            rtk_labels::inventory::DestinationKind::Notify { .. }
+        ) {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let old = records(ctx, space)?.into_iter().find(|inventory| {
+                inventory.statement.declaration.statement.device == ctx.inner.device
+            });
+            let mut destinations = old
+                .as_ref()
+                .map(|inventory| {
+                    inventory
+                        .statement
+                        .declaration
+                        .statement
+                        .destinations
+                        .clone()
+                })
+                .unwrap_or_default();
+            destinations.retain(|current| current.id != destination.id);
+            if !removed {
+                destinations.push(destination);
+            }
+            let declaration = Signed::sign(
+                EgressDeclaration {
+                    space,
+                    member: ctx.principal()?,
+                    device: ctx.inner.device,
+                    policy_generation: record.policy.generation,
+                    issued_at: ctx.now,
+                    refresh_interval: rtk_types::DurationMs::from_days(1),
+                    destinations,
+                    persists_plaintext_to_disk: old.as_ref().is_some_and(|inventory| {
+                        inventory
+                            .statement
+                            .declaration
+                            .statement
+                            .persists_plaintext_to_disk
+                    }),
+                    user_backup: old.as_ref().is_some_and(|inventory| {
+                        inventory.statement.declaration.statement.user_backup
+                    }),
+                    backup_includes_custodian_keys: old.as_ref().is_some_and(|inventory| {
+                        inventory
+                            .statement
+                            .declaration
+                            .statement
+                            .backup_includes_custodian_keys
+                    }),
+                    unmediated_paths: old
+                        .as_ref()
+                        .map(|inventory| {
+                            inventory
+                                .statement
+                                .declaration
+                                .statement
+                                .unmediated_paths
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                    unknown_paths: old
+                        .as_ref()
+                        .map(|inventory| {
+                            inventory
+                                .statement
+                                .declaration
+                                .statement
+                                .unknown_paths
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            let inventory = Signed::sign(
+                GatewayInventory {
+                    declaration,
+                    host_parties: old
+                        .map(|inventory| inventory.statement.host_parties)
+                        .unwrap_or_default(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+    pub async fn publish_gateway_inventory(
+        &self,
+        space: SpaceId,
+        destinations: Vec<Destination>,
+        host_parties: BTreeSet<OperatingParty>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            if !host_parties.is_empty()
+                && record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if host_parties.len() > 16 {
+                return Err(Outcome::Malformed.into());
+            }
+            let declaration = Signed::sign(
+                EgressDeclaration {
+                    space,
+                    member: ctx.principal()?,
+                    device: ctx.inner.device,
+                    policy_generation: record.policy.generation,
+                    issued_at: ctx.now,
+                    refresh_interval: rtk_types::DurationMs::from_days(1),
+                    destinations,
+                    persists_plaintext_to_disk: true,
+                    user_backup: false,
+                    backup_includes_custodian_keys: false,
+                    unmediated_paths: vec![
+                        "delegate fetch/model providers and their logs are outside Ratatoskr control".into()
+                    ],
+                    unknown_paths: Vec::new(),
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            SequencedDeclaration::verify(
+                declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
+            ).map_err(|e| SdkError::from(e.outcome()))?;
+            let inventory = Signed::sign(
+                GatewayInventory { declaration, host_parties }, ctx.inner.keys.signing(),
+            )?;
+            crate::outbox::queue(ctx, Compose::new(
+                space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: CONTROL.into(), body: rtk_codec::to_vec(&inventory)?,
+                }),
+            ))
+        }).await
+    }
+    pub async fn gateway_inventories(&self, space: SpaceId) -> Result<Vec<GatewayInventory>> {
+        self.run(move |ctx| {
+            Ok(records(ctx, space)?
+                .into_iter()
+                .map(|v| v.statement)
+                .collect())
+        })
+        .await
+    }
+}
+pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<GatewayInventory>>> {
+    Ok(ctx
+        .tx
+        .scan::<Signed<GatewayInventory>>(RECORD, space.as_bytes())?
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect())
+}
+pub(crate) fn apply(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    seq: Seq,
+    body: &[u8],
+) -> Result<()> {
+    let signed: Signed<GatewayInventory> = rtk_codec::from_slice(body)?;
+    let value = &signed.statement;
+    let d = &value.declaration.statement;
+    if d.space != space
+        || d.member != sender
+        || d.issued_at > ctx.now
+        || value.host_parties.len() > 16
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = crate::facts::device_key(ctx.tx, ctx.now, sender, d.device)?;
+    signed.verify(&key)?;
+    SequencedDeclaration::verify(value.declaration.clone(), &key, seq, None)
+        .map_err(|e| SdkError::from(e.outcome()))?;
+    ctx.tx.put(
+        "egress-sequenced",
+        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+        &(seq, &value.declaration),
+    )?;
+    ctx.tx.put(
+        RECORD,
+        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+        &signed,
+    )
+}

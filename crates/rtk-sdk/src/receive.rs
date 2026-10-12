@@ -237,6 +237,8 @@ fn validate_steps(
         space::check_admission_data(ctx, record.space, sender.device, body)
             .map_err(|e| (4, e.outcome()))?;
     }
+    crate::delegate::check_received(ctx, record, &header, sender, &opened.body().payload)
+        .map_err(|o| (4, o))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
             check_request(ctx, record, &header, sender, payload).map_err(|o| (4, o))?;
@@ -431,7 +433,9 @@ fn check_request(
     crate::budget::check(ctx, record, header).map_err(|e| e.outcome())?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
-    if header.policy_generation > record.policy.generation {
+    if header.policy_generation
+        > space::header_generation(ctx.tx, record).map_err(|e| e.outcome())?
+    {
         return Err(Outcome::PolicyInputStale);
     }
     authority(
@@ -458,25 +462,6 @@ pub(crate) fn authority(
     args: &[u8],
     boundary: Boundary,
 ) -> std::result::Result<(), Outcome> {
-    if record.policy.kind == crate::SpaceKind::Group {
-        crate::posture::floor(
-            ctx.tx,
-            ctx.now,
-            &record.policy.policy,
-            sender.principal,
-            sender.device,
-            &ctx.inner.registry.resolve(op).required_rights,
-        )
-        .map_err(|e| e.outcome())?;
-    }
-    let token_bytes = header
-        .capability_ref
-        .as_ref()
-        .ok_or(Outcome::PolicyDenied)?;
-    let token = CapabilityToken::from_bytes(token_bytes.0.clone()).map_err(|e| e.outcome())?;
-    let marks = facts::marks(ctx.tx).map_err(|e| e.outcome())?;
-    let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
-    let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
@@ -484,19 +469,99 @@ pub(crate) fn authority(
         budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
     };
-    let audience = format!("space:{}", record.space.to_bare_string());
-    let verification = verify_capability(
-        &ctx.inner.registry,
-        &token,
-        record.policy.capability_root,
-        ctx.now,
+    let attribution =
+        crate::delegate::attribution(ctx.tx, record.space, sender.device, header.idempotency_key)?;
+    operation_authority(
+        ctx,
+        record,
+        sender,
         &operation,
-        &audience,
-        sender.device_key.to_bytes(),
-        &revoked,
-        revocation_as_of,
+        header
+            .capability_ref
+            .as_ref()
+            .ok_or(Outcome::PolicyDenied)?,
+        attribution.as_ref().map_or(sender.device_key, |a| a.holder),
+        boundary,
+        attribution.is_some(),
     )
-    .map_err(|e| e.outcome())?;
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn operation_authority(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: &DeviceCertificate,
+    operation: &OperationRequest,
+    capability: &rtk_proto::CapabilityRef,
+    holder: rtk_crypto::VerifyingKey,
+    boundary: Boundary,
+    intersect_member: bool,
+) -> std::result::Result<std::collections::BTreeSet<rtk_policy::Right>, Outcome> {
+    let gateway_registry;
+    let registry = if intersect_member {
+        gateway_registry =
+            crate::delegate::authority_registry(ctx, &operation.op).map_err(|e| e.outcome())?;
+        &gateway_registry
+    } else {
+        &ctx.inner.registry
+    };
+    if record.policy.kind == crate::SpaceKind::Group {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &record.policy.policy,
+            sender.principal,
+            sender.device,
+            &ctx.inner.registry.resolve(&operation.op).required_rights,
+        )
+        .map_err(|e| e.outcome())?;
+    }
+    let token = CapabilityToken::from_bytes(capability.0.clone()).map_err(|e| e.outcome())?;
+    let marks = facts::marks(ctx.tx).map_err(|e| e.outcome())?;
+    let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
+    let audience = format!("space:{}", record.space.to_bare_string());
+    // Grants are issued to a principal but remain holder-bound. A principal may have more than
+    // one active device, so accept the token when its concrete holder is any current device of
+    // that principal. No principal-level authority is inferred from a failed candidate.
+    let mut holders = vec![holder];
+    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal).map_err(|e| e.outcome())? {
+        let device_set = principal_facts
+            .device_set(ctx.now)
+            .map_err(|e| e.outcome())?;
+        for key in device_set.active_device_keys() {
+            if !holders.contains(&key) {
+                holders.push(key);
+            }
+        }
+    }
+    let mut verification = None;
+    let mut last_error = None;
+    for candidate in holders {
+        match verify_capability(
+            registry,
+            &token,
+            record.policy.capability_root,
+            ctx.now,
+            operation,
+            &audience,
+            candidate.to_bytes(),
+            &revoked,
+            revocation_as_of,
+        ) {
+            Ok(value) => {
+                verification = Some(value);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let verification = verification.ok_or_else(|| {
+        last_error
+            .map(|error| error.outcome())
+            .unwrap_or(Outcome::PolicyDenied)
+    })?;
     let role_rights = record.policy.rights_of(sender.principal);
     let defaults = crate::authority::AuthorityRules::default();
     let rules = record
@@ -521,10 +586,10 @@ pub(crate) fn authority(
         crate::andon::in_force(ctx.tx, record.space, sender.principal).map_err(|e| e.outcome())?;
     restrictions.pause_dispatch |= andon.pause_dispatch;
     restrictions.stop_execution |= andon.stop_execution;
-    let decision = rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
-        registry: &ctx.inner.registry,
+    let mut input = rtk_policy::AuthorityInput {
+        registry,
         principal: sender.principal,
-        operation: &operation,
+        operation,
         role_rights: &role_rights,
         grants: &rules.grants,
         token: Some(&verification),
@@ -536,11 +601,33 @@ pub(crate) fn authority(
         revoked: rules.revoked,
         boundary,
         now: ctx.now,
-    });
+    };
+    let decision = rtk_policy::effective_authority(&input);
+    if intersect_member {
+        input.token = None;
+        let member = rtk_policy::effective_authority(&input);
+        if !member.allowed {
+            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied));
+        }
+    }
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied));
     }
-    Ok(())
+    if let Some(policy) = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())
+        .map_err(|e| e.outcome())?
+    {
+        let broker_rights = policy.rights_of(sender.principal);
+        input.token = None;
+        input.role_rights = &broker_rights;
+        input.grants = &[];
+        let checked = rtk_policy::effective_authority(&input);
+        if !checked.allowed {
+            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied));
+        }
+    }
+    Ok(verification.rights)
 }
 
 /// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
@@ -590,6 +677,7 @@ const MAX_AHEAD: u64 = 1024;
 /// one of this device's own sends.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Sequenced {
+    BrokerNotice(Box<rtk_broker::wire::NoticeDeliver>),
     /// A delivered item; a bundle import also says how fresh it is.
     Delivery {
         deliver: Box<Deliver>,
@@ -605,6 +693,7 @@ pub(crate) enum Sequenced {
 impl Sequenced {
     fn annotation(&self) -> &SignedAnnotation {
         match self {
+            Sequenced::BrokerNotice(notice) => &notice.annotation,
             Sequenced::Delivery { deliver, .. } => &deliver.annotation,
             Sequenced::Accepted { annotation, .. } => annotation,
         }
@@ -772,6 +861,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let statement = item.annotation().statement.clone();
     let message = statement.message_ref();
     match item {
+        Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
         Sequenced::Delivery { deliver, freshness } => {
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
@@ -905,6 +995,11 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
         own_delivery(ctx, &record, &annotation, &header)?;
         return Ok(Processed::Done(quiet));
     }
+    if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
+        && header.statement.op_class != OpClass::Membership
+    {
+        return Ok(Processed::Done(quiet));
+    }
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
         return Ok(Processed::Done(quiet));
@@ -1006,7 +1101,7 @@ fn own_delivery(
 /// A sequenced item from an older generation of its space's sequencer than this endpoint has
 /// seen is fenced; a newer one raises that space's high-water mark (§18.2, §5.1). Generations
 /// are per space: each space has its own sequencer.
-fn observe_generation(
+pub(crate) fn observe_generation(
     tx: &Tx<'_>,
     space: SpaceId,
     generation: rtk_types::Generation,
@@ -1286,14 +1381,15 @@ fn foreign_delivery(
         message,
     )?];
     let waiting_control = matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL);
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender) {
         Ok(validated) => validated,
         Err((4, Outcome::PolicyInputStale)) if waiting_control => return Ok(Processed::Wait),
         Err((4, Outcome::PolicyInputStale))
             if header.statement.kind == rtk_types::Kind::Request
                 && header.statement.budget_claim.is_some()
-                && header.statement.policy_generation <= record.policy.generation
+                && header.statement.policy_generation
+                    <= space::header_generation(ctx.tx, record)?
                 && matches!(
                     crate::budget::check(ctx, record, &header.statement),
                     Err(SdkError::Outcome(Outcome::PolicyInputStale))
@@ -1377,6 +1473,11 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         // The epoch keys it was sealed under go only when the epoch advances (§8.1).
         if let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_operational()
+            && space_record
+                .policy
+                .retention_options
+                .as_ref()
+                .is_none_or(|options| options.force_mls_update)
         {
             space_record.erasure_pending = true;
             space::store(ctx.tx, &space_record)?;
@@ -1455,8 +1556,51 @@ pub struct HistoryEntry {
     pub sender: PrincipalId,
     /// Its kind.
     pub kind: rtk_types::Kind,
+    /// The sequencer timestamp carried by the authenticated annotation.
+    pub at: Timestamp,
+    /// The thread named by the authenticated header.
+    pub thread: rtk_types::ThreadId,
     /// Where it stands.
     pub status: HistoryStatus,
+}
+
+impl HistoryEntry {
+    pub(crate) fn of(record: MessageRecord) -> Self {
+        HistoryEntry {
+            message: record.reference(),
+            sender: record.sender,
+            kind: record.header.statement.kind.clone(),
+            at: record.annotation.statement.delivered_at,
+            thread: record.header.statement.thread,
+            status: match record.status {
+                MessageStatus::Validated => HistoryStatus::Validated,
+                MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
+                MessageStatus::Own => HistoryStatus::Own,
+                MessageStatus::Commit => HistoryStatus::Commit,
+                MessageStatus::Burned => HistoryStatus::Burned,
+                MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
+                MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
+                MessageStatus::Withheld => HistoryStatus::Withheld,
+            },
+        }
+    }
+}
+
+/// A caller-visible message projection used by local API surfaces. The endpoint applies the
+/// retention and visibility gates before returning it; secret payloads are already reduced to
+/// their non-secret handle by the sealed-body projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleMessage {
+    pub message: MessageRef,
+    pub author: PrincipalId,
+    pub thread: rtk_types::ThreadId,
+    pub kind: rtk_types::Kind,
+    pub payload: Payload,
+    /// Attachment metadata with its stable zero-based body index.
+    pub attachments: Vec<(u32, crate::AttachmentInfo)>,
+    pub reply_to: Option<MessageRef>,
+    pub refs: Vec<rtk_proto::Locator>,
+    pub at: Timestamp,
 }
 
 /// Why this endpoint refused a message before injection: the pipeline step and the typed
@@ -1471,6 +1615,48 @@ pub struct Refusal {
 }
 
 impl Endpoint {
+    /// Read one visible message after the same burn and local-content gates used by the inbox.
+    pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
+                return Err(SdkError::Outcome(outcome));
+            }
+            let held = self::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let plaintext = self::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = SealedBody::from_plaintext(&plaintext)?;
+            let payload = match &body.payload {
+                Payload::Secret(secret) => Payload::Secret(rtk_proto::SecretPayload {
+                    handle: secret.handle.clone(),
+                    envelopes: Vec::new(),
+                    policy: Vec::new(),
+                }),
+                other => other.clone(),
+            };
+            Ok(VisibleMessage {
+                message,
+                author: held.sender,
+                thread: held.header.statement.thread,
+                kind: held.header.statement.kind.clone(),
+                payload,
+                attachments: body
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| {
+                        (index as u32, crate::AttachmentInfo::of(attachment))
+                    })
+                    .collect(),
+                reply_to: body.reply_to,
+                refs: body.refs,
+                at: held.received_at,
+            })
+        })
+        .await
+    }
+
     /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).
     pub async fn refusal(&self, message: MessageRef) -> Result<Option<Refusal>> {
         self.run(move |ctx| {
@@ -1492,22 +1678,19 @@ impl Endpoint {
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
             Ok(rows
                 .into_iter()
-                .map(|(_, record)| HistoryEntry {
-                    message: record.reference(),
-                    sender: record.sender,
-                    kind: record.header.statement.kind.clone(),
-                    status: match record.status {
-                        MessageStatus::Validated => HistoryStatus::Validated,
-                        MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
-                        MessageStatus::Own => HistoryStatus::Own,
-                        MessageStatus::Commit => HistoryStatus::Commit,
-                        MessageStatus::Burned => HistoryStatus::Burned,
-                        MessageStatus::HistoryOnly => HistoryStatus::HistoryOnly,
-                        MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
-                        MessageStatus::Withheld => HistoryStatus::Withheld,
-                    },
-                })
+                .map(|(_, record)| HistoryEntry::of(record))
                 .collect())
+        })
+        .await
+    }
+
+    /// One history row selected by its full authenticated reference. This reads metadata only;
+    /// content still requires `body` or the dispatch gates.
+    pub async fn history_entry(&self, reference: MessageRef) -> Result<Option<HistoryEntry>> {
+        self.run(move |ctx| {
+            Ok(self::message(ctx.tx, reference.space, reference.seq)?
+                .filter(|record| record.reference() == reference)
+                .map(HistoryEntry::of))
         })
         .await
     }

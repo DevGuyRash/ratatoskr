@@ -24,6 +24,11 @@ pub const ROTATE_AT_SOURCE: &str = "rotate the credential at its source";
 /// What `rtk explain secret` shows. It never contains the value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
+    /// Owner-signed metadata; the capability token and secret envelope are absent.
+    pub policy: rtk_secrets::policy::UsePolicy,
+    pub mode: CarryMode,
+    pub creation: rtk_proto::IngestOrigin,
+    pub importer: rtk_types::PrincipalId,
     /// The handle with its labels.
     pub handle: SecretHandle,
     /// This custodian's class.
@@ -53,6 +58,38 @@ pub struct Explanation {
 }
 
 impl Custodian {
+    /// Inventory only handles this principal is named to receive; pending imports remain
+    /// explicitly pending and cannot be used before the independent activation ceremony.
+    pub async fn inventory(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: Option<rtk_types::SpaceId>,
+    ) -> Result<Vec<SecretHandle>> {
+        let records = self
+            .read(|state, _| {
+                Ok(state
+                    .handles
+                    .values()
+                    .filter(|record| {
+                        space.is_none_or(|space| record.space == space)
+                            && record
+                                .bundle
+                                .policy
+                                .recipients
+                                .iter()
+                                .any(|r| r.principal == principal)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let mut handles = Vec::with_capacity(records.len());
+        for record in records {
+            handles.push(self.render(&record).await?);
+        }
+        handles.sort_by_key(SecretHandle::id);
+        Ok(handles)
+    }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound
     /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed.
     pub async fn revoke(&self, handle: SecretHandleId) -> Result<()> {
@@ -85,6 +122,7 @@ impl Custodian {
                 keys,
                 UseLedgerEntry {
                     seq: 0,
+                    use_class: None,
                     handle,
                     event: event.clone(),
                     use_name: String::new(),
@@ -99,7 +137,10 @@ impl Custodian {
             )?;
             Ok(())
         })
-        .await
+        .await?;
+        #[cfg(feature = "adapter-platform")]
+        self.inner.platform_sessions.retire(handle).await?;
+        Ok(())
     }
 
     /// The handle as this custodian shows it now.
@@ -222,6 +263,20 @@ impl Custodian {
                 .push("T-DNR: mediated writes/twinless reads: reviewed, not tested".to_owned());
         }
         Ok(Explanation {
+            policy: record.bundle.policy.clone(),
+            mode: if record
+                .bundle
+                .policy
+                .uses
+                .iter()
+                .any(|use_clause| matches!(use_clause.form, UseForm::Contained { .. }))
+            {
+                CarryMode::S2Contained
+            } else {
+                CarryMode::S2Bound
+            },
+            creation: record.origin,
+            importer: record.importer,
             handle: panel.handle,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,

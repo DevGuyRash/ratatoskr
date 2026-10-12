@@ -37,6 +37,7 @@ mod fido_recovery;
 mod handles;
 mod join;
 mod markings;
+mod openpgp;
 mod org;
 mod pairing;
 mod recovery;
@@ -80,6 +81,7 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use markings::*;
+pub use openpgp::OpenPgpCert;
 pub use org::{
     IdentityAuthorityKeyCertificate, ORG_NAMESPACE, OrgNamespace, OrgRoot, RootCompromiseStatement,
     SignedOrgRootRotation, check_external_binding_lifetime,

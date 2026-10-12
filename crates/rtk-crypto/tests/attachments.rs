@@ -6,6 +6,28 @@ use rtk_crypto::{
     SeededRng, open_attachment, seal_attachment, sha256,
 };
 
+#[test]
+fn indexed_chunks_preserve_stream_positions_and_the_final_flag() {
+    let mut rng = SeededRng::from_u64(25);
+    let bytes = file(3 * CHUNK_SIZE);
+    let (chunks, sealed) = seal_attachment(&mut rng, &bytes).unwrap();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let last = index + 1 == chunks.len();
+        assert_eq!(
+            rtk_crypto::open_attachment_chunk(&sealed.key, index as u32, last, chunk).unwrap(),
+            bytes[index * CHUNK_SIZE..(index + 1) * CHUNK_SIZE]
+        );
+        assert_eq!(
+            rtk_crypto::open_attachment_chunk(&sealed.key, index as u32, !last, chunk),
+            Err(CryptoError::DecryptionFailed)
+        );
+    }
+    assert_eq!(
+        rtk_crypto::open_attachment_chunk(&sealed.key, 0, false, &chunks[1]),
+        Err(CryptoError::DecryptionFailed)
+    );
+}
+
 fn file(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }

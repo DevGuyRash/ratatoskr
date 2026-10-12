@@ -1,0 +1,8 @@
+[
+  {
+    "platform": "email",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/email.rs and rtkd-core tests/ops_d_notify.rs",
+    "at": 1791716400000
+  }
+]

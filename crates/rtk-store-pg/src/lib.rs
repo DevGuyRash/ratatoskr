@@ -338,6 +338,17 @@ impl PrimaryStore for PostgresPrimaryStore {
     ) -> StoreResult<Vec<SequencedItem>> {
         PostgresPrimaryStore::read_space_from(self, space, from, max).await
     }
+    async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        let client = self.client().await?;
+        client
+            .query_opt(
+                "SELECT value FROM registers WHERE space_id=$1 AND key=$2",
+                &[&space.as_bytes().as_slice(), &key.0.as_slice()],
+            )
+            .await
+            .map(|row| row.map(|row| row.get(0)))
+            .map_err(pg_error)
+    }
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let client = TransactionClient::begin(self.client().await?).await?;
@@ -369,6 +380,20 @@ pub struct PgSequencedTxn {
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for PgSequencedTxn {
+    async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        self.client
+            .as_ref()
+            .ok_or(StoreError::Invalid(
+                "primary transaction unavailable".into(),
+            ))?
+            .execute(
+                &format!("DELETE FROM {} WHERE space_id=$1 AND key=$2", table.name()),
+                &[&self.space.as_bytes().as_slice(), &key.0.as_slice()],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(())
+    }
     async fn append_ciphertext(
         &mut self,
         key: DedupKey,

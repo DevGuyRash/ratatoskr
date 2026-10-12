@@ -17,6 +17,10 @@ pub struct ExplainRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExplainResult {
     pub target: ExplainTarget,
+    /// Kind-specific, authorized metadata from the explain composer; never sealed content,
+    /// unpublished consent, capability tokens, private keys or secret values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
     pub lifecycle: Vec<TraceStep>,
     pub wake: Option<WakeTrace>,
     pub denials: Vec<DenialTrace>,
@@ -32,9 +36,9 @@ pub struct ExplainResult {
     )]
     pub authority: Vec<Rce<rtk_proto::JournalHead>>,
     #[schemars(
-        description = "Canonical RCE artifact: Signed<BurnNotice>. Signatures and authority are verified by the executor."
+        description = "Canonical RCE artifact: Signed<Tombstone>. Signatures and burn authorization are verified by the executor."
     )]
-    pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::BurnNotice>>>,
+    pub burns: Vec<Rce<rtk_proto::Signed<rtk_proto::Tombstone>>>,
     pub delegations: Vec<DelegationTrace>,
     #[schemars(with = "Option<Via<Generation>>")]
     pub generation: Option<Generation>,
@@ -128,8 +132,8 @@ pub struct SecretTrace {
 /// Accounted handle use without request/response secret bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretUseTrace {
-    #[schemars(with = "Via<AttemptId>")]
-    pub attempt: AttemptId,
+    #[schemars(with = "Option<Via<AttemptId>>")]
+    pub attempt: Option<AttemptId>,
     #[schemars(with = "Via<UseClass>")]
     pub use_class: UseClass,
     #[schemars(with = "Via<Timestamp>")]
@@ -255,8 +259,8 @@ pub struct SecretPrediction {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub mode: SecretMode,
-    #[schemars(with = "Via<UseClass>")]
-    pub use_class: UseClass,
+    #[schemars(with = "Option<Via<UseClass>>")]
+    pub use_class: Option<UseClass>,
     pub reveal_equivalent: bool,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,

@@ -84,6 +84,44 @@ fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey
 }
 
 #[test]
+fn platform_only_user_has_no_leaf_in_an_unlinked_bridged_pair() {
+    use rtk_types::Timestamp;
+    let (mut request, policy, _) = admission_fixture();
+    let bridge = request.committer.statement.committer_principal;
+    let counterpart = request.certificate.statement.principal;
+    request.lock = MembershipLock::UnlinkedBridgedPair {
+        bridge,
+        counterpart,
+    };
+    assert!(request.lock.permits(bridge));
+    assert!(request.lock.permits(counterpart));
+    assert!(!request.lock.permits(PrincipalId::from_bytes([99; 16])));
+    assert!(validate_add_commit(&request, &policy, Timestamp::from_millis(3)).is_ok());
+    for lock in [
+        MembershipLock::UnlinkedBridgedPair {
+            bridge,
+            counterpart: PrincipalId::from_bytes([99; 16]),
+        },
+        MembershipLock::UnlinkedBridgedPair {
+            bridge,
+            counterpart: bridge,
+        },
+        // The legacy three-principal contract is unchanged.
+        MembershipLock::BridgedPair {
+            parties: [bridge, counterpart].into(),
+        },
+    ] {
+        request.lock = lock;
+        assert_eq!(
+            validate_add_commit(&request, &policy, Timestamp::from_millis(3)),
+            Err(IdentityError::AdmissionRejected {
+                check: AdmissionCheck::MembershipCriteria
+            })
+        );
+    }
+}
+
+#[test]
 fn p2_admission_uses_role_facts_at_sequencing_and_distinguishes_missing_policy() {
     use rtk_types::{HasOutcome, Timestamp};
     let (mut request, mut policy, key) = admission_fixture();

@@ -44,13 +44,24 @@ impl Endpoint {
     /// Numbered QR sequences, one for each signed split bundle. Parts obey the protocol's
     /// size and count bounds, and reassembly uses its fixed timeout.
     pub async fn export_qr(&self, space: SpaceId, after: Seq) -> Result<Vec<Vec<Vec<u8>>>> {
+        self.export_qr_with_options(space, after, true).await
+    }
+
+    /// QR export with the same explicit outbox inclusion choice as bundle export.
+    pub async fn export_qr_with_options(
+        &self,
+        space: SpaceId,
+        after: Seq,
+        include_outbox: bool,
+    ) -> Result<Vec<Vec<Vec<u8>>>> {
         let data_len = rtk_proto::MAX_QR_PART_LEN.saturating_sub(128);
         let files = self
-            .export_bundle(
+            .export_bundle_with_options(
                 space,
                 after,
                 data_len * rtk_proto::MAX_QR_PARTS,
                 rtk_proto::MAX_BUNDLE_ITEMS,
+                include_outbox,
             )
             .await?;
         let mut sequences = Vec::new();

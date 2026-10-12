@@ -130,7 +130,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.confirm/2"
+    "schema": "cli.json.bridge.confirm/3"
   },
   "bridge.detach": {
     "operation": "bridge.detach",
@@ -387,6 +387,28 @@
     },
     "schema": "cli.json.claim.renew/2"
   },
+  "config.get": {
+    "operation": "config.get",
+    "reply": {
+      "result": {
+        "restart_required": false,
+        "toml": "[loopback]\nenabled = false\n"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.config.get/1"
+  },
+  "config.set": {
+    "operation": "config.set",
+    "reply": {
+      "result": {
+        "restart_required": false,
+        "toml": "[loopback]\nenabled = false\n"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.config.set/1"
+  },
   "confirm": {
     "operation": "confirm",
     "reply": {
@@ -396,7 +418,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.confirm/2"
+    "schema": "cli.json.confirm/3"
   },
   "consent.answer": {
     "operation": "consent.answer",
@@ -407,7 +429,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.answer/2"
+    "schema": "cli.json.consent.answer/3"
   },
   "consent.bridge-opt-in": {
     "operation": "consent.bridge-opt-in",
@@ -418,7 +440,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.bridge-opt-in/2"
+    "schema": "cli.json.consent.bridge-opt-in/3"
   },
   "consent.derivative-relax": {
     "operation": "consent.derivative-relax",
@@ -429,7 +451,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.derivative-relax/2"
+    "schema": "cli.json.consent.derivative-relax/3"
   },
   "consent.list": {
     "operation": "consent.list",
@@ -450,7 +472,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.loosen/2"
+    "schema": "cli.json.consent.loosen/3"
   },
   "consent.narrow": {
     "operation": "consent.narrow",
@@ -461,7 +483,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.narrow/3"
+    "schema": "cli.json.consent.narrow/4"
   },
   "consent.replace": {
     "operation": "consent.replace",
@@ -472,7 +494,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.replace/2"
+    "schema": "cli.json.consent.replace/3"
   },
   "consent.withdraw": {
     "operation": "consent.withdraw",
@@ -483,7 +505,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.withdraw/3"
+    "schema": "cli.json.consent.withdraw/4"
   },
   "controller.change": {
     "operation": "controller.change",
@@ -494,7 +516,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.change/2"
+    "schema": "cli.json.controller.change/3"
   },
   "controller.get": {
     "operation": "controller.get",
@@ -518,7 +540,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.revert/2"
+    "schema": "cli.json.controller.revert/3"
   },
   "controller.veto": {
     "operation": "controller.veto",
@@ -529,7 +551,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.controller.veto/2"
+    "schema": "cli.json.controller.veto/3"
   },
   "daemon.start": {
     "operation": "daemon.start",
@@ -6923,7 +6945,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/3"
+    "schema": "cli.json.explain/4"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -7007,7 +7029,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.grant.revoke/2"
+    "schema": "cli.json.grant.revoke/3"
   },
   "handle.issue": {
     "operation": "handle.issue",
@@ -7192,7 +7214,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join.approve/2"
+    "schema": "cli.json.join.approve/3"
   },
   "key.bind": {
     "operation": "key.bind",
@@ -7486,7 +7508,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/2"
+    "schema": "cli.json.message.edit/3"
   },
   "message.read": {
     "operation": "message.read",
@@ -7580,7 +7602,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/4"
+    "schema": "cli.json.message.send/5"
   },
   "notice.list": {
     "operation": "notice.list",
@@ -7833,6 +7855,7 @@
           "min_label": "host-confidential",
           "min_s2_enforcement": null,
           "moderation": false,
+          "notify_allowed": true,
           "probationary_member_limit": null,
           "publishers_only": false,
           "respond_only_when_addressed": false,
@@ -7849,7 +7872,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/10"
+    "schema": "cli.json.preflight/11"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -8156,7 +8179,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/2"
+    "schema": "cli.json.role.create/3"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8174,7 +8197,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/2"
+    "schema": "cli.json.role.edit/3"
   },
   "role.get": {
     "operation": "role.get",
@@ -8233,7 +8256,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/2"
+    "schema": "cli.json.role.replace-authority/3"
   },
   "run": {
     "operation": "run",
@@ -8604,7 +8627,7 @@
         "confidentiality": "sealed",
         "description": "Team",
         "discoverability": "private",
-        "document": "BQZwb2xpY3kYBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ9hbmRvbl9wcmVfd2lyZWQAD2FwcHJvdmFsc19vbl9lMwAPY29uZmlkZW50aWFsaXR5BnNlYWxlZA9kaXNjb3ZlcmFiaWxpdHkHcHJpdmF0ZQ9wdWJsaXNoZXJzX29ubHkAEGluY2lkZW50X2F1ZGl0b3IAEm1pbl9zMl9lbmZvcmNlbWVudAATY29tbXVuaXR5X3JlcG9ydGluZwAWZm9ydW1fcmVhY3Rpb25fcmFua2luZwAZcHJvYmF0aW9uYXJ5X21lbWJlcl9saW1pdAAbY29udGFpbmVkX3NlY3JldF9uYW1lZF9vbmx5ABtyZXNwb25kX29ubHlfd2hlbl9hZGRyZXNzZWQAHWluY2lkZW50X3JldGVudGlvbl9mbG9vcl9kYXlzAAh0ZW1wbGF0ZQR0ZWFtCWN1c3RvbV9pZAAJcHVibGlzaGVyB1JlbGVhc2UJc2lnbmF0dXJlAA==",
+        "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
         "id": "template.team",
         "required_capabilities": []
       },
@@ -8621,7 +8644,7 @@
             "confidentiality": "sealed",
             "description": "Team",
             "discoverability": "private",
-            "document": "BQZwb2xpY3kYBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ9hbmRvbl9wcmVfd2lyZWQAD2FwcHJvdmFsc19vbl9lMwAPY29uZmlkZW50aWFsaXR5BnNlYWxlZA9kaXNjb3ZlcmFiaWxpdHkHcHJpdmF0ZQ9wdWJsaXNoZXJzX29ubHkAEGluY2lkZW50X2F1ZGl0b3IAEm1pbl9zMl9lbmZvcmNlbWVudAATY29tbXVuaXR5X3JlcG9ydGluZwAWZm9ydW1fcmVhY3Rpb25fcmFua2luZwAZcHJvYmF0aW9uYXJ5X21lbWJlcl9saW1pdAAbY29udGFpbmVkX3NlY3JldF9uYW1lZF9vbmx5ABtyZXNwb25kX29ubHlfd2hlbl9hZGRyZXNzZWQAHWluY2lkZW50X3JldGVudGlvbl9mbG9vcl9kYXlzAAh0ZW1wbGF0ZQR0ZWFtCWN1c3RvbV9pZAAJcHVibGlzaGVyB1JlbGVhc2UJc2lnbmF0dXJlAA==",
+            "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
             "id": "template.team",
             "required_capabilities": []
           }

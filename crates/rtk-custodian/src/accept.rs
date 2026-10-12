@@ -41,9 +41,75 @@ fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
     })
 }
 
+/// Apply the creator's signed ceiling to the anchored lineage before allocating releases.
+/// Existing slices must be reconciled explicitly after a reduction; only a new, unsliced
+/// lineage can resume immediately. No policy can raise an existing lineage's ceiling.
+pub(crate) fn apply_policy_cap(
+    ledger: &mut LeakageLedger,
+    policy: &UsePolicy,
+    new_lineage: bool,
+) -> Result<()> {
+    if let Some(cap) = policy.q_l {
+        ledger.lower_cap(cap)?;
+        if new_lineage && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
+            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
+        }
+    }
+    Ok(())
+}
+
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
+        self.accept_with_custody(payload, facts, self.custody())
+            .await
+    }
+
+    /// Delivery qualified only toward an execution cell the trusted launcher confined.
+    pub async fn accept_in_cell(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+        cell: rtk_secrets::CellId,
+    ) -> Result<SecretHandle> {
+        let now = self.now();
+        let custody = self
+            .read(|state, _| {
+                let record = state
+                    .cells
+                    .get(&cell)
+                    .ok_or_else(|| Error::from(Outcome::NotFound))?;
+                if !record.isolated
+                    || record.destroyed
+                    || now >= record.valid_until
+                    || record.kind != crate::state::CellKind::Execution
+                {
+                    return Err(Outcome::UnsupportedForRecipient.into());
+                }
+                let bundle = PolicyBundle::decode(&payload.policy)?;
+                if !bundle
+                    .policy
+                    .recipients
+                    .iter()
+                    .any(|r| r.principal == record.principal)
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(rtk_secrets::custody::Custody {
+                    class: rtk_types::CustodianClass::Sc2,
+                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                })
+            })
+            .await?;
+        self.accept_with_custody(payload, facts, custody).await
+    }
+
+    async fn accept_with_custody(
+        &self,
+        payload: SecretPayload,
+        facts: AcceptFacts,
+        custody: rtk_secrets::custody::Custody,
+    ) -> Result<SecretHandle> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&payload.policy)?;
         let policy = bundle.policy.clone();
@@ -112,7 +178,7 @@ impl Custodian {
                 mode: rtk_secrets::custody::CarryMode::S2Bound,
                 agent: recipient.agent,
                 enforcement: rtk_types::EnforcementClass::X1,
-                custody: self.custody(),
+                custody,
                 veiled: false,
                 signed_same_host_ack: policy.acknowledgments.same_host_custody,
                 require_attested: policy.require_attested,
@@ -204,6 +270,7 @@ impl Custodian {
                     Ok(commands)
                 },
                 |txn, durable, grants| {
+                    let new_lineage = !txn.registry().ledgers().contains_key(&policy.lineage);
                     let existing = txn.handle(&policy.handle).cloned();
                     let version = version_id(policy.handle, policy.generation);
                     if let (None, Some((fingerprint, ceremony))) = (&existing, &device_import) {
@@ -270,12 +337,13 @@ impl Custodian {
                             policy.lineage,
                             entropy,
                             defaults::RESIDUAL_SECURITY_MARGIN_BITS,
-                            None,
+                            policy.q_l,
                         )?);
                     }
                     let ledger = ledgers
                         .get_mut(&policy.lineage)
                         .ok_or_else(|| Error::failed("lineage ledger"))?;
+                    apply_policy_cap(ledger, &policy, new_lineage)?;
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {
                             // A relayed child holds exactly the bits its relayer transferred.
@@ -323,6 +391,7 @@ impl Custodian {
                                 keys,
                                 UseLedgerEntry {
                                     seq: 0,
+                                    use_class: None,
                                     handle: policy.handle,
                                     event: LedgerEvent::Rotation,
                                     use_name: String::new(),

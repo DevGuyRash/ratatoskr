@@ -154,6 +154,77 @@ impl Endpoint {
             policy,
         })
     }
+    /// Prepare a report only for the currently declared moderator. A caller cannot replace
+    /// the disclosure recipient by naming another principal in its surface request.
+    pub async fn report_system_to(
+        &self,
+        plan: ReportPlan,
+        moderator: PrincipalId,
+    ) -> Result<ReportSystem> {
+        let system = self.report_system(plan).await?;
+        if !system.policy.enabled || system.policy.recipient.statement.principal != moderator {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(system)
+    }
+
+    /// Queue the already journaled report ciphertext to its declared member moderator.
+    /// Plaintext and franking keys remain inside each moderator-encrypted packet.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_report_packets(
+        &self,
+        space: SpaceId,
+        moderator: PrincipalId,
+        packets: Vec<EncryptedReport>,
+        reason: String,
+        key: rtk_types::RequestId,
+        intent: [u8; 32],
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "report")
+                || !record.policy.rights.contains_key(&moderator)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let policy: ReportingPolicy = ctx
+                .tx
+                .get(POLICY, space.as_bytes())?
+                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            check_recipient(ctx, &policy.recipient)?;
+            if !policy.enabled
+                || policy.recipient.statement.principal != moderator
+                || reason.len() > 4096
+                || packets.is_empty()
+                || packets.len() > 64
+                || packets.iter().any(|packet| {
+                    packet.source.space != space
+                        || packet.recipient != policy.recipient.statement.device
+                        || packet.expires <= ctx.now
+                })
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let completed = ctx.tx.scan::<Vec<u8>>(DONE, &[])?;
+            for packet in &packets {
+                crate::dispatch::retention_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
+                let encoded = rtk_codec::to_vec(packet)?;
+                if !completed.iter().any(|(_, known)| known == &encoded) {
+                    return Err(Outcome::JournalUnavailable.into());
+                }
+            }
+            crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
+                let mut compose = crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Report(rtk_codec::to_vec(&(reason, packets))?),
+                );
+                compose.audience = rtk_proto::Audience::Principals([moderator].into());
+                crate::outbox::queue(ctx, compose)
+            })
+        })
+        .await
+    }
     /// Only an explicitly preserved ciphertext survives the source's burn; it is bound to
     /// the previously declared moderator and cannot become an unledgered arbitrary export.
     pub async fn preserved_report(&self, source: MessageRef) -> Result<EncryptedReport> {

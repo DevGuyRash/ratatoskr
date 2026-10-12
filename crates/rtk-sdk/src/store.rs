@@ -51,6 +51,7 @@ pub(crate) mod kind {
     pub const SPACE: &str = "space";
     pub const THREAD: &str = "thread";
     pub const JOIN: &str = "join";
+    pub const JOIN_REQUEST: &str = "join-request";
     pub const AIRLOCK: &str = "airlock";
     pub const DIRECT_PROPOSAL: &str = "direct-proposal";
     pub const THREAD_ORIGIN: &str = "thread-origin";
@@ -86,8 +87,24 @@ pub(crate) mod kind {
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
+    /// Current controller set for the local principal, when it differs from the
+    /// credential's bootstrap set.
+    pub const CONTROLLER: &str = "controller";
+    /// Pending controller changes, keyed by their signed statement digest.
+    pub const CONTROLLER_PENDING: &str = "controller-pending";
+    /// Controller statements already applied at this endpoint.
+    pub const CONTROLLER_STATEMENT: &str = "controller-statement";
+    /// Revoked capability-token identifiers.
+    pub const GRANT_REVOKED: &str = "grant-revoked";
+    /// Metadata for capabilities issued through the governance surface.
+    pub const GRANT: &str = "grant";
+    /// Committed role documents, keyed by space and role name.
+    pub const ROLE: &str = "role";
+    /// Controller-approved derivative relaxations.
+    pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
+    pub const APPROVAL_REVOKED: &str = "approval-revoked";
     pub const RECONCILIATION: &str = "reconciliation";
     pub const CONTRADICTION: &str = "contradiction";
     pub const REGISTER_INDEX: &str = "register-index";

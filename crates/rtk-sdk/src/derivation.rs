@@ -162,7 +162,7 @@ impl Endpoint {
         let plan = selection.clone();
         let (expiry, host_operated) = self
             .run_changed(move |ctx| {
-                let (_, manifest) = prepare(ctx, &plan, false)?;
+                let (_, manifest) = prepare(ctx, &plan, false, false)?;
                 Ok((
                     manifest
                         .retention
@@ -212,10 +212,106 @@ fn check_selection(plan: &ExportSelection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn seed_fork(
+    ctx: &mut Ctx<'_>,
+    sources: Vec<MessageRef>,
+    destination: SpaceId,
+) -> Result<OutboxId> {
+    let thread = crate::space::load(ctx.tx, destination)?.main_thread;
+    let mut groups = std::collections::BTreeMap::<SpaceId, Vec<MessageRef>>::new();
+    for source in sources {
+        groups.entry(source.space).or_default().push(source);
+    }
+    let mut last = None;
+    for (source, sources) in groups {
+        let plan = ExportSelection {
+            sources,
+            destination,
+            thread,
+            selection_rule: "explicit immutable source selection".into(),
+            audience: BTreeSet::from([ctx.principal()?]),
+            projection: true,
+        };
+        let (payloads, manifest) = prepare(ctx, &plan, false, true)?;
+        let carrier = if manifest.declassified {
+            let intent = Signed::sign(
+                rtk_proto::DisclosureIntent {
+                    ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
+                    attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+                    space: source,
+                    object: DisclosedObject::Space,
+                    path: DisclosurePath::Projection,
+                    recipient_class: RecipientClass::NamedSink,
+                    host_operated: manifest.host_operated,
+                    actor: ctx.inner.device,
+                    time: ctx.now,
+                    expiry: if manifest.host_operated {
+                        None
+                    } else {
+                        manifest
+                            .retention
+                            .ceiling()
+                            .map(|ceiling| ctx.now.saturating_add(ceiling))
+                    },
+                },
+                ctx.inner.keys.signing(),
+            )?;
+            crate::effect::record_disclosure(ctx.tx, &intent)?;
+            let main = crate::space::load(ctx.tx, source)?.main_thread;
+            Some(crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    source,
+                    main,
+                    Payload::Control(ControlPayload::Domain {
+                        name: "rtk-sdk.disclosure".into(),
+                        body: rtk_codec::to_vec(&intent)?,
+                    }),
+                ),
+            )?)
+        } else {
+            None
+        };
+        ctx.tx.put(
+            "fork-source-selection",
+            &rtk_codec::to_vec(&(destination, source))?,
+            &plan,
+        )?;
+        let burn = manifest.burn.clone();
+        let content = DerivedContent {
+            manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+            payloads,
+        };
+        let mut compose = Compose::new(
+            destination,
+            thread,
+            Payload::External(ExternalPayload {
+                source: format!("ratatoskr:space/{source}"),
+                event_id: destination.to_string(),
+                content: rtk_codec::to_vec(&content)?,
+                received_at: ctx.now,
+            }),
+        );
+        compose.burn = Some(burn);
+        let id = crate::outbox::queue(ctx, compose)?;
+        if let Some(carrier) = carrier {
+            ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
+        }
+        for source in &plan.sources {
+            let mut key = seq_key(source.space, source.seq);
+            key.extend_from_slice(&id.0);
+            ctx.tx.put(SOURCE, &key, &id)?;
+        }
+        last = Some(id);
+    }
+    last.ok_or_else(|| Outcome::Malformed.into())
+}
+
 fn prepare(
     ctx: &mut Ctx<'_>,
     plan: &ExportSelection,
     with_attachments: bool,
+    new_fork: bool,
 ) -> Result<(Vec<Payload>, ProjectionManifest)> {
     check_selection(plan)?;
     let source = plan.sources[0].space;
@@ -229,6 +325,24 @@ fn prepare(
     crate::space::require_sendable(&record)?;
     crate::space::require_sendable(&dest)?;
     let me = ctx.principal()?;
+    if record.policy.authority.get(&me).is_some_and(|snapshot| {
+        let rules = &snapshot.statement.rules;
+        rules.revoked
+            || rules.restrictions.pause_dispatch
+            || rules.restrictions.stop_execution
+            || rules
+                .restrictions
+                .denied_operations
+                .contains(if plan.projection {
+                    "fork"
+                } else {
+                    "cross-post"
+                })
+    }) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let weaker =
+        crate::space::info(ctx, plan.destination)?.label > crate::space::info(ctx, source)?.label;
     let members = crate::space::roster(ctx, plan.destination)?;
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
@@ -262,6 +376,9 @@ fn prepare(
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
         let permits = |right: &str| {
+            if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
+                return true;
+            }
             record.policy.authority.get(&me).is_some_and(|snapshot| {
                 let rules = &snapshot.statement.rules;
                 !rules.revoked
@@ -292,7 +409,7 @@ fn prepare(
                     })
             })
         };
-        if !permits("declassify") || (plan.projection && !permits("project")) {
+        if (weaker && !permits("declassify")) || (plan.projection && !permits("project")) {
             return Err(Outcome::PolicyDenied.into());
         }
         let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
@@ -354,7 +471,7 @@ fn prepare(
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, ctx.now)?;
     let manifest = ProjectionManifest { selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
-        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments: Vec::new(), declassified: true, host_operated,
+        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments: Vec::new(), declassified: weaker, host_operated,
         limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
     Ok((payloads, manifest))
 }
@@ -419,7 +536,7 @@ impl ExternalSystem for ExportSystem {
                 if let Some(id) = ctx.tx.get::<OutboxId>(EXPORTED, &permit.ext_key.0)? {
                     return Ok(id);
                 }
-                let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty())?;
+                let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty(), false)?;
                 if manifest.host_operated != host_operated {
                     return Err(Outcome::PolicyInputStale.into());
                 }
@@ -557,7 +674,7 @@ impl Endpoint {
         let plan = selection.clone();
         let (expiry, host_operated) = self
             .run_changed(move |ctx| {
-                let (_, manifest) = prepare(ctx, &plan, true)?;
+                let (_, manifest) = prepare(ctx, &plan, true, false)?;
                 Ok((
                     manifest
                         .retention
@@ -673,7 +790,17 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         return Ok(());
     }
     let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
-    let (payloads, current) = prepare(ctx, &content.manifest.statement.selection, true)?;
+    let plan = &content.manifest.statement.selection;
+    let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
+    let new_fork = ctx
+        .tx
+        .get::<ExportSelection>(
+            "fork-source-selection",
+            &rtk_codec::to_vec(&(plan.destination, source))?,
+        )?
+        .as_ref()
+        == Some(plan);
+    let (payloads, current) = prepare(ctx, plan, true, new_fork)?;
     let old = &content.manifest.statement;
     if current.source_policy != old.source_policy
         || current.destination_policy != old.destination_policy
@@ -729,6 +856,15 @@ pub(crate) fn author_consent(
     body: &SealedBody,
     kind: rtk_policy::DerivativeKind,
 ) -> Result<()> {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    crate::governance::derivative_narrowing_gate(
+        ctx,
+        &record,
+        author,
+        held.header.statement.thread,
+    )?;
     let mut projections = rtk_policy::ProjectionStore::default();
     if let Some(projection) = ctx
         .tx

@@ -116,10 +116,7 @@ impl Endpoint {
             let cursor = ctx.tx.get(CURSOR, space.as_bytes())?.ok_or_else(gap)?;
             let next = rtk_proto::verify_chain(&cursor, &entries)?;
             for entry in &entries {
-                let event: EvidenceEvent = rtk_codec::from_slice(entry.body())?;
-                if event.dedup_key()? != entry.dedup_key() {
-                    return Err(gap());
-                }
+                rtk_broker::endpoint_evidence::evidence_event(entry).map_err(|_| gap())?;
                 ctx.tx.put(
                     PENDING,
                     &crate::store::seq_key(space, rtk_types::Seq(entry.position())),
@@ -154,7 +151,6 @@ impl Endpoint {
                     || value.at > ctx.now
                     || ctx.now.saturating_since(value.at)
                         > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-                    || value.claims.len() > 4096
                 {
                     return Err(gap());
                 }
@@ -207,7 +203,11 @@ impl Endpoint {
                     }
                     let mut last = None;
                     for (key, entry) in page {
-                        apply_event(ctx, value.space, EvidenceEvent::from_body(entry.body())?)?;
+                        if let Some(event) = rtk_broker::endpoint_evidence::evidence_event(&entry)
+                            .map_err(|_| gap())?
+                        {
+                            apply_event(ctx, value.space, event, rtk_types::Seq(entry.position()))?;
+                        }
                         last = Some(key);
                     }
                     Ok(last)
@@ -222,13 +222,21 @@ impl Endpoint {
 }
 
 // No event leaves staging until its containing hash chain and signed head have verified.
-fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()> {
+fn apply_event(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    event: EvidenceEvent,
+    position: rtk_types::Seq,
+) -> Result<()> {
     match event {
         EvidenceEvent::Attempt(event) => {
             let record = event.record();
             record.verify(&historical_key(ctx, record.statement.executor)?)?;
-            if record.statement.effect_id
-                != rtk_crypto::effect_id(&space, &record.statement.request_id, b"")
+            // Historical signatures and the authenticated journal survive content gaps.
+            // Derivation can be cross-checked only when this endpoint knows the request.
+            if crate::request::load(ctx.tx, space, record.statement.request_id)?.is_some()
+                && record.statement.effect_id
+                    != crate::outbound::effect_id(ctx.tx, space, record.statement.request_id)?
             {
                 return Err(gap());
             }
@@ -237,6 +245,11 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
                 crate::effect::record_disclosure(ctx.tx, intent)?;
             }
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
+            ctx.tx.put(
+                "attempt-position",
+                &outcome_key(space, record.statement.attempt_id),
+                &position,
+            )?;
             crate::approval::restore_consumption(
                 ctx.tx,
                 event.approvals(),
@@ -246,8 +259,9 @@ fn apply_event(ctx: &Ctx<'_>, space: SpaceId, event: EvidenceEvent) -> Result<()
         }
         EvidenceEvent::Outcome(outcome) => {
             outcome.verify(&historical_key(ctx, outcome.statement.executor)?)?;
-            if outcome.statement.effect_id
-                != rtk_crypto::effect_id(&space, &outcome.statement.request_id, b"")
+            if crate::request::load(ctx.tx, space, outcome.statement.request_id)?.is_some()
+                && outcome.statement.effect_id
+                    != crate::outbound::effect_id(ctx.tx, space, outcome.statement.request_id)?
             {
                 return Err(gap());
             }

@@ -190,21 +190,7 @@ impl Endpoint {
             if readable_threads.len() > 1024 {
                 return Err(Outcome::Overloaded.into());
             }
-            if !crate::space::roster(ctx, space)?
-                .iter()
-                .any(|m| m.principal == target)
-            {
-                return Ok(MentionResult::Unresolved);
-            }
-            for thread in readable_threads {
-                if ctx
-                    .tx
-                    .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?
-                {
-                    return Ok(MentionResult::Valid);
-                }
-            }
-            Ok(MentionResult::Unresolved)
+            scoped(ctx, space, &readable_threads, target)
         })
         .await
     }
@@ -345,4 +331,27 @@ impl Endpoint {
         })
         .await
     }
+}
+
+pub(crate) fn scoped(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    readable_threads: &BTreeSet<ThreadId>,
+    target: PrincipalId,
+) -> Result<MentionResult> {
+    if !crate::space::roster(ctx, space)?
+        .iter()
+        .any(|m| m.principal == target)
+    {
+        return Ok(MentionResult::Unresolved);
+    }
+    for thread in readable_threads {
+        if ctx
+            .tx
+            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?
+        {
+            return Ok(MentionResult::Valid);
+        }
+    }
+    Ok(MentionResult::Unresolved)
 }

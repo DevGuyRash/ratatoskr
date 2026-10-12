@@ -19,13 +19,14 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+memchr = { version = "2.8.3", default-features = false, features = ["std"] }
 # Internal crates (tier order: docs/ARCHITECTURE.md §2).
 rtk-types = { path = "crates/rtk-types" }
 rtk-codec = { path = "crates/rtk-codec" }
 rtk-env = { path = "crates/rtk-env" }
 rtk-crypto = { path = "crates/rtk-crypto" }
 rtk-proto = { path = "crates/rtk-proto" }
-rtk-identity = { path = "crates/rtk-identity" }
+rtk-identity = { path = "crates/rtk-identity", default-features = false }
 rtk-policy = { path = "crates/rtk-policy" }
 rtk-secrets = { path = "crates/rtk-secrets" }
 rtk-retention = { path = "crates/rtk-retention" }
@@ -42,15 +43,16 @@ rtk-store-pg = { path = "crates/rtk-store-pg" }
 rtk-kt = { path = "crates/rtk-kt" }
 rtk-webhooks = { path = "crates/rtk-webhooks" }
 rtk-links = { path = "crates/rtk-links" }
-rtk-broker = { path = "crates/rtk-broker" }
+rtk-broker = { path = "crates/rtk-broker", default-features = false }
 rtk-authority = { path = "crates/rtk-authority" }
 rtk-custodian = { path = "crates/rtk-custodian" }
-rtk-sdk = { path = "crates/rtk-sdk" }
+rtk-sdk = { path = "crates/rtk-sdk", default-features = false }
 rtk-wasm = { path = "crates/rtk-wasm" }
 rtk-bridges = { path = "crates/rtk-bridges" }
 rtk-adapters = { path = "crates/rtk-adapters" }
 rtk-calls = { path = "crates/rtk-calls" }
 rtkd-core = { path = "crates/rtkd-core" }
+rtk-cli = { path = "crates/rtk-cli", default-features = false }
 rtk-mcp = { path = "crates/rtk-mcp" }
 rtk-gateway = { path = "crates/rtk-gateway" }
 rtk-ffi = { path = "crates/rtk-ffi" }
@@ -81,6 +83,9 @@ x25519-dalek = { version = "2", default-features = false, features = ["static_se
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "stream"] }
 hkdf = { version = "0.13", default-features = false }
 hmac = { version = "0.13", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+mailparse = { version = "0.16.1", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 precis-profiles = { version = "0.2", default-features = false }
 unicode-security = { version = "0.1", default-features = false }
@@ -137,11 +142,15 @@ wasmi_core = { version = "2", default-features = false, features = ["std"] }
 wasmtime = { version = "49", default-features = false, features = ["runtime", "cranelift", "std"] }
 wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
 wat = { version = "1", default-features = false }
+# Source inspection for workspace tooling.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 # Platform (Linux confinement), CLI, formats, tests.
 landlock = { version = "0.4", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
-clap = { version = "4", features = ["derive", "env"] }
+rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }

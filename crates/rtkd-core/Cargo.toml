@@ -11,11 +11,53 @@ publish.workspace = true
 [features]
 default = []
 lan = ["dep:mdns-sd"]
+postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
+notify = ["dep:rtk-bridges", "rtk-bridges/email"]
+egress-proxy = ["rtk-custodian/egress-proxy"]
+adapter-aws = ["rtk-custodian/adapter-aws"]
+adapter-cloud = ["rtk-custodian/adapter-cloud"]
+adapter-crypto = ["rtk-custodian/adapter-crypto"]
+adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
+adapter-git = ["rtk-custodian/adapter-git"]
+adapter-registry = ["rtk-custodian/adapter-registry"]
+adapter-ssh = ["rtk-custodian/adapter-ssh"]
+adapter-postgres = ["rtk-custodian/adapter-postgres"]
+adapter-llm = ["rtk-custodian/adapter-llm"]
 
 [dependencies]
+rtk-api.workspace = true
+rtk-codec.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-secrets.workspace = true
+rtk-net.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-delivery.workspace = true
+rtk-mls.workspace = true
+rtk-store.workspace = true
+rtk-sdk.workspace = true
+rtk-authority.workspace = true
+rtk-broker = { workspace = true, features = ["gateway-links"] }
+rtk-links.workspace = true
+rtk-bridges = { workspace = true, optional = true }
+rtk-webhooks.workspace = true
+rtk-kt.workspace = true
+axum.workspace = true
+hyper = { workspace = true, features = ["http1", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+deadpool-postgres = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true
 rtk-labels.workspace = true
+rtk-explain.workspace = true
+rtk-wake.workspace = true
 rtk-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,16 +72,29 @@ url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+rtk-custodian.workspace = true
 nix = { workspace = true, features = ["fs", "process", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["mount", "sched", "resource"] }
 landlock.workspace = true
 seccompiler.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rand_chacha.workspace = true
+rtk-testkit.workspace = true
+rtk-store-pg.workspace = true
+rtk-delivery.workspace = true
+rtk-retention.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+http-body-util.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }
@@ -51,3 +106,8 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ops_identity_native_members"
+path = "tests/ops_identity_native_members.rs"
+harness = false

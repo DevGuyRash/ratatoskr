@@ -58,6 +58,10 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SESSION_RESUME
                 | core_ops::SESSION_CLOSE
                 | core_ops::SEND
+                | "endpoint.register"
+                | "endpoint.startup"
+                | "endpoint.feeds"
+                | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
@@ -84,17 +88,59 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BUDGET_SETTLE
                 | wire::ops::BUDGET_SETTLED
         ),
-        caps::EVIDENCE_JOURNAL => matches!(op, core_ops::ATTEMPT_APPEND | core_ops::ATTEMPT_ACK),
+        caps::EVIDENCE_JOURNAL => matches!(
+            op,
+            core_ops::ATTEMPT_APPEND
+                | core_ops::ATTEMPT_ACK
+                | wire::ops::APPROVAL_CONSUMPTION
+                | wire::ops::APPROVAL_CONSUMPTION_STATUS
+        ),
         caps::TYPED_OUTCOMES => true,
         AUTHORITY_CAP => true,
         _ => false,
     }
 }
 
+fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::AuthorityHeads {
+    let heads = entries.iter().map(|entry| entry.head).collect();
+    let events = entries
+        .into_iter()
+        .filter_map(|entry| match entry.change {
+            // These statements may carry private tokens or consent manifests. A head is enough
+            // to expose their commit position without disclosing the statement body.
+            crate::AuthorityChange::Core(
+                rtk_proto::AuthorityEvent::PolicyGeneration { .. }
+                | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
+                | rtk_proto::AuthorityEvent::ControllerSetChange(_)
+                | rtk_proto::AuthorityEvent::ControllerVeto(_),
+            ) => None,
+            crate::AuthorityChange::Core(event) => Some((entry.head, event)),
+            _ => None,
+        })
+        .collect();
+    wire::AuthorityHeads { heads, events }
+}
+
 /// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
 /// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
 /// read, and ending the session.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
+    if cap == AUTHORITY_CAP
+        && matches!(
+            op,
+            wire::ops::AUTHORITY_HEADS
+                | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::LINK_DIAGNOSTIC
+        )
+    {
+        return true;
+    }
+    if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
+        return true;
+    }
+    if cap == AUTHORITY_CAP && op == wire::ops::NOTIFY_GET {
+        return true;
+    }
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
@@ -1509,6 +1555,15 @@ where
             .await;
     }
     match (cap.as_str(), op.as_str()) {
+        (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
+            crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
+        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
+            crate::endpoint_feeds::handle(shared, &caller, &frame).await?,
+        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
+            crate::endpoint_state::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, wire::ops::BUDGET_SETTLE) => {
             let settle: wire::BudgetSettle = frame.open()?;
             let space = handle(shared, settle.space);
@@ -1536,6 +1591,7 @@ where
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
             let message: SendMessage = frame.open()?;
             let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             if !matches!(
                 envelope.content_type,
                 ContentType::Application | ContentType::Proposal
@@ -1557,6 +1613,7 @@ where
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
             let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             if !matches!(
                 envelope.content_type,
                 ContentType::Application | ContentType::Proposal
@@ -1622,6 +1679,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
+            crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
             let space = handle(shared, commit.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Commit {
                 caller,
@@ -1672,12 +1730,24 @@ where
                 })
                 .await?;
             }
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => {
             let denial: Denial = frame.open()?;
             forward_denial(shared, &caller, denial).await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => {
             let read: CursorRead = frame.open()?;
@@ -1724,7 +1794,13 @@ where
             for cursor in local {
                 outbox.subscribe(shared, session, cursor).await?;
             }
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
@@ -1750,8 +1826,19 @@ where
             let space = handle(shared, request.space);
             let accepted = ask_session(session, retry, space, |reply| Command::JoinRequest {
                 caller,
+                request: request.request,
                 sealed: request.sealed,
+                response: request.response,
+                recipient: request.recipient,
                 reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
+            let request: wire::JoinCardRead = frame.open()?;
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::JoinCard { reply }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
@@ -1768,7 +1855,13 @@ where
             shared
                 .push_registrations
                 .insert(caller.device, register.platform);
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_PUT) => {
             let put: crate::blob::BlobPut = frame.open()?;
@@ -1777,7 +1870,13 @@ where
                 .blobs
                 .put(caller.device, &put, shared.limits.max_blob_chunks)
                 .await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_SEAL) => {
             let seal: crate::blob::BlobSeal = frame.open()?;
@@ -1786,7 +1885,13 @@ where
                 .blobs
                 .seal(caller.device, &seal, shared.limits.max_blob_chunks)
                 .await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
@@ -1807,7 +1912,13 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             shared.blobs.delete(delete.space, &delete.blob).await?;
-            Ok(vec![Frame::wrap(0, &wire::Accepted { seq: None })?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             let append: AttemptAppend = frame.open()?;
@@ -1819,6 +1930,146 @@ where
             })
             .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
+            let query: wire::ApprovalConsumptionQuery = frame.open()?;
+            member_of(shared, &caller, query.space).await?;
+            shared
+                .journals
+                .settle(rtk_proto::Scope::Space(query.space))
+                .await?;
+            let consumed = shared
+                .journals
+                .primary
+                .state(
+                    rtk_store::JournalKind::Evidence,
+                    rtk_proto::Scope::Space(query.space),
+                    wire::state_key("approval", &query.approval.0),
+                )
+                .await?
+                .is_some();
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::ApprovalConsumptionStatus { consumed },
+            )?])
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+            let input: wire::NotifyDeclare = frame.open()?;
+            // This mutating RPC reaches only an applied, writable authority scope. Current
+            // session identity and membership are checked here, rather than accepting a
+            // cached endpoint assertion of freshness (PRD §5.1, §17.6).
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let authority = crate::context::authority(shared);
+            if authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let ack = authority
+                .declare_registration(
+                    input.space,
+                    input.registration,
+                    rtk_proto::RegistrationKind::Notify,
+                    caller.principal,
+                )
+                .await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+            let input: wire::AuthorityHeadsRead = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::not_found());
+            }
+            let entries = crate::context::authority(shared)
+                .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
+                .await?;
+            Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
+        }
+        (AUTHORITY_CAP, wire::ops::PRINCIPAL_AUTHORITY_HEADS) => {
+            let input: wire::PrincipalAuthorityHeadsRead = frame.open()?;
+            if input.principal != caller.principal {
+                return Err(BrokerError::not_found());
+            }
+            let entries = crate::context::authority(shared)
+                .committed(
+                    rtk_proto::Scope::Principal(input.principal),
+                    input.after,
+                    128,
+                )
+                .await?;
+            Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
+        }
+        #[cfg(feature = "gateway-links")]
+        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+            let input: wire::LinkDiagnosticRead = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ) {
+                return Err(BrokerError::not_found());
+            }
+            let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
+            Ok(vec![Frame::wrap(0, &value)?])
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => {
+            let input: wire::NotifyRemove = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let authority = crate::context::authority(shared);
+            match authority
+                .registration_owner(input.space, input.registration)
+                .await?
+            {
+                Some((owner, rtk_proto::RegistrationKind::Notify)) if owner == caller.principal => {
+                }
+                Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
+                None => return Err(BrokerError::not_found()),
+            }
+            let ack = authority
+                .remove_registration(
+                    input.space,
+                    input.registration,
+                    rtk_proto::RegistrationKind::Notify,
+                )
+                .await?;
+            let committed = authority
+                .committed(
+                    rtk_proto::Scope::Space(input.space),
+                    ack.position.saturating_sub(1),
+                    1,
+                )
+                .await?;
+            let head = committed
+                .into_iter()
+                .next()
+                .filter(|entry| entry.head.position == ack.position)
+                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?
+                .head;
+            Ok(vec![Frame::wrap(0, &wire::NotifyRemoved { head })?])
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => {
+            let input: wire::NotifyGet = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let authority = crate::context::authority(shared);
+            if authority
+                .registration_owner(input.space, input.registration)
+                .await?
+                != Some((caller.principal, rtk_proto::RegistrationKind::Notify))
+            {
+                return Err(BrokerError::not_found());
+            }
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::NotifyStatus {
+                    removed: authority
+                        .registration_removed(input.space, input.registration)
+                        .await?
+                        .is_some(),
+                },
+            )?])
         }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             let burn: wire::BurnSubmit = frame.open()?;
@@ -2004,6 +2255,20 @@ where
         }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             frame.open::<AttemptAppend>().ok()?.space
+        }
+        (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
+            frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
+            frame.open::<wire::NotifyDeclare>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => frame.open::<wire::NotifyRemove>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => frame.open::<wire::NotifyGet>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
+            frame.open::<wire::AuthorityHeadsRead>().ok()?.space
+        }
+        (AUTHORITY_CAP, wire::ops::LINK_DIAGNOSTIC) => {
+            frame.open::<wire::LinkDiagnosticRead>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::BURN) => {
             frame

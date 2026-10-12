@@ -1,0 +1,304 @@
+//! Process ownership and captures for public-surface tests. No service implementation lives here.
+#![allow(dead_code)]
+use rtk_api::{
+    Operation,
+    dto::{Reply, Response},
+};
+use serde_json::Value;
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+pub const WAIT: Duration = Duration::from_secs(60);
+
+pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
+    tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
+        .await
+        .unwrap()
+}
+
+pub struct Process {
+    pub child: Child,
+    pub stdout: PathBuf,
+    pub stderr: PathBuf,
+}
+impl Process {
+    pub fn spawn(mut command: Command, captures: &Path, name: &str) -> Self {
+        std::fs::create_dir_all(captures).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stdout = captures.join(format!("{name}-{index}.stdout"));
+        let stderr = captures.join(format!("{name}-{index}.stderr"));
+        let output = |path: &Path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+        };
+        command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(output(&stdout))
+            .stderr(output(&stderr));
+        Self {
+            child: command.spawn().unwrap(),
+            stdout,
+            stderr,
+        }
+    }
+    pub fn stdout(&self) -> Vec<u8> {
+        std::fs::read(&self.stdout).unwrap()
+    }
+    pub fn stderr(&self) -> Vec<u8> {
+        std::fs::read(&self.stderr).unwrap()
+    }
+    pub fn signal(&self, signal: nix::sys::signal::Signal) {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.child.id() as i32), signal).unwrap();
+    }
+    pub async fn wait(&mut self) -> ExitStatus {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child exits within the process deadline")
+    }
+    pub async fn broker(
+        config: &Path,
+        captures: &Path,
+        failpoints: Option<&str>,
+        restore: bool,
+    ) -> (Self, std::net::SocketAddr, String) {
+        let executable = binary("rtk-broker", "rtk-broker").await;
+        // A real failpoint abort must not leave a core dump containing test credentials.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
+            .arg(executable);
+        if restore {
+            command.arg("--restore");
+        }
+        command.arg(config).env_clear();
+        if let Some(spec) = failpoints {
+            command.env("RTK_FAILPOINTS", spec);
+        }
+        let mut process = Self::spawn(command, captures, "broker");
+        let (addr, mode) = tokio::time::timeout(WAIT, async {
+            loop {
+                for line in String::from_utf8_lossy(&process.stdout()).lines().rev() {
+                    if let Some(text) = line.strip_prefix("rtk-broker listening on ") {
+                        let (addr, mode) = text.split_once(" mode ").unwrap();
+                        return (addr.parse().unwrap(), mode.to_owned());
+                    }
+                }
+                assert!(
+                    process.child.try_wait().unwrap().is_none(),
+                    "broker failed before listening"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("broker readiness");
+        (process, addr, mode)
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let group = nix::unistd::Pid::from_raw(self.child.id() as i32);
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Kill the owned group even if its leader crashed, then reap the direct child.
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        let _ = self.child.wait();
+    }
+}
+
+pub struct Daemon {
+    pub state: tempfile::TempDir,
+    pub process: Option<Process>,
+    pub client: rtk_api::LocalClient,
+    pub authorization: zeroize::Zeroizing<String>,
+    executable: PathBuf,
+}
+impl Daemon {
+    pub async fn start() -> Self {
+        Self::resume(tempfile::tempdir().unwrap()).await
+    }
+    pub async fn resume(state: tempfile::TempDir) -> Self {
+        let executable = binary("rtkd", "rtkd").await;
+        Self::resume_binary(state, executable).await
+    }
+    pub async fn resume_binary(state: tempfile::TempDir, executable: PathBuf) -> Self {
+        let (process, client, authorization) = Self::launch(state.path(), &executable).await;
+        Self {
+            state,
+            process: Some(process),
+            client,
+            authorization,
+            executable,
+        }
+    }
+    async fn launch(
+        state: &Path,
+        executable: &Path,
+    ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
+        let mut seed = zeroize::Zeroizing::new([0; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+        let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+        let authorization =
+            zeroize::Zeroizing::new(token.authorization_header().as_str().to_owned());
+        let mut command = Command::new(executable);
+        command
+            .args(["run", "--state-dir"])
+            .arg(state)
+            .arg("--token-stdin")
+            .env_clear();
+        let mut process = Process::spawn(command, &state.join("captures"), "daemon");
+        process
+            .child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&*seed)
+            .unwrap();
+        let mut client =
+            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
+        client.set_token(token.authorization_header());
+        tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                if let Some(status) = process.child.try_wait().unwrap() {
+                    let diagnostics = String::from_utf8_lossy(&process.stderr()).into_owned();
+                    let outcomes: Vec<_> = diagnostics
+                        .lines()
+                        .filter_map(|line| line.split(": ").next())
+                        .filter_map(|word| word.parse::<rtk_types::Outcome>().ok())
+                        .collect();
+                    panic!(
+                        "daemon failed before readiness: {status}; typed diagnostics: {outcomes:?}"
+                    );
+                }
+                if let Ok(response) = client
+                    .call::<rtk_api::ops::DaemonStatus>(
+                        &rtk_api::dto::Empty {},
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    let status = completed(response);
+                    assert!(
+                        status
+                            .running
+                            .contains(&rtk_api::dto::DaemonRole::Custodian)
+                    );
+                    assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("daemon readiness");
+        (process, client, authorization)
+    }
+    pub async fn restart(&mut self) {
+        drop(self.process.take());
+        let (process, client, authorization) =
+            Self::launch(self.state.path(), &self.executable).await;
+        self.process = Some(process);
+        self.client = client;
+        self.authorization = authorization;
+    }
+    pub fn public_bootstrap(&self) -> rtkd_core::endpoint::PublicBootstrap {
+        rtk_codec::from_slice(
+            &std::fs::read(self.state.path().join("endpoint-bootstrap.rce")).unwrap(),
+        )
+        .unwrap()
+    }
+    pub fn provision_remote(&self, provision: &rtkd_core::endpoint::RemoteBrokerProvision) {
+        std::fs::write(
+            self.state.path().join("remote-broker.rce"),
+            rtk_codec::to_vec(provision).unwrap(),
+        )
+        .unwrap();
+    }
+    pub async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
+        self.client.call::<O>(input, WAIT).await.unwrap()
+    }
+    pub async fn cli(&self, args: &[&str], input: Option<&[u8]>) -> (ExitStatus, Value) {
+        let mut command = Command::new(binary("rtk-cli", "rtk").await);
+        command
+            .arg("--json")
+            .args(args)
+            .env_clear()
+            .env("RTK_API_SOCKET", self.state.path().join("api/rtkd.sock"))
+            .env("RTK_API_TOKEN", self.authorization.as_str());
+        let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();
+        let mut process = Process::spawn(command, captures.path(), "cli");
+        let mut stdin = process.child.stdin.take().unwrap();
+        if let Some(input) = input {
+            stdin.write_all(input).unwrap();
+        }
+        drop(stdin);
+        let status = process.wait().await;
+        let bytes = process.stdout();
+        // Retain both streams until the fixture's complete-tree canary scan.
+        std::fs::copy(
+            &process.stdout,
+            self.state
+                .path()
+                .join("captures")
+                .join(format!("cli-{}.out", process.child.id())),
+        )
+        .unwrap();
+        std::fs::copy(
+            &process.stderr,
+            self.state
+                .path()
+                .join("captures")
+                .join(format!("cli-{}.err", process.child.id())),
+        )
+        .unwrap();
+        let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
+        (status, value)
+    }
+}
+pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+    match response.reply {
+        Reply::Completed { result } => result,
+        reply => panic!("required completed operation, got {reply:?}"),
+    }
+}
+pub fn write_json(path: &Path, value: &impl serde::Serialize) {
+    std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+pub fn private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        drop(self.process.take());
+    }
+}

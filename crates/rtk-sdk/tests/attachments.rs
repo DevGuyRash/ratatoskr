@@ -79,12 +79,47 @@ where
             .as_slice(),
         bytes
     );
+    let before = blobs.reads();
+    let (range, total) = bob
+        .endpoint
+        .read_attachment_range(message, 0, 65520, 80, &blobs)
+        .await
+        .unwrap();
+    assert_eq!(range.as_slice(), &bytes[65520..65600]);
+    assert_eq!(total, quota);
+    let chunks = bytes.len().div_ceil(rtk_crypto::CHUNK_SIZE);
+    assert_eq!(
+        blobs.reads() - before,
+        chunks,
+        "cold range verifies the full ciphertext once"
+    );
+    let before = blobs.reads();
+    let (range, _) = bob
+        .endpoint
+        .read_attachment_range(message, 0, 131072, 80, &blobs)
+        .await
+        .unwrap();
+    assert_eq!(range.as_slice(), &bytes[131072..131152]);
+    assert_eq!(
+        blobs.reads(),
+        before,
+        "warm ranges reuse verified ciphertext rather than downloading the attachment again"
+    );
     blobs.corrupt(space, info.ciphertext_hash, 0);
     assert!(
         bob.endpoint
             .read_attachment(message, 0, quota, &blobs)
             .await
             .is_err()
+    );
+    assert_eq!(
+        bob.endpoint
+            .read_attachment_range(message, 0, 0, 1, &blobs)
+            .await
+            .unwrap()
+            .0
+            .as_slice(),
+        &bytes[..1]
     );
     blobs.corrupt(space, info.ciphertext_hash, 0);
     let header = broker
@@ -121,6 +156,12 @@ where
     assert_eq!(
         bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
         1
+    );
+    assert!(
+        bob.endpoint
+            .read_attachment_range(message, 0, 0, 1, &blobs)
+            .await
+            .is_err()
     );
     assert!(!blobs.contains(space, info.ciphertext_hash));
     let other = alice

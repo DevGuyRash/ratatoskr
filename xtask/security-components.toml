@@ -1,0 +1,254 @@
+# PRD §22.3: all 31 obligations remain listed, including unavailable implementations.
+# This is provenance, not a §22.4 vetting record or independent security review.
+
+[[component]]
+id = "SRC-01"
+name = "MLS and HPKE"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-mls:openmls", "rtk-crypto:hpke-rs"]
+sources = ["crates/rtk-mls/src/lib.rs"]
+
+[[component]]
+id = "SRC-02"
+name = "TLS and crypto provider"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-net:rustls", "rustls:aws-lc-rs"]
+sources = ["crates/rtk-net/src/tls.rs"]
+
+[[component]]
+id = "SRC-03"
+name = "WebAuthn"
+decision = "adopt"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-identity/src/external.rs"]
+gap = "depends-on-rtk-crypto: adopted WebAuthn verifier must implement the existing WebAuthnVerifier seam"
+
+[[component]]
+id = "SRC-04"
+name = "OpenPGP and SSH formats"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:pgp", "rtk-crypto:ssh-key"]
+sources = ["crates/rtk-crypto/src/openpgp.rs"]
+
+[[component]]
+id = "SRC-05"
+name = "Email header protection"
+decision = "adopt"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-bridges/src/lib.rs"]
+gap = "depends-on-rtk-bridges: relay-sealed email header protection is not implemented in the current stub"
+
+[[component]]
+id = "SRC-06"
+name = "Password hashing"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-crypto:argon2"]
+sources = ["crates/rtk-crypto/src/passphrase.rs"]
+
+[[component]]
+id = "SRC-07"
+name = "Augmented PAKE"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:opaque-ke"]
+sources = ["crates/rtk-crypto/src/opaque.rs"]
+
+[[component]]
+id = "SRC-08"
+name = "Pairing codes"
+decision = "adopt"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-types/src/capabilities/mod.rs"]
+gap = "capability-absent: D1 pairing needs a current independent CPace vetting record"
+
+[[component]]
+id = "SRC-09"
+name = "Capability tokens"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-policy:biscuit-auth"]
+sources = ["crates/rtk-policy/src/token.rs"]
+
+[[component]]
+id = "SRC-10"
+name = "Controller statements"
+decision = "design"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-identity/src/lib.rs"]
+
+[[component]]
+id = "SRC-11"
+name = "Secret custody"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:hpke-rs"]
+sources = ["crates/rtk-custodian/src/lib.rs"]
+
+[[component]]
+id = "SRC-12"
+name = "Bound-use adapters"
+decision = "design"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-custodian/src/lib.rs"]
+
+[[component]]
+id = "SRC-13"
+name = "Locators"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:chacha20poly1305"]
+sources = ["crates/rtk-links/src/locator.rs"]
+
+[[component]]
+id = "SRC-14"
+name = "Franking"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:hmac"]
+sources = ["crates/rtk-crypto/src/franking.rs"]
+
+[[component]]
+id = "SRC-15"
+name = "Key transparency"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-kt:vrf-rfc9381", "rtk-kt:ct-merkle", "rtk-kt:signed_note"]
+sources = ["crates/rtk-kt/src/crypto.rs"]
+
+[[component]]
+id = "SRC-16"
+name = "Release transparency"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-kt:ct-merkle", "rtk-kt:signed_note"]
+sources = ["crates/rtk-kt/src/release.rs"]
+
+[[component]]
+id = "SRC-17"
+name = "Attachment and archive encryption"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:chacha20poly1305", "rtk-crypto:hpke-rs"]
+sources = ["crates/rtk-crypto/src/stream.rs"]
+
+[[component]]
+id = "SRC-18"
+name = "Link boxes"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-links:age"]
+sources = ["crates/rtk-links/src/linkbox.rs"]
+
+[[component]]
+id = "SRC-19"
+name = "Call media"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-calls:sframe", "rtk-calls:str0m"]
+sources = ["crates/rtk-calls/src/media.rs"]
+
+[[component]]
+id = "SRC-20"
+name = "Oblivious fetch"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-net:ohttp"]
+sources = ["crates/rtk-net/src/oblivious.rs"]
+
+[[component]]
+id = "SRC-21"
+name = "Attempt commitments and effect keys"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:hmac", "rtk-crypto:hkdf"]
+sources = ["crates/rtk-crypto/src/effect.rs"]
+
+[[component]]
+id = "SRC-22"
+name = "Journal-first commit and fencing"
+decision = "design"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-store/src/lib.rs"]
+
+[[component]]
+id = "SRC-23"
+name = "Webhook signing and envelopes"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-webhooks:sfv", "rtk-webhooks:serde_json", "rtk-crypto:hmac"]
+sources = ["crates/rtk-webhooks/src/lib.rs"]
+
+[[component]]
+id = "SRC-24"
+name = "Bridge platform authentication"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = []
+sources = ["crates/rtk-bridges/src/lib.rs"]
+gap = "depends-on-rtk-bridges: platform implementations must adopt published authentication schemes"
+
+[[component]]
+id = "SRC-25"
+name = "Device admission and recovery"
+decision = "design"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-identity/src/lib.rs"]
+
+[[component]]
+id = "SRC-26"
+name = "Ceremony clients"
+decision = "design"
+review = "unreviewed"
+providers = []
+sources = ["crates/rtk-cli/src/main.rs"]
+
+[[component]]
+id = "SRC-27"
+name = "WASM runtime"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-wasm:wasmi", "rtk-wasm:wasmtime"]
+sources = ["crates/rtk-wasm/src/lib.rs"]
+
+[[component]]
+id = "SRC-28"
+name = "WebSocket framing"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-net:tokio-tungstenite"]
+sources = ["crates/rtk-net/src/websocket.rs"]
+
+[[component]]
+id = "SRC-29"
+name = "ACME"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-net:instant-acme"]
+sources = ["crates/rtk-net/src/acme.rs"]
+
+[[component]]
+id = "SRC-30"
+name = "Database engines"
+decision = "adopt"
+review = "not-a-first-party-protocol-review"
+providers = ["rtk-store:rusqlite", "rtk-store-pg:tokio-postgres"]
+sources = ["crates/rtk-store/src/lib.rs"]
+
+[[component]]
+id = "SRC-31"
+name = "Platform code with explicit invariants"
+decision = "build"
+review = "not-a-first-party-protocol-review"
+providers = []
+sources = ["crates/rtk-delivery/src/lib.rs"]

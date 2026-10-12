@@ -309,36 +309,44 @@ impl ExternalRoleBinding {
     ///
     /// Refreshed material must still authorize the signer. A certificate that revokes it or drops its signing flag is refused, leaving the prior material attached. The SDK must submit any revocation found in a refresh to KT and apply it through [`Self::revoke_by_openpgp`] at its authenticated sequencing time, even when attachment fails. A dropped signing flag requires a Ratatoskr revocation to end the existing role before expiry (§4.11).
     pub fn attach_openpgp_certificate(&mut self, armored: &str) -> Result<(), IdentityError> {
-        let certificate = rtk_crypto::OpenPgpCert::from_armored(armored)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
-        let KeyMaterial::OpenPgp {
-            fingerprint,
-            primary,
-        } = self.key()
-        else {
-            return Err(IdentityError::PolicyDenied);
-        };
-        if *primary != certificate.fingerprint() {
-            return Err(IdentityError::PolicyDenied);
+        #[cfg(not(feature = "openpgp"))]
+        {
+            let _ = armored;
+            Err(IdentityError::OpenPgpUnavailable)
         }
-        let expiry = crate::handles::verified_external_expiry(
-            self.key(),
-            Some((&certificate, fingerprint)),
-            None,
-        )?;
-        crate::check_external_binding_lifetime(self.validity_start(), self.expiry(), expiry)?;
-        if let Some(previous) = &self.openpgp_certificate {
-            let previous = rtk_crypto::OpenPgpCert::from_armored(previous)
+        #[cfg(feature = "openpgp")]
+        {
+            let certificate = crate::OpenPgpCert::from_armored(armored)
                 .map_err(|_| IdentityError::SignatureInvalid)?;
-            if certificate
-                .has_older_signing_metadata_than(&previous, fingerprint)
-                .map_err(|_| IdentityError::SignatureInvalid)?
-            {
-                return Err(IdentityError::PolicyInputStale);
+            let KeyMaterial::OpenPgp {
+                fingerprint,
+                primary,
+            } = self.key()
+            else {
+                return Err(IdentityError::PolicyDenied);
+            };
+            if *primary != certificate.fingerprint() {
+                return Err(IdentityError::PolicyDenied);
             }
+            let expiry = crate::handles::verified_external_expiry(
+                self.key(),
+                Some((&certificate, fingerprint)),
+                None,
+            )?;
+            crate::check_external_binding_lifetime(self.validity_start(), self.expiry(), expiry)?;
+            if let Some(previous) = &self.openpgp_certificate {
+                let previous = crate::OpenPgpCert::from_armored(previous)
+                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                if certificate
+                    .has_older_signing_metadata_than(&previous, fingerprint)
+                    .map_err(|_| IdentityError::SignatureInvalid)?
+                {
+                    return Err(IdentityError::PolicyInputStale);
+                }
+            }
+            self.openpgp_certificate = Some(armored.to_owned());
+            Ok(())
         }
-        self.openpgp_certificate = Some(armored.to_owned());
-        Ok(())
     }
 }
 
@@ -350,30 +358,38 @@ pub fn verify_openpgp_revocation(
     revocation: &str,
     sequenced_at: Timestamp,
 ) -> Result<Option<Timestamp>, IdentityError> {
-    let KeyMaterial::OpenPgp {
-        fingerprint,
-        primary,
-    } = key
-    else {
-        return Err(IdentityError::PolicyDenied);
-    };
-    let certificate = rtk_crypto::OpenPgpCert::from_armored(certificate)
-        .map_err(|_| IdentityError::SignatureInvalid)?;
-    if certificate.fingerprint() != *primary {
-        return Err(IdentityError::PolicyDenied);
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (key, certificate, revocation, sequenced_at);
+        Err(IdentityError::OpenPgpUnavailable)
     }
-    let compromised = certificate
-        .verify_revocation(fingerprint, revocation)
-        .map_err(|_| IdentityError::SignatureInvalid)?
-        .map(|created| {
-            created
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| Timestamp::from_millis(duration.as_millis() as u64))
-                .map_err(|_| IdentityError::SignatureInvalid)
-        })
-        .transpose()?;
-    if compromised.is_some_and(|at| at > sequenced_at) {
-        return Err(IdentityError::PolicyInputStale);
+    #[cfg(feature = "openpgp")]
+    {
+        let KeyMaterial::OpenPgp {
+            fingerprint,
+            primary,
+        } = key
+        else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        let certificate = crate::OpenPgpCert::from_armored(certificate)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        if certificate.fingerprint() != *primary {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let compromised = certificate
+            .verify_revocation(fingerprint, revocation)
+            .map_err(|_| IdentityError::SignatureInvalid)?
+            .map(|created| {
+                created
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| Timestamp::from_millis(duration.as_millis() as u64))
+                    .map_err(|_| IdentityError::SignatureInvalid)
+            })
+            .transpose()?;
+        if compromised.is_some_and(|at| at > sequenced_at) {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        Ok(compromised)
     }
-    Ok(compromised)
 }

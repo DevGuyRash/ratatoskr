@@ -1,0 +1,161 @@
+#![cfg(unix)]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod common;
+#[path = "support/ops_l_api.rs"]
+mod support;
+use common::{Member, WAIT, introduce};
+use rtk_api::{dto::*, ops};
+use rtk_crypto::{KeyStore, Signature};
+use rtk_proto::{Card, CardSubject, PrincipalKind, Signed};
+use rtk_types::{ConfidentialityLabel, Outcome};
+use std::sync::{Arc, Mutex};
+use support::{Api, completed};
+
+type DirectoryResponse = Arc<Mutex<(http::StatusCode, Vec<u8>)>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_hide_a_server_failure()
+ {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 8861, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8862, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let broker = pki.sqlite_broker();
+    let client = Arc::new(rtk_sdk::BrokerClient::start(
+        bob.endpoint.clone(),
+        broker.connector(),
+    ));
+    client.connected(WAIT).await.unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            bob.endpoint.clone(),
+            rtk_crypto::SigningKey::generate(
+                &mut rand_core::OsRng,
+                rtk_crypto::KeyClass::ReleaseSigner,
+            ),
+            pki.root.verifying_key(),
+            state.path().to_owned(),
+            Some(client.clone()),
+        )
+        .await
+        .unwrap(),
+    );
+    let card = Card {
+        subject: CardSubject::Principal(alice.principal),
+        owner: alice.principal,
+        version: 1,
+        name: "authenticated card".into(),
+        description: String::new(),
+        capabilities: vec![],
+        accepted_operations: vec![],
+        join_mode: None,
+        admission_key: None,
+        label: ConfidentialityLabel::Sealed,
+        label_history: String::new(),
+        egress: Default::default(),
+        availability: None,
+        gateway: None,
+        handle: None,
+        issued_at: pki.now(),
+    };
+    let alice_key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let bob_key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let valid = Signed::sign(card.clone(), &alice_key).unwrap();
+    let mut flipped = valid.clone();
+    let mut signature = flipped.signature.to_bytes();
+    signature[0] ^= 1;
+    flipped.signature = Signature::from_bytes(&signature);
+    let wrong_owner = Signed::sign(card.clone(), &bob_key).unwrap();
+    let response: DirectoryResponse = Arc::new(Mutex::new((
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![flipped, wrong_owner]).unwrap(),
+    )));
+    let router = axum::Router::new()
+        .fallback(axum::routing::get(
+            |axum::extract::State(response): axum::extract::State<DirectoryResponse>| async move {
+                response.lock().unwrap().clone()
+            },
+        ))
+        .with_state(response.clone());
+    let ca = rtk_testkit::TestCa::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cancel = stop.clone();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (tcp, _) = accepted.unwrap();
+                    let acceptor = acceptor.clone();
+                    let router = router.clone();
+                    connections.spawn(async move {
+                        let tls = acceptor.accept(tcp).await.unwrap();
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(tls),
+                            hyper_util::service::TowerToHyperService::new(router)).await;
+                    });
+                }
+            }
+            while connections.try_join_next().is_some() {}
+        }
+        connections.shutdown().await;
+    });
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://{address}/v1/ws"),
+        ca: ca.cert_der().to_vec(),
+        broker: pki.broker.verifying_key(),
+        anchor: runtime.broker_anchor().await.unwrap(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let search = DirectorySearchRequest {
+        query: "authenticated".into(),
+        page: PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        },
+    };
+    assert!(
+        completed(api.call::<ops::DirectorySearch>(&search).await)
+            .items
+            .is_empty()
+    );
+    *response.lock().unwrap() = (
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![valid]).unwrap(),
+    );
+    let cards = completed(api.call::<ops::DirectorySearch>(&search).await).items;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].card.decode().unwrap(), card);
+    *response.lock().unwrap() = (http::StatusCode::INTERNAL_SERVER_ERROR, vec![]);
+    assert!(matches!(
+        api.call::<ops::DirectorySearch>(&search).await.reply,
+        Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            ..
+        }
+    ));
+    api.close().await;
+    drop(runtime);
+    Arc::try_unwrap(client).ok().unwrap().close().await;
+    stop.cancel();
+    server.await.unwrap();
+}

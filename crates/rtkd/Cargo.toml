@@ -13,6 +13,55 @@ name = "rtkd"
 path = "src/main.rs"
 
 [dependencies]
+rtkd-core.workspace = true
+rtk-types.workspace = true
+rtk-api.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-ipc.workspace = true
+rtk-broker = { workspace = true, optional = true }
+tokio.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[features]
+default = ["broker", "egress-proxy", "notify"]
+notify = ["rtkd-core/notify"]
+broker = ["dep:rtk-broker"]
+lan = ["rtkd-core/lan"]
+postgres = ["broker", "rtk-broker/postgres", "rtkd-core/postgres"]
+raft = ["broker", "rtk-broker/raft"]
+egress-proxy = ["rtkd-core/egress-proxy"]
+adapter-aws = ["rtkd-core/adapter-aws"]
+adapter-cloud = ["rtkd-core/adapter-cloud"]
+adapter-crypto = ["rtkd-core/adapter-crypto"]
+adapter-decrypt = ["rtkd-core/adapter-decrypt"]
+adapter-git = ["rtkd-core/adapter-git"]
+adapter-registry = ["rtkd-core/adapter-registry"]
+adapter-ssh = ["rtkd-core/adapter-ssh"]
+adapter-postgres = ["rtkd-core/adapter-postgres"]
+adapter-llm = ["rtkd-core/adapter-llm"]
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+memchr.workspace = true
+rtk-testkit.workspace = true
+rtk-net.workspace = true
+rtk-kt.workspace = true
+rtk-codec.workspace = true
+toml = { workspace = true, features = ["display"] }
+rand_core.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-policy.workspace = true
+rtk-secrets.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rtk-custodian.workspace = true
 
 [lints]
 workspace = true

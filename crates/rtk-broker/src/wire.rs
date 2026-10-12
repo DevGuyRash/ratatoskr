@@ -57,6 +57,8 @@ pub mod ops {
     pub const POLICY: &str = "space.policy";
     /// [`JoinRequestSubmit`](super::JoinRequestSubmit).
     pub const JOIN_REQUEST: &str = "space.join-request";
+    /// [`JoinCardRead`](super::JoinCardRead).
+    pub const JOIN_CARD: &str = "space.join-card";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -93,6 +95,18 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
+    pub const NOTIFY_GET: &str = "authority.notify-get";
+    pub const NOTIFY_STATUS: &str = "authority.notify-status";
+    pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
+    pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
+    pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
+    pub const AUTHORITY_HEADS: &str = "authority.heads";
+    pub const PRINCIPAL_AUTHORITY_HEADS: &str = "authority.principal-heads";
+    pub const LINK_DIAGNOSTIC: &str = "authority.link-diagnostic";
+    pub const LINK_DIAGNOSTIC_RESULT: &str = "authority.link-diagnostic-result";
+    pub const AUTHORITY_HEADS_RESULT: &str = "authority.heads-result";
     pub const APPROVED_BUDGET_SETTLE: &str = "budget.settle-approved";
     pub const BUDGET_SETTLE: &str = "budget.settle";
     pub const BUDGET_SETTLED: &str = "budget.settled";
@@ -128,6 +142,9 @@ pub struct SpaceCreated {
 /// added devices. Admission itself is validated by every endpoint (§4.3), never by the broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipCommit {
+    /// The sending device's durable MLS state generation.
+    #[serde(default)]
+    pub device_generation: u64,
     /// The sender-signed header (`op_class: membership`).
     pub header: SignedHeader,
     /// The MLS commit; its AAD is the signed header.
@@ -184,6 +201,8 @@ pub enum Notice {
     JoinRequest {
         /// Who asked.
         requester: PrincipalId,
+        /// Stable request identity used by the admission airlock.
+        request: rtk_types::RequestId,
         /// The request, sealed to the space's admission key.
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
@@ -244,6 +263,10 @@ pub struct BudgetSettled {
 }
 
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
+fn zero_request_id() -> rtk_types::RequestId {
+    rtk_types::RequestId::from_bytes([0; 16])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinRequestSubmit {
     /// The space.
@@ -251,6 +274,22 @@ pub struct JoinRequestSubmit {
     /// The sealed request.
     #[serde(with = "serde_bytes")]
     pub sealed: Vec<u8>,
+    /// Stable request identity.  A nonempty `response` is an approver-to-requester handoff;
+    /// an empty `sealed` body polls for a response.
+    #[serde(default = "zero_request_id")]
+    pub request: rtk_types::RequestId,
+    /// Optional response handoff, carried only over the authenticated broker session.
+    #[serde(default, with = "serde_bytes")]
+    pub response: Option<Vec<u8>>,
+    /// Recipient principal for an approver's response; absent for requester polls.
+    #[serde(default)]
+    pub recipient: Option<rtk_types::PrincipalId>,
+}
+
+/// Read the signed public admission card for a deliberately Listed space (§13.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCardRead {
+    pub space: SpaceId,
 }
 
 /// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
@@ -301,10 +340,13 @@ pub struct PostDeliver {
 }
 
 /// A generic acknowledgment of a request with no other result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accepted {
     /// The position the request was sequenced at, when it was.
     pub seq: Option<Seq>,
+    /// Optional bounded join handoff returned by a poll.
+    #[serde(default, with = "serde_bytes")]
+    pub data: Option<Vec<u8>>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
@@ -456,10 +498,97 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+/// Bind the authenticated recipient to its notify registration before publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Remove only a registration owned by the authenticated recipient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+frame_body!(NotifyDeclare, AUTHORITY_CAP, ops::NOTIFY_DECLARE);
+frame_body!(NotifyRemove, AUTHORITY_CAP, ops::NOTIFY_REMOVE);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyStatus {
+    pub removed: bool,
+}
+frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
+frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityHeadsRead {
+    pub space: SpaceId,
+    pub after: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityHeads {
+    pub heads: Vec<rtk_proto::JournalHead>,
+    pub events: Vec<(rtk_proto::JournalHead, rtk_proto::AuthorityEvent)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalAuthorityHeadsRead {
+    pub principal: PrincipalId,
+    pub after: u64,
+}
+frame_body!(
+    PrincipalAuthorityHeadsRead,
+    AUTHORITY_CAP,
+    ops::PRINCIPAL_AUTHORITY_HEADS
+);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDiagnosticRead {
+    pub space: SpaceId,
+    pub link: rtk_types::LinkId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDiagnostic {
+    pub declaration: Vec<u8>,
+    pub revoked: bool,
+    pub fetches: u64,
+    pub redemptions: u64,
+    pub ip_classes: Vec<(String, u64)>,
+}
+frame_body!(LinkDiagnosticRead, AUTHORITY_CAP, ops::LINK_DIAGNOSTIC);
+frame_body!(LinkDiagnostic, AUTHORITY_CAP, ops::LINK_DIAGNOSTIC_RESULT);
+frame_body!(AuthorityHeadsRead, AUTHORITY_CAP, ops::AUTHORITY_HEADS);
+frame_body!(AuthorityHeads, AUTHORITY_CAP, ops::AUTHORITY_HEADS_RESULT);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConsumptionQuery {
+    pub space: SpaceId,
+    pub approval: rtk_proto::ApprovalDigest,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalConsumptionStatus {
+    pub consumed: bool,
+}
+frame_body!(
+    ApprovalConsumptionQuery,
+    caps::EVIDENCE_JOURNAL,
+    ops::APPROVAL_CONSUMPTION
+);
+frame_body!(
+    ApprovalConsumptionStatus,
+    caps::EVIDENCE_JOURNAL,
+    ops::APPROVAL_CONSUMPTION_STATUS
+);
 frame_body!(BurnSubmit, AUTHORITY_CAP, ops::BURN);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);

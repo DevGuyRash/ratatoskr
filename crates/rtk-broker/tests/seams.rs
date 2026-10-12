@@ -171,6 +171,21 @@ struct Revocable {
     links: Mutex<std::collections::BTreeMap<String, (SpaceId, rtk_types::LinkId)>>,
 }
 
+struct Published;
+impl rtk_broker::registration::DeclarationPublisher for Published {
+    async fn publish(
+        &self,
+        space: SpaceId,
+        _: &rtk_proto::ControlPayload,
+    ) -> rtk_broker::BrokerResult<rtk_types::MessageRef> {
+        Ok(rtk_types::MessageRef {
+            space,
+            seq: Seq(1),
+            header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]),
+        })
+    }
+}
+
 impl LinkService for Revocable {
     fn serve(
         &self,
@@ -243,11 +258,48 @@ impl rtk_broker::FrameService for Revocable {
                         .await
                 }
                 _ => {
+                    use rtk_webhooks::registration::RegistrationJournal as _;
+                    let registration = rtk_types::RegistrationId::from_bytes(id);
+                    let journal = rtk_broker::registration::RegistrationJournal::new(
+                        request.authority.clone(),
+                        space,
+                        registration,
+                        rtk_proto::RegistrationKind::Webhook,
+                        Published,
+                    );
+                    let declaration = rtk_proto::ControlPayload::Domain {
+                        name: "fixture.sealed".into(),
+                        body: vec![],
+                    };
+                    journal.declare(&declaration).await.unwrap();
+                    assert!(
+                        journal
+                            .remove(&rtk_proto::AuthorityEvent::RegistrationRemoved {
+                                space,
+                                registration,
+                                kind: rtk_proto::RegistrationKind::Bridge,
+                            })
+                            .await
+                            .is_err(),
+                        "a bound journal cannot remove another registration kind"
+                    );
+                    journal
+                        .remove(&rtk_proto::AuthorityEvent::RegistrationRemoved {
+                            space,
+                            registration,
+                            kind: rtk_proto::RegistrationKind::Webhook,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(
+                        journal.declare(&declaration).await.is_err(),
+                        "a removed registration cannot republish"
+                    );
                     request
                         .authority
                         .remove_registration(
                             space,
-                            rtk_types::RegistrationId::from_bytes(id),
+                            registration,
                             rtk_proto::RegistrationKind::Webhook,
                         )
                         .await

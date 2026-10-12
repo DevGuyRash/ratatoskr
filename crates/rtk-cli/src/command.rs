@@ -1,0 +1,2351 @@
+use crate::{
+    DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
+    authorization_from_environment, daemon_state_for_socket, expected_uid_from_environment,
+    json_arguments, read_secret_value_with_capacity, render, reported, response_exit_code,
+    socket_from_environment,
+};
+use bytes::Bytes;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use http::{HeaderValue, header};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use rand_core::RngCore;
+#[cfg(feature = "rehearse")]
+use rtk_api::{Operation, ops};
+use rtk_api::{OperationId, dto::*};
+use rtk_custodian::protocol::IngestAnswer;
+use rtk_env::Clock;
+use rtk_kt::{CheckpointNote, LookupIdentifier, LookupResponse};
+use rtk_net::{Destination, HttpRequest, Limits, Network, NetworkPolicy, Protocol, SendProgress};
+#[cfg(feature = "rehearse")]
+use rtk_types::EvidenceStatus;
+use rtk_types::{
+    EnforcementClass, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
+    WakeLevel,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(
+    name = "rtk",
+    version,
+    about = "Ratatoskr local API client",
+    after_help = "Exit codes: 0 success; 1 failed; 2 malformed; 3 policy denied; 4 unavailable; 5 conflict; 6 unknown; 7 ceremony; 8 pending; 9 not notified; 10 burned; 11 extension budget. The canonical table is rtk_api::outcomes::exit_code_table()."
+)]
+pub struct Cli {
+    /// Emit the stable capability-identified response envelope.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Unix socket for the daemon local API.
+    #[arg(long, global = true, env = "RTK_API_SOCKET")]
+    pub socket: Option<PathBuf>,
+    /// State directory used when a daemon is started by this invocation.
+    #[arg(long, global = true, env = "RTK_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Read the local API bearer value from stdin instead of the environment.
+    #[arg(long, global = true, conflicts_with = "start_daemon")]
+    pub api_token_stdin: bool,
+    /// Start an owned daemon when no API token is configured.
+    #[arg(long, global = true)]
+    pub start_daemon: bool,
+    /// Bound the complete local API exchange.
+    #[arg(long, global = true, default_value_t = 60)]
+    pub timeout_seconds: u64,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    Up(UpArgs),
+    Install(InstallArgs),
+    Send(SendArgs),
+    Inbox(JsonArgs),
+    Ack(JsonArgs),
+    Claim(JsonArgs),
+    Result(JsonArgs),
+    Accept(JsonArgs),
+    Approve(JsonArgs),
+    Confirm(JsonArgs),
+    Reconcile(JsonArgs),
+    Explain(ExplainArgs),
+    Preflight(JsonArgs),
+    Rehearse(RehearseArgs),
+    Space {
+        #[command(subcommand)]
+        command: SpaceCommand,
+    },
+    Template {
+        #[command(subcommand)]
+        command: TemplateCommand,
+    },
+    Dm(DmArgs),
+    Pair(JsonArgs),
+    Join(JsonArgs),
+    Role {
+        #[command(subcommand)]
+        command: RoleCommand,
+    },
+    Grant {
+        #[command(subcommand)]
+        command: GrantCommand,
+    },
+    Consent {
+        #[command(subcommand)]
+        command: ConsentCommand,
+    },
+    Controller {
+        #[command(subcommand)]
+        command: ControllerCommand,
+    },
+    Link {
+        #[command(subcommand)]
+        command: LinkCommand,
+    },
+    /// Native opening path; the URL fragment is parsed locally and never sent to the daemon.
+    Open(OpenArgs),
+    Paste(JsonArgs),
+    Locate(JsonArgs),
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+    Bridge {
+        #[command(subcommand)]
+        command: BridgeCommand,
+    },
+    Notify {
+        #[command(subcommand)]
+        command: NotifyCommand,
+    },
+    Gateway {
+        #[command(subcommand)]
+        command: GatewayCommand,
+    },
+    Call {
+        #[command(subcommand)]
+        command: CallCommand,
+    },
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    Notice {
+        #[command(subcommand)]
+        command: NoticeCommand,
+    },
+    Andon(JsonArgs),
+    Burn(JsonArgs),
+    Checkpoint(JsonArgs),
+    Enroll(JsonArgs),
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    Recover(JsonArgs),
+    Report(JsonArgs),
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    Run(RunArgs),
+    Completion(CompletionArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct JsonArgs {
+    /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct InstallArgs {
+    #[arg(long)]
+    pub system: bool,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SendArgs {
+    #[arg(long)]
+    pub space: Option<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
+    #[arg(long)]
+    pub text: Option<String>,
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+    #[arg(long)]
+    pub reply_to: Option<String>,
+    #[arg(long)]
+    pub quote: Option<String>,
+    #[arg(long = "mention")]
+    pub mentions: Vec<String>,
+    #[arg(long = "ref")]
+    pub refs: Vec<String>,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ExplainArgs {
+    pub target: Option<String>,
+    pub id: Option<String>,
+    #[arg(long)]
+    pub diagram: bool,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DmArgs {
+    pub target: Option<String>,
+    #[arg(long)]
+    pub new: bool,
+    #[arg(long = "from-bridged")]
+    pub from_bridged: Option<String>,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    #[arg(long)]
+    pub role: Option<String>,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    #[arg(long)]
+    pub broker: Option<String>,
+    #[arg(long = "display-name")]
+    pub display_name: Option<String>,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct RehearseArgs {
+    #[arg(long, default_value = "all")]
+    pub scenario: String,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub seeds: u32,
+    #[arg(long)]
+    pub seed: Option<u64>,
+    #[arg(long, default_value = "sqlite")]
+    pub backend: String,
+}
+
+#[derive(Args)]
+pub struct OpenArgs {
+    #[arg(value_parser = |text: &str| Ok::<_, String>(Zeroizing::new(text.to_owned())))]
+    pub url: Zeroizing<String>,
+    #[arg(long)]
+    pub redeem: bool,
+    /// Read the L2 factor from a local file; it never enters a request or process argument.
+    #[arg(long, conflicts_with = "passphrase_stdin")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Read the L2 factor from stdin with terminal echo disabled when interactive.
+    #[arg(long)]
+    pub passphrase_stdin: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    #[arg(long = "secret", value_name = "NAME=HANDLE[@DESTINATION]")]
+    pub secrets: Vec<String>,
+    #[arg(long, default_value = "X0")]
+    pub enforcement: String,
+    #[arg(long = "args")]
+    pub args: Option<String>,
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SecretPutArgs {
+    #[arg(long = "metadata", alias = "args")]
+    pub metadata: Option<String>,
+    #[arg(long = "value-file")]
+    pub value_file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionArgs {
+    pub shell: Shell,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(alias = "powershell")]
+    PowerShell,
+    Elvish,
+}
+
+macro_rules! simple_group {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Subcommand, Debug)]
+        pub enum $name { $( $variant(JsonArgs), )+ }
+    };
+}
+
+simple_group!(SpaceCommand { Create => "create", List => "list", Get => "get", Update => "update", Leave => "leave", Invite => "invite", Remove => "remove", Fork => "fork" });
+simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" });
+simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
+simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
+simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
+simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert" });
+simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
+simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
+simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
+simple_group!(NotifyCommand { Add => "add", Remove => "remove", List => "list" });
+simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "stop" });
+simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
+simple_group!(BundleCommand { Export => "export", Import => "import" });
+simple_group!(NoticeCommand { Post => "post", List => "list" });
+simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
+simple_group!(KeyCommand { List => "list", Bind => "bind", Revoke => "revoke" });
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    Start(DaemonArgs),
+    Stop(DaemonArgs),
+    Status(JsonArgs),
+}
+
+#[derive(Subcommand)]
+pub enum LinkCommand {
+    Create(JsonArgs),
+    Get(JsonArgs),
+    List(JsonArgs),
+    Open(OpenArgs),
+    Redeem(JsonArgs),
+    Post(JsonArgs),
+    Revoke(JsonArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SecretCommand {
+    Put(SecretPutArgs),
+    List(JsonArgs),
+    Get(JsonArgs),
+    Use(JsonArgs),
+    Relay(JsonArgs),
+    Reserve(JsonArgs),
+    Policy(JsonArgs),
+    Revoke(JsonArgs),
+    Reveal(JsonArgs),
+}
+
+fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
+    Ok(Invocation::new(
+        operation,
+        json_arguments(args.args.as_deref())?,
+    ))
+}
+
+fn parse_value<T: DeserializeOwned>(value: &str) -> Result<T, SurfaceError> {
+    serde_json::from_str(value).map_err(|_| SurfaceError::Malformed)
+}
+
+fn parse_id<T>(value: &str) -> Result<T, SurfaceError>
+where
+    T: std::str::FromStr,
+{
+    value.parse().map_err(|_| SurfaceError::Malformed)
+}
+
+fn parse_json_id<T: DeserializeOwned>(value: &str) -> Result<T, SurfaceError> {
+    serde_json::from_str(&format!("\"{value}\"")).map_err(|_| SurfaceError::Malformed)
+}
+
+fn generated_request_id() -> RequestId {
+    let mut bytes = [0_u8; 16];
+    rand_core::OsRng.fill_bytes(&mut bytes);
+    RequestId::from_bytes(bytes)
+}
+
+fn install_invocation(args: &InstallArgs) -> Result<Invocation, SurfaceError> {
+    let bytes = match args.args.as_deref() {
+        Some(_raw) if args.system => return Err(SurfaceError::Malformed),
+        Some(raw) => json_arguments(Some(raw))?,
+        None => serde_json::to_vec(&InstallRequest {
+            system: args.system,
+        })
+        .map_err(|_| SurfaceError::Malformed)?,
+    };
+    Ok(Invocation::new(OperationId::Install, bytes))
+}
+
+fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = args.args.as_deref() {
+        if args.space.is_some()
+            || args.thread.is_some()
+            || args.text.is_some()
+            || args.idempotency_key.is_some()
+            || args.reply_to.is_some()
+            || args.quote.is_some()
+            || !args.mentions.is_empty()
+            || !args.refs.is_empty()
+        {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(
+            OperationId::MessageSend,
+            json_arguments(Some(raw))?,
+        ));
+    }
+    let space = parse_id(args.space.as_deref().ok_or(SurfaceError::Malformed)?)?;
+    let text = args.text.clone().ok_or(SurfaceError::Malformed)?;
+    let thread = args.thread.as_deref().map(parse_id).transpose()?;
+    let reply_to = args
+        .reply_to
+        .as_deref()
+        .map(parse_value::<MessageRef>)
+        .transpose()?;
+    let quote = args.quote.as_deref().map(parse_value).transpose()?;
+    let mentions = args
+        .mentions
+        .iter()
+        .map(|value| parse_value(value))
+        .collect::<Result<Vec<rtk_proto::Mention>, _>>()?;
+    let refs = args
+        .refs
+        .iter()
+        .map(|value| parse_value(value))
+        .collect::<Result<Vec<Rce<rtk_proto::Locator>>, _>>()?;
+    let generated_idempotency_key = args.idempotency_key.is_none().then(generated_request_id);
+    let idempotency_key = args
+        .idempotency_key
+        .as_deref()
+        .map(parse_id)
+        .transpose()?
+        .or(generated_idempotency_key)
+        .ok_or(SurfaceError::Malformed)?;
+    let request = MessageSendRequest {
+        space,
+        thread,
+        text,
+        idempotency_key,
+        reply_to,
+        quote,
+        mentions,
+        refs,
+        attachments: Vec::new(),
+        wake: WakeLevel::default(),
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    let mut invocation = Invocation::new(
+        OperationId::MessageSend,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.generated_idempotency_key = generated_idempotency_key;
+    Ok(invocation)
+}
+
+fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
+    match kind {
+        "request" => Ok(ExplainTarget::Request(parse_id(id)?)),
+        "message" => Ok(ExplainTarget::Message(parse_value(id)?)),
+        "wake" => Ok(ExplainTarget::Wake(parse_value(id)?)),
+        "revocation" => Ok(ExplainTarget::Revocation(parse_json_id(id)?)),
+        "device" => Ok(ExplainTarget::Device(parse_id(id)?)),
+        "controller" => Ok(ExplainTarget::Controller(parse_id(id)?)),
+        "key" => Ok(ExplainTarget::Key(parse_json_id(id)?)),
+        "link" => Ok(ExplainTarget::Link(parse_id(id)?)),
+        "webhook" => Ok(ExplainTarget::Webhook(parse_id(id)?)),
+        "bridge" => Ok(ExplainTarget::Bridge(parse_id(id)?)),
+        "notify" => Ok(ExplainTarget::Notify(parse_id(id)?)),
+        "secret" => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        "locator" => Ok(ExplainTarget::Locator(parse_value(id)?)),
+        "join-request" => Ok(ExplainTarget::JoinRequest(parse_id(id)?)),
+        "consent" => Ok(ExplainTarget::Consent(parse_id(id)?)),
+        "disclosure" => Ok(ExplainTarget::Disclosure(parse_json_id(id)?)),
+        "bound" => Ok(ExplainTarget::Bound(parse_id(id)?)),
+        _ => Err(SurfaceError::Malformed),
+    }
+}
+
+fn explain_invocation(args: &ExplainArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = args.args.as_deref() {
+        if args.target.is_some() || args.id.is_some() || args.diagram {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(
+            OperationId::Explain,
+            json_arguments(Some(raw))?,
+        ));
+    }
+    let target = explain_target(
+        args.target.as_deref().ok_or(SurfaceError::Malformed)?,
+        args.id.as_deref().ok_or(SurfaceError::Malformed)?,
+    )?;
+    let request = ExplainRequest {
+        target,
+        diagram: args.diagram,
+    };
+    Ok(Invocation::new(
+        OperationId::Explain,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = args.args.as_deref() {
+        if args.target.is_some() || args.new || args.from_bridged.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(OperationId::Dm, json_arguments(Some(raw))?));
+    }
+    if args.target.is_none() && args.from_bridged.is_some() {
+        return Err(SurfaceError::TargetUnavailable);
+    }
+    let target = args.target.as_deref().ok_or(SurfaceError::Malformed)?;
+    let target = match parse_id::<PrincipalId>(target) {
+        Ok(principal) => PrincipalTarget::Id { principal },
+        Err(_) => PrincipalTarget::Handle {
+            handle: target.to_owned(),
+        },
+    };
+    let request = DmRequest {
+        new: args.new,
+        target,
+        from_bridged: args.from_bridged.as_deref().map(parse_id).transpose()?,
+    };
+    Ok(Invocation::new(
+        OperationId::Dm,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn daemon_invocation(
+    operation: OperationId,
+    args: &DaemonArgs,
+) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = args.args.as_deref() {
+        if args.role.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(operation, json_arguments(Some(raw))?));
+    }
+    let role = args.role.as_deref().ok_or(SurfaceError::Malformed)?;
+    let role = parse_value::<DaemonRole>(&format!("\"{role}\""))?;
+    Ok(Invocation::new(
+        operation,
+        serde_json::to_vec(&DaemonRequest { role }).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError> {
+    args.secrets
+        .iter()
+        .map(|value| {
+            let (name, rest) = value.split_once('=').ok_or(SurfaceError::Malformed)?;
+            if name.is_empty() || rest.is_empty() {
+                return Err(SurfaceError::Malformed);
+            }
+            let (handle, destination) = rest.split_once('@').ok_or(SurfaceError::Malformed)?;
+            if destination.is_empty() {
+                return Err(SurfaceError::Malformed);
+            }
+            let handle = handle
+                .parse::<SecretHandleId>()
+                .map_err(|_| SurfaceError::Malformed)?;
+            Ok(SecretMount {
+                environment_name: name.to_owned(),
+                handle,
+                destination: destination.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(raw) = &args.args {
+        if !args.command.is_empty() || !args.secrets.is_empty() {
+            return Err(SurfaceError::Malformed);
+        }
+        return generic(
+            OperationId::Run,
+            &JsonArgs {
+                args: Some(raw.clone()),
+            },
+        );
+    }
+    if args.command.is_empty() {
+        return Err(SurfaceError::Malformed);
+    }
+    let enforcement = args
+        .enforcement
+        .parse::<EnforcementClass>()
+        .map_err(|_| SurfaceError::Malformed)?;
+    let request = RunRequest {
+        command: args.command.clone(),
+        secrets: parse_secret_mounts(args)?,
+        enforcement,
+    };
+    Ok(Invocation::new(
+        OperationId::Run,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    ))
+}
+
+fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation, SurfaceError> {
+    let parsed = rtk_links::urls::OpenUrl::parse(&args.url).map_err(|_| SurfaceError::Malformed)?;
+    if parsed
+        .fragment
+        .origin()
+        .as_str()
+        .strip_prefix("https://")
+        .is_none()
+        || parsed.destination().protocol() != Protocol::Https
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut invocation = Invocation::new(operation, b"{}".to_vec());
+    let passphrase = if args.passphrase_file.is_some() || args.passphrase_stdin {
+        let mut bytes =
+            read_secret_value_with_capacity(args.passphrase_file.as_deref(), Some(4096))?;
+        while bytes
+            .last()
+            .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+        {
+            bytes.pop();
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| SurfaceError::Malformed)?;
+        Some(rtk_crypto::Passphrase::new(text.to_owned()))
+    } else {
+        None
+    };
+    invocation.native_open = Some(NativeOpen {
+        url: parsed,
+        redeem: args.redeem,
+        passphrase,
+    });
+    Ok(invocation)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct NativeKtTrust {
+    origin: String,
+    log_key: rtk_kt::TransparencyPublicKey,
+    vrf: rtk_kt::VrfPublicKey,
+    witnesses: rtk_kt::WitnessPolicy,
+}
+
+fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outcome> {
+    let path = std::env::var_os("RTK_KT_TRUST")
+        .map(PathBuf::from)
+        .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
+        .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
+    let bytes = std::fs::read(path).map_err(|_| Outcome::PolicyInputStale)?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)
+}
+
+fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Network, Outcome> {
+    let pinned =
+        Destination::parse(url.fragment.origin().as_str()).map_err(|error| error.outcome())?;
+    let destination = url.destination().clone();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(pinned.origin().clone());
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, pinned.port()));
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    let roots = match std::fs::read(state.join("remote-broker.rce")) {
+        Ok(bytes) if bytes.len() <= 128 * 1024 => {
+            let provision: rtkd_core::endpoint::RemoteBrokerProvision =
+                rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+            let https = provision.endpoint.replacen("wss://", "https://", 1);
+            let provisioned = Destination::parse(&https).map_err(|error| error.outcome())?;
+            if provisioned.origin() != pinned.origin() {
+                return Err(Outcome::PolicyDenied);
+            }
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin: pinned.origin().clone(),
+                    addresses: provision.addresses.into_iter().collect(),
+                });
+            rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => rtk_net::tls::TrustRoots::Public,
+        Ok(_) | Err(_) => return Err(Outcome::Malformed),
+    };
+    let dns = rtk_net::SystemDns::new().map_err(|error| error.outcome())?;
+    let tls = rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(rtk_env::SystemClock))
+        .map_err(|error| error.outcome())?;
+    Ok(Network::new(policy, Arc::new(dns), tls))
+}
+
+async fn native_kt_lookup(
+    network: &Network,
+    origin: &rtk_net::Origin,
+    creator: PrincipalId,
+) -> Result<LookupResponse, (Outcome, String)> {
+    let destination = Destination::parse(&format!("{}/v1/kt/lookup", origin.as_str()))
+        .map_err(|error| (error.outcome(), "KT lookup destination".to_owned()))?;
+    let body = rtk_codec::to_vec(&LookupIdentifier::Principal(creator)).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT lookup encoding".to_owned(),
+        )
+    })?;
+    let response = network
+        .send(
+            HttpRequest::new(http::Method::POST, destination, Zeroizing::new(body)),
+            Limits::default(),
+            SendProgress::default(),
+        )
+        .await
+        .map_err(|error| (error.outcome(), "KT lookup".to_owned()))?;
+    if response.status != http::StatusCode::OK {
+        return Err((
+            if response.status == http::StatusCode::NOT_FOUND {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            },
+            "KT lookup response".to_owned(),
+        ));
+    }
+    rtk_codec::from_slice(&response.body).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT lookup proof".to_owned(),
+        )
+    })
+}
+
+async fn native_kt_checkpoint(
+    network: &Network,
+    origin: &rtk_net::Origin,
+) -> Result<CheckpointNote, (Outcome, String)> {
+    let destination = Destination::parse(&format!("{}/v1/kt/checkpoint", origin.as_str()))
+        .map_err(|error| (error.outcome(), "KT checkpoint destination".to_owned()))?;
+    let response = network
+        .send(
+            HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
+            Limits::default(),
+            SendProgress::default(),
+        )
+        .await
+        .map_err(|error| (error.outcome(), "KT checkpoint".to_owned()))?;
+    if response.status != http::StatusCode::OK {
+        return Err((
+            Outcome::PolicyInputStale,
+            "KT checkpoint unavailable".to_owned(),
+        ));
+    }
+    CheckpointNote::try_from(response.body.to_vec()).map_err(|_| {
+        (
+            Outcome::OutcomeUnknown { reason: None },
+            "KT checkpoint proof".to_owned(),
+        )
+    })
+}
+
+async fn native_open(
+    native: NativeOpen,
+    state_dir: Option<&Path>,
+) -> Result<rtk_links::linkbox::OpenedBox, (Outcome, String)> {
+    let state = state_dir
+        .map(Path::to_owned)
+        .unwrap_or_else(crate::default_state_dir);
+    let trust = load_native_kt_trust(Some(&state))
+        .map_err(|outcome| (outcome, "KT trust anchors".to_owned()))?;
+    let network = native_network(&native.url, &state)
+        .map_err(|outcome| (outcome, "native link network".to_owned()))?;
+    let mut url = native.url;
+    let ciphertext = rtk_links::client::fetch_box(&network, &mut url, native.redeem)
+        .await
+        .map_err(|error| (error.outcome(), "link box fetch".to_owned()))?;
+    let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
+        .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
+        .id();
+    let fragment = url.fragment;
+    let origin = fragment.origin().clone();
+    let compute =
+        rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
+            .map_err(|error| (error.outcome(), "native link compute pool".to_owned()))?;
+    let passphrase = native.passphrase;
+    let unverified = compute
+        .submit(move || rtk_links::linkbox::decrypt(&ciphertext, &fragment, passphrase.as_ref()))
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?
+        .await
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?
+        .map_err(|error| (error.outcome(), "link box decrypt".to_owned()))?;
+    let (creator, _) = unverified.creator_hint();
+    let lookup = native_kt_lookup(&network, &origin, creator).await?;
+    let checkpoint = native_kt_checkpoint(&network, &origin).await?;
+    if checkpoint.head().origin != trust.origin {
+        return Err((Outcome::PolicyInputStale, "KT origin mismatch".to_owned()));
+    }
+    let now = rtk_env::SystemClock.now();
+    compute
+        .submit(move || {
+            let freshness = rtk_kt::evaluate_freshness(
+                &checkpoint,
+                None,
+                &[],
+                &trust.witnesses,
+                now,
+                rtk_types::defaults::KT_MAX_STALENESS,
+                &trust.origin,
+                &trust.log_key,
+            )?;
+            unverified.verify_online(&freshness, &lookup, trust.vrf, link, now)
+        })
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
+        .await
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
+        .map_err(|error| (error.outcome(), "link provenance".to_owned()))
+}
+
+fn emit_native_open(
+    operation: OperationId,
+    opened: rtk_links::linkbox::OpenedBox,
+    json_mode: bool,
+) -> i32 {
+    if json_mode {
+        let value = serde_json::json!({
+            "operation": operation,
+            "schema": "cli.json.native-link-box/1",
+            "capability": match opened.provenance.statement.level {
+                rtk_types::LinkLevel::L2 => "link.l2",
+                _ => "link.l1",
+            },
+            "reply": {
+                "status": "completed",
+                "outcome": null,
+                "result": {
+                    "content": opened.content.as_slice(),
+                    "provenance": opened.provenance,
+                },
+                "proposal_id": null,
+                "retry_after": null,
+                "reason": null,
+            }
+        });
+        emit_line(render(&value, true));
+    } else {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(&opened.content);
+        if !opened.content.ends_with(b"\n") {
+            let _ = stdout.write_all(b"\n");
+        }
+    }
+    0
+}
+
+fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
+    let metadata = json_arguments(args.metadata.as_deref())?;
+    let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
+    let request: SecretPutRequest = if raw.get("metadata").is_some() {
+        serde_json::from_value(raw).map_err(|_| SurfaceError::Malformed)?
+    } else {
+        serde_json::from_value(serde_json::json!({ "metadata": raw }))
+            .map_err(|_| SurfaceError::Malformed)?
+    };
+    let expected_len =
+        usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
+    let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
+    if request.metadata.value_len != value.len() as u64 {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(value);
+    Ok(invocation)
+}
+
+/// Convert the complete command grammar to one typed operation request.
+pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, SurfaceError)> {
+    let operation = match &command {
+        Command::Completion(_) | Command::Rehearse(_) => return Ok(None),
+        _ => operation_hint(&command),
+    };
+    let result = match command {
+        Command::Up(args) => {
+            let bytes = args.args.map_or_else(
+                || {
+                    serde_json::to_vec(&UpRequest {
+                        broker: args.broker,
+                        display_name: args.display_name,
+                    })
+                    .map_err(|_| SurfaceError::Malformed)
+                },
+                |raw| json_arguments(Some(&raw)),
+            );
+            bytes.map(|bytes| Some(Invocation::new(OperationId::Up, bytes)))
+        }
+        Command::Install(args) => install_invocation(&args).map(Some),
+        Command::Send(args) => send_invocation(&args).map(Some),
+        Command::Inbox(args) => generic(OperationId::Inbox, &args).map(Some),
+        Command::Ack(args) => generic(OperationId::Ack, &args).map(Some),
+        Command::Claim(args) => generic(OperationId::Claim, &args).map(Some),
+        Command::Result(args) => generic(OperationId::Result, &args).map(Some),
+        Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
+        Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
+        Command::Confirm(args) => generic(OperationId::Confirm, &args).map(Some),
+        Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
+        Command::Explain(args) => explain_invocation(&args).map(Some),
+        Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
+        Command::Space { command } => match command {
+            SpaceCommand::Create(a) => generic(OperationId::SpaceCreate, &a),
+            SpaceCommand::List(a) => generic(OperationId::SpaceList, &a),
+            SpaceCommand::Get(a) => generic(OperationId::SpaceGet, &a),
+            SpaceCommand::Update(a) => generic(OperationId::SpaceUpdate, &a),
+            SpaceCommand::Leave(a) => generic(OperationId::SpaceLeave, &a),
+            SpaceCommand::Invite(a) => generic(OperationId::SpaceInvite, &a),
+            SpaceCommand::Remove(a) => generic(OperationId::SpaceRemove, &a),
+            SpaceCommand::Fork(a) => generic(OperationId::SpaceFork, &a),
+        }
+        .map(Some),
+        Command::Template { command } => match command {
+            TemplateCommand::List(a) => generic(OperationId::TemplateList, &a),
+            TemplateCommand::Get(a) => generic(OperationId::TemplateGet, &a),
+            TemplateCommand::Apply(a) => generic(OperationId::TemplateApply, &a),
+        }
+        .map(Some),
+        Command::Dm(args) => dm_invocation(&args).map(Some),
+        Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
+        Command::Join(args) => generic(OperationId::Join, &args).map(Some),
+        Command::Role { command } => match command {
+            RoleCommand::List(a) => generic(OperationId::RoleList, &a),
+            RoleCommand::Get(a) => generic(OperationId::RoleGet, &a),
+            RoleCommand::Create(a) => generic(OperationId::RoleCreate, &a),
+            RoleCommand::Edit(a) => generic(OperationId::RoleEdit, &a),
+            RoleCommand::ReplaceAuthority(a) => generic(OperationId::RoleReplaceAuthority, &a),
+        }
+        .map(Some),
+        Command::Grant { command } => match command {
+            GrantCommand::Issue(a) => generic(OperationId::GrantIssue, &a),
+            GrantCommand::Revoke(a) => generic(OperationId::GrantRevoke, &a),
+            GrantCommand::List(a) => generic(OperationId::GrantList, &a),
+        }
+        .map(Some),
+        Command::Consent { command } => match command {
+            ConsentCommand::List(a) => generic(OperationId::ConsentList, &a),
+            ConsentCommand::Narrow(a) => generic(OperationId::ConsentNarrow, &a),
+            ConsentCommand::Loosen(a) => generic(OperationId::ConsentLoosen, &a),
+            ConsentCommand::Replace(a) => generic(OperationId::ConsentReplace, &a),
+            ConsentCommand::BridgeOptIn(a) => generic(OperationId::ConsentBridgeOptIn, &a),
+            ConsentCommand::Withdraw(a) => generic(OperationId::ConsentWithdraw, &a),
+            ConsentCommand::Answer(a) => generic(OperationId::ConsentAnswer, &a),
+            ConsentCommand::DerivativeRelax(a) => generic(OperationId::ConsentDerivativeRelax, &a),
+        }
+        .map(Some),
+        Command::Controller { command } => match command {
+            ControllerCommand::Get(a) => generic(OperationId::ControllerGet, &a),
+            ControllerCommand::Change(a) => generic(OperationId::ControllerChange, &a),
+            ControllerCommand::Veto(a) => generic(OperationId::ControllerVeto, &a),
+            ControllerCommand::Revert(a) => generic(OperationId::ControllerRevert, &a),
+        }
+        .map(Some),
+        Command::Link { command } => match command {
+            LinkCommand::Create(a) => generic(OperationId::LinkCreate, &a),
+            LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
+            LinkCommand::List(a) => generic(OperationId::LinkList, &a),
+            LinkCommand::Open(a) => open_invocation(
+                &a,
+                if a.redeem {
+                    OperationId::LinkRedeem
+                } else {
+                    OperationId::LinkOpen
+                },
+            ),
+            LinkCommand::Redeem(a) => generic(OperationId::LinkRedeem, &a),
+            LinkCommand::Post(a) => generic(OperationId::LinkPost, &a),
+            LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
+        }
+        .map(Some),
+        Command::Open(args) => open_invocation(
+            &args,
+            if args.redeem {
+                OperationId::LinkRedeem
+            } else {
+                OperationId::LinkOpen
+            },
+        )
+        .map(Some),
+        Command::Paste(args) => generic(OperationId::Paste, &args).map(Some),
+        Command::Locate(args) => generic(OperationId::Locate, &args).map(Some),
+        Command::State { command } => match command {
+            StateCommand::Read(a) => generic(OperationId::StateRead, &a),
+            StateCommand::Write(a) => generic(OperationId::StateWrite, &a),
+            StateCommand::History(a) => generic(OperationId::StateHistory, &a),
+            StateCommand::Watch(a) => generic(OperationId::StateWatch, &a),
+        }
+        .map(Some),
+        Command::Secret { command } => match command {
+            SecretCommand::Put(a) => secret_put_invocation(&a),
+            SecretCommand::List(a) => generic(OperationId::SecretList, &a),
+            SecretCommand::Get(a) => generic(OperationId::SecretGet, &a),
+            SecretCommand::Use(a) => generic(OperationId::SecretUse, &a),
+            SecretCommand::Relay(a) => generic(OperationId::SecretRelay, &a),
+            SecretCommand::Reserve(a) => generic(OperationId::SecretReserve, &a),
+            SecretCommand::Policy(a) => generic(OperationId::SecretPolicy, &a),
+            SecretCommand::Revoke(a) => generic(OperationId::SecretRevoke, &a),
+            SecretCommand::Reveal(a) => generic(OperationId::SecretReveal, &a),
+        }
+        .map(Some),
+        Command::Webhook { command } => match command {
+            WebhookCommand::Register(a) => generic(OperationId::WebhookRegister, &a),
+            WebhookCommand::Get(a) => generic(OperationId::WebhookGet, &a),
+            WebhookCommand::List(a) => generic(OperationId::WebhookList, &a),
+            WebhookCommand::Remove(a) => generic(OperationId::WebhookRemove, &a),
+            WebhookCommand::Challenge(a) | WebhookCommand::Verify(a) => {
+                generic(OperationId::WebhookVerify, &a)
+            }
+            WebhookCommand::Rotate(a) => generic(OperationId::WebhookRotate, &a),
+            WebhookCommand::Redrive(a) => generic(OperationId::WebhookRedrive, &a),
+        }
+        .map(Some),
+        Command::Bridge { command } => match command {
+            BridgeCommand::Attach(a) => generic(OperationId::BridgeAttach, &a),
+            BridgeCommand::Detach(a) => generic(OperationId::BridgeDetach, &a),
+            BridgeCommand::List(a) => generic(OperationId::BridgeList, &a),
+            BridgeCommand::Link(a) => generic(OperationId::BridgeLink, &a),
+            BridgeCommand::Confirm(a) => generic(OperationId::BridgeConfirm, &a),
+        }
+        .map(Some),
+        Command::Notify { command } => match command {
+            NotifyCommand::Add(a) => generic(OperationId::NotifyAdd, &a),
+            NotifyCommand::Remove(a) => generic(OperationId::NotifyRemove, &a),
+            NotifyCommand::List(a) => generic(OperationId::NotifyList, &a),
+        }
+        .map(Some),
+        Command::Gateway { command } => match command {
+            GatewayCommand::Start(a) => generic(OperationId::GatewayStart, &a),
+            GatewayCommand::Status(a) => generic(OperationId::GatewayStatus, &a),
+            GatewayCommand::Stop(a) => generic(OperationId::GatewayStop, &a),
+        }
+        .map(Some),
+        Command::Call { command } => match command {
+            CallCommand::Start(a) => generic(OperationId::CallStart, &a),
+            CallCommand::Join(a) => generic(OperationId::CallJoin, &a),
+            CallCommand::Leave(a) => generic(OperationId::CallLeave, &a),
+            CallCommand::End(a) => generic(OperationId::CallEnd, &a),
+            CallCommand::Mute(a) => generic(OperationId::CallMute, &a),
+            CallCommand::Record(a) => generic(OperationId::CallRecord, &a),
+        }
+        .map(Some),
+        Command::Bundle { command } => match command {
+            BundleCommand::Export(a) => generic(OperationId::BundleExport, &a),
+            BundleCommand::Import(a) => generic(OperationId::BundleImport, &a),
+        }
+        .map(Some),
+        Command::Notice { command } => match command {
+            NoticeCommand::Post(a) => generic(OperationId::NoticePost, &a),
+            NoticeCommand::List(a) => generic(OperationId::NoticeList, &a),
+        }
+        .map(Some),
+        Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
+        Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
+        Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
+        Command::Enroll(args) => generic(OperationId::Enroll, &args).map(Some),
+        Command::Device { command } => match command {
+            DeviceCommand::List(a) => generic(OperationId::DeviceList, &a),
+            DeviceCommand::Get(a) => generic(OperationId::DeviceGet, &a),
+            DeviceCommand::Revoke(a) => generic(OperationId::DeviceRevoke, &a),
+            DeviceCommand::Rotate(a) => generic(OperationId::DeviceRotate, &a),
+        }
+        .map(Some),
+        Command::Key { command } => match command {
+            KeyCommand::List(a) => generic(OperationId::KeyList, &a),
+            KeyCommand::Bind(a) => generic(OperationId::KeyBind, &a),
+            KeyCommand::Revoke(a) => generic(OperationId::KeyRevoke, &a),
+        }
+        .map(Some),
+        Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
+        Command::Report(args) => generic(OperationId::Report, &args).map(Some),
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
+            DaemonCommand::Stop(a) => daemon_invocation(OperationId::DaemonStop, &a),
+            DaemonCommand::Status(a) => generic(OperationId::DaemonStatus, &a),
+        }
+        .map(Some),
+        Command::Run(args) => run_invocation(&args).map(Some),
+        Command::Rehearse(_) | Command::Completion(_) => unreachable!(),
+    };
+    result.map_err(|error| (operation, error))
+}
+
+fn operation_hint(command: &Command) -> OperationId {
+    match command {
+        Command::Up(_) => OperationId::Up,
+        Command::Install(_) => OperationId::Install,
+        Command::Send(_) => OperationId::MessageSend,
+        Command::Inbox(_) => OperationId::Inbox,
+        Command::Ack(_) => OperationId::Ack,
+        Command::Claim(_) => OperationId::Claim,
+        Command::Result(_) => OperationId::Result,
+        Command::Accept(_) => OperationId::Accept,
+        Command::Approve(_) => OperationId::Approve,
+        Command::Confirm(_) => OperationId::Confirm,
+        Command::Reconcile(_) => OperationId::Reconcile,
+        Command::Explain(_) => OperationId::Explain,
+        Command::Preflight(_) => OperationId::Preflight,
+        Command::Rehearse(_) => OperationId::Rehearse,
+        Command::Space { command } => match command {
+            SpaceCommand::Create(_) => OperationId::SpaceCreate,
+            SpaceCommand::List(_) => OperationId::SpaceList,
+            SpaceCommand::Get(_) => OperationId::SpaceGet,
+            SpaceCommand::Update(_) => OperationId::SpaceUpdate,
+            SpaceCommand::Leave(_) => OperationId::SpaceLeave,
+            SpaceCommand::Invite(_) => OperationId::SpaceInvite,
+            SpaceCommand::Remove(_) => OperationId::SpaceRemove,
+            SpaceCommand::Fork(_) => OperationId::SpaceFork,
+        },
+        Command::Template { command } => match command {
+            TemplateCommand::List(_) => OperationId::TemplateList,
+            TemplateCommand::Get(_) => OperationId::TemplateGet,
+            TemplateCommand::Apply(_) => OperationId::TemplateApply,
+        },
+        Command::Dm(_) => OperationId::Dm,
+        Command::Pair(_) => OperationId::Pair,
+        Command::Join(_) => OperationId::Join,
+        Command::Role { command } => match command {
+            RoleCommand::List(_) => OperationId::RoleList,
+            RoleCommand::Get(_) => OperationId::RoleGet,
+            RoleCommand::Create(_) => OperationId::RoleCreate,
+            RoleCommand::Edit(_) => OperationId::RoleEdit,
+            RoleCommand::ReplaceAuthority(_) => OperationId::RoleReplaceAuthority,
+        },
+        Command::Grant { command } => match command {
+            GrantCommand::Issue(_) => OperationId::GrantIssue,
+            GrantCommand::Revoke(_) => OperationId::GrantRevoke,
+            GrantCommand::List(_) => OperationId::GrantList,
+        },
+        Command::Consent { command } => match command {
+            ConsentCommand::List(_) => OperationId::ConsentList,
+            ConsentCommand::Narrow(_) => OperationId::ConsentNarrow,
+            ConsentCommand::Loosen(_) => OperationId::ConsentLoosen,
+            ConsentCommand::Replace(_) => OperationId::ConsentReplace,
+            ConsentCommand::BridgeOptIn(_) => OperationId::ConsentBridgeOptIn,
+            ConsentCommand::Withdraw(_) => OperationId::ConsentWithdraw,
+            ConsentCommand::Answer(_) => OperationId::ConsentAnswer,
+            ConsentCommand::DerivativeRelax(_) => OperationId::ConsentDerivativeRelax,
+        },
+        Command::Controller { command } => match command {
+            ControllerCommand::Get(_) => OperationId::ControllerGet,
+            ControllerCommand::Change(_) => OperationId::ControllerChange,
+            ControllerCommand::Veto(_) => OperationId::ControllerVeto,
+            ControllerCommand::Revert(_) => OperationId::ControllerRevert,
+        },
+        Command::Link { command } => match command {
+            LinkCommand::Create(_) => OperationId::LinkCreate,
+            LinkCommand::Get(_) => OperationId::LinkGet,
+            LinkCommand::List(_) => OperationId::LinkList,
+            LinkCommand::Open(args) => {
+                if args.redeem {
+                    OperationId::LinkRedeem
+                } else {
+                    OperationId::LinkOpen
+                }
+            }
+            LinkCommand::Redeem(_) => OperationId::LinkRedeem,
+            LinkCommand::Post(_) => OperationId::LinkPost,
+            LinkCommand::Revoke(_) => OperationId::LinkRevoke,
+        },
+        Command::Open(args) => {
+            if args.redeem {
+                OperationId::LinkRedeem
+            } else {
+                OperationId::LinkOpen
+            }
+        }
+        Command::Paste(_) => OperationId::Paste,
+        Command::Locate(_) => OperationId::Locate,
+        Command::State { command } => match command {
+            StateCommand::Read(_) => OperationId::StateRead,
+            StateCommand::Write(_) => OperationId::StateWrite,
+            StateCommand::History(_) => OperationId::StateHistory,
+            StateCommand::Watch(_) => OperationId::StateWatch,
+        },
+        Command::Secret { command } => match command {
+            SecretCommand::Put(_) => OperationId::SecretPut,
+            SecretCommand::List(_) => OperationId::SecretList,
+            SecretCommand::Get(_) => OperationId::SecretGet,
+            SecretCommand::Use(_) => OperationId::SecretUse,
+            SecretCommand::Relay(_) => OperationId::SecretRelay,
+            SecretCommand::Reserve(_) => OperationId::SecretReserve,
+            SecretCommand::Policy(_) => OperationId::SecretPolicy,
+            SecretCommand::Revoke(_) => OperationId::SecretRevoke,
+            SecretCommand::Reveal(_) => OperationId::SecretReveal,
+        },
+        Command::Webhook { command } => match command {
+            WebhookCommand::Register(_) => OperationId::WebhookRegister,
+            WebhookCommand::Get(_) => OperationId::WebhookGet,
+            WebhookCommand::List(_) => OperationId::WebhookList,
+            WebhookCommand::Remove(_) => OperationId::WebhookRemove,
+            WebhookCommand::Challenge(_) | WebhookCommand::Verify(_) => OperationId::WebhookVerify,
+            WebhookCommand::Rotate(_) => OperationId::WebhookRotate,
+            WebhookCommand::Redrive(_) => OperationId::WebhookRedrive,
+        },
+        Command::Bridge { command } => match command {
+            BridgeCommand::Attach(_) => OperationId::BridgeAttach,
+            BridgeCommand::Detach(_) => OperationId::BridgeDetach,
+            BridgeCommand::List(_) => OperationId::BridgeList,
+            BridgeCommand::Link(_) => OperationId::BridgeLink,
+            BridgeCommand::Confirm(_) => OperationId::BridgeConfirm,
+        },
+        Command::Notify { command } => match command {
+            NotifyCommand::Add(_) => OperationId::NotifyAdd,
+            NotifyCommand::Remove(_) => OperationId::NotifyRemove,
+            NotifyCommand::List(_) => OperationId::NotifyList,
+        },
+        Command::Gateway { command } => match command {
+            GatewayCommand::Start(_) => OperationId::GatewayStart,
+            GatewayCommand::Status(_) => OperationId::GatewayStatus,
+            GatewayCommand::Stop(_) => OperationId::GatewayStop,
+        },
+        Command::Call { command } => match command {
+            CallCommand::Start(_) => OperationId::CallStart,
+            CallCommand::Join(_) => OperationId::CallJoin,
+            CallCommand::Leave(_) => OperationId::CallLeave,
+            CallCommand::End(_) => OperationId::CallEnd,
+            CallCommand::Mute(_) => OperationId::CallMute,
+            CallCommand::Record(_) => OperationId::CallRecord,
+        },
+        Command::Bundle { command } => match command {
+            BundleCommand::Export(_) => OperationId::BundleExport,
+            BundleCommand::Import(_) => OperationId::BundleImport,
+        },
+        Command::Notice { command } => match command {
+            NoticeCommand::Post(_) => OperationId::NoticePost,
+            NoticeCommand::List(_) => OperationId::NoticeList,
+        },
+        Command::Andon(_) => OperationId::Andon,
+        Command::Burn(_) => OperationId::Burn,
+        Command::Checkpoint(_) => OperationId::Checkpoint,
+        Command::Enroll(_) => OperationId::Enroll,
+        Command::Device { command } => match command {
+            DeviceCommand::List(_) => OperationId::DeviceList,
+            DeviceCommand::Get(_) => OperationId::DeviceGet,
+            DeviceCommand::Revoke(_) => OperationId::DeviceRevoke,
+            DeviceCommand::Rotate(_) => OperationId::DeviceRotate,
+        },
+        Command::Key { command } => match command {
+            KeyCommand::List(_) => OperationId::KeyList,
+            KeyCommand::Bind(_) => OperationId::KeyBind,
+            KeyCommand::Revoke(_) => OperationId::KeyRevoke,
+        },
+        Command::Recover(_) => OperationId::Recover,
+        Command::Report(_) => OperationId::Report,
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start(_) => OperationId::DaemonStart,
+            DaemonCommand::Stop(_) => OperationId::DaemonStop,
+            DaemonCommand::Status(_) => OperationId::DaemonStatus,
+        },
+        Command::Run(_) => OperationId::Run,
+        Command::Completion(_) => unreachable!("completion is handled before operation lookup"),
+    }
+}
+
+#[cfg(feature = "rehearse")]
+fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
+    if args.backend != "sqlite" {
+        let value = reported(
+            OperationId::Rehearse,
+            Outcome::CapabilityAbsent,
+            Some("postgres rehearsal requires rtk-e2e"),
+        );
+        emit_line(render(&value, json_mode));
+        return response_exit_code(&value);
+    }
+    let mut scenarios = Vec::new();
+    let mut failures = Vec::new();
+    let seeds = args.seed.map_or_else(
+        || (0..args.seeds).map(u64::from).collect(),
+        |seed| vec![seed],
+    );
+    let mut evidence = None;
+    for seed in seeds {
+        let reports = match rtk_harness::run_scenarios(seed) {
+            Ok(reports) => reports,
+            Err(error) => {
+                let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
+                emit_line(render(&value, json_mode));
+                return response_exit_code(&value);
+            }
+        };
+        for report in reports {
+            if args.scenario != "all" && report.id != args.scenario {
+                continue;
+            }
+            evidence = Some(match evidence {
+                None => report.evidence,
+                Some(previous) => combine_evidence(previous, report.evidence),
+            });
+            let passed = report.coverage == rtk_harness::Coverage::Rehearsed
+                && report.evidence == EvidenceStatus::Rehearsed
+                && report.checks.iter().all(|(_, ok)| *ok)
+                && !report.checks.is_empty();
+            let scenario_id = report.id.clone();
+            scenarios.push(rtk_api::dto::ScenarioResult {
+                scenario: scenario_id.clone(),
+                seed,
+                passed,
+                trace: None,
+                outcome: (!passed).then_some(Outcome::Failed),
+            });
+            if !passed {
+                let failed_checks = report
+                    .checks
+                    .iter()
+                    .filter(|(_, ok)| !*ok)
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                let detail = if !report.missing.is_empty() {
+                    report.missing.join("; ")
+                } else if !failed_checks.is_empty() {
+                    format!("failed checks: {}", failed_checks.join(", "))
+                } else {
+                    "no rehearsed checks".to_owned()
+                };
+                failures.push(format!("{} seed {}: {}", scenario_id, seed, detail));
+            }
+        }
+    }
+    if scenarios.is_empty() {
+        let value = reported(OperationId::Rehearse, Outcome::NotFound, Some("scenario"));
+        emit_line(render(&value, json_mode));
+        return response_exit_code(&value);
+    }
+    let passed = scenarios.iter().all(|scenario| scenario.passed);
+    let result = RehearseResult {
+        passed,
+        scenarios,
+        evidence: evidence.unwrap_or(EvidenceStatus::Unimplemented),
+    };
+    let response = if passed {
+        ops::Rehearse::response(Reply::Completed { result })
+    } else {
+        ops::Rehearse::response(Reply::Reported {
+            outcome: Outcome::Failed,
+            result: Some(result),
+            proposal_id: None,
+            retry_after: None,
+            reason: Some(format!(
+                "rehearsal did not fully pass: {}",
+                failures.join(" | ")
+            )),
+        })
+    }
+    .ok()
+    .and_then(|response| serde_json::to_value(response).ok());
+    match response {
+        Some(value) => {
+            emit_line(render(&value, json_mode));
+            response_exit_code(&value)
+        }
+        None => {
+            let value = reported(
+                OperationId::Rehearse,
+                Outcome::OutcomeUnknown { reason: None },
+                Some("response"),
+            );
+            emit_line(render(&value, json_mode));
+            response_exit_code(&value)
+        }
+    }
+}
+
+#[cfg(feature = "rehearse")]
+fn combine_evidence(left: EvidenceStatus, right: EvidenceStatus) -> EvidenceStatus {
+    if matches!(left, EvidenceStatus::Unimplemented)
+        || matches!(right, EvidenceStatus::Unimplemented)
+    {
+        EvidenceStatus::Unimplemented
+    } else if matches!(left, EvidenceStatus::Rehearsed)
+        && matches!(right, EvidenceStatus::Rehearsed)
+    {
+        EvidenceStatus::Rehearsed
+    } else {
+        EvidenceStatus::ImplementedUnproven
+    }
+}
+
+#[cfg(not(feature = "rehearse"))]
+fn rehearse(_args: &RehearseArgs, json_mode: bool) -> i32 {
+    let value = reported(
+        OperationId::Rehearse,
+        Outcome::CapabilityAbsent,
+        Some("rehearse feature is disabled"),
+    );
+    emit_line(render(&value, json_mode));
+    response_exit_code(&value)
+}
+
+fn completion(shell: Shell) -> String {
+    let command = Cli::command();
+    let mut words = BTreeSet::new();
+    collect_completion_words(&command, &mut words);
+    let words = words.into_iter().collect::<Vec<_>>().join(" ");
+    match shell {
+        Shell::Bash => format!(
+            "_rtk_complete() {{ local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"; COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ); }}\ncomplete -F _rtk_complete rtk\n"
+        ),
+        Shell::Zsh => format!("#compdef rtk\n_arguments '1:command:({words})'\n"),
+        Shell::Fish => format!("complete -c rtk -f -a '{words}'\n"),
+        Shell::PowerShell => format!(
+            "Register-ArgumentCompleter -Native -CommandName rtk -ScriptBlock {{ param($wordToComplete) '{words}'.Split(' ') | Where-Object {{ $_ -like \"$wordToComplete*\" }} }}\n"
+        ),
+        Shell::Elvish => format!("set edit:completion:arg-completers[rtk] = {{ put {words} }}\n"),
+    }
+}
+
+fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String>) {
+    for argument in command.get_arguments() {
+        if let Some(long) = argument.get_long() {
+            words.insert(format!("--{long}"));
+        }
+        if let Some(short) = argument.get_short() {
+            words.insert(format!("-{short}"));
+        }
+    }
+    for subcommand in command.get_subcommands() {
+        words.insert(subcommand.get_name().to_owned());
+        collect_completion_words(subcommand, words);
+    }
+}
+
+fn emit_line(value: impl AsRef<str>) {
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+async fn await_with_daemon_shutdown<T>(
+    lease: &mut Option<DaemonLease>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, ()> {
+    #[cfg(unix)]
+    if lease.is_some() {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|_| ())?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|_| ())?;
+        tokio::select! {
+            result = future => Ok(result),
+            _ = interrupt.recv() => {
+                if let Some(lease) = lease.take() { lease.shutdown().await; }
+                Err(())
+            }
+            _ = terminate.recv() => {
+                if let Some(lease) = lease.take() { lease.shutdown().await; }
+                Err(())
+            }
+        }
+    } else {
+        Ok(future.await)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lease;
+        Ok(future.await)
+    }
+}
+
+fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
+    let grammar = Cli::command();
+    let mut words = args.iter().skip(1).filter_map(|arg| arg.to_str());
+    let mut current = &grammar;
+    let mut command_path = Vec::new();
+    while let Some(word) = words.next() {
+        if matches!(word, "--socket" | "--state-dir" | "--timeout-seconds") {
+            let _ = words.next();
+            continue;
+        }
+        if let Some(subcommand) = current.get_subcommands().find(|sub| sub.get_name() == word) {
+            command_path.push(word);
+            current = subcommand;
+            if !current.has_subcommands() {
+                break;
+            }
+        }
+    }
+    let operation = match command_path.as_slice() {
+        ["send"] => "message.send".to_owned(),
+        ["open"] => "link.open".to_owned(),
+        ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => "link.redeem".to_owned(),
+        ["webhook", "challenge"] => "webhook.verify".to_owned(),
+        _ => command_path.join("."),
+    };
+    rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
+}
+
+async fn stream_secret_plan(
+    value: Zeroizing<Vec<u8>>,
+    plan: &SecretIngestPlan,
+) -> Result<IngestAnswer, SurfaceError> {
+    // Explicit operator provisioning remains authoritative. Otherwise the authenticated
+    // daemon's direct-custodian plan uses its one-shot, owner-only token handoff.
+    if std::env::var_os("RTK_CUSTODIAN_SOCKET").is_some()
+        || std::env::var_os("RTK_CUSTODIAN_TOKEN").is_some()
+        || std::env::var_os("RTK_CUSTODIAN_UID").is_some()
+    {
+        let token = std::env::var("RTK_CUSTODIAN_TOKEN")
+            .map(Zeroizing::new)
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        let trusted_socket = std::env::var_os("RTK_CUSTODIAN_SOCKET")
+            .map(PathBuf::from)
+            .ok_or(SurfaceError::TargetUnavailable)?;
+        let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
+            .ok_or(SurfaceError::TargetUnavailable)?;
+        return stream_secret_plan_to(value, plan, &token, &trusted_socket, custodian_uid).await;
+    }
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let trusted_socket = PathBuf::from(&plan.custodian_socket);
+    let token_path = trusted_socket.with_extension("token");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&token_path)
+        .map_err(|_| SurfaceError::Authentication)?;
+    let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
+    if metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o777 != 0o600
+        || !metadata.is_file()
+        || metadata.len() > 4096
+    {
+        return Err(SurfaceError::Authentication);
+    }
+    let mut token = Zeroizing::new(String::new());
+    file.take(4096)
+        .read_to_string(&mut token)
+        .map_err(|_| SurfaceError::Authentication)?;
+    std::fs::remove_file(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    stream_secret_plan_to(
+        value,
+        plan,
+        &token,
+        &trusted_socket,
+        expected_uid_from_environment(),
+    )
+    .await
+}
+
+async fn stream_secret_plan_to(
+    value: Zeroizing<Vec<u8>>,
+    plan: &SecretIngestPlan,
+    token: &Zeroizing<String>,
+    trusted_socket: &Path,
+    custodian_uid: u32,
+) -> Result<IngestAnswer, SurfaceError> {
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        if Path::new(&plan.custodian_socket) != trusted_socket {
+            return Err(SurfaceError::Authentication);
+        }
+        let socket = tokio::net::UnixStream::connect(trusted_socket)
+            .await
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
+        if peer.uid != custodian_uid {
+            return Err(SurfaceError::Authentication);
+        }
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+        let driver_task = DriverTask(Some(tokio::spawn(async move {
+            let _ = driver.await;
+        })));
+        let auth = HeaderValue::from_str(token).map_err(|_| SurfaceError::Authentication)?;
+        let request = http::Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/imports/{}", plan.request))
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::AUTHORIZATION, auth)
+            .body(Full::new(Bytes::from_owner(value)))
+            .map_err(|_| SurfaceError::Malformed)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut incoming = response.into_body();
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|_| SurfaceError::OutcomeUnknown)?;
+            if let Ok(data) = frame.into_data() {
+                if data.len() > rtk_api::dto::MAX_JSON_BYTES.saturating_sub(body.len()) {
+                    return Err(SurfaceError::OutcomeUnknown);
+                }
+                body.extend_from_slice(&data);
+            }
+        }
+        drop(driver_task);
+        if status != http::StatusCode::OK {
+            return Err(match status.as_u16() {
+                400 | 413 => SurfaceError::Malformed,
+                401 | 403 => SurfaceError::Authentication,
+                _ => SurfaceError::OutcomeUnknown,
+            });
+        }
+        let answer: IngestAnswer =
+            serde_json::from_slice(&body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+        Ok(answer)
+    })
+    .await
+    .map_err(|_| SurfaceError::TimedOut)?
+}
+
+fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), SurfaceError> {
+    match answer {
+        IngestAnswer::Refused(outcome) => {
+            *value = reported(OperationId::SecretPut, outcome, Some("custodian ingestion"));
+        }
+        IngestAnswer::PendingActivation { exposure } => {
+            *value = reported(
+                OperationId::SecretPut,
+                Outcome::ImportedPendingActivation,
+                Some(&format!(
+                    "custodian ingestion pending activation: {}",
+                    exposure.join("; ")
+                )),
+            );
+        }
+        IngestAnswer::NeedsPolicy { lineage } => {
+            *value = reported(
+                OperationId::SecretPut,
+                Outcome::ImportedPendingActivation,
+                Some(&format!(
+                    "custodian requires a re-signed policy for lineage {lineage}"
+                )),
+            );
+        }
+        IngestAnswer::Sealed {
+            payload, exposure, ..
+        } => {
+            let result = value
+                .get_mut("reply")
+                .and_then(Value::as_object_mut)
+                .and_then(|reply| reply.get_mut("result"))
+                .and_then(Value::as_object_mut)
+                .ok_or(SurfaceError::OutcomeUnknown)?;
+            let handle =
+                serde_json::to_value(payload.handle).map_err(|_| SurfaceError::OutcomeUnknown)?;
+            result.insert("handle".to_owned(), handle);
+            result.insert("exposure".to_owned(), serde_json::json!(exposure));
+        }
+    }
+    Ok(())
+}
+
+fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
+    let mut value = crate::read_stdin_line(crate::MAX_STDIN_TOKEN_BYTES)
+        .map_err(|_| SurfaceError::Authentication)?;
+    while value
+        .last()
+        .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+    {
+        value.pop();
+    }
+    let text = std::str::from_utf8(&value).map_err(|_| SurfaceError::Authentication)?;
+    if text.is_empty() {
+        Err(SurfaceError::Authentication)
+    } else {
+        let mut token = Zeroizing::new(String::with_capacity(crate::MAX_STDIN_TOKEN_BYTES));
+        token.push_str(text);
+        Ok(token)
+    }
+}
+
+/// Execute one `rtk` process invocation and return the documented exit code.
+pub async fn run<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    let json_requested = args.iter().any(|arg| arg == "--json");
+    let hint = operation_hint_from_args(&args);
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let code = error.exit_code();
+                let _ = error.print();
+                return code;
+            }
+            if json_requested {
+                let value = reported(hint, Outcome::Malformed, Some("command arguments"));
+                emit_line(render(&value, true));
+                return response_exit_code(&value);
+            }
+            let code = error.exit_code();
+            let _ = error.print();
+            return code;
+        }
+    };
+    if let Command::Completion(args) = cli.command {
+        let mut stdout = io::stdout().lock();
+        let _ = write!(stdout, "{}", completion(args.shell));
+        return 0;
+    }
+    if let Command::Rehearse(args) = &cli.command {
+        let args = args.clone();
+        let json_mode = cli.json;
+        return match tokio::task::spawn_blocking(move || rehearse(&args, json_mode)).await {
+            Ok(code) => code,
+            Err(_) => {
+                let value = reported(
+                    OperationId::Rehearse,
+                    Outcome::OutcomeUnknown { reason: None },
+                    Some("harness task"),
+                );
+                emit_line(render(&value, json_mode));
+                response_exit_code(&value)
+            }
+        };
+    }
+    if cli.api_token_stdin
+        && matches!(
+            &cli.command,
+            Command::Secret {
+                command: SecretCommand::Put(SecretPutArgs {
+                    value_file: None,
+                    ..
+                })
+            }
+        )
+    {
+        let value = reported(
+            OperationId::SecretPut,
+            Outcome::Malformed,
+            Some("secret value and API token cannot share stdin"),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
+    let mut invocation = match invocation(cli.command) {
+        Ok(Some(invocation)) => invocation,
+        Ok(None) => return 0,
+        Err((operation, error)) => {
+            let reason = if operation == OperationId::Dm && error == SurfaceError::TargetUnavailable
+            {
+                "rtk-api DmRequest requires a target for --from-bridged; spec 04 §6.11"
+            } else {
+                "command arguments"
+            };
+            let value = reported(operation, error.outcome(), Some(reason));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    let operation = invocation.operation;
+    if let Some(key) = invocation.generated_idempotency_key {
+        eprintln!("idempotency-key={key}");
+    }
+    if let Some(native) = invocation.native_open.take() {
+        return match native_open(native, cli.state_dir.as_deref()).await {
+            Ok(opened) => emit_native_open(operation, opened, cli.json),
+            Err((outcome, reason)) => {
+                let value = reported(operation, outcome, Some(&reason));
+                emit_line(render(&value, cli.json));
+                response_exit_code(&value)
+            }
+        };
+    }
+    let socket = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let authorization = if cli.api_token_stdin {
+        match auth_from_stdin() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let value = reported(operation, error.outcome(), Some("API token"));
+                emit_line(render(&value, cli.json));
+                return response_exit_code(&value);
+            }
+        }
+    } else {
+        authorization_from_environment()
+    };
+    let mut lease = None;
+    let client = if let Some(authorization) = authorization {
+        SurfaceClient::new(
+            socket,
+            expected_uid_from_environment(),
+            authorization.as_str().to_owned(),
+        )
+    } else if cli.start_daemon || operation == OperationId::Up {
+        let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
+        let state =
+            match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
+                Ok(state) => state,
+                Err(error) => {
+                    let value = reported(operation, error.outcome(), Some("daemon startup"));
+                    emit_line(render(&value, cli.json));
+                    return response_exit_code(&value);
+                }
+            };
+        match DaemonLease::start(state).await {
+            Ok(started) => {
+                let client = started.client().clone();
+                lease = Some(started);
+                client
+            }
+            Err(error) => {
+                let value = reported(operation, error.outcome(), Some("daemon startup"));
+                emit_line(render(&value, cli.json));
+                return response_exit_code(&value);
+            }
+        }
+    } else if operation.spec().build_refusal().is_some() {
+        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+    } else {
+        let value = reported(
+            operation,
+            Outcome::PolicyDenied,
+            Some("local API token is not configured"),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    };
+    if operation.spec().streaming {
+        use tokio::io::AsyncWriteExt;
+        let mut exit_code = 0;
+        let mut stdout = tokio::io::stdout();
+        let result = match await_with_daemon_shutdown(
+            &mut lease,
+            client.call_stream_to(
+                operation.spec(),
+                &invocation.arguments,
+                Duration::from_secs(cli.timeout_seconds.max(1)),
+                async |body| {
+                    let value: Value =
+                        serde_json::from_slice(body).map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    stdout
+                        .write_all(format!("{}\n", render(&value, cli.json)).as_bytes())
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    stdout
+                        .flush()
+                        .await
+                        .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                    exit_code = response_exit_code(&value);
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(()) => return 130,
+        };
+        if let Err(error) = result {
+            let value = reported(operation, error.outcome(), Some("local client"));
+            emit_line(render(&value, cli.json));
+            exit_code = response_exit_code(&value);
+        }
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return exit_code;
+    }
+    let bodies = match await_with_daemon_shutdown(
+        &mut lease,
+        client.call(
+            operation.spec(),
+            &invocation.arguments,
+            Duration::from_secs(cli.timeout_seconds.max(1)),
+        ),
+    )
+    .await
+    {
+        Ok(result) => result.map(|body| vec![body]),
+        Err(()) => return 130,
+    };
+    let bodies = match bodies {
+        Ok(bodies) => bodies,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some("local client"));
+            emit_line(render(&value, cli.json));
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return response_exit_code(&value);
+        }
+    };
+    let mut exit_code = 0;
+    for body in bodies {
+        let mut value: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                let value = reported(
+                    operation,
+                    Outcome::OutcomeUnknown { reason: None },
+                    Some("response"),
+                );
+                emit_line(render(&value, cli.json));
+                if let Some(lease) = lease {
+                    lease.shutdown().await;
+                }
+                return response_exit_code(&value);
+            }
+        };
+        if operation == OperationId::SecretPut
+            && value["reply"]["status"] == "completed"
+            && let Some(secret_value) = invocation.secret_value.take()
+            && let Ok(plan) =
+                serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+        {
+            match stream_secret_plan(secret_value, &plan).await {
+                Ok(answer) => {
+                    if let Err(error) = apply_ingest_answer(&mut value, answer) {
+                        value = reported(operation, error.outcome(), Some("custodian ingestion"));
+                    } else if value["reply"]["outcome"]
+                        == serde_json::json!(Outcome::ImportedPendingActivation)
+                    {
+                        match serde_json::to_value(&plan) {
+                            Ok(result) => {
+                                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
+                                value["reply"]["result"] = result;
+                            }
+                            Err(_) => {
+                                value = reported(
+                                    operation,
+                                    Outcome::Failed,
+                                    Some("custodian handoff encoding"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    value = reported(operation, error.outcome(), Some("custodian ingestion"))
+                }
+            }
+        }
+        emit_line(render(&value, cli.json));
+        let code = response_exit_code(&value);
+        if code != 0 {
+            exit_code = code;
+        }
+    }
+    if let Some(lease) = lease {
+        lease.shutdown().await;
+    }
+    exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custodian_answers_are_not_discarded_after_the_plan() {
+        let mut pending = serde_json::json!({
+            "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        });
+        apply_ingest_answer(
+            &mut pending,
+            IngestAnswer::PendingActivation {
+                exposure: vec!["the rtk process".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(pending["reply"]["outcome"], "imported, pending-activation");
+        assert!(
+            pending["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the rtk process")
+        );
+
+        let handle = rtk_types::SecretHandle::new(
+            SecretHandleId::from_bytes([8; 16]),
+            "imported".to_owned(),
+            rtk_types::SecretKind::Token,
+            Vec::new(),
+            None,
+            rtk_types::Timestamp::from_millis(1),
+            Vec::new(),
+        );
+        let handle_id = handle.id().to_string();
+        let mut sealed = serde_json::json!({
+            "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        });
+        apply_ingest_answer(
+            &mut sealed,
+            IngestAnswer::Sealed {
+                payload: rtk_proto::SecretPayload {
+                    handle,
+                    envelopes: Vec::new(),
+                    policy: Vec::new(),
+                },
+                exposure: vec!["the rtk process".to_owned()],
+                public: None,
+                twin: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(sealed["reply"]["result"]["handle"]["id"], handle_id);
+        assert_eq!(sealed["reply"]["result"]["exposure"][0], "the rtk process");
+    }
+
+    #[test]
+    fn typed_install_defaults_to_user_install() {
+        let invocation = install_invocation(&InstallArgs {
+            system: false,
+            args: None,
+        })
+        .unwrap();
+        assert_eq!(invocation.operation, OperationId::Install);
+        assert_eq!(invocation.arguments, br#"{"system":false}"#);
+    }
+
+    #[test]
+    fn typed_send_builds_request_and_generates_idempotency_key() {
+        let invocation = send_invocation(&SendArgs {
+            space: Some("space:aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+            thread: None,
+            text: Some("hello".to_owned()),
+            idempotency_key: None,
+            reply_to: None,
+            quote: None,
+            mentions: Vec::new(),
+            refs: Vec::new(),
+            args: None,
+        })
+        .unwrap();
+        let request: MessageSendRequest = serde_json::from_slice(&invocation.arguments).unwrap();
+        assert_eq!(request.text, "hello");
+        assert_eq!(
+            request.space.to_string(),
+            "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            request.idempotency_key.to_string().len(),
+            "request:".len() + 26
+        );
+        assert_eq!(
+            invocation.generated_idempotency_key,
+            Some(request.idempotency_key)
+        );
+    }
+
+    #[test]
+    fn typed_explain_supports_bound_and_link() {
+        let bound = explain_invocation(&ExplainArgs {
+            target: Some("bound".to_owned()),
+            id: Some(rtk_types::Param::QL.to_string()),
+            diagram: false,
+            args: None,
+        })
+        .unwrap();
+        let request: ExplainRequest = serde_json::from_slice(&bound.arguments).unwrap();
+        assert!(matches!(request.target, ExplainTarget::Bound(_)));
+
+        let link = rtk_types::LinkId::from_bytes([4; 16]);
+        let invocation = explain_invocation(&ExplainArgs {
+            target: Some("link".to_owned()),
+            id: Some(link.to_string()),
+            diagram: true,
+            args: None,
+        })
+        .unwrap();
+        let request: ExplainRequest = serde_json::from_slice(&invocation.arguments).unwrap();
+        assert!(matches!(request.target, ExplainTarget::Link(value) if value == link));
+        assert!(request.diagram);
+    }
+
+    #[test]
+    fn typed_dm_accepts_principal_and_requires_destination_for_secret_mounts() {
+        let principal = PrincipalId::from_bytes([5; 16]);
+        let invocation = dm_invocation(&DmArgs {
+            target: Some(principal.to_string()),
+            new: true,
+            from_bridged: None,
+            args: None,
+        })
+        .unwrap();
+        let request: DmRequest = serde_json::from_slice(&invocation.arguments).unwrap();
+        assert!(request.new);
+        assert!(
+            matches!(request.target, PrincipalTarget::Id { principal: value } if value == principal)
+        );
+        assert!(
+            parse_secret_mounts(&RunArgs {
+                secrets: vec!["NAME=secret:aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
+                enforcement: "X0".to_owned(),
+                args: None,
+                command: vec!["true".to_owned()],
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn native_open_keeps_the_fragment_for_local_opening() {
+        let origin = rtk_net::Origin::parse("https://example.invalid").unwrap();
+        let fragment = rtk_links::urls::Fragment::generate(origin.clone());
+        let public =
+            rtk_links::urls::PublicLinkUrl::new(origin, rtk_types::LinkId::from_bytes([7; 16]))
+                .unwrap();
+        let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
+        let invocation = open_invocation(
+            &OpenArgs {
+                url: Zeroizing::new(url),
+                redeem: false,
+                passphrase_file: None,
+                passphrase_stdin: false,
+            },
+            OperationId::LinkOpen,
+        )
+        .unwrap();
+        assert!(invocation.native_open.is_some());
+        assert!(!String::from_utf8_lossy(&invocation.arguments).contains('#'));
+    }
+
+    #[test]
+    fn native_open_accepts_a_shortener_url() {
+        let pinned = rtk_net::Origin::parse("https://example.invalid").unwrap();
+        let shortener = rtk_net::Origin::parse("https://short.invalid").unwrap();
+        let fragment = rtk_links::urls::Fragment::generate(pinned);
+        let public =
+            rtk_links::urls::PublicLinkUrl::new(shortener, rtk_types::LinkId::from_bytes([8; 16]))
+                .unwrap();
+        let url = fragment.share(public.as_str()).unwrap().as_str().to_owned();
+        let invocation = open_invocation(
+            &OpenArgs {
+                url: Zeroizing::new(url),
+                redeem: false,
+                passphrase_file: None,
+                passphrase_stdin: false,
+            },
+            OperationId::LinkOpen,
+        )
+        .unwrap();
+        assert!(invocation.native_open.is_some());
+        assert!(!String::from_utf8_lossy(&invocation.arguments).contains('#'));
+    }
+
+    #[test]
+    fn custodian_refusal_is_reported_as_the_real_secret_outcome() {
+        let mut value = serde_json::json!({
+            "reply": {"status": "completed", "result": {}}
+        });
+        apply_ingest_answer(&mut value, IngestAnswer::Refused(Outcome::PolicyDenied)).unwrap();
+        assert_eq!(value["reply"]["outcome"], "policy-denied");
+        assert_eq!(response_exit_code(&value), 3);
+    }
+
+    #[test]
+    fn custodian_lineage_rejoin_requires_a_resigned_policy() {
+        let mut value = serde_json::json!({
+            "reply": {"status": "completed", "result": {}}
+        });
+        apply_ingest_answer(
+            &mut value,
+            IngestAnswer::NeedsPolicy {
+                lineage: rtk_types::LineageId::from_bytes([1; 16]),
+            },
+        )
+        .unwrap();
+        assert_eq!(value["reply"]["outcome"], "imported, pending-activation");
+        assert_eq!(response_exit_code(&value), 8);
+    }
+
+    #[test]
+    fn response_exit_code_rejects_unknown_present_outcomes() {
+        let operation = OperationId::SecretPut;
+        assert_eq!(
+            response_exit_code(&reported(
+                operation,
+                Outcome::ImportedPendingActivation,
+                None
+            )),
+            8
+        );
+        assert_eq!(
+            response_exit_code(&serde_json::json!({
+                "reply": {"status": "reported", "outcome": "future-outcome"}
+            })),
+            6
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_stream_uses_the_trusted_custodian_socket_and_preserves_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket_path = directory.path().join("custodian.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let request = rtk_types::RequestId::from_bytes([9; 16]);
+        let expected_path = format!("PUT /v1/imports/{request} HTTP/1.1");
+        let plan = SecretIngestPlan {
+            custodian_socket: socket_path.display().to_string(),
+            request,
+            proposal: None,
+        };
+        let answer = IngestAnswer::PendingActivation {
+            exposure: vec!["the rtk process".to_owned()],
+        };
+        let expected = b"value-from-stdin".to_vec();
+        let expected_body = expected.clone();
+        let expected_answer = answer.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request_bytes.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request_bytes
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    break end + 4;
+                }
+            };
+            let header = std::str::from_utf8(&request_bytes[..header_end]).unwrap();
+            assert!(header.contains(&expected_path));
+            assert!(
+                header
+                    .lines()
+                    .any(|line| { line.eq_ignore_ascii_case("authorization: Bearer test-token") })
+            );
+            let length = header
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .or_else(|| {
+                    header
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                })
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            while request_bytes.len() < header_end + length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request_bytes.extend_from_slice(&chunk[..read]);
+            }
+            assert_eq!(
+                &request_bytes[header_end..header_end + length],
+                expected_body
+            );
+            let body = serde_json::to_vec(&answer).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let token = Zeroizing::new("Bearer test-token".to_owned());
+        let received = stream_secret_plan_to(
+            Zeroizing::new(expected),
+            &plan,
+            &token,
+            &socket_path,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, expected_answer);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_stream_rejects_untrusted_plan_socket_and_peer_uid() {
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let trusted_path = directory.path().join("trusted.sock");
+        let listener = tokio::net::UnixListener::bind(&trusted_path).unwrap();
+        let request = rtk_types::RequestId::from_bytes([7; 16]);
+        let wrong_plan = SecretIngestPlan {
+            custodian_socket: directory.path().join("other.sock").display().to_string(),
+            request,
+            proposal: None,
+        };
+        let token = Zeroizing::new("Bearer test-token".to_owned());
+        let mismatch = stream_secret_plan_to(
+            Zeroizing::new(b"value".to_vec()),
+            &wrong_plan,
+            &token,
+            &trusted_path,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .await;
+        assert_eq!(mismatch.unwrap_err(), SurfaceError::Authentication);
+        drop(listener);
+
+        let peer_path = directory.path().join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&peer_path).unwrap();
+        let plan = SecretIngestPlan {
+            custodian_socket: peer_path.display().to_string(),
+            request,
+            proposal: None,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0_u8; 1];
+            let read =
+                tokio::time::timeout(Duration::from_millis(100), stream.read(&mut bytes)).await;
+            assert!(matches!(read, Err(_) | Ok(Ok(0))));
+        });
+        let wrong_uid = stream_secret_plan_to(
+            Zeroizing::new(b"value".to_vec()),
+            &plan,
+            &token,
+            &peer_path,
+            nix::unistd::geteuid().as_raw().saturating_add(1),
+        )
+        .await;
+        assert_eq!(wrong_uid.unwrap_err(), SurfaceError::Authentication);
+        server.await.unwrap();
+    }
+}

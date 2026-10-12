@@ -97,6 +97,15 @@ pub struct AuthoritySnapshot {
     /// The current inputs.
     pub rules: AuthorityRules,
 }
+
+/// The caller-visible authority projection for one member of a space. This is intentionally
+/// metadata only: capability tokens and private controller material never leave the endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityView {
+    pub generation: Generation,
+    pub rights: BTreeSet<Right>,
+    pub grants: Vec<ScopedGrant>,
+}
 impl Statement for AuthoritySnapshot {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.authority", KeyClass::Device)
@@ -237,6 +246,31 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, record: &mut SpaceRecord, body: &[u8]) ->
     crate::space::store(ctx.tx, record)
 }
 impl Endpoint {
+    /// Read the effective authority inputs for a member. The projection is derived from the
+    /// authenticated space policy and the latest sequenced snapshot; it never exposes a token.
+    pub async fn authority_view(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+    ) -> Result<AuthorityView> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let rights = record.policy.rights_of(principal);
+            let grants = record
+                .policy
+                .authority
+                .get(&principal)
+                .map(|snapshot| snapshot.statement.rules.grants.clone())
+                .unwrap_or_default();
+            Ok(AuthorityView {
+                generation: record.policy.generation,
+                rights,
+                grants,
+            })
+        })
+        .await
+    }
+
     /// Publish a new role/grant/restriction snapshot as the space's policy issuer. It becomes
     /// effective only at its sequenced position, and is carried in subsequent invitations.
     pub async fn publish_authority(

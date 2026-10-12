@@ -44,6 +44,34 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+/// Public service contracts for the separately built gateway (PRD B2). These are the
+/// same implementations the SDK builds on; no daemon implementation is linked.
+#[cfg(feature = "gateway")]
+pub mod services {
+    pub use crate::keys::bootstrap_ipc_token;
+    pub use rtk_api as api;
+    pub use rtk_broker::gateway as gateway_protocol;
+    pub use rtk_codec as codec;
+    pub use rtk_crypto as crypto;
+    pub use rtk_custodian as custodian;
+    pub use rtk_env as env;
+    pub use rtk_identity as identity;
+    pub use rtk_ipc as ipc;
+    pub use rtk_kt as kt;
+    pub use rtk_labels as labels;
+    pub use rtk_links as links;
+    pub use rtk_mls as mls;
+    pub use rtk_net as net;
+    pub use rtk_policy as policy;
+    pub use rtk_proto as proto;
+    pub use rtk_retention as retention;
+    pub use rtk_secrets::custody;
+    pub use rtk_store as store;
+    pub use rtk_types as types;
+    pub use rtk_webhooks::Ed25519VerifyingKey;
+    pub use rtk_webhooks::http_signatures;
+}
+
 mod admission_key;
 mod andon;
 mod approval;
@@ -59,30 +87,52 @@ mod chain;
 mod client;
 mod conformance;
 mod consent;
+mod delegate;
 mod derivation;
+mod diagnostics;
+pub use diagnostics::MessageTrace;
 mod dispatch;
 mod effect;
 mod endpoint;
 mod error;
 mod evidence;
 mod facts;
+mod gateway_inventory;
+mod governance;
+pub mod identity_ops;
+pub mod installation;
+pub use gateway_inventory::GatewayInventory;
+#[cfg(feature = "gateway")]
+mod gateway_read;
 mod handoff;
+mod introduction;
+mod join;
+mod join_flow;
+pub use introduction::Introduction;
 mod keys;
+pub mod local_broker;
 mod mention;
+mod native_broker;
 mod ops;
+mod outbound;
 mod outbox;
 mod posture;
+mod preflight;
+pub use preflight::{SendPreview, SendPreviewInput};
 mod qr;
 mod read_claim;
 mod receive;
 mod recovery_evidence;
+mod recovery_handoff;
 mod reinitialize;
 mod rejoin;
 mod reporting;
 mod reputation;
 mod request;
 mod search;
+pub mod secret_gate;
 mod space;
+pub mod space_management;
 mod store;
 mod verification;
 mod wss;
@@ -95,7 +145,7 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, ExportGrant};
+pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
@@ -107,13 +157,15 @@ pub use ceremony::{
 };
 pub use client::{BrokerClient, ClientStatus, Connector, SESSION_BATCH_OP, SessionBatch};
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
-    CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit, EffectRunner,
-    EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+    CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
+    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
+    LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
@@ -122,18 +174,27 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KtProof, KtTrust, PrincipalFacts,
     RecoveryBinding, RecoveryChange,
 };
-pub use handoff::{IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret};
+#[cfg(feature = "gateway")]
+pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
+pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
+pub use handoff::{
+    IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
+};
+pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
+pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSpec, web_locator,
+    ReminderId, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
+    web_locator,
 };
+pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
-pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal};
+pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };
@@ -144,7 +205,10 @@ pub use rejoin::{RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
-pub use reputation::{ReputationResponse, ReputationSignal, ReputationView, SignalId, SignalKind};
+pub use reputation::{
+    REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
+    SignalKind,
+};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,

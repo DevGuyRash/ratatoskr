@@ -129,7 +129,7 @@ impl LabelDecision {
         }
         let mut rendered = match self.label {
             ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
-            ConfidentialityLabel::Sealed => format!("Encrypted end to end. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
+            ConfidentialityLabel::Sealed => format!("Encrypted between the sender's and recipients' devices. The host could obtain content through: {}.", self.open_paths.iter().map(|p| p.description.as_str()).collect::<Vec<_>>().join("; ")),
             ConfidentialityLabel::OpenSealed => "Encrypted between participants and at rest on the broker. Anyone who meets the admission rule can join and read, and that may include the host operator.".into(),
             ConfidentialityLabel::Transparent => "The host and its moderators can read this space.".into(),
         };

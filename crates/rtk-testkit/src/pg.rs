@@ -1,12 +1,13 @@
 //! Temporary PostgreSQL clusters (PRD §19, Appendix C3).
 
 use std::fmt;
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use tokio::net::TcpSocket;
 use tokio::process::Command;
 use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::{Client, Config, NoTls};
@@ -222,13 +223,20 @@ impl PgCluster {
     }
 
     /// Stops node `name` at once (`pg_ctl stop -m immediate`, like a crash: no checkpoint, and
-    /// clients are cut off).
+    /// clients are cut off). The stopped port is reserved on a best-effort basis; an active
+    /// client session can leave a TCP `TIME_WAIT` entry that prevents that reservation.
+    /// [`PgCluster::restart`] may choose a fresh port if the current one is unavailable, and
+    /// updates dependent configurations when it does.
     pub async fn stop(&mut self, name: &str) {
         let i = self.index(name);
         self.nodes[i].stop().await;
     }
 
     /// Starts a stopped node again with its current configuration.
+    ///
+    /// If another process acquired its port during shutdown or the reservation handoff, startup
+    /// chooses a fresh port and updates standby connections. Obtain new connection settings
+    /// from [`PgCluster::config`] or [`PgNode::config`] after restarting.
     ///
     /// # Panics
     ///
@@ -241,7 +249,34 @@ impl PgCluster {
             !self.nodes[i].deposed,
             "{name} was deposed by a promotion; restarting it would make a second primary"
         );
+        let previous_port = self.nodes[i].port;
         self.nodes[i].start().await;
+        if i == self.primary && self.nodes[i].port != previous_port {
+            // A restart may have moved the primary to a fresh port after a collision. Keep every
+            // standby's connection details in sync before asking it to reconnect.
+            let primary_port = self.nodes[i].port;
+            let followers: Vec<usize> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(j, node)| *j != i && node.standby)
+                .map(|(j, _)| j)
+                .collect();
+            for &j in &followers {
+                self.nodes[j].follow(primary_port);
+            }
+            for &j in &followers {
+                if self.nodes[j].running {
+                    self.nodes[j].pg_ctl(&["reload"]).await;
+                }
+            }
+            let running: Vec<&str> = followers
+                .iter()
+                .filter(|&&j| self.nodes[j].running)
+                .map(|&j| self.nodes[j].name)
+                .collect();
+            self.wait_streaming(&running).await;
+        }
     }
 
     /// Fails over to standby `name` as a fencing failover manager would, points the other
@@ -343,7 +378,7 @@ pub struct PgNode {
     name: &'static str,
     port: u16,
     // Keep other parallel fixtures from choosing this port during initdb/basebackup.
-    port_reservation: Option<TcpListener>,
+    port_reservation: Option<TcpSocket>,
     data: PathBuf,
     log: PathBuf,
     pg_ctl: PathBuf,
@@ -484,13 +519,10 @@ impl PgNode {
     }
 
     async fn start(&mut self) {
-        // Only initial startup may choose another port. After it is published, callers and
-        // replication configurations rely on the same port across stop/restart.
-        let mut port_retries = if self.port_reservation.is_some() {
-            5
-        } else {
-            0
-        };
+        // A reservation normally keeps this port stable across a stop/restart. If acquiring the
+        // reservation lost a race with an unrelated process, a bind failure gets a fresh port;
+        // the cluster updates dependent replication connection details after start.
+        let mut port_retries = 5;
         loop {
             let port = format!("-p {}", self.port);
             let log_offset = std::fs::metadata(&self.log).map_or(0, |m| m.len());
@@ -558,6 +590,18 @@ impl PgNode {
         if self.running {
             self.pg_ctl(&["stop", "-m", "immediate", "-w"]).await;
             self.running = false;
+            // Reserve without listening: callers must still see a stopped server as unavailable.
+            // If another process won the shutdown/bind race, start chooses a fresh port.
+            match bind_port(self.port) {
+                Ok(reservation) => self.port_reservation = Some(reservation),
+                Err(error) => {
+                    self.port_reservation = None;
+                    eprintln!(
+                        "rtk-testkit: could not reserve stopped PostgreSQL node {} port {}: {error}; restart may choose a fresh port",
+                        self.name, self.port
+                    );
+                }
+            }
         }
     }
 
@@ -580,10 +624,17 @@ impl PgNode {
     }
 }
 
-fn reserve_port() -> (u16, TcpListener) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a PostgreSQL loopback port");
-    let port = listener.local_addr().expect("reserved address").port();
-    (port, listener)
+fn bind_port(port: u16) -> std::io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseaddr(false)?;
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    Ok(socket)
+}
+
+fn reserve_port() -> (u16, TcpSocket) {
+    let socket = bind_port(0).expect("reserve a PostgreSQL loopback port");
+    let port = socket.local_addr().expect("reserved address").port();
+    (port, socket)
 }
 
 impl Drop for PgNode {

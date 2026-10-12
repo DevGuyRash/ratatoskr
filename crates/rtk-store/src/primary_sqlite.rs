@@ -145,6 +145,20 @@ impl PrimaryStore for SqlitePrimaryStore {
             rows.map(|r| { let (seq,generation,key,ciphertext)=r.map_err(sqlite_error)?; Ok(SequencedItem { space, seq:Seq(i64_u64(seq,"sequence")?),generation:Generation(i64_u64(generation,"generation")?),dedup_key:DedupKey(key.try_into().map_err(|_| StoreError::Invalid("dedup key length".into()))?),ciphertext }) }).collect()
         }).await
     }
+    async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {
+        self.database
+            .read(move |db| {
+                check_active_space(db, space)?;
+                db.query_row(
+                    "SELECT value FROM registers WHERE space_id=?1 AND key=?2",
+                    params![space.as_bytes(), key.0],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+            })
+            .await
+    }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let weight = *self
             .weights
@@ -176,6 +190,19 @@ pub struct SqliteSequencedTxn {
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for SqliteSequencedTxn {
+    async fn delete(&mut self, table: StateTable, key: DedupKey) -> StoreResult<()> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    &format!("DELETE FROM {} WHERE space_id=?1 AND key=?2", table.name()),
+                    params![space.as_bytes(), key.0],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn append_ciphertext(
         &mut self,
         key: DedupKey,

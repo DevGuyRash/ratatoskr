@@ -50,9 +50,14 @@ mod delivery_outcome;
 mod device_sessions;
 mod directory;
 mod e1;
+pub mod endpoint_evidence;
+pub mod endpoint_feeds;
+pub mod endpoint_state;
 mod error;
 pub mod federation;
 mod feed;
+#[cfg(feature = "gateway-links")]
+pub mod gateway;
 mod hub;
 mod journal;
 mod keys;
@@ -71,6 +76,7 @@ mod push;
 mod raft;
 #[cfg(feature = "raft")]
 mod raft_store;
+pub mod registration;
 mod router;
 mod server;
 mod session;

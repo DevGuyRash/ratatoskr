@@ -8,7 +8,63 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dependencies]
+[dev-dependencies]
+h2.workspace = true
+sha2.workspace = true
+syn.workspace = true
+proc-macro2.workspace = true
+rtk-api.workspace = true
+rtkd-core.workspace = true
+rtk-gateway.workspace = true
+rtk-calls.workspace = true
+rtk-custodian.workspace = true
+rtk-webhooks.workspace = true
+rtk-testkit.workspace = true
+rtk-sdk = { workspace = true, features = ["gateway"] }
+rtk-broker = { workspace = true, features = ["postgres"] }
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-secrets.workspace = true
+rtk-retention.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-store.workspace = true
+rtk-store-pg.workspace = true
+rtk-net.workspace = true
+rtk-kt.workspace = true
+rtk-delivery.workspace = true
+rtk-labels.workspace = true
+rtk-links.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = { workspace = true, features = ["display"] }
+zeroize.workspace = true
+tempfile.workspace = true
+rand_core.workspace = true
+rand_chacha.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+nix = { workspace = true, features = ["signal", "process"] }
+futures = { workspace = true, features = ["std", "async-await"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+data-encoding.workspace = true
+rcgen.workspace = true
+ct-merkle.workspace = true
 
 [lints]
 workspace = true

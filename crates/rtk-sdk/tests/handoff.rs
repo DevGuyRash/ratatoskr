@@ -85,6 +85,103 @@ where
             .await
             .is_err()
     );
+    let blobs = common::blobs::Blobs::start(pki).await;
+    let plaintext = b"platform attachment bytes, encrypted before the broker";
+    let attachment = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(plaintext.to_vec()),
+            "note.txt".into(),
+            "text/plain".into(),
+            1024,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let event = rtk_sdk::IngestAttachments {
+        event: IngestEvent {
+            registration,
+            event_id: "event-with-file".into(),
+            received_at: pki.now(),
+            content: b"a data-only platform message".to_vec(),
+        },
+        attachments: vec![attachment.info()],
+        mentions: vec![],
+    };
+    let id = alice
+        .endpoint
+        .ingest_attachments(Signed::sign(event, &verifier).unwrap(), vec![attachment])
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .ingest_receipt(registration, "event-with-file".into())
+            .await
+            .unwrap(),
+        Some(id)
+    );
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(message, 0, 1024, &blobs)
+            .await
+            .unwrap()
+            .as_slice(),
+        plaintext
+    );
+    assert!(!blobs.has_plaintext(plaintext));
+    assert!(matches!(
+        bob.endpoint.body(message).await.unwrap().payload,
+        Payload::External(_)
+    ));
+    let attachment = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(plaintext.to_vec()),
+            "note.txt".into(),
+            "text/plain".into(),
+            1024,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let mut info = attachment.info();
+    info.name = "substituted.txt".into();
+    let forged = rtk_sdk::IngestAttachments {
+        event: IngestEvent {
+            registration,
+            event_id: "substituted".into(),
+            received_at: pki.now(),
+            content: vec![],
+        },
+        attachments: vec![info],
+        mentions: vec![],
+    };
+    assert_eq!(
+        alice
+            .endpoint
+            .ingest_attachments(Signed::sign(forged, &verifier).unwrap(), vec![attachment])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    assert!(
+        alice
+            .endpoint
+            .ingest_receipt(registration, "substituted".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let custodian = X25519Secret::generate(&mut rng);
     let value = b"opaque recipient material";
     let envelope =

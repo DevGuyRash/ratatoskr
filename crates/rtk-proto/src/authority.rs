@@ -217,6 +217,13 @@ pub enum AuthorityEvent {
         /// How it ended.
         end: LinkEnd,
     },
+    /// The durable owner binding of a registration; replay must retain it before removal.
+    RegistrationDeclared {
+        space: SpaceId,
+        registration: RegistrationId,
+        kind: RegistrationKind,
+        registrant: PrincipalId,
+    },
     /// A webhook, bridge, or notify registration removal.
     RegistrationRemoved {
         /// The space.
@@ -257,7 +264,8 @@ impl AuthorityEvent {
             AuthorityEvent::SequencerGeneration { .. } => AuthorityCategory::SequencerGeneration,
             AuthorityEvent::KtHead { .. } => AuthorityCategory::KtHead,
             AuthorityEvent::LinkEnded { .. } => AuthorityCategory::LinkEnd,
-            AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
+            AuthorityEvent::RegistrationDeclared { .. }
+            | AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
             AuthorityEvent::ConsentFilterChange { .. } => AuthorityCategory::ConsentFilter,
         }
     }
@@ -285,6 +293,7 @@ impl AuthorityEvent {
             | AuthorityEvent::ConsentGeneration { space, .. }
             | AuthorityEvent::SequencerGeneration { space, .. }
             | AuthorityEvent::LinkEnded { space, .. }
+            | AuthorityEvent::RegistrationDeclared { space, .. }
             | AuthorityEvent::RegistrationRemoved { space, .. } => Scope::Space(*space),
             AuthorityEvent::Burn(notice) => Scope::Space(notice.space),
             AuthorityEvent::VisibilityChange { target, .. } => match target {

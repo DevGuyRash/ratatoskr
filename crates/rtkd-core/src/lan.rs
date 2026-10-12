@@ -59,6 +59,89 @@ impl LanService {
     pub const fn authenticated(&self) -> bool {
         false
     }
+
+    /// Connect discovery routing to the SDK's normal sequencer/delivery driver. The peer's
+    /// name, trust roots, client identity and address grants are provisioned independently;
+    /// no multicast field can supply or widen them. Authentication includes mutual TLS and
+    /// the SDK's device-certified session proof with a TLS exporter binding.
+    pub async fn connect(
+        &self,
+        endpoint: rtk_sdk::Endpoint,
+        peer: LanPeer,
+        clock: std::sync::Arc<dyn rtk_env::Clock>,
+    ) -> Result<rtk_sdk::BrokerClient> {
+        if self.port == 0
+            || self.port != peer.destination.port()
+            || self.addresses.is_empty()
+            || self.addresses.len() > 32
+            || peer.destination.protocol() != rtk_net::Protocol::Wss
+        {
+            return Err(Error::malformed("LAN sequencer route"));
+        }
+        // Validate every discovered address against the existing operator policy before
+        // installing this bounded resolution result. Never auto-allow an mDNS address.
+        peer.policy
+            .validate(peer.destination.clone(), &self.addresses)
+            .map_err(lan_error)?;
+        let tls = rtk_net::tls::ClientTls::new(peer.roots, None, Some(&peer.identity), clock)
+            .map_err(lan_error)?;
+        let dns = std::sync::Arc::new(LanResolution {
+            host: peer.destination.host().to_owned(),
+            addresses: self.addresses.clone(),
+        });
+        let network = rtk_net::Network::new(peer.policy, dns, tls);
+        let client = rtk_sdk::BrokerClient::start_bootstrap(
+            endpoint.clone(),
+            rtk_sdk::WssConnector::new(network, peer.destination, rtk_net::Limits::default()),
+        );
+        client
+            .connected(Duration::from_secs(10))
+            .await
+            .map_err(lan_error)?;
+        for space in endpoint.spaces().await.map_err(lan_error)? {
+            endpoint
+                .publish_space(&client, space)
+                .await
+                .map_err(lan_error)?;
+        }
+        client.flush();
+        Ok(client)
+    }
+}
+
+/// Authenticated configuration supplied by enrollment/operator policy, never by mDNS.
+pub struct LanPeer {
+    pub destination: rtk_net::Destination,
+    pub roots: rtk_net::tls::TrustRoots,
+    pub identity: rtk_net::tls::TlsIdentity,
+    pub policy: rtk_net::NetworkPolicy,
+}
+
+struct LanResolution {
+    host: String,
+    addresses: Vec<IpAddr>,
+}
+impl rtk_net::Dns for LanResolution {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<Vec<IpAddr>, rtk_net::Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if host != self.host {
+                return Err(rtk_net::Error::new(rtk_net::ErrorKind::Dns));
+            }
+            Ok(self.addresses.clone())
+        })
+    }
+}
+fn lan_error(error: impl rtk_types::HasOutcome) -> Error {
+    Error::refused(error.outcome(), "LAN authenticated sequencing")
 }
 pub struct LanDiscovery {
     daemon: ServiceDaemon,

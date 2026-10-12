@@ -75,7 +75,7 @@ pub use franking::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, broker_tag,
     commit, verify_broker_tag, verify_opening,
 };
-pub use hash::{hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256};
+pub use hash::{Sha256Stream, hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256};
 pub use hpke::{HpkeEnvelope, hpke_open, hpke_seal};
 pub use keyfile::{FileKeyStore, MachineId, MachineKey, Unlock};
 pub use keystore::{KeyStore, KeyStoreError, MemoryKeyStore};
@@ -98,6 +98,6 @@ pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, si
 pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
 pub use stream::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
-    SealedAttachment, open_attachment, seal_attachment,
+    SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
 pub use x25519::{X25519Public, X25519Secret};

@@ -1136,6 +1136,13 @@
           "basis": {
             "$ref": "#/components/schemas/ClassBasis"
           },
+          "construction_id": {
+            "description": "Stable identifier from the daemon classifier. None means a legacy peer did not report\nthe construction; it must never be interpreted as evidence for a stronger class.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "controller": {
             "$ref": "#/components/schemas/ControllerSeparation"
           },
@@ -1220,6 +1227,36 @@
         ],
         "type": "string"
       },
+      "ConfigDocument": {
+        "additionalProperties": false,
+        "description": "The daemon's declarative handle-only TOML, checked by the same validator as its file.\nA replacement takes effect on the next daemon start; the response says so explicitly.",
+        "properties": {
+          "toml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "toml"
+        ],
+        "type": "object"
+      },
+      "ConfigResult": {
+        "additionalProperties": false,
+        "description": "Persisted configuration plus whether running listeners/roles still use the previous value.",
+        "properties": {
+          "restart_required": {
+            "type": "boolean"
+          },
+          "toml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "toml",
+          "restart_required"
+        ],
+        "type": "object"
+      },
       "ConfirmRequest": {
         "additionalProperties": false,
         "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -1237,6 +1274,13 @@
           },
           "proposal": {
             "$ref": "#/components/schemas/ProposalId"
+          },
+          "secret_grants": {
+            "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2713,7 +2757,7 @@
             "type": "array"
           },
           "burns": {
-            "description": "Canonical RCE artifact: Signed<BurnNotice>. Signatures and authority are verified by the executor.",
+            "description": "Canonical RCE artifact: Signed<Tombstone>. Signatures and burn authorization are verified by the executor.",
             "items": {
               "$ref": "#/components/schemas/Rce"
             },
@@ -2740,6 +2784,9 @@
               "$ref": "#/components/schemas/DenialTrace"
             },
             "type": "array"
+          },
+          "detail": {
+            "description": "Kind-specific, authorized metadata from the explain composer; never sealed content,\nunpublished consent, capability tokens, private keys or secret values."
           },
           "generation": {
             "anyOf": [
@@ -7100,6 +7147,79 @@
           }
         ]
       },
+      "Reply_ConfigResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ConfigResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ConfigResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_ConsentView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -11162,6 +11282,26 @@
         ],
         "type": "object"
       },
+      "Response_ConfigResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_ConfigResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_ConsentView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -13155,13 +13295,19 @@
             "type": "boolean"
           },
           "use_class": {
-            "$ref": "#/components/schemas/UseClass"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UseClass"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "principal",
           "mode",
-          "use_class",
           "reveal_equivalent"
         ],
         "type": "object"
@@ -13389,7 +13535,14 @@
             "$ref": "#/components/schemas/Timestamp"
           },
           "attempt": {
-            "$ref": "#/components/schemas/AttemptId"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttemptId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "outcome": {
             "anyOf": [
@@ -13406,7 +13559,6 @@
           }
         },
         "required": [
-          "attempt",
           "use_class",
           "at"
         ],
@@ -15687,6 +15839,7 @@
           "capability-withdrawn",
           "decrypt-failed",
           "failed",
+          "header-mismatch",
           "malformed",
           "not-admitted",
           "not-found",
@@ -16391,7 +16544,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.confirm/2"
+                          "const": "cli.json.bridge.confirm/3"
                         }
                       }
                     }
@@ -16416,7 +16569,7 @@
         },
         "summary": "Confirm a bridge-proposed operation on the principal's enrolled device.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.confirm/2",
+        "x-rtk-json-capability": "cli.json.bridge.confirm/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19108,6 +19261,302 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/config.get": {
+      "post": {
+        "operationId": "config.get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ConfigResult"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "config.get"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.config.get/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read the persisted handle-only daemon configuration as canonical TOML.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.config.get/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/config.set": {
+      "post": {
+        "operationId": "config.set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDocument"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ConfigResult"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "config.set"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.config.set/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.config.set/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/confirm": {
       "post": {
         "operationId": "confirm",
@@ -19200,7 +19649,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.confirm/2"
+                          "const": "cli.json.confirm/3"
                         }
                       }
                     }
@@ -19225,7 +19674,7 @@
         },
         "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.confirm/2",
+        "x-rtk-json-capability": "cli.json.confirm/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19352,7 +19801,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.answer/2"
+                          "const": "cli.json.consent.answer/3"
                         }
                       }
                     }
@@ -19377,7 +19826,7 @@
         },
         "summary": "Answer an airlock ask with the canonical controller statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.answer/2",
+        "x-rtk-json-capability": "cli.json.consent.answer/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19387,6 +19836,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -19504,7 +19954,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.bridge-opt-in/2"
+                          "const": "cli.json.consent.bridge-opt-in/3"
                         }
                       }
                     }
@@ -19529,7 +19979,7 @@
         },
         "summary": "Opt into a named bridge under controller threshold and expiry rules.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in/2",
+        "x-rtk-json-capability": "cli.json.consent.bridge-opt-in/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19539,6 +19989,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -19656,7 +20107,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.derivative-relax/2"
+                          "const": "cli.json.consent.derivative-relax/3"
                         }
                       }
                     }
@@ -19681,7 +20132,7 @@
         },
         "summary": "Authorize a relaxation for future derivatives only.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.derivative-relax/2",
+        "x-rtk-json-capability": "cli.json.consent.derivative-relax/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19691,6 +20142,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -19952,7 +20404,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.loosen/2"
+                          "const": "cli.json.consent.loosen/3"
                         }
                       }
                     }
@@ -19977,7 +20429,7 @@
         },
         "summary": "Apply a controller-signed consent loosening through ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.loosen/2",
+        "x-rtk-json-capability": "cli.json.consent.loosen/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -19987,6 +20439,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20104,7 +20557,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.narrow/3"
+                          "const": "cli.json.consent.narrow/4"
                         }
                       }
                     }
@@ -20129,7 +20582,7 @@
         },
         "summary": "Ask the endpoint to sign and apply a monotone consent narrowing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.narrow/3",
+        "x-rtk-json-capability": "cli.json.consent.narrow/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20139,6 +20592,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20256,7 +20710,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.replace/2"
+                          "const": "cli.json.consent.replace/3"
                         }
                       }
                     }
@@ -20281,7 +20735,7 @@
         },
         "summary": "Compare-and-set a controller consent manifest.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.replace/2",
+        "x-rtk-json-capability": "cli.json.consent.replace/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20291,6 +20745,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20408,7 +20863,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.consent.withdraw/3"
+                          "const": "cli.json.consent.withdraw/4"
                         }
                       }
                     }
@@ -20433,7 +20888,7 @@
         },
         "summary": "Withdraw future consent without claiming recall of previous disclosures.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.consent.withdraw/3",
+        "x-rtk-json-capability": "cli.json.consent.withdraw/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20443,6 +20898,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20560,7 +21016,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.change/2"
+                          "const": "cli.json.controller.change/3"
                         }
                       }
                     }
@@ -20585,7 +21041,7 @@
         },
         "summary": "Propose or commit a threshold-verified controller-set change.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.change/2",
+        "x-rtk-json-capability": "cli.json.controller.change/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20595,6 +21051,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -20856,7 +21313,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.revert/2"
+                          "const": "cli.json.controller.revert/3"
                         }
                       }
                     }
@@ -20881,7 +21338,7 @@
         },
         "summary": "Revert a suspect controller range under recovery policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.revert/2",
+        "x-rtk-json-capability": "cli.json.controller.revert/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -20891,6 +21348,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -21008,7 +21466,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.veto/2"
+                          "const": "cli.json.controller.veto/3"
                         }
                       }
                     }
@@ -21033,7 +21491,7 @@
         },
         "summary": "Veto a pending controller change with the canonical statement.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.veto/2",
+        "x-rtk-json-capability": "cli.json.controller.veto/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -21043,6 +21501,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -23092,7 +23551,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.explain/3"
+                          "const": "cli.json.explain/4"
                         }
                       }
                     }
@@ -23117,7 +23576,7 @@
         },
         "summary": "Explain an authorized item and optionally render Mermaid locally.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.explain/3",
+        "x-rtk-json-capability": "cli.json.explain/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23973,7 +24432,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.revoke/2"
+                          "const": "cli.json.grant.revoke/3"
                         }
                       }
                     }
@@ -23998,7 +24457,7 @@
         },
         "summary": "Revoke a grant journal-first.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.revoke/2",
+        "x-rtk-json-capability": "cli.json.grant.revoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24008,6 +24467,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -24460,6 +24920,7 @@
           "capability-absent",
           "capability-withdrawn",
           "failed",
+          "handle-retired",
           "malformed",
           "not-admitted",
           "not-found",
@@ -25247,6 +25708,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -25516,7 +25978,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join.approve/2"
+                          "const": "cli.json.join.approve/3"
                         }
                       }
                     }
@@ -25541,7 +26003,7 @@
         },
         "summary": "Decide a pending join request through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join.approve/2",
+        "x-rtk-json-capability": "cli.json.join.approve/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -25551,6 +26013,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -27625,7 +28088,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.edit/2"
+                          "const": "cli.json.message.edit/3"
                         }
                       }
                     }
@@ -27650,7 +28113,7 @@
         },
         "summary": "Supersede a text message without editing a typed request.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.edit/2",
+        "x-rtk-json-capability": "cli.json.message.edit/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -27660,6 +28123,7 @@
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "dependency-burned",
@@ -27677,6 +28141,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -27689,6 +28154,7 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -28088,7 +28554,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/4"
+                          "const": "cli.json.message.send/5"
                         }
                       }
                     }
@@ -28113,7 +28579,7 @@
         },
         "summary": "Send prose with replies, quotes, mentions, locators and attachments.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/4",
+        "x-rtk-json-capability": "cli.json.message.send/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -28123,6 +28589,7 @@
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "dependency-burned",
@@ -29248,7 +29715,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/10"
+                          "const": "cli.json.preflight/11"
                         }
                       }
                     }
@@ -29273,7 +29740,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/10",
+        "x-rtk-json-capability": "cli.json.preflight/11",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32091,7 +32558,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.create/2"
+                          "const": "cli.json.role.create/3"
                         }
                       }
                     }
@@ -32116,7 +32583,7 @@
         },
         "summary": "Create a sequenced role document.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.create/2",
+        "x-rtk-json-capability": "cli.json.role.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -32126,6 +32593,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -32243,7 +32711,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.edit/2"
+                          "const": "cli.json.role.edit/3"
                         }
                       }
                     }
@@ -32268,7 +32736,7 @@
         },
         "summary": "Replace a role at the expected generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.edit/2",
+        "x-rtk-json-capability": "cli.json.role.edit/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -32278,6 +32746,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -32683,7 +33152,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.replace-authority/2"
+                          "const": "cli.json.role.replace-authority/3"
                         }
                       }
                     }
@@ -32708,7 +33177,7 @@
         },
         "summary": "Replace effective authority under governance checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.replace-authority/2",
+        "x-rtk-json-capability": "cli.json.role.replace-authority/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -32718,6 +33187,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",

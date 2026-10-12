@@ -29,6 +29,10 @@ pub struct UpResult {
 /// Earned classes and their basis, computed only by the daemon platform classifier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClassReport {
+    /// Stable identifier from the daemon classifier. None means a legacy peer did not report
+    /// the construction; it must never be interpreted as evidence for a stronger class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construction_id: Option<String>,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
     #[schemars(with = "Via<CustodianClass>")]
@@ -203,6 +207,13 @@ pub struct ProposalView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmRequest {
+    /// Optional creator-controller grants signed on the confirming device for a secret's
+    /// exact policy generation. They confer no authority without this separate confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy."
+    )]
+    pub secret_grants: Vec<Rce<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>,
     #[schemars(
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
     )]
@@ -572,3 +583,19 @@ pub enum RehearsalBackend {
 /// Pairing is unavailable under D1. Discard arguments without retaining a pairing code.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PairRequest {}
+
+/// The daemon's declarative handle-only TOML, checked by the same validator as its file.
+/// A replacement takes effect on the next daemon start; the response says so explicitly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigDocument {
+    pub toml: String,
+}
+
+/// Persisted configuration plus whether running listeners/roles still use the previous value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigResult {
+    pub toml: String,
+    pub restart_required: bool,
+}

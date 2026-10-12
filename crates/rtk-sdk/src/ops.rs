@@ -19,8 +19,8 @@ use rtk_proto::{
     SealedBody, Signed, SignedAnnotation, SignedHeader, StateChange, TextPayload,
 };
 use rtk_types::{
-    Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId, RequestId, Seq,
-    SpaceId, ThreadId, Timestamp, WakeLevel,
+    DeviceId, Generation, HasOutcome, HeaderDigest, Kind, MessageRef, Outcome, PrincipalId,
+    RequestId, Seq, SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -68,6 +68,19 @@ pub struct RequestSpec {
     pub wake: WakeLevel,
     /// Whom to wake.
     pub wake_targets: BTreeSet<PrincipalId>,
+}
+
+/// The authenticated, local projection needed by a surface to render request lifecycle state.
+/// Arguments and effect keys are intentionally absent; they remain in the endpoint's secret
+/// column and are never exposed as an API read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestSnapshot {
+    pub space: SpaceId,
+    pub request: RequestId,
+    pub thread: ThreadId,
+    pub deadline: Timestamp,
+    pub result: Option<(ResultStatus, MessageRef)>,
+    pub claim: Option<(DeviceId, Generation, Timestamp)>,
 }
 
 /// A request for approval of a typed operation (§6.9).
@@ -302,7 +315,52 @@ pub(crate) fn apply_sequenced(
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;
     }
     match &body.payload {
+        Payload::Introduction(bytes) if !own && !history_only => {
+            crate::introduction::hold(ctx, record, message, sender, bytes)?;
+        }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::space_management::LEAVE_CONTROL if !own && !history_only => {
+                crate::space_management::apply_leave(ctx, record, sender, bytes)?;
+            }
+            crate::space_management::CONTROL if !history_only => {
+                if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::consent::PUBLISHED_CONTROL if !history_only => {
+                crate::consent::apply_published(ctx, record.space, sender, bytes)?;
+            }
+            crate::approval::REVOKE_CONTROL if !history_only => {
+                crate::approval::record_revocation(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
+                crate::reputation::apply_response(
+                    ctx,
+                    message,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::gateway_inventory::CONTROL => {
+                crate::gateway_inventory::apply(
+                    ctx,
+                    record.space,
+                    sender,
+                    annotation.statement.seq,
+                    bytes,
+                )?;
+            }
+            crate::delegate::CONTROL => {
+                crate::delegate::receive(ctx, record.space, sender, bytes)?;
+            }
             crate::rejoin::READMISSION_CONTROL if !history_only => {
                 crate::rejoin::record_readmission(
                     ctx,
@@ -341,7 +399,43 @@ pub(crate) fn apply_sequenced(
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
             }
-            space::THREAD_CONTROL => space::record_thread(ctx.tx, record.space, bytes, message)?,
+            space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
+                if let Err(error) = crate::space_management::apply_thread(
+                    ctx,
+                    record,
+                    sender,
+                    name,
+                    bytes,
+                    message,
+                    history_only,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::governance::NARROWING_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_narrowing(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::governance::ROLE_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
+            crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(error.outcome()));
+                }
+            }
             space::ADMISSION_CONTROL if !history_only => space::record_admission_data(
                 ctx,
                 record.space,
@@ -520,6 +614,21 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        // Cancellation is encoded by an empty payload, independent of clock skew.
+                        if !notice.text.is_empty() && record.policy.holds(sender, "notice:post") {
+                            ctx.tx.put_with_secret(
+                                kind::NOTICE,
+                                &seq_key(record.space, message.seq),
+                                &NoticeRecord {
+                                    message,
+                                    author: sender,
+                                    scope: notice.scope.clone(),
+                                    expiry: notice.expiry,
+                                    cancelled: false,
+                                },
+                                Some(notice.text.as_bytes()),
+                            )?;
+                        }
                     }
                 }
                 Some(_) => {}
@@ -894,6 +1003,30 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, None).await
+    }
+
+    /// Supersede text with a stable surface retry key, using the same author and retention
+    /// checks as `edit`. `intent` hashes the full canonical surface request.
+    pub async fn edit_idempotent(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.edit_submission(target, thread, text, Some((key, intent)))
+            .await
+    }
+
+    async fn edit_submission(
+        &self,
+        target: MessageRef,
+        thread: ThreadId,
+        text: String,
+        submission: Option<(RequestId, [u8; 32])>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, target.space, target.seq)?
                 .filter(|held| held.reference() == target)
@@ -904,17 +1037,22 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    target.space,
-                    thread,
-                    Payload::Text(TextPayload {
-                        text,
-                        supersedes: Some(target),
-                    }),
-                ),
-            )
+            let compose = Compose::new(
+                target.space,
+                thread,
+                Payload::Text(TextPayload {
+                    text,
+                    supersedes: Some(target),
+                }),
+            );
+            match submission {
+                Some((key, intent)) => {
+                    outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
+                        outbox::queue(ctx, compose)
+                    })
+                }
+                None => outbox::queue(ctx, compose),
+            }
             .map(Ok)
         })
         .await?
@@ -957,6 +1095,10 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
+            space::require_sendable(&record)?;
+            if !record.policy.holds(me, "read") {
+                return Err(Outcome::PolicyDenied.into());
+            }
             ctx.tx.put(
                 kind::THREAD_SUBSCRIPTION,
                 &subscription_key(space, thread, me),
@@ -1136,6 +1278,19 @@ impl Endpoint {
     pub async fn request(&self, spec: RequestSpec) -> Result<(OutboxId, RequestId)> {
         self.request_with_budget(spec, None).await
     }
+
+    /// Submit a request with a caller-selected idempotency identity. Surface adapters use this
+    /// when the API request carries its own `RequestId`; library callers that do not need that
+    /// contract continue to use [`Self::request`], which generates a fresh id.
+    pub async fn request_with_id(
+        &self,
+        spec: RequestSpec,
+        request_id: RequestId,
+    ) -> Result<(OutboxId, RequestId)> {
+        self.run_changed(move |ctx| queue_request(ctx, spec, None, Some(request_id)))
+            .await
+    }
+
     /// Claim the named budget in the header. A sender claim is not authority: every receiver
     /// requires the matching broker-signed reservation before validating this request.
     pub async fn request_with_budget(
@@ -1143,53 +1298,23 @@ impl Endpoint {
         spec: RequestSpec,
         budget: Option<rtk_proto::BudgetClaim>,
     ) -> Result<(OutboxId, RequestId)> {
+        self.run_changed(move |ctx| queue_request(ctx, spec, budget, None))
+            .await
+    }
+
+    /// Bind a typed request to a surface retry key in the same transaction as its outbox row.
+    pub async fn request_idempotent(
+        &self,
+        spec: RequestSpec,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
-            let descriptor = ctx.inner.registry.resolve(&spec.op);
-            if spec.deadline <= ctx.now {
-                return Err(SdkError::Outcome(Outcome::TimedOut));
-            }
-            let request_id = RequestId::from_bytes(ctx.random());
-            let parent = match spec.parent {
-                None => None,
-                Some(parent) => {
-                    let held = crate::request::load(ctx.tx, spec.space, parent)?
-                        .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                    Some((
-                        parent,
-                        held.header.statement.ancestry_digest,
-                        held.header.statement.hop_count,
-                    ))
-                }
-            };
-            let external = matches!(
-                descriptor.effect_class,
-                rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3
-            );
-            let effect_key = external.then(|| EffectKey::generate(&mut *ctx.rng));
-            outbox::check_effect_key(Some(descriptor.effect_class), effect_key.is_some())?;
-            let mut compose = Compose::new(
-                spec.space,
-                spec.thread,
-                Payload::Request(RequestPayload {
-                    op: spec.op.clone(),
-                    args: spec.args,
-                    deadline: spec.deadline,
-                }),
-            );
-            compose.budget_claim = budget;
-            compose.audience = spec.audience;
-            compose.wake = spec.wake;
-            compose.wake_targets = spec.wake_targets;
-            compose.request = Some(RequestHeader {
-                request_id,
-                parent,
-                op_class: descriptor.op_class,
-                effect_class: Some(descriptor.effect_class),
-                capability: Some(spec.capability),
-                effect_key,
-            });
-            let id = outbox::queue(ctx, compose)?;
-            Ok((id, request_id))
+            let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
+                queue_request(ctx, spec, None, None).map(|(id, _)| id)
+            })?;
+            let entry = outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            Ok((id, entry.meta.request_id))
         })
         .await
     }
@@ -1213,9 +1338,6 @@ impl Endpoint {
                 .claim
                 .filter(|claim| claim.device == device)
                 .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-            if held.result.is_some() {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
             let mut compose = Compose::new(
                 space,
                 thread,
@@ -1238,6 +1360,12 @@ impl Endpoint {
                 effect_key: None,
             });
             compose.state_change = Some((StateChange::Complete, claim.generation));
+            if let Some(id) = crate::delegate::before(ctx, &compose)? {
+                return Ok(id);
+            }
+            if held.result.is_some() {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
             outbox::queue(ctx, compose)
         })
         .await
@@ -1252,6 +1380,29 @@ impl Endpoint {
         self.run(move |ctx| {
             Ok(crate::request::load(ctx.tx, space, request)?
                 .and_then(|record| record.result.map(|(status, _)| status)))
+        })
+        .await
+    }
+
+    /// Read the value-free request projection held by this endpoint.
+    pub async fn request_snapshot(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<RequestSnapshot>> {
+        self.run(move |ctx| {
+            Ok(
+                crate::request::load(ctx.tx, space, request)?.map(|record| RequestSnapshot {
+                    space: record.space,
+                    request: record.request_id(),
+                    thread: record.header.statement.thread,
+                    deadline: record.deadline,
+                    result: record.result,
+                    claim: record
+                        .claim
+                        .map(|claim| (claim.device, claim.generation, claim.at)),
+                }),
+            )
         })
         .await
     }
@@ -1317,6 +1468,57 @@ impl Endpoint {
         })
         .await?
         .map_err(SdkError::Outcome)
+    }
+
+    /// Read a register's sequenced write references without decrypting unrelated history.
+    /// Each returned reference still requires the current retention and read gates at use.
+    pub async fn register_history_refs(
+        &self,
+        space: SpaceId,
+        register: String,
+        after: Option<Seq>,
+        limit: usize,
+    ) -> Result<Vec<MessageRef>> {
+        if register.is_empty() || register.len() > 256 || !(1..=257).contains(&limit) {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::NotVisible.into());
+            }
+            let mut cursor = after.map(|seq| seq_key(space, seq));
+            let mut refs = Vec::new();
+            loop {
+                let rows = ctx.tx.scan_after::<String>(
+                    kind::REGISTER_INDEX,
+                    space.as_bytes(),
+                    cursor.as_deref(),
+                    256,
+                )?;
+                if rows.is_empty() {
+                    return Ok(refs);
+                }
+                for (key, name) in rows {
+                    cursor = Some(key.clone());
+                    if name != register {
+                        continue;
+                    }
+                    let seq = Seq(u64::from_be_bytes(
+                        key.get(16..24)
+                            .and_then(|bytes| bytes.try_into().ok())
+                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                    ));
+                    if let Some(held) = receive::message(ctx.tx, space, seq)? {
+                        refs.push(held.reference());
+                        if refs.len() == limit {
+                            return Ok(refs);
+                        }
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// Ask for approval of a typed operation (§6.9): the approver renders the operation from
@@ -1414,6 +1616,55 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if let crate::TypedDecision::SpaceFork {
+                sources,
+                destination,
+                policy,
+                group,
+            } = crate::ceremony::decision(&pending)?
+            {
+                let principal = ctx.principal()?;
+                if pending.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+                let devices = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(Outcome::NotAdmitted)?
+                    .device_set(ctx.now)?;
+                crate::ceremony::complete(
+                    &pending,
+                    &confirmation,
+                    &devices,
+                    crate::ceremony::Separation::Required,
+                    ctx.now,
+                )?;
+                let planned: space::ProposedSpace = ctx
+                    .tx
+                    .get("prepared-space-fork", proposal.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                if planned.space != destination
+                    || planned.policy != *policy
+                    || planned.group != group
+                {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                space::materialize(ctx, planned)?;
+                let id = crate::derivation::seed_fork(ctx, sources, destination)?;
+                if ctx
+                    .tx
+                    .get::<bool>("prepared-fork-publication", proposal.as_bytes())?
+                    .unwrap_or(false)
+                {
+                    let mut record = space::load(ctx.tx, destination)?;
+                    record.state = crate::SpaceState::PendingPublication;
+                    space::store(ctx.tx, &record)?;
+                }
+                ctx.tx
+                    .delete("prepared-fork-publication", proposal.as_bytes())?;
+                ctx.tx.delete("prepared-space-fork", proposal.as_bytes())?;
+                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                return Ok(id);
+            }
             let crate::ceremony::TypedDecision::HumanApproval(decision) =
                 crate::ceremony::decision(&pending)?
             else {
@@ -1523,6 +1774,26 @@ impl Endpoint {
             .await
     }
 
+    /// Report progress using the request's currently held claim. The daemon surface must not
+    /// accept a caller supplied fencing generation: it is read from the authenticated request
+    /// record immediately before the sealed progress message is queued.
+    pub async fn progress_for_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        note: String,
+    ) -> Result<OutboxId> {
+        let (thread, generation) = self
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                Ok((held.header.statement.thread, claim.generation))
+            })
+            .await?;
+        self.progress(space, thread, request, note, generation)
+            .await
+    }
+
     async fn progress_change(
         &self,
         space: SpaceId,
@@ -1536,6 +1807,24 @@ impl Endpoint {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
+            }
+            if change == StateChange::Renew {
+                let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
+                if claim.device != ctx.inner.device
+                    || claim.principal != ctx.principal()?
+                    || claim.generation != generation
+                    || claim.at.saturating_add(crate::effect::CLAIM_LEASE) <= ctx.now
+                    || held.deadline <= ctx.now
+                    || held.result.is_some()
+                {
+                    return Err(Outcome::Fenced.into());
+                }
+                if !space::load(ctx.tx, space)?
+                    .policy
+                    .holds(ctx.principal()?, "claim")
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
             }
             // A claim is the first step toward executing: never on a request whose content
             // is burned, or whose trigger elapsed (it burns here first).
@@ -1596,6 +1885,69 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// Create the canonical locator artifact for a visible object (§6.12).
+    ///
+    /// The daemon/API surface carries this artifact as an RCE value. Keeping the construction
+    /// here means callers cannot reimplement the locator key lookup, retention gate, or AEAD
+    /// envelope when translating the text-oriented helper above.
+    pub async fn create_locator_artifact(&self, target: LocatorTarget) -> Result<Locator> {
+        self.run_changed(move |ctx| {
+            match target.kind {
+                LocatorKind::Message | LocatorKind::Request => {
+                    let held = receive::message(ctx.tx, target.space, target.seq)?
+                        .filter(|held| held.reference().header_digest == target.header_digest)
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    if held.has_content()
+                        && let Err(outcome) =
+                            crate::dispatch::retention_gate(ctx, held.reference())?
+                    {
+                        return Err(SdkError::Outcome(outcome));
+                    }
+                    if (target.kind == LocatorKind::Request)
+                        != (held.header.statement.kind == Kind::Request)
+                    {
+                        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                    }
+                }
+                LocatorKind::Thread => {
+                    space::load(ctx.tx, target.space)?;
+                    let zero = HeaderDigest::from_bytes([0; 32]);
+                    if target.seq == Seq(0) && target.header_digest == zero {
+                        // The zero target names the space's main thread.
+                    } else {
+                        let held = receive::message(ctx.tx, target.space, target.seq)?
+                            .filter(|held| held.reference().header_digest == target.header_digest)
+                            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                        if let Err(outcome) =
+                            crate::dispatch::retention_gate(ctx, held.reference())?
+                        {
+                            return Err(SdkError::Outcome(outcome));
+                        }
+                        let plaintext = receive::message_body(ctx.tx, target.space, target.seq)?
+                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                        let body = SealedBody::from_plaintext(&plaintext)?;
+                        if !matches!(
+                            body.payload,
+                            Payload::Control(ControlPayload::Domain { ref name, .. })
+                                if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL
+                        ) {
+                            return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                        }
+                    }
+                }
+                LocatorKind::Space => {
+                    space::load(ctx.tx, target.space)?;
+                    let zero = HeaderDigest::from_bytes([0; 32]);
+                    if target.seq != Seq(0) || target.header_digest != zero {
+                        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+                    }
+                }
+            }
+            seal_locator_artifact(ctx, target)
+        })
+        .await
+    }
+
     /// A locator to a thread (§6.12): its announcement message, or the space's main thread.
     pub async fn create_thread_locator(&self, space: SpaceId, thread: ThreadId) -> Result<String> {
         self.run_changed(move |ctx| {
@@ -1642,6 +1994,12 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// Resolve a canonical locator artifact without making callers reconstruct the native text
+    /// encoding. Resolution remains local and read-only; it never fetches or authorizes content.
+    pub async fn resolve_locator_artifact(&self, locator: Locator) -> Result<LocatorResolution> {
+        self.resolve_locator(native_locator(&locator)).await
+    }
+
     /// Rotate a space's locator key (§6.12): requires `space:admin`. New locators use the new
     /// key; members keep every key the space has had, so old locators still resolve.
     pub async fn rotate_locator_key(&self, space: SpaceId) -> Result<()> {
@@ -1681,6 +2039,51 @@ impl Endpoint {
                         scope,
                         expiry,
                         supersedes: None,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+
+    /// Post a new notice that explicitly supersedes an existing notice. The pin and the
+    /// superseding message are created in one endpoint transaction, preserving the notice
+    /// operation's author/admin gate.
+    pub async fn post_notice_superseding(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        scope: String,
+        expiry: Timestamp,
+        supersedes: MessageRef,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            if !record.policy.holds(me, "notice:post") {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let pinned = ctx
+                .tx
+                .get::<NoticeRecord>(kind::NOTICE, &seq_key(supersedes.space, supersedes.seq))?
+                .filter(|pinned| pinned.message == supersedes)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if supersedes.space != space
+                || (pinned.author != me && !record.policy.holds(me, "space:admin"))
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    thread,
+                    Payload::Notice(NoticePayload {
+                        text,
+                        scope,
+                        expiry,
+                        supersedes: Some(supersedes),
                     }),
                 ),
             )
@@ -1992,14 +2395,23 @@ fn seal_locator(
     seq: Seq,
     header_digest: HeaderDigest,
 ) -> Result<String> {
-    let (id, key) =
-        current_locator_key(ctx.tx, space)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let target = LocatorTarget {
-        space,
-        kind,
-        seq,
-        header_digest,
-    };
+    Ok(format!(
+        "{LOCATOR_NATIVE}{}",
+        encode_locator(&seal_locator_artifact(
+            ctx,
+            LocatorTarget {
+                space,
+                kind,
+                seq,
+                header_digest,
+            },
+        )?)
+    ))
+}
+
+fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
+    let (id, key) = current_locator_key(ctx.tx, target.space)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let key: [u8; 32] = key
         .as_slice()
         .try_into()
@@ -2012,13 +2424,10 @@ fn seal_locator(
     )?;
     let mut bytes = nonce.0.to_vec();
     bytes.extend_from_slice(&sealed);
-    Ok(format!(
-        "{LOCATOR_NATIVE}{}",
-        encode_locator(&Locator {
-            key_id: id,
-            sealed: bytes,
-        })
-    ))
+    Ok(Locator {
+        key_id: id,
+        sealed: bytes,
+    })
 }
 
 /// The native form's prefix (§6.12).
@@ -2067,6 +2476,16 @@ fn decode_locator(text: &str) -> Option<Locator> {
         key_id: LocatorKeyId(id),
         sealed,
     })
+}
+
+/// Encode a canonical locator in its native, fragment-safe form.
+pub fn native_locator(locator: &Locator) -> String {
+    format!("{LOCATOR_NATIVE}{}", encode_locator(locator))
+}
+
+/// Parse a native or web locator using the SDK's bounded locator grammar.
+pub fn parse_locator(text: &str) -> Result<Locator> {
+    decode_locator(text).ok_or(SdkError::Outcome(Outcome::Malformed))
 }
 
 /// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole
@@ -2148,9 +2567,9 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
             .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
         let thread = match SealedBody::from_plaintext(&body)?.payload {
             Payload::Control(ControlPayload::Domain { name, body })
-                if name == space::THREAD_CONTROL =>
+                if name == space::THREAD_CONTROL || name == space::RETAINED_THREAD_CONTROL =>
             {
-                rtk_codec::from_slice::<space::ThreadAnnouncement>(&body)?.thread
+                space::decode_thread(&name, &body)?.thread
             }
             _ => return Err(SdkError::Outcome(Outcome::TargetMismatch)),
         };
@@ -2307,4 +2726,60 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }
         Err(error) => return Err(error.into()),
     })
+}
+
+fn queue_request(
+    ctx: &mut Ctx<'_>,
+    spec: RequestSpec,
+    budget: Option<rtk_proto::BudgetClaim>,
+    requested_id: Option<RequestId>,
+) -> Result<(OutboxId, RequestId)> {
+    let descriptor = ctx.inner.registry.resolve(&spec.op);
+    if spec.deadline <= ctx.now {
+        return Err(SdkError::Outcome(Outcome::TimedOut));
+    }
+    let request_id = requested_id
+        .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
+        .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
+    let parent = match spec.parent {
+        None => None,
+        Some(parent) => {
+            let held = crate::request::load(ctx.tx, spec.space, parent)?
+                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            Some((
+                parent,
+                held.header.statement.ancestry_digest,
+                held.header.statement.hop_count,
+            ))
+        }
+    };
+    let external = matches!(
+        descriptor.effect_class,
+        rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3
+    );
+    let effect_key = external.then(|| EffectKey::generate(&mut *ctx.rng));
+    outbox::check_effect_key(Some(descriptor.effect_class), effect_key.is_some())?;
+    let mut compose = Compose::new(
+        spec.space,
+        spec.thread,
+        Payload::Request(RequestPayload {
+            op: spec.op.clone(),
+            args: spec.args,
+            deadline: spec.deadline,
+        }),
+    );
+    compose.budget_claim = budget;
+    compose.audience = spec.audience;
+    compose.wake = spec.wake;
+    compose.wake_targets = spec.wake_targets;
+    compose.request = Some(RequestHeader {
+        request_id,
+        parent,
+        op_class: descriptor.op_class,
+        effect_class: Some(descriptor.effect_class),
+        capability: Some(spec.capability),
+        effect_key,
+    });
+    let id = outbox::queue(ctx, compose)?;
+    Ok((id, request_id))
 }

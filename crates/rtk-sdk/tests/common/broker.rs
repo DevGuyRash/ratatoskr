@@ -80,7 +80,10 @@ struct State {
     sessions: BTreeMap<u64, SessionHandle>,
 }
 
+type BlobChunkKey = (SpaceId, [u8; 32], u32);
+
 struct Inner<P, J> {
+    blobs: StdMutex<BTreeMap<BlobChunkKey, Vec<u8>>>,
     key: SigningKey,
     id: BrokerId,
     franking: BrokerFrankingKey,
@@ -130,6 +133,7 @@ where
         let id = BrokerId::from_key(&key.verifying_key());
         TestBroker {
             inner: Arc::new(Inner {
+                blobs: StdMutex::new(BTreeMap::new()),
                 franking: BrokerFrankingKey::generate(&mut SeededRng::from_u64(77)),
                 key,
                 id,
@@ -695,6 +699,141 @@ where
             }
             let append: AttemptAppend = frame.open().ok()?;
             return Some(vec![self.evidence(frame.corr, append).await]);
+        }
+        if frame.is::<rtk_broker::blob::BlobPut>() {
+            let put: rtk_broker::blob::BlobPut = frame.open().ok()?;
+            self.inner
+                .blobs
+                .lock()
+                .unwrap()
+                .insert((put.space, put.blob, put.index), put.chunk);
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
+        if frame.is::<rtk_broker::blob::BlobSeal>() {
+            let input: rtk_broker::blob::BlobSeal = frame.open().ok()?;
+            let chunks = self.inner.blobs.lock().unwrap();
+            let mut hash = rtk_crypto::Sha256Stream::new();
+            for index in 0..input.chunks {
+                hash.update(chunks.get(&(input.space, input.blob, index))?);
+            }
+            if hash.finish() != input.blob {
+                return Some(vec![
+                    Frame::wrap(
+                        frame.corr,
+                        &Refused {
+                            outcome: Outcome::DecryptFailed,
+                        },
+                    )
+                    .ok()?,
+                ]);
+            }
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
+        if frame.is::<rtk_broker::blob::BlobGet>() {
+            let input: rtk_broker::blob::BlobGet = frame.open().ok()?;
+            let chunks = self.inner.blobs.lock().unwrap();
+            let chunk = chunks.get(&(input.space, input.blob, input.index))?.clone();
+            let count = chunks
+                .keys()
+                .filter(|(space, hash, _)| *space == input.space && *hash == input.blob)
+                .count() as u32;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::blob::BlobChunk {
+                        blob: input.blob,
+                        index: input.index,
+                        chunks: count,
+                        chunk,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
+        if frame.is::<rtk_broker::blob::BlobDelete>() {
+            let input: rtk_broker::blob::BlobDelete = frame.open().ok()?;
+            self.inner
+                .blobs
+                .lock()
+                .unwrap()
+                .retain(|(space, hash, _), _| *space != input.space || *hash != input.blob);
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: None,
+                    },
+                )
+                .ok()?,
+            ]);
+        }
+        if frame.is::<rtk_broker::wire::ApprovalConsumptionQuery>() {
+            let query: rtk_broker::wire::ApprovalConsumptionQuery = frame.open().ok()?;
+            let head = self
+                .inner
+                .journal
+                .head(Scope::Space(query.space))
+                .await
+                .ok()?;
+            let mut position = 1;
+            let mut consumed = false;
+            while position <= head.position {
+                let entries = self
+                    .inner
+                    .journal
+                    .read_from(Scope::Space(query.space), position, 128)
+                    .await
+                    .ok()?;
+                if entries.is_empty() {
+                    break;
+                }
+                position = entries.last()?.position() + 1;
+                for entry in entries {
+                    if let Ok(EvidenceEvent::Attempt(attempt)) =
+                        EvidenceEvent::from_body(entry.body())
+                    {
+                        consumed |= attempt.approvals().contains(&query.approval);
+                    }
+                }
+            }
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::ApprovalConsumptionStatus { consumed },
+                )
+                .ok()?,
+            ]);
+        }
+        if frame.is::<rtk_broker::wire::AuthorityHeadsRead>() {
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::AuthorityHeads {
+                        heads: vec![],
+                        events: vec![],
+                    },
+                )
+                .ok()?,
+            ]);
         }
         if frame.is::<SessionClose>() {
             *end = true;

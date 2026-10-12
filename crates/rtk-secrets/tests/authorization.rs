@@ -148,6 +148,52 @@ fn policy_tail_and_raw_crypto_refusals() {
 }
 
 #[test]
+fn signed_leakage_ceiling_cannot_be_removed_or_raised() {
+    let mut rng = SeededRng::from_u64(914);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let issuer = CapabilityIssuer::from_bytes(&[5; 32]);
+    let mut parent = policy();
+    parent.q_l = Some(16);
+    let credential = PolicyCredential::mint(
+        parent.clone(),
+        &issuer,
+        key.verifying_key().to_bytes(),
+        now(),
+        parent.expires,
+        &mut rng,
+    )
+    .unwrap();
+    credential
+        .verify(issuer.root().unwrap(), &verification(&key))
+        .unwrap();
+    for cap in [None, Some(17)] {
+        let mut wider = parent.clone();
+        wider.q_l = cap;
+        assert!(parent.intersect(&wider, now()).is_err());
+        let tampered = PolicyCredential::from_parts(
+            wider,
+            rtk_policy::CapabilityToken::from_bytes(credential.token().to_bytes()).unwrap(),
+        );
+        assert!(
+            tampered
+                .verify(issuer.root().unwrap(), &verification(&key))
+                .is_err(),
+            "the capability's signed audience binds the requested ceiling"
+        );
+    }
+    let mut narrower = parent.clone();
+    narrower.q_l = Some(8);
+    parent.intersect(&narrower, now()).unwrap();
+    narrower.q_l = Some(defaults::Q_L_CAP_BITS + 1);
+    assert_eq!(
+        narrower.validate(now()).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::QL
+        }
+    );
+}
+
+#[test]
 fn passport_tampering_wrong_request_and_unattested_keys_refused() {
     let mut rng = SeededRng::from_u64(777);
     let key = SigningKey::generate(&mut rng, KeyClass::Session);

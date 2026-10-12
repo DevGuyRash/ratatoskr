@@ -1,7 +1,8 @@
 [package]
 name = "rtk-gateway"
 description = "Surfaces: reference gateway for URL-only agents"
-version.workspace = true
+# B2: gateway releases have their own version line.
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +14,55 @@ name = "rtk-gateway"
 path = "src/bin/rtk-gateway.rs"
 
 [dependencies]
+rtk-sdk = { workspace = true, features = ["gateway"] }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+time.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+bytes.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+rusqlite.workspace = true
+nix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+h2.workspace = true
+sha2.workspace = true
+rtk-types.workspace = true
+rtk-codec.workspace = true
+rtk-env.workspace = true
+rtk-crypto.workspace = true
+rtk-proto.workspace = true
+rtk-identity.workspace = true
+rtk-policy.workspace = true
+rtk-retention.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-store.workspace = true
+rtk-store-pg.workspace = true
+rtk-net.workspace = true
+rtk-kt.workspace = true
+rtk-broker = { workspace = true, features = ["postgres"] }
+rtk-delivery.workspace = true
+rtk-labels.workspace = true
+rtk-links.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+tokio-tungstenite.workspace = true
+rcgen.workspace = true
+ct-merkle.workspace = true
+rtk-testkit.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

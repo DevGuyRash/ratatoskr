@@ -381,6 +381,7 @@ struct AttemptLog {
     disclosure: Option<Signed<DisclosureIntent>>,
     approvals: BTreeSet<ApprovalDigest>,
     record_acked: bool,
+    record_position: Option<Seq>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -513,6 +514,24 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     tx.put(kind::ATTEMPT, &key, log)?;
+    if log.record_acked
+        && let Some(record) = &log.record
+    {
+        tx.put(
+            crate::evidence::ATTEMPT,
+            &crate::evidence::outcome_key(log.space, record.statement.attempt_id),
+            record,
+        )?;
+    }
+    if log.record_acked
+        && let (Some(record), Some(position)) = (&log.record, log.record_position)
+    {
+        tx.put(
+            "attempt-position",
+            &crate::evidence::outcome_key(log.space, record.statement.attempt_id),
+            &position,
+        )?;
+    }
     if log.outcome_acked
         && let Some(outcome) = &log.outcome
     {
@@ -535,6 +554,30 @@ pub(crate) type EffectLocks =
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
 impl EffectRunner {
+    /// Recover the original immutable outbound plan after a worker/process restart. This
+    /// uses the request's sealed argument store, never a second plaintext bridge spool.
+    pub async fn outbound_arguments(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::recovery_evidence::require_ready(ctx)?;
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.history_only {
+                    return Err(Outcome::BundleStale.into());
+                }
+                crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+                let record = space::load(ctx.tx, space)?;
+                crate::dispatch::revalidate(ctx, &record, held.message())
+                    .map_err(SdkError::Outcome)?;
+                crate::request::args(ctx.tx, space, request)?
+                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))
+            })
+            .await
+    }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
         EffectRunner { endpoint }
@@ -581,9 +624,9 @@ impl EffectRunner {
             .claim(space, thread, request, generation)
             .await?;
         client.wait_accepted(id, WAIT).await?;
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
         self.endpoint
             .run(move |ctx| {
+                let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                 let claim = crate::request::require(ctx.tx, space, request)?
                     .claim
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -610,6 +653,7 @@ impl EffectRunner {
                         disclosure: None,
                         approvals: BTreeSet::new(),
                         record_acked: false,
+                        record_position: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
@@ -758,16 +802,18 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         event: EvidenceEvent,
-    ) -> Result<JournalResult> {
+    ) -> Result<(JournalResult, Option<Seq>)> {
         match client.append_evidence(space, event).await {
-            Ok(_) => Ok(JournalResult::DurableApplied),
-            Err(SdkError::Outcome(Outcome::Fenced)) => Ok(JournalResult::Fenced),
-            Err(SdkError::Outcome(Outcome::JournalUnavailable)) => Ok(JournalResult::Unavailable),
+            Ok(ack) => Ok((JournalResult::DurableApplied, Some(Seq(ack.position)))),
+            Err(SdkError::Outcome(Outcome::Fenced)) => Ok((JournalResult::Fenced, None)),
+            Err(SdkError::Outcome(Outcome::JournalUnavailable)) => {
+                Ok((JournalResult::Unavailable, None))
+            }
             // The broker may have committed this exact event, but it did not acknowledge it.
             // Keep the pending attempt and resend its unchanged deduplication key. An explicit
             // evidence gap remains a separate refusal; retrying cannot repair missing history.
             Err(SdkError::Outcome(Outcome::OutcomeUnknown { reason: None })) => {
-                Ok(JournalResult::Unavailable)
+                Ok((JournalResult::Unavailable, None))
             }
             Err(error) => Err(error),
         }
@@ -970,6 +1016,7 @@ impl EffectRunner {
                     match self
                         .append(client, space, EvidenceEvent::Outcome(outcome.clone()))
                         .await?
+                        .0
                     {
                         JournalResult::DurableApplied => {}
                         JournalResult::Fenced => return Err(SdkError::Outcome(Outcome::Fenced)),
@@ -1142,7 +1189,10 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
     ) -> Result<Vec<AttemptId>> {
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
+        let effect = self
+            .endpoint
+            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .await?;
         let mut known: Vec<AttemptId> = self
             .attempt_copies(effect, false)
             .await?
@@ -1155,6 +1205,86 @@ impl EffectRunner {
         known.sort();
         known.dedup();
         Ok(known)
+    }
+
+    /// Authenticated attempt records for diagnostics; copies that fail device verification are
+    /// omitted. The returned records contain metadata and commitments only.
+    pub async fn attempt_records(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Vec<Signed<AttemptRecord>>> {
+        let reference = self
+            .endpoint
+            .run(move |ctx| Ok(crate::request::require(ctx.tx, space, request)?.message()))
+            .await?;
+        if reference.space != space {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        self.endpoint.message_trace(reference).await?;
+        self.endpoint
+            .run(move |ctx| {
+                let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+                let mut records = Vec::new();
+                for (_, record) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?
+                {
+                    if record.statement.request_id == request
+                        && record.statement.effect_id == effect
+                    {
+                        record.verify(&crate::evidence::historical_key(
+                            ctx,
+                            record.statement.executor,
+                        )?)?;
+                        records.push(record);
+                    }
+                }
+                records.sort_by_key(|record| {
+                    ctx.tx
+                        .get::<Seq>(
+                            "attempt-position",
+                            &crate::evidence::outcome_key(space, record.statement.attempt_id),
+                        )
+                        .ok()
+                        .flatten()
+                });
+                Ok(records)
+            })
+            .await
+    }
+
+    /// Authenticated outcome records paired with the request's attempt IDs.
+    pub async fn outcome_records(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Vec<Signed<OutcomeRecord>>> {
+        let attempts = self.attempt_records(space, request).await?;
+        self.endpoint
+            .run(move |ctx| {
+                let mut records = std::collections::BTreeMap::new();
+                for attempt in attempts {
+                    if let Some(record) = ctx.tx.get::<Signed<OutcomeRecord>>(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
+                    )? {
+                        if record.statement.request_id != request
+                            || record.statement.effect_id != attempt.statement.effect_id
+                            || record.statement.executor != attempt.statement.executor
+                        {
+                            return Err(Outcome::TargetMismatch.into());
+                        }
+                        record.verify(&crate::evidence::historical_key(
+                            ctx,
+                            record.statement.executor,
+                        )?)?;
+                        records.insert(record.statement.attempt_id, record);
+                    }
+                }
+                Ok(records.into_values().collect())
+            })
+            .await
     }
 
     /// Possible and reported duplicates of this effect (§10.2 duplicate accounting).
@@ -1192,7 +1322,10 @@ impl EffectRunner {
         if !allowed {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
-        let effect = rtk_crypto::effect_id(&space, &request, b"");
+        let effect = self
+            .endpoint
+            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .await?;
         let local = self.log(space, request).await.ok();
         let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
         if let Some(record) = local.as_ref().and_then(|log| log.record.clone())
@@ -1277,7 +1410,7 @@ impl EffectRunner {
             now,
         )?;
         let dedup = event.dedup_key()?;
-        let journaled = self.append(client, space, event).await?;
+        let (journaled, _) = self.append(client, space, event).await?;
         machine.journal_result(dedup, journaled)?;
         let body = rtk_codec::to_vec(&record)?;
         self.endpoint
@@ -1339,7 +1472,7 @@ pub(crate) fn receive_attempt_copy(
 ) -> Result<()> {
     let record = &attempt.statement;
     if record.executor != sender
-        || record.effect_id != rtk_crypto::effect_id(&space, &record.request_id, b"")
+        || record.effect_id != crate::outbound::effect_id(ctx.tx, space, record.request_id)?
     {
         return Ok(());
     }
@@ -1606,7 +1739,8 @@ impl<S: ExternalSystem> Run<'_, S> {
             .clone()
             .ok_or(SdkError::Invalid("journal without an attempt"))?;
         let dedup = event.dedup_key()?;
-        let journaled = self.runner.append(self.client, log.space, event).await?;
+        let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
+        log.record_position = position;
         machine.journal_result(dedup, journaled)?;
         // The commit point: the approvals the append carried are consumed with it.
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
@@ -1820,7 +1954,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         }
         self.runner.save(&mut log).await?;
         let dedup = event.dedup_key()?;
-        let journaled = self.runner.append(self.client, log.space, event).await?;
+        let (journaled, _) = self.runner.append(self.client, log.space, event).await?;
         let state = machine.journal_result(dedup, journaled)?;
         log.outcome_acked = true;
         self.runner.save(&mut log).await?;

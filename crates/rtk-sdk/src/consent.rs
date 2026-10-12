@@ -3,13 +3,171 @@
 //! with the facts the endpoint holds about both. Consent only narrows: it never adds a right.
 
 use rtk_policy::ConsentResult;
-use rtk_proto::ConsentAction;
-use rtk_types::{PrincipalId, ThreadId};
+use rtk_proto::{ConsentAction, ConsentManifest, Signed};
+use rtk_types::{Outcome, PrincipalId, SpaceId, ThreadId};
+use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::error::Result;
+use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::space::SpaceRecord;
+use crate::store::kind;
+
+pub(crate) const PUBLISHED_CONTROL: &str = "rtk-sdk.contact-consent";
+pub(crate) const PUBLISHED: &str = "published-contact-consent";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ContactProjection {
+    principal: PrincipalId,
+    version: u64,
+    manifest: Option<ConsentManifest>,
+    policy: Option<rtk_policy::AgentConsentPolicy>,
+}
+
+impl crate::Endpoint {
+    /// Evaluate the recipient's cached read authority and space-posture consent. The daemon
+    /// completes the authority check against its live authenticated sequencer before publication.
+    pub async fn check_notify_registration(&self, space: SpaceId, platform: String) -> Result<()> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.policy.notify_allowed {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if !record.policy.holds(ctx.principal()?, "read") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut world = world(ctx, &record, ctx.principal()?, None)?;
+            world.destination = Some(platform);
+            if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(())
+        })
+        .await
+    }
+    /// Deliberately publish only the caller's contact rules and contact operator policy.
+    /// Unpublished rules for every other action remain local (§12.9).
+    pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+            if let Some(manifest) = &mut manifest {
+                manifest
+                    .rules
+                    .retain(|rule| rule.action() == ConsentAction::Contact);
+            }
+            let principal = ctx.principal()?;
+            let key = rtk_codec::to_vec(&(space, principal))?;
+            let previous: Option<ContactProjection> = ctx.tx.get(PUBLISHED, &key)?;
+            let projection = ContactProjection {
+                principal,
+                version: previous
+                    .map_or(0, |old| old.version)
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+                manifest,
+                policy,
+            };
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: PUBLISHED_CONTROL.into(),
+                        body: rtk_codec::to_vec(&projection)?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+    /// Return this endpoint's published consent manifest as a device-signed public artifact.
+    /// Private local policy is never returned for another principal.
+    pub async fn consent_manifest(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<Signed<ConsentManifest>>> {
+        self.run(move |ctx| {
+            if principal != ctx.principal()? {
+                return Err(SdkError::Outcome(rtk_types::Outcome::NotVisible));
+            }
+            let Some(manifest) = ctx
+                .tx
+                .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Signed::sign(manifest, ctx.inner.keys.signing())?))
+        })
+        .await
+    }
+}
+
+pub(crate) fn apply_published(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let projection: ContactProjection = rtk_codec::from_slice(bytes)?;
+    if projection.principal != sender
+        || projection.manifest.as_ref().is_some_and(|manifest| {
+            manifest.principal != sender
+                || manifest
+                    .rules
+                    .iter()
+                    .any(|rule| rule.action() != ConsentAction::Contact)
+        })
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    if let Some(old) = ctx.tx.get::<ContactProjection>(PUBLISHED, &key)?
+        && old.version >= projection.version
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    ctx.tx.put(PUBLISHED, &key, &projection)
+}
+
+pub(crate) fn published(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    action: ConsentAction,
+    world: &rtk_policy::ConsentWorld,
+) -> Result<ConsentResult> {
+    let projection: Option<ContactProjection> = ctx
+        .tx
+        .get(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?;
+    let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    Ok(rtk_policy::evaluate_published_consent(
+        ctx.now,
+        projection
+            .as_ref()
+            .map(|projection| rtk_policy::PublishedConsent::new(projection.manifest.as_ref())),
+        action,
+        world,
+        facts.credential.statement.kind,
+        projection
+            .as_ref()
+            .and_then(|projection| projection.policy.as_ref()),
+    ))
+}
+
+pub(crate) fn published_rules(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<Option<rtk_explain::consent::PublishedRules>> {
+    Ok(ctx
+        .tx
+        .get::<ContactProjection>(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?
+        .map(|projection| {
+            rtk_explain::consent::PublishedRules::new(projection.manifest, projection.policy)
+        }))
+}
 
 /// The world a consent rule is matched against for `sender` acting in `record`'s space.
 pub(crate) fn world(

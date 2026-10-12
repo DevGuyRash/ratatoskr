@@ -237,17 +237,12 @@ impl CanaryScanner {
     fn scan_window(&self, bytes: &[u8], start: u64, reported_through: u64, leaks: &mut Vec<Leak>) {
         for pattern in &self.patterns {
             let first = pattern.bytes[0]; // Empty canaries are rejected on construction.
-            for (index, &byte) in bytes.iter().enumerate() {
-                let possible = match pattern.encoding {
-                    Encoding::Hex => first.eq_ignore_ascii_case(&byte),
-                    Encoding::Url => {
-                        byte == first || byte == b'%' || (first == b' ' && byte == b'+')
-                    }
-                    _ => byte == first,
-                };
-                if !possible {
-                    continue;
-                }
+            let (second, third) = match pattern.encoding {
+                Encoding::Hex => (first.to_ascii_lowercase(), first.to_ascii_uppercase()),
+                Encoding::Url => (b'%', if first == b' ' { b'+' } else { b'%' }),
+                _ => (first, first),
+            };
+            for index in memchr::memchr3_iter(first, second, third, bytes) {
                 let candidate = &bytes[index..];
                 let length = if pattern.encoding == Encoding::Url {
                     url_match(&pattern.bytes, candidate, false)
