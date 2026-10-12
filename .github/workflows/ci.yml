@@ -1,4 +1,4 @@
-# Private repository: ONLY manual dispatch and pull requests; push runs spend the owner's Actions minutes.
+# Private repository: manual dispatch only; automatic CI is disabled until explicitly re-enabled.
 # Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, the pinned Rust toolchain,
 # network access to locked Cargo dependencies, cargo-deny, cargo-auditable, cargo-audit (binary-scanning), cargo-vet, and a current advisory DB.
 # No system tools are installed by this workflow. Missing prerequisites fail closed.
@@ -8,8 +8,7 @@
 {
   "name": "Ratatoskr CI",
   "on": {
-    "workflow_dispatch": {},
-    "pull_request": {}
+    "workflow_dispatch": {}
   },
   "permissions": {
     "contents": "read"
