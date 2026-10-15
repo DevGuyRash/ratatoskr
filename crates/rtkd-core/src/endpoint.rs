@@ -380,6 +380,38 @@ impl EndpointRuntime {
         Ok(None)
     }
 
+    /// HTTP origin and pinned trust from the attached broker's actual deployment.
+    pub(crate) async fn broker_http_parameters(&self) -> Result<(String, Vec<u8>, Vec<IpAddr>)> {
+        let mut broker = self.broker.lock().await;
+        let session = broker.as_mut().ok_or_else(|| {
+            Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
+        })?;
+        if let Some(child) = session.child.as_mut() {
+            if child.try_wait()?.is_some() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "sequencer exited",
+                ));
+            }
+            let port = session
+                .port
+                .ok_or_else(|| Error::malformed("embedded broker listener"))?;
+            return Ok((
+                format!("https://127.0.0.1:{port}"),
+                tokio::fs::read(self.state_dir.join("broker/tls.der")).await?,
+                vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            ));
+        }
+        let provision = load_remote_provision(&self.state_dir)?
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
+        let origin = rtk_net::Destination::parse(&provision.endpoint)
+            .map_err(domain)?
+            .origin()
+            .as_str()
+            .replacen("wss://", "https://", 1);
+        Ok((origin, provision.ca, provision.addresses))
+    }
+
     /// The live authenticated sequencer for domain dispatch and the EffectRunner. Callers
     /// still use the SDK's authorization and journal protocol for every operation.
     pub async fn sequencer(&self) -> Result<Arc<rtk_sdk::BrokerClient>> {

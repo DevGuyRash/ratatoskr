@@ -83,29 +83,7 @@ async fn directory(
         return Err(Error::malformed("directory query"));
     }
     let endpoint = context.endpoint()?;
-    endpoint.sequencer().await?;
-    let (origin, certificate, addresses) = if let Some(origin) =
-        endpoint.embedded_broker_origin().await?
-    {
-        (
-            origin,
-            tokio::fs::read(context.state_dir.join("broker/tls.der")).await?,
-            vec![std::net::Ipv4Addr::LOCALHOST.into()],
-        )
-    } else {
-        let bytes = tokio::fs::read(context.state_dir.join("remote-broker.rce")).await?;
-        let provision: crate::endpoint::RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
-            .map_err(|_| Error::malformed("remote broker provision"))?;
-        let mut url = url::Url::parse(&provision.endpoint)
-            .map_err(|_| Error::malformed("remote broker endpoint"))?;
-        url.set_scheme("https")
-            .map_err(|_| Error::malformed("broker HTTPS origin"))?;
-        (
-            url.origin().ascii_serialization(),
-            provision.ca,
-            provision.addresses,
-        )
-    };
+    let (origin, certificate, addresses) = endpoint.broker_http_parameters().await?;
     let mut url = url::Url::parse(&origin).map_err(|_| Error::malformed("broker origin"))?;
     url.set_path("/v1/directory");
     url.query_pairs_mut().append_pair("q", &input.query);

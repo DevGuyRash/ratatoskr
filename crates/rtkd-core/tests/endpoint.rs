@@ -79,6 +79,42 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     );
     assert!(!up.embedded_broker);
     assert_eq!(up.principal, credential.statement.principal_id);
+    let listed = api::completed(
+        server
+            .call::<ops::DirectorySearch>(&DirectorySearchRequest {
+                query: "remote owner regression".into(),
+                page: PageRequest {
+                    space: None,
+                    cursor: None,
+                    limit: 10,
+                },
+            })
+            .await,
+    );
+    assert!(listed.items.iter().any(|entry| {
+        let card = entry.card.decode().unwrap();
+        card.subject == rtk_proto::CardSubject::Principal(runtime.principal())
+            && card.owner == runtime.principal()
+            && card.name == "remote owner regression"
+    }));
+    let located = api::completed(
+        server
+            .call::<ops::Locate>(&LocateRequest {
+                target: rtk_proto::LocatorTarget {
+                    space: up.solo.space,
+                    kind: rtk_proto::LocatorKind::Space,
+                    seq: rtk_types::Seq(0),
+                    header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
+                },
+                web: true,
+            })
+            .await,
+    );
+    let locator_url = url::Url::parse(located.url.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        locator_url.origin().ascii_serialization(),
+        format!("https://{address}")
+    );
     let origin = rtk_net::Origin::parse(&format!("https://{address}")).unwrap();
     let mut policy = rtk_net::NetworkPolicy::default();
     policy
