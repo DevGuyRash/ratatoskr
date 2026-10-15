@@ -122,6 +122,10 @@ pub mod ops {
     pub const KT_PUBLISH: &str = "authority.kt-publish";
     /// [`KtPublished`](super::KtPublished).
     pub const KT_PUBLISHED: &str = "authority.kt-published";
+    /// [`KtRead`](super::KtRead).
+    pub const KT_READ: &str = "authority.kt-read";
+    /// [`KtCurrent`](super::KtCurrent).
+    pub const KT_CURRENT: &str = "authority.kt-current";
 }
 
 /// The capability authority submissions travel under.
@@ -608,6 +612,8 @@ frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);
 frame_body!(IdentityLog, AUTHORITY_CAP, ops::IDENTITY_LOG_RESULT);
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
+frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
@@ -733,6 +739,21 @@ pub struct KtPublished {
     pub root: [u8; 32],
     /// The digest of the published entry, which the next publication names.
     pub entry: [u8; 32],
+}
+
+/// Read a principal's current KT entry by its exact ID, as a public KT lookup would (§7.6): the
+/// identity authority names it as the predecessor of its next publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtRead {
+    /// The principal.
+    pub principal: PrincipalId,
+}
+
+/// A principal's current KT entry, if the log holds one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KtCurrent {
+    /// The entry.
+    pub entry: Option<rtk_kt::KtEntry>,
 }
 
 /// A pinned org: its root and the identity-authority key certificates principals' credentials

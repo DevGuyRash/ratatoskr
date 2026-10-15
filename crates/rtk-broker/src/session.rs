@@ -132,6 +132,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
                 | wire::ops::IDENTITY_LOG
+                | wire::ops::KT_READ
                 | wire::ops::LINK_DIAGNOSTIC
         )
     {
@@ -2143,6 +2144,12 @@ where
             let read: wire::IdentityLogRead = frame.open()?;
             let log = crate::identity::log(shared, &caller, read).await?;
             Ok(vec![Frame::wrap(0, &log)?])
+        }
+        (AUTHORITY_CAP, wire::ops::KT_READ) => {
+            let read: wire::KtRead = frame.open()?;
+            let kt = shared.kt.clone();
+            let entry = run_compute(shared, move || Ok(kt.entry(read.principal))).await?;
+            Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry })?])
         }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;
