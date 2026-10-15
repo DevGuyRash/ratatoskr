@@ -210,6 +210,7 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
             handle: policy.handle,
             confirmation: creator.confirm(&device, policy.handle, policy.generation, env.now()),
             device_key: device.verifying_key(),
+            grants: Vec::new(),
         },
     )
     .await
@@ -460,6 +461,7 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
             second.handle,
             &confirmation,
             &device.verifying_key(),
+            &[],
         )
         .await;
     assert_eq!(
@@ -497,7 +499,8 @@ async fn the_same_value_imported_twice_joins_one_lineage() {
                 &creator.context(),
                 third.handle,
                 &forged,
-                &device.verifying_key()
+                &device.verifying_key(),
+                &[],
             )
             .await,
         IngestAnswer::Refused(Outcome::CeremonyRequired)
@@ -537,6 +540,7 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );
@@ -966,6 +970,7 @@ async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
                 p.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );

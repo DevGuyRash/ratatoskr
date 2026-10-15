@@ -95,6 +95,7 @@ async fn shared_register(store: Option<StoreConfig>) {
                 p.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );
@@ -200,7 +201,8 @@ async fn shared_register(store: Option<StoreConfig>) {
                 &creator.context(),
                 again.handle,
                 &confirmation,
-                &device.verifying_key()
+                &device.verifying_key(),
+                &[],
             )
             .await,
         IngestAnswer::NeedsPolicy { lineage: p.lineage }
@@ -450,6 +452,7 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
                 p.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     );

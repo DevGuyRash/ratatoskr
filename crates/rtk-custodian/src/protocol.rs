@@ -138,6 +138,8 @@ pub enum IngestCall {
         confirmation: Signed<CeremonyConfirmation>,
         /// That device's key, from KT.
         device_key: VerifyingKey,
+        /// The controller grants the confirming device rendered with the activation.
+        grants: Vec<Signed<ControllerGrant>>,
     },
     /// Re-sign an activated import whose lineage differs from the proposed one.
     Finalize {

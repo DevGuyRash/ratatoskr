@@ -226,10 +226,9 @@ async fn prepare_put(
         source: ValueSource::Stdin,
         unconfined_same_user_agent: context.classes.enforcement == rtk_types::EnforcementClass::X0,
     };
-    let rendered = rtk_custodian::ingest::activation_grant_digest(&policy);
     let proposal = rtk_proto::Proposal {
         id: rtk_types::ProposalId::from_bytes(
-            rendered.0[..16]
+            policy.digest().map_err(domain)?[..16]
                 .try_into()
                 .map_err(|_| Error::malformed("activation proposal"))?,
         ),
@@ -598,10 +597,12 @@ fn peer(context: &DispatchContext) -> Result<&crate::custody::CustodianPeer> {
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))
 }
 
-/// The confirming device renders these typed fields after obtaining ProposalGet. It signs
-/// the custodian's activation/grant digest, not requester-supplied prose.
+/// The confirming device renders these typed fields after obtaining ProposalGet, together with
+/// the controller grants it signed for the pass-through uses. It signs the custodian's
+/// activation-and-grants digest of exactly what it showed, never requester-supplied prose.
 pub fn render_activation(
     proposal: &rtk_proto::Proposal,
+    grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
 ) -> Result<(String, rtk_proto::RenderedDigest)> {
     let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret activation policy"))?;
@@ -617,8 +618,8 @@ pub fn render_activation(
         policy.expires.as_millis(),
         policy.generation.0
     );
+    use std::fmt::Write;
     for clause in &policy.uses {
-        use std::fmt::Write;
         let _ = writeln!(
             text,
             "Use {:?} at {:?}: {:?}.",
@@ -628,13 +629,26 @@ pub fn render_activation(
             text.push_str("Authorize pass-through only with the creator controller's signed grant: reveal-equivalent if your agent tries; scrubbing is advisory.\n");
         }
     }
+    for grant in grants {
+        let grant = &grant.statement;
+        let _ = writeln!(
+            text,
+            "Controller grant {:?} of use {:?} to principal {} at {:?} until {}: {}.",
+            grant.kind,
+            grant.use_name,
+            grant.recipient,
+            grant.destination,
+            grant.expires.as_millis(),
+            grant.acknowledgment
+        );
+    }
     text.push_str(
         &serde_json::to_string_pretty(&policy)
             .map_err(|_| Error::malformed("secret activation rendering"))?,
     );
     Ok((
         text,
-        rtk_custodian::ingest::activation_grant_digest(&policy),
+        rtk_custodian::ingest::activation_grant_digest(&policy, grants),
     ))
 }
 
@@ -762,6 +776,20 @@ async fn ceremony_inner(
     let confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation> = confirmation
         .decode()
         .map_err(|_| Error::malformed("secret activation confirmation"))?;
+    if input.secret_grants.len() > 32 {
+        return Err(Error::malformed("secret controller grant bounds"));
+    }
+    let grants = input
+        .secret_grants
+        .iter()
+        .map(|grant| {
+            grant
+                .decode()
+                .map_err(|_| Error::malformed("secret controller grant"))
+        })
+        .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
+    // Only an active, separately enrolled device of this principal may confirm; this
+    // device's own confirmation is `separation-required`.
     let key = endpoint
         .endpoint()
         .secret_confirming_device(confirmation.statement.device)
@@ -769,11 +797,8 @@ async fn ceremony_inner(
         .map_err(domain)?;
     let confirmed = confirmation.verify(&key).map_err(domain)?;
     let now = endpoint.endpoint().now();
-    let (_, digest) = render_activation(&record.proposal)?;
     if confirmed.proposal != proposal
         || confirmed.class != record.proposal.class
-        || confirmed.rendered != digest
-        || confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice
         || confirmed.decision != rtk_proto::CeremonyDecision::Confirm
         || confirmed.confirmed_at < record.proposal.created_at
         || confirmed.confirmed_at >= record.proposal.expiry
@@ -785,21 +810,19 @@ async fn ceremony_inner(
             "secret activation binding",
         ));
     }
-    if input.secret_grants.len() > 32 {
-        return Err(Error::malformed("secret controller grant bounds"));
-    }
+    // What the separate device showed and signed: the activation and these exact grants.
+    let (_, digest) = render_activation(&record.proposal, &grants)?;
+    let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
+        && confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
-    let mut grants: BTreeMap<
+    let mut bound: BTreeMap<
         String,
         (
             rtk_custodian::protocol::GrantFacts,
             std::collections::BTreeSet<rtk_proto::ControllerKeyId>,
         ),
     > = BTreeMap::new();
-    for grant in &input.secret_grants {
-        let grant: rtk_proto::Signed<rtk_secrets::policy::ControllerGrant> = grant
-            .decode()
-            .map_err(|_| Error::malformed("secret controller grant"))?;
+    for grant in &grants {
         let key = controllers
             .keys()
             .iter()
@@ -808,16 +831,20 @@ async fn ceremony_inner(
                 _ => None,
             })
             .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "creator controller grant"))?;
-        let evidence = rtk_secrets::policy::ControllerEvidence {
-            creator: endpoint.principal(),
-            key,
-            human: true,
-            separation: rtk_types::ControllerSeparation::Cc1,
-            user_verified: true,
-            ceremony_completed: true,
-        };
-        let verified = rtk_secrets::policy::VerifiedControllerGrant::verify(&grant, &evidence, now)
-            .map_err(domain)?;
+        let facts = grant_facts(grant, key, separated, context.classes.controller);
+        let verified = rtk_secrets::policy::VerifiedControllerGrant::verify(
+            &facts.grant,
+            &rtk_secrets::policy::ControllerEvidence {
+                creator: endpoint.principal(),
+                key: facts.key,
+                human: facts.human,
+                separation: facts.separation,
+                user_verified: facts.user_verified,
+                ceremony_completed: facts.ceremony_completed,
+            },
+            now,
+        )
+        .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
         let clause = record
             .policy
             .clause(&grant.statement.use_name)
@@ -837,15 +864,7 @@ async fn ceremony_inner(
                 "secret controller grant binding",
             ));
         }
-        let facts = rtk_custodian::protocol::GrantFacts {
-            grant: grant.clone(),
-            key,
-            human: true,
-            separation: rtk_types::ControllerSeparation::Cc1,
-            user_verified: true,
-            ceremony_completed: true,
-        };
-        let entry = grants
+        let entry = bound
             .entry(clause.name.clone())
             .or_insert_with(|| (facts, Default::default()));
         if entry.0.grant.statement != grant.statement {
@@ -858,7 +877,14 @@ async fn ceremony_inner(
             .1
             .insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
     }
-    if grants
+    if !separated {
+        return Err(Error::refused(
+            Outcome::CeremonyRequired,
+            "secret activation binding",
+        ));
+    }
+    let grants_by_use = bound;
+    if grants_by_use
         .values()
         .any(|(_, keys)| keys.len() < usize::from(controllers.use_threshold()))
     {
@@ -868,7 +894,8 @@ async fn ceremony_inner(
         ));
     }
     if record.policy.uses.iter().any(|clause| {
-        clause.class == UseClass::Mediated(MraClass::Mra4) && !grants.contains_key(&clause.name)
+        clause.class == UseClass::Mediated(MraClass::Mra4)
+            && !grants_by_use.contains_key(&clause.name)
     }) {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
@@ -887,6 +914,7 @@ async fn ceremony_inner(
             record.policy.handle,
             confirmation.clone(),
             key,
+            grants,
         )
         .await?;
     let payload = match answer {
@@ -904,7 +932,10 @@ async fn ceremony_inner(
     };
     record.payload = Some(payload.clone());
     record.activation = Some(confirmation);
-    record.grants = grants.into_values().map(|(grant, _)| grant).collect();
+    record.grants = grants_by_use
+        .into_values()
+        .map(|(grant, _)| grant)
+        .collect();
     crate::secret_state::save(&context.state_dir, &record)?;
     let info = endpoint
         .endpoint()
@@ -934,6 +965,31 @@ async fn ceremony_inner(
         },
     )
     .map(Some)
+}
+
+/// The identity facts a controller grant earned, taken from what verified it. A grant inside
+/// the digest a separate, active device of this principal signed was decided by a human on a
+/// channel the agent cannot drive, in a completed ceremony (the CC-1 condition, §20.1). Any
+/// other grant has only this host's reported controller class, and rtk-secrets refuses a CC-3
+/// one as `ceremony-required`: a reachable controller key alone is not a separated decision.
+fn grant_facts(
+    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
+    key: rtk_crypto::VerifyingKey,
+    separated: bool,
+    host: rtk_types::ControllerSeparation,
+) -> rtk_custodian::protocol::GrantFacts {
+    rtk_custodian::protocol::GrantFacts {
+        grant: grant.clone(),
+        key,
+        human: separated,
+        separation: if separated {
+            rtk_types::ControllerSeparation::Cc1
+        } else {
+            host
+        },
+        user_verified: separated,
+        ceremony_completed: separated,
+    }
 }
 
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {

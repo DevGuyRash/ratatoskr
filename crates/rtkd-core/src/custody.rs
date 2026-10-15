@@ -71,6 +71,7 @@ enum Command {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
+        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     },
     #[cfg(target_os = "linux")]
     IsolatedCell {
@@ -129,6 +130,7 @@ impl CustodianPeer {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
+        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
@@ -138,6 +140,7 @@ impl CustodianPeer {
                     handle,
                     confirmation,
                     device_key,
+                    grants,
                 })?)
                 .await?,
         )? {
@@ -492,9 +495,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                         handle,
                         confirmation,
                         device_key,
+                        grants,
                     }) => Answer::Ingest(Box::new(
                         custodian
-                            .activate(&creator, handle, &confirmation, &device_key)
+                            .activate(&creator, handle, &confirmation, &device_key, &grants)
                             .await,
                     )),
                     #[cfg(target_os = "linux")]

@@ -20,6 +20,9 @@ pub struct Fixture {
     pub other: CredentialApi,
     pub up: UpResult,
     pub binary: std::path::PathBuf,
+    pub keys: devices::Keys,
+    /// The separately enrolled confirming device.
+    pub confirming: DeviceId,
 }
 impl Fixture {
     pub async fn new(backend: Backend, canary: &Canary) -> Self {
@@ -28,7 +31,7 @@ impl Fixture {
         let other = CredentialApi::start(&env.ca, canary.value()).await;
         let state = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let bootstrap = devices::enroll(state.path(), second.path()).await;
+        let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
         let broker_state = env.path("secret-broker");
         std::fs::create_dir_all(&broker_state).unwrap();
         let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
@@ -38,6 +41,7 @@ impl Fixture {
         .identity
         .certificate
         .statement;
+        let confirming = cert.device;
         let entry = rtk_kt::KtEntry {
             principal: bootstrap.identity.credential.statement.principal_id,
             devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
@@ -126,6 +130,8 @@ impl Fixture {
             other,
             up,
             binary,
+            keys,
+            confirming,
         }
     }
     pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
@@ -216,16 +222,8 @@ impl Fixture {
                     .unwrap()
                     .contains("reveal-equivalent")
             );
-            assert_eq!(
-                rendered["digest"],
-                data_encoding::HEXLOWER.encode(
-                    &rtkd_core::ops::secret::render_activation(&proposal)
-                        .unwrap()
-                        .1
-                        .0
-                )
-            );
-            // The independent fixture's human acts only after seeing this device's rendering.
+            // The test plays the human: it types back the code this device printed. A real
+            // human compares the code shown on both sides (§20.1); the digest is checked below.
             stdin
                 .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
                 .unwrap();
@@ -235,10 +233,94 @@ impl Fixture {
                 "confirming device exited successfully"
             );
             let response = process.stdout();
-            serde_json::from_slice(response.split(|byte| *byte == b'\n').nth(1).unwrap()).unwrap()
+            let request: ConfirmRequest =
+                serde_json::from_slice(response.split(|byte| *byte == b'\n').nth(1).unwrap())
+                    .unwrap();
+            let grants: Vec<_> = request
+                .secret_grants
+                .iter()
+                .map(|grant| grant.decode().unwrap())
+                .collect();
+            // What the device showed, and the human confirmed, covers the activation and these
+            // exact controller grants.
+            assert_eq!(
+                rendered["digest"],
+                data_encoding::HEXLOWER.encode(
+                    &rtkd_core::ops::secret::render_activation(&proposal, &grants)
+                        .unwrap()
+                        .1
+                        .0
+                )
+            );
+            request
         })
         .await
         .unwrap()
+    }
+    /// The pass-through grants the confirming device's controller signs for `proposal`.
+    pub fn grants(
+        &self,
+        proposal: &rtk_proto::Proposal,
+    ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
+        let policy: rtk_secrets::policy::UsePolicy =
+            rtk_codec::from_slice(&proposal.decision).unwrap();
+        policy
+            .uses
+            .iter()
+            .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+            .map(|clause| {
+                rtk_proto::Signed::sign(
+                    rtk_secrets::policy::ControllerGrant {
+                        kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                        creator: policy.creator,
+                        handle: policy.handle,
+                        generation: policy.generation,
+                        recipient: policy.creator,
+                        destination: clause.destination.clone(),
+                        use_name: clause.name.clone(),
+                        expires: policy.expires,
+                        acknowledgment: "acknowledged: reveal-equivalent".into(),
+                    },
+                    &self.keys.controller,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+    /// A confirmation request for `proposal` with explicit ceremony inputs, for the guards that
+    /// must refuse it. `rendered` is what the signing device claims it showed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crafted(
+        proposal: &rtk_proto::Proposal,
+        key: &rtk_crypto::SigningKey,
+        device: DeviceId,
+        rendered: rtk_proto::RenderedDigest,
+        channel: rtk_proto::CeremonyChannel,
+        decision: rtk_proto::CeremonyDecision,
+        confirmed_at: Timestamp,
+        grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+    ) -> ConfirmRequest {
+        let confirmation = rtk_proto::Signed::sign(
+            rtk_proto::CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision,
+                rendered,
+                channel,
+                device,
+                confirmed_at,
+            },
+            key,
+        )
+        .unwrap();
+        ConfirmRequest {
+            proposal: proposal.id,
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            secret_grants: grants
+                .iter()
+                .map(|grant| Rce::new(grant).unwrap())
+                .collect(),
+        }
     }
     /// Send a message to the solo space and burn it through the public API.
     pub async fn send_and_burn(&self, text: &str) {

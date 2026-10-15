@@ -214,9 +214,10 @@ async fn ingest_call(
             handle,
             confirmation,
             device_key,
+            grants,
         } => {
             custodian
-                .activate(&creator, handle, &confirmation, &device_key)
+                .activate(&creator, handle, &confirmation, &device_key, &grants)
                 .await
         }
         IngestCall::Finalize {

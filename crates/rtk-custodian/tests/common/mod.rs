@@ -415,6 +415,7 @@ pub async fn import_payload(
                 policy.handle,
                 &confirmation,
                 &device.verifying_key(),
+                &[],
             )
             .await,
     )

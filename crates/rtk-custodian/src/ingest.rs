@@ -19,6 +19,7 @@ use crate::value::SecretValue;
 use rtk_proto::{
     CeremonyConfirmation, CustodianRecipient, IngestOrigin, IngestRequest, SecretPayload, Signed,
 };
+use rtk_secrets::policy::ControllerGrant;
 use rtk_secrets::registry::{Fingerprint, Registration, RegistrationResult};
 use rtk_secrets::{VersionId, machine::UseState};
 use rtk_types::HasOutcome;
@@ -431,15 +432,17 @@ impl Custodian {
     }
 
     /// The separate authorization ceremony that makes a pending import usable (CI-3′). The
-    /// confirmation must come from the submitter's confirming device over this exact proposal.
+    /// confirmation must come from the submitter's confirming device over this exact proposal,
+    /// and with the creator controller's pass-through grants the same device rendered.
     pub async fn activate(
         &self,
         creator: &CreatorContext,
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
+        grants: &[Signed<ControllerGrant>],
     ) -> IngestAnswer {
-        self.activate_inner(creator, handle, confirmation, device_key)
+        self.activate_inner(creator, handle, confirmation, device_key, grants)
             .await
             .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
@@ -450,6 +453,7 @@ impl Custodian {
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
+        grants: &[Signed<ControllerGrant>],
     ) -> Result<IngestAnswer> {
         let pending = self
             .read(|state, _| {
@@ -466,7 +470,7 @@ impl Custodian {
         let ceremony = statement.decision == rtk_proto::CeremonyDecision::Confirm
             && (statement.rendered
                 == activation_digest(handle, pending.version, creator.principal)
-                || statement.rendered == activation_grant_digest(&pending.bundle.policy))
+                || statement.rendered == activation_grant_digest(&pending.bundle.policy, grants))
             && statement.channel != rtk_proto::CeremonyChannel::SharedShell
             && pending.principal == creator.principal;
         let lineage = self
@@ -869,13 +873,19 @@ pub fn activation_digest(
 }
 
 /// Activation with the exact D4 grants rendered at the confirming device. The complete
-/// owner-signed policy binds the recipient, generation, destinations, uses and lifetime.
+/// owner-signed policy binds the recipient, generation, destinations, uses and lifetime; the
+/// controller-signed grants bind who granted each pass-through use. One device's signature over
+/// this digest attests both the activation and the grants.
 pub fn activation_grant_digest(
     policy: &rtk_secrets::policy::UsePolicy,
+    grants: &[Signed<ControllerGrant>],
 ) -> rtk_proto::RenderedDigest {
     rtk_proto::RenderedDigest(
-        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", policy)
-            .unwrap_or([0; 32]),
+        rtk_proto::tagged_digest(
+            "ratatoskr.secret.activate-import-with-grants",
+            &(policy, grants),
+        )
+        .unwrap_or([0; 32]),
     )
 }
 

@@ -47,7 +47,57 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
             "confirming principal or expiry",
         ));
     }
-    let (text, digest) = crate::ops::secret::render_activation(&proposal)?;
+    let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("secret confirmation policy"))?;
+    // The grants are rendered and covered by the confirmed digest; they leave this device
+    // only together with the human's confirmation of exactly this rendering.
+    let mut grants = Vec::new();
+    let pass_through: Vec<_> = policy
+        .uses
+        .iter()
+        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        .collect();
+    if !pass_through.is_empty() {
+        let controller = keys
+            .signing_key("daemon-working-controller")
+            .map_err(super::custody::domain)?
+            .ok_or_else(|| {
+                Error::refused(Outcome::CeremonyRequired, "confirming controller key")
+            })?;
+        let controllers = endpoint
+            .endpoint()
+            .controller_set()
+            .await
+            .map_err(super::custody::domain)?;
+        if !controllers.keys().iter().any(|material| {
+            matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())
+        }) {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "confirming controller is not in the current set",
+            ));
+        }
+        for clause in pass_through {
+            grants.push(
+                Signed::sign(
+                    ControllerGrant {
+                        kind: ControllerGrantKind::PassThrough,
+                        creator: policy.creator,
+                        handle: policy.handle,
+                        generation: policy.generation,
+                        recipient: endpoint.principal(),
+                        destination: clause.destination.clone(),
+                        use_name: clause.name.clone(),
+                        expires: policy.expires,
+                        acknowledgment: "acknowledged: reveal-equivalent".into(),
+                    },
+                    &controller,
+                )
+                .map_err(super::custody::domain)?,
+            );
+        }
+    }
+    let (text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
     let mut output = std::io::stdout().lock();
     writeln!(
@@ -64,42 +114,12 @@ pub async fn confirm_device(state: &Path) -> Result<()> {
             "confirm the rendered digest on this device",
         ));
     }
-    let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
-        .map_err(|_| Error::malformed("secret confirmation policy"))?;
-    let controller = keys
-        .signing_key("daemon-working-controller")
-        .map_err(super::custody::domain)?
-        .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "confirming controller key"))?;
-    let controllers = endpoint
-        .endpoint()
-        .controller_set()
-        .await
-        .map_err(super::custody::domain)?;
-    if !controllers.keys().iter().any(|material| matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if *key == controller.verifying_key())) { return Err(Error::refused(Outcome::SignatureInvalid, "confirming controller is not in the current set")); }
-    let mut grants = Vec::new();
-    for clause in &policy.uses {
-        if clause.class != UseClass::Mediated(MraClass::Mra4) {
-            continue;
-        }
-        let grant = Signed::sign(
-            ControllerGrant {
-                kind: ControllerGrantKind::PassThrough,
-                creator: policy.creator,
-                handle: policy.handle,
-                generation: policy.generation,
-                recipient: endpoint.principal(),
-                destination: clause.destination.clone(),
-                use_name: clause.name.clone(),
-                expires: policy.expires,
-                acknowledgment: "acknowledged: reveal-equivalent".into(),
-            },
-            &controller,
-        )
-        .map_err(super::custody::domain)?;
-        grants.push(
-            rtk_api::dto::Rce::new(&grant).map_err(|_| Error::malformed("controller grant"))?,
-        );
-    }
+    let grants = grants
+        .iter()
+        .map(|grant| {
+            rtk_api::dto::Rce::new(grant).map_err(|_| Error::malformed("controller grant"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let confirmation = Signed::sign(
         CeremonyConfirmation {
             proposal: proposal.id,

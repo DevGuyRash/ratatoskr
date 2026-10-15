@@ -157,10 +157,12 @@ async fn run_secret(backend: common::Backend) {
             ..
         }
     ));
+    ceremony_guards(&fixture, &proposal).await;
     let accepted = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
     let accepted = completed(accepted);
     assert_eq!(accepted.generation, Generation(1));
     assert!(accepted.seq.0 > 0);
+
     secret::scan_endpoint(&scanner, endpoint_pid);
     // A burn in one of the caller's spaces is ordinary authority-feed content: every later
     // secret use still refreshes its authority from the feed (§8.5, §7.11).
@@ -297,6 +299,52 @@ async fn run_secret(backend: common::Backend) {
         "scan endpoint, custodian, broker, journals, logs, keys and confirmation captures"
     );
 }
+#[cfg(target_os = "linux")]
+async fn confirm_refusal(
+    fixture: &secret::Fixture,
+    request: &ConfirmRequest,
+) -> (rtk_types::Outcome, Option<String>) {
+    match fixture.daemon.call::<ops::Confirm>(request).await.reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => (outcome, reason),
+        reply => panic!("the ceremony guard must refuse, got {reply:?}"),
+    }
+}
+
+/// Activation guards (§20.1, §7.11 CI-3′ and D4), each reached by an input that is valid in
+/// every other respect, so each assertion fails if its own guard is removed.
+#[cfg(target_os = "linux")]
+async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Proposal) {
+    use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest};
+    use rtk_types::*;
+    let grants = fixture.grants(proposal);
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    // A separate-device confirmation of the activation alone does not attest the grants: a
+    // controller key reachable on this CC-3 host is not a separated decision.
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let activation_only = RenderedDigest(
+        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
+    );
+    let unattested = secret::Fixture::crafted(
+        proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        activation_only,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &grants,
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &unattested).await,
+        (
+            Outcome::CeremonyRequired,
+            Some("creator controller grant evidence".into())
+        )
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_run_secret_routes_only_to_the_pinned_api_sqlite() {

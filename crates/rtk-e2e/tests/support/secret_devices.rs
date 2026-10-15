@@ -29,7 +29,14 @@ fn rtk_ipc_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
-pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicBootstrap {
+/// Signing keys the fixture keeps to play forged or misdirected ceremony inputs. They are read
+/// before either process starts; the daemon holds its key store exclusively while it runs.
+pub struct Keys {
+    pub confirming_device: rtk_crypto::SigningKey,
+    pub controller: rtk_crypto::SigningKey,
+}
+
+pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::PublicBootstrap, Keys) {
     let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
         .await
         .unwrap();
@@ -134,6 +141,10 @@ pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicB
         .put_signing_key("daemon-working-controller", &controller)
         .unwrap();
     assert!(first_keys.remove("daemon-working-controller").unwrap());
+    let keys = Keys {
+        confirming_device: second_keys.signing_key("rtk-sdk.device").unwrap().unwrap(),
+        controller,
+    };
     drop(first_keys);
     drop(second_keys);
     std::fs::write(
@@ -145,5 +156,8 @@ pub async fn enroll(state: &Path, second: &Path) -> rtkd_core::endpoint::PublicB
         .unwrap(),
     )
     .unwrap();
-    rtkd_core::endpoint::PublicBootstrap { identity, anchor }
+    (
+        rtkd_core::endpoint::PublicBootstrap { identity, anchor },
+        keys,
+    )
 }
