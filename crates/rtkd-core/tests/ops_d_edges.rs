@@ -425,6 +425,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
     outcome(
         daemon
             .call::<ops::BridgeConfirm>(&ConfirmRequest {
+                secret_grants: Vec::new(),
                 proposal: rtk_types::ProposalId::from_bytes([103; 16]),
                 confirmation: None,
             })
