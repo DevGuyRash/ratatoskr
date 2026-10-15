@@ -263,6 +263,7 @@ impl OperationSpec {
                 | ControllerChange
                 | ControllerVeto
                 | ControllerRevert
+                | IdentityVeto
         ) {
             result.push(F::DurablyQueued);
         }
@@ -643,6 +644,7 @@ catalogue! {
     ControllerChange: "controller.change", 3, ControllerStatementRequest => Committed, Identity, false, "Propose or commit a threshold-verified controller-set change.";
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
+    IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
     LinkCreate: "link.create", 2, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
     LinkGet: "link.get", 2, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 2, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
@@ -703,14 +705,14 @@ catalogue! {
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
     Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
-    Enroll: "enroll", 2, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment with separated secret-material handling.";
+    Enroll: "enroll", 3, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment and link a new device out of band, with separated secret-material handling.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
-    DeviceRotate: "device.rotate", 2, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
+    DeviceRotate: "device.rotate", 3, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
-    KeyBind: "key.bind", 2, ControllerStatementRequest => Committed, Identity, false, "Bind an external key to a role through the required ceremony.";
-    KeyRevoke: "key.revoke", 2, KeyRequest => Committed, Identity, false, "Revoke a key in its exact authority scope.";
+    KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
+    KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
     Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";

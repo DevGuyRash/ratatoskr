@@ -2204,12 +2204,104 @@
         ],
         "type": "string"
       },
+      "EnrollLink": {
+        "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "On a device of the principal: the invitation to show the new device.",
+            "properties": {
+              "step": {
+                "const": "invite",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the new device: answer the invitation with this device's key. Compare the returned\ncode with the one the inviting device shows.",
+            "properties": {
+              "invitation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+              },
+              "step": {
+                "const": "offer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the inviting device: propose admitting the device that made the offer in a\ndevice-linking ceremony; once it is confirmed, the approval to carry back.",
+            "properties": {
+              "invitation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+              },
+              "offer": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+              },
+              "step": {
+                "const": "approve",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the new device: take on the identity the approval admits this device to.",
+            "properties": {
+              "approval": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+              },
+              "step": {
+                "const": "install",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "approval"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EnrollRequest": {
         "additionalProperties": false,
         "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
         "properties": {
           "display_name": {
             "type": "string"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnrollLink"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One step of linking a new device over a channel that does not pass through the broker."
           },
           "new_device": {
             "type": "boolean"
@@ -2244,6 +2336,24 @@
       "EnrollmentResult": {
         "description": "Public enrollment proposal, device and credential; secrets stay on the ceremony channel.",
         "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: LinkApproval, to carry back to the new device."
+          },
+          "code": {
+            "description": "The short authenticated string both devices show for the user to compare.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "credential": {
             "anyOf": [
               {
@@ -2258,12 +2368,40 @@
           "device": {
             "$ref": "#/components/schemas/DeviceId"
           },
+          "invitation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: LinkInvitation, to show the new device."
+          },
+          "offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+          },
           "proposal": {
-            "$ref": "#/components/schemas/ProposalId"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "proposal",
           "device"
         ],
         "type": "object"
@@ -3473,6 +3611,30 @@
         ],
         "type": "string"
       },
+      "IdentityVetoRequest": {
+        "additionalProperties": false,
+        "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+        "properties": {
+          "proposal": {
+            "$ref": "#/components/schemas/ProposalId"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+          }
+        },
+        "required": [
+          "proposal"
+        ],
+        "type": "object"
+      },
       "InboxPage": {
         "description": "Validated inbox items; a cursor does not grant authority.",
         "properties": {
@@ -3708,20 +3870,44 @@
         ],
         "type": "object"
       },
+      "KeyBindRequest": {
+        "additionalProperties": false,
+        "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+          },
+          "statement": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+          }
+        },
+        "required": [
+          "statement",
+          "evidence"
+        ],
+        "type": "object"
+      },
       "KeyRequest": {
         "additionalProperties": false,
-        "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+        "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
         "properties": {
           "key": {
             "$ref": "#/components/schemas/ControllerKeyId"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
           }
         },
         "required": [
           "principal",
-          "key"
+          "key",
+          "proof"
         ],
         "type": "object"
       },
@@ -22807,7 +22993,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.rotate/2"
+                          "const": "cli.json.device.rotate/3"
                         }
                       }
                     }
@@ -22832,7 +23018,7 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.rotate/2",
+        "x-rtk-json-capability": "cli.json.device.rotate/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -23255,7 +23441,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/2"
+                          "const": "cli.json.enroll/3"
                         }
                       }
                     }
@@ -23278,9 +23464,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare enrollment with separated secret-material handling.",
+        "summary": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/2",
+        "x-rtk-json-capability": "cli.json.enroll/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24942,6 +25128,159 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/identity.veto": {
+      "post": {
+        "operationId": "identity.veto",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityVetoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "identity.veto"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.identity.veto/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.identity.veto/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "durably-queued",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/inbox": {
       "post": {
         "operationId": "inbox",
@@ -26046,7 +26385,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ControllerStatementRequest"
+                "$ref": "#/components/schemas/KeyBindRequest"
               }
             }
           },
@@ -26131,7 +26470,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.bind/2"
+                          "const": "cli.json.key.bind/3"
                         }
                       }
                     }
@@ -26154,9 +26493,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Bind an external key to a role through the required ceremony.",
+        "summary": "Bind an external key to a role with its two-way attestation through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.bind/2",
+        "x-rtk-json-capability": "cli.json.key.bind/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -26427,7 +26766,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.revoke/2"
+                          "const": "cli.json.key.revoke/3"
                         }
                       }
                     }
@@ -26450,9 +26789,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Revoke a key in its exact authority scope.",
+        "summary": "Revoke an external key's role binding in its exact authority scope.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.revoke/2",
+        "x-rtk-json-capability": "cli.json.key.revoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

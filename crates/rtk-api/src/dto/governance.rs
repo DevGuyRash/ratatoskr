@@ -152,19 +152,74 @@ pub struct EnrollRequest {
     pub display_name: String,
     #[schemars(with = "Option<Via<OrgId>>")]
     pub org: Option<OrgId>,
+    /// One step of linking a new device over a channel that does not pass through the broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<EnrollLink>,
+}
+
+/// One step of an out-of-band device link (§4.3). Each artifact is shown on one device and
+/// carried to the other as a QR code or typed text, never through the broker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum EnrollLink {
+    /// On a device of the principal: the invitation to show the new device.
+    Invite,
+    /// On the new device: answer the invitation with this device's key. Compare the returned
+    /// code with the one the inviting device shows.
+    Offer {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+        )]
+        invitation: Rce<rtk_identity::LinkInvitation>,
+    },
+    /// On the inviting device: propose admitting the device that made the offer in a
+    /// device-linking ceremony; once it is confirmed, the approval to carry back.
+    Approve {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+        )]
+        invitation: Rce<rtk_identity::LinkInvitation>,
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+        )]
+        offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
+    },
+    /// On the new device: take on the identity the approval admits this device to.
+    Install {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+        )]
+        approval: Rce<rtk_identity::LinkApproval>,
+    },
 }
 
 /// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnrollmentResult {
-    #[schemars(with = "Via<ProposalId>")]
-    pub proposal: ProposalId,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     #[schemars(
         description = "Canonical RCE artifact: Signed<PrincipalCredential>. Signatures and authority are verified by the executor."
     )]
     pub credential: Option<Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Canonical RCE artifact: LinkInvitation, to show the new device.")]
+    pub invitation: Option<Rce<rtk_identity::LinkInvitation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+    )]
+    pub offer: Option<Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>>,
+    /// The short authenticated string both devices show for the user to compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: LinkApproval, to carry back to the new device."
+    )]
+    pub approval: Option<Rce<rtk_identity::LinkApproval>>,
 }
 
 /// Canonical signed device certificate.
@@ -333,13 +388,48 @@ pub enum NarrowDecision {
     Deny,
 }
 
-/// Reference an existing controller/public key; no raw signing or decryption operation exists.
+/// Revoke an external key's role binding with its authorization; no raw signing or decryption
+/// operation exists.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeyRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub key: ControllerKeyId,
+    #[schemars(
+        description = "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
+    )]
+    pub proof: Rce<rtk_identity::BindingRevocationProof>,
+}
+
+/// Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and
+/// both directions of the identity attestation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeyBindRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+    )]
+    pub statement: Rce<rtk_proto::SignedControllerStatement>,
+    #[schemars(
+        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+    )]
+    pub evidence: Rce<rtk_identity::BindingEvidence>,
+}
+
+/// Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityVetoRequest {
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+    /// A veto by the principal's recovery signer, signed on a native recovery client; without
+    /// it, this device vetoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+    )]
+    pub recovery: Option<Rce<rtk_proto::Signed<rtk_identity::RecoveryControllerVeto>>>,
 }
 
 /// Public key material and its declared roles, never private material.

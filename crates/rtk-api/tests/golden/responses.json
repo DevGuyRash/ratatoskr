@@ -685,7 +685,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.device.rotate/2"
+    "schema": "cli.json.device.rotate/3"
   },
   "directory.search": {
     "operation": "directory.search",
@@ -730,7 +730,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/2"
+    "schema": "cli.json.enroll/3"
   },
   "evidence": {
     "operation": "evidence",
@@ -7067,6 +7067,17 @@
     },
     "schema": "cli.json.handle.resolve/3"
   },
+  "identity.veto": {
+    "operation": "identity.veto",
+    "reply": {
+      "result": {
+        "generation": 3,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.identity.veto/1"
+  },
   "inbox": {
     "operation": "inbox",
     "reply": {
@@ -7225,7 +7236,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.key.bind/2"
+    "schema": "cli.json.key.bind/3"
   },
   "key.list": {
     "operation": "key.list",
@@ -7255,7 +7266,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.key.revoke/2"
+    "schema": "cli.json.key.revoke/3"
   },
   "link.create": {
     "operation": "link.create",

@@ -12504,6 +12504,76 @@
     }
   },
   {
+    "name": "identity_veto",
+    "description": "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.",
+    "inputSchema": {
+      "$defs": {
+        "IdentityVetoRequest": {
+          "additionalProperties": false,
+          "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+          "properties": {
+            "proposal": {
+              "$ref": "#/$defs/ProposalId"
+            },
+            "recovery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalId": {
+          "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.identity.veto/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+      "properties": {
+        "proposal": {
+          "$ref": "#/$defs/ProposalId"
+        },
+        "recovery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+        }
+      },
+      "required": [
+        "proposal"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "link_create",
     "description": "Create a declared link with an explicit level, verb and expiry.",
     "inputSchema": {
@@ -18782,15 +18852,107 @@
   },
   {
     "name": "enroll",
-    "description": "Prepare enrollment with separated secret-material handling.",
+    "description": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
     "inputSchema": {
       "$defs": {
+        "EnrollLink": {
+          "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "On a device of the principal: the invitation to show the new device.",
+              "properties": {
+                "step": {
+                  "const": "invite",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the new device: answer the invitation with this device's key. Compare the returned\ncode with the one the inviting device shows.",
+              "properties": {
+                "invitation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+                },
+                "step": {
+                  "const": "offer",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "invitation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the inviting device: propose admitting the device that made the offer in a\ndevice-linking ceremony; once it is confirmed, the approval to carry back.",
+              "properties": {
+                "invitation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+                },
+                "offer": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+                },
+                "step": {
+                  "const": "approve",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "invitation",
+                "offer"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the new device: take on the identity the approval admits this device to.",
+              "properties": {
+                "approval": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+                },
+                "step": {
+                  "const": "install",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "approval"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "EnrollRequest": {
           "additionalProperties": false,
           "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
           "properties": {
             "display_name": {
               "type": "string"
+            },
+            "link": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnrollLink"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "One step of linking a new device over a channel that does not pass through the broker."
             },
             "new_device": {
               "type": "boolean"
@@ -18829,15 +18991,33 @@
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/2:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
       "properties": {
         "display_name": {
           "type": "string"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnrollLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One step of linking a new device over a channel that does not pass through the broker."
         },
         "new_device": {
           "type": "boolean"
@@ -19043,7 +19223,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.rotate/2:request",
+      "$id": "urn:ratatoskr:cli.json.device.rotate/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -19128,20 +19308,25 @@
   },
   {
     "name": "key_bind",
-    "description": "Bind an external key to a role through the required ceremony.",
+    "description": "Bind an external key to a role with its two-way attestation through the required ceremony.",
     "inputSchema": {
       "$defs": {
-        "ControllerStatementRequest": {
+        "KeyBindRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
           "properties": {
+            "evidence": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+            },
             "statement": {
               "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
             }
           },
           "required": [
-            "statement"
+            "statement",
+            "evidence"
           ],
           "type": "object"
         },
@@ -19153,18 +19338,23 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.bind/2:request",
+      "$id": "urn:ratatoskr:cli.json.key.bind/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
       "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+        },
         "statement": {
           "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
         }
       },
       "required": [
-        "statement"
+        "statement",
+        "evidence"
       ],
       "type": "object"
     },
@@ -19174,7 +19364,7 @@
   },
   {
     "name": "key_revoke",
-    "description": "Revoke a key in its exact authority scope.",
+    "description": "Revoke an external key's role binding in its exact authority scope.",
     "inputSchema": {
       "$defs": {
         "ControllerKeyId": {
@@ -19184,41 +19374,58 @@
         },
         "KeyRequest": {
           "additionalProperties": false,
-          "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+          "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
           "properties": {
             "key": {
               "$ref": "#/$defs/ControllerKeyId"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "proof": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
             }
           },
           "required": [
             "principal",
-            "key"
+            "key",
+            "proof"
           ],
           "type": "object"
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.revoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.key.revoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+      "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
       "properties": {
         "key": {
           "$ref": "#/$defs/ControllerKeyId"
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "proof": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
         }
       },
       "required": [
         "principal",
-        "key"
+        "key",
+        "proof"
       ],
       "type": "object"
     },

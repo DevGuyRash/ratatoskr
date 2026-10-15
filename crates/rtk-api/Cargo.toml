@@ -14,6 +14,7 @@ rtk-ipc.workspace = true
 rtk-codec.workspace = true
 data-encoding.workspace = true
 rtk-proto.workspace = true
+rtk-identity.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-labels.workspace = true

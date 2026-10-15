@@ -441,6 +441,7 @@ fn governance_mutations_can_report_their_durable_queue_status() {
         ControllerChange,
         ControllerVeto,
         ControllerRevert,
+        IdentityVeto,
     ] {
         assert!(operation.spec().allows(&Outcome::DurablyQueued));
     }

@@ -5790,6 +5790,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rtk-codec",
  "rtk-delivery",
+ "rtk-identity",
  "rtk-ipc",
  "rtk-labels",
  "rtk-policy",
