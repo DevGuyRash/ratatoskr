@@ -567,6 +567,51 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_list_tracks_the_journaled_controller_set_instead_of_the_enrollment_snapshot() {
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody as Body};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let principal = f.members[0].principal();
+    let keys = |response: Response<Page<KeyView>>| api::completed(response).items;
+    let request = PrincipalPageRequest {
+        principal,
+        cursor: None,
+        limit: 10,
+    };
+    let before = keys(a.call::<ops::KeyList>(&request).await);
+    let removed = before[0].key;
+    let new_key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(881),
+        rtk_crypto::KeyClass::Controller,
+    );
+    let new_material = rtk_proto::KeyMaterial::ExternalEd25519(new_key.verifying_key());
+    let new_id: ControllerKeyId = new_material.id().unwrap().into();
+    let change = controller(
+        &f,
+        Body::ControllerChange {
+            base_version: 1,
+            proposed_at: f.members[0].endpoint().now(),
+            change: ControllerSetChange::ReplaceKey {
+                old: removed.into(),
+                new: new_material,
+            },
+        },
+        true,
+    );
+    // Both keys meet the change threshold: the journaled change is in force at once.
+    reported(
+        a.call::<ops::ControllerChange>(&statement(&change)).await,
+        Outcome::DurablyQueued,
+    );
+    let after = keys(a.call::<ops::KeyList>(&request).await);
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|key| key.key == new_id));
+    assert!(!after.iter().any(|key| key.key == removed));
+    a.close().await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_controller_mutations_require_signed_controller_authority() {
     use rtk_proto::ControllerStatementBody as Body;
     let f = Fixture::new().await;

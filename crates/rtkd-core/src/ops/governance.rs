@@ -62,6 +62,14 @@ pub async fn dispatch(
             if input.principal != endpoint.principal() {
                 return crate::api::reported(operation, Outcome::NotVisible, None, None);
             }
+            // Learn of proposals and vetoes other devices journaled since the last round.
+            if let Ok(client) = endpoint.sequencer().await {
+                endpoint
+                    .endpoint()
+                    .sync_identity(&client)
+                    .await
+                    .map_err(domain)?;
+            }
             if !endpoint
                 .endpoint()
                 .controller_activity()
@@ -175,6 +183,21 @@ pub async fn dispatch(
             let confirmation = confirmation
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            let pending = endpoint
+                .endpoint()
+                .proposal(input.proposal)
+                .await
+                .map_err(domain)?;
+            if let rtk_sdk::TypedDecision::Identity(_) =
+                rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?
+            {
+                let answer =
+                    crate::identity::confirm(&endpoint, input.proposal, confirmation).await;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return answer;
+            }
             endpoint
                 .endpoint()
                 .approve_with_ceremony(input.proposal, confirmation)
@@ -363,32 +386,56 @@ pub async fn dispatch(
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
             }
-            let result = endpoint
-                .endpoint()
-                .apply_controller_statement(statement)
-                .await
-                .map_err(domain)?;
+            // Set changes, vetoes and high-risk statements are authority events of the
+            // principal's identity journal; routine statements apply at this endpoint, and only
+            // they can without the sequencer.
+            let result = match endpoint.sequencer().await {
+                Ok(client) => {
+                    endpoint
+                        .endpoint()
+                        .submit_controller_statement(&client, statement)
+                        .await
+                }
+                Err(_) => {
+                    endpoint
+                        .endpoint()
+                        .apply_controller_statement(statement)
+                        .await
+                }
+            }
+            .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
             match result {
                 rtk_sdk::ControllerWrite::Applied => {
-                    context
-                        .changes
-                        .send_modify(|value| *value = value.wrapping_add(1));
                     crate::api::reported(operation, Outcome::DurablyQueued, None, None)
                 }
                 rtk_sdk::ControllerWrite::Pending(change) => crate::api::reported(
                     operation,
                     Outcome::DurablyQueued,
-                    Some(rtk_types::ProposalId::from_bytes(
-                        change.digest[..16]
-                            .try_into()
-                            .map_err(|_| Error::malformed("controller proposal"))?,
-                    )),
-                    None,
+                    Some(rtk_sdk::proposal_id(&change.digest)),
+                    Some("PRD §12.9: the change takes effect after an unvetoed objection window"),
                 ),
                 rtk_sdk::ControllerWrite::Vetoed => {
                     crate::api::reported(operation, Outcome::PolicyDenied, None, None)
                 }
+                rtk_sdk::ControllerWrite::Contested => crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(
+                        "PRD §12.9: contested controller change; only the identity authority's re-identification resolves it",
+                    ),
+                ),
             }
+        }
+        (OperationId::IdentityVeto, Request::IdentityVeto(input)) => {
+            let answer = crate::identity::veto(&endpoint, input.proposal, input.recovery).await;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            answer
         }
         _ => unavailable(operation, "governance operation mismatch"),
     }

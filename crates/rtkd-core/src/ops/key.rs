@@ -23,22 +23,32 @@ pub async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
+            let evidence = input
+                .evidence
+                .decode()
+                .map_err(|_| Error::malformed("binding evidence"))?;
             super::device::prepare(
                 operation,
                 endpoint,
                 IdentityDecision::BindKey {
                     statement: Box::new(statement),
+                    evidence,
                 },
             )
             .await
         }
         (OperationId::KeyRevoke, Request::KeyRevoke(input)) => {
+            let proof = input
+                .proof
+                .decode()
+                .map_err(|_| Error::malformed("binding revocation proof"))?;
             super::device::prepare(
                 operation,
                 endpoint,
                 IdentityDecision::RevokeKey {
                     principal: input.principal,
                     key: input.key.into(),
+                    proof,
                 },
             )
             .await

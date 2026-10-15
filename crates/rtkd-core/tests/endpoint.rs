@@ -63,6 +63,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
                 principal: None,
                 display_name: "remote owner regression".into(),
                 org: Some(bootstrap.anchor.org),
+                link: None,
             })
             .await,
     );

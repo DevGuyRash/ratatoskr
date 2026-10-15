@@ -371,6 +371,7 @@ pub async fn dispatch_with_caller(
         | ControllerChange
         | ControllerVeto
         | ControllerRevert
+        | IdentityVeto
         | Approve
         | Confirm
         | ProposalGet
