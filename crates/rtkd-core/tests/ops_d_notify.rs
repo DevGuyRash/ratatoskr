@@ -103,15 +103,17 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         vec![registration.clone()]
     );
     let inventory = runtime.endpoint().gateway_inventories(space).await.unwrap();
-    assert!(
-        inventory
-            .iter()
-            .flat_map(|entry| &entry.declaration.statement.destinations)
-            .any(|destination| matches!(
+    let destination = inventory
+        .iter()
+        .flat_map(|entry| &entry.declaration.statement.destinations)
+        .find(|destination| {
+            matches!(
                 destination.kind,
                 rtk_labels::inventory::DestinationKind::Notify { .. }
-            ))
-    );
+            )
+        })
+        .expect("notify destination must be declared");
+    assert_eq!(destination.name, "Email");
     completed(
         api.call::<ops::NotifyRemove>(&RegistrationRequest {
             registration: registration.registration,

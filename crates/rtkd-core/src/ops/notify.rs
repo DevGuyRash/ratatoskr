@@ -461,6 +461,7 @@ mod enabled {
                     },
                 },
                 credential: Some(credential),
+                destination_name: platform.display_name().into(),
                 namespace: format!("notify-{id}"),
                 target: owner.to_string(),
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
