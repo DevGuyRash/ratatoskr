@@ -108,6 +108,7 @@ mod handoff;
 mod identity_bindings;
 mod identity_confirm;
 mod identity_journal;
+mod identity_kt;
 mod identity_link;
 mod introduction;
 mod join;
