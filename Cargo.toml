@@ -139,7 +139,7 @@ deadpool-postgres = { version = "0.14", default-features = false, features = ["r
 # WASM.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch", "deterministic"] }
 wasmi_core = { version = "2", default-features = false, features = ["std"] }
-wasmtime = { version = "49", default-features = false, features = ["runtime", "cranelift", "std"] }
+wasmtime = { version = "49.0.3", default-features = false, features = ["runtime", "cranelift", "std"] }
 wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
 wat = { version = "1", default-features = false }
 # Source inspection for workspace tooling.
