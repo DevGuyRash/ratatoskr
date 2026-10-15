@@ -428,6 +428,11 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }
+            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+                if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
+                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
+                }
+            }
             crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
                 if let Err(error) = crate::trust::receive(ctx, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");

@@ -105,6 +105,12 @@ pub(crate) mod kind {
     pub const CONSENT_HISTORY: &str = "consent-history";
     /// Suspect statements whose consent effect was reverted, by digest.
     pub const SUSPECT_REVERTED: &str = "suspect-reverted";
+    /// Link invitations this device issued and has not completed, by invitation digest.
+    pub const LINK_INVITATION: &str = "link-invitation";
+    /// Link invitations this device answered with an offer, by invitation digest.
+    pub const LINK_ANSWERED: &str = "link-answered";
+    /// Completed link approvals, by the digest of the offer they answer.
+    pub const LINK_APPROVAL: &str = "link-approval";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.

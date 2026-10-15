@@ -11,12 +11,12 @@
 //! here; its `compromised-since` time makes statements signed by the key after it suspect.
 
 use rtk_identity::{
-    AttestationSignature, BindingRevocation, ExternalRoleBinding, IdentityAttestation,
-    IdentityState, StatementState,
+    BindingEvidence, BindingRevocation, BindingRevocationProof, ExternalRoleBinding,
+    IdentityAttestation, IdentityState, StatementState,
 };
 use rtk_proto::{
-    ConsentManifest, ControllerKeyId, ControllerSet, ControllerSignature, ControllerStatementBody,
-    KeyMaterial, SignedControllerStatement,
+    ConsentManifest, ControllerKeyId, ControllerSet, ControllerStatementBody, KeyMaterial,
+    SignedControllerStatement,
 };
 use rtk_types::{Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -24,49 +24,6 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::Ctx;
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
-
-/// The attestation evidence a role binding is installed from (§4.11): the controller's and the
-/// external key's signatures over the two directions of the identity attestation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BindingEvidence {
-    /// The controller direction: "key K belongs to me".
-    pub controller_signature: AttestationSignature,
-    /// The external key's direction: "I belong to principal P".
-    pub external_signature: AttestationSignature,
-    /// The armored OpenPGP certificate of an OpenPGP key.
-    pub openpgp_certificate: Option<String>,
-    /// The external key's own expiry, when it declares one.
-    pub external_key_expiry: Option<Timestamp>,
-}
-
-/// How a binding revocation is authorized (§4.11).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
-pub enum BindingRevocationProof {
-    /// Signed by the controller set at its change threshold.
-    Controllers {
-        /// The revocation.
-        statement: BindingRevocation,
-        /// The controller signatures.
-        signatures: Vec<(ControllerKeyId, ControllerSignature)>,
-    },
-    /// Signed by a device of the principal and its recovery signer.
-    DeviceAndRecovery {
-        /// The revocation.
-        statement: BindingRevocation,
-        /// The device's signature.
-        device_signature: rtk_crypto::Signature,
-        /// The recovery signer's signature.
-        recovery_signature: rtk_crypto::Signature,
-    },
-    /// A self-authenticating OpenPGP revocation signature over the bound key.
-    OpenPgp {
-        /// The bound key's certificate.
-        certificate: String,
-        /// The armored revocation signature.
-        revocation: String,
-    },
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RevocationRecord {
@@ -134,12 +91,20 @@ fn rebuild(
             None,
         )?,
         KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. } => {
+            #[cfg(feature = "openpgp")]
             let certificate = evidence
                 .openpgp_certificate
                 .as_deref()
                 .map(rtk_identity::OpenPgpCert::from_armored)
                 .transpose()
                 .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+            // Without the OpenPGP verifier a certificate cannot be checked (§22.8).
+            #[cfg(not(feature = "openpgp"))]
+            let certificate: Option<rtk_identity::OpenPgpCert> = match evidence.openpgp_certificate
+            {
+                Some(_) => return Err(Outcome::CapabilityAbsent.into()),
+                None => None,
+            };
             let openpgp = match (&certificate, &binding.key) {
                 (Some(certificate), KeyMaterial::OpenPgp { fingerprint, .. }) => {
                     Some((certificate, fingerprint.as_slice()))
@@ -325,6 +290,11 @@ pub(crate) fn install_authorized(
     ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
     tracing::info!(target: "rtk_sdk", "external-key role binding installed");
     Ok(())
+}
+
+/// Whether `key` holds an installed role binding of this principal.
+pub(crate) fn is_bound(ctx: &Ctx<'_>, key: ControllerKeyId) -> Result<bool> {
+    Ok(find(ctx, key)?.is_some())
 }
 
 /// The installed binding of `key`, with its stored record.
