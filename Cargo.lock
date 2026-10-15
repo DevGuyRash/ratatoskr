@@ -6351,6 +6351,7 @@ dependencies = [
  "rtk-proto",
  "rtk-types",
  "serde",
+ "serde_bytes",
  "thiserror 2.0.21",
  "unicode-security",
  "zeroize",

@@ -18,6 +18,7 @@ rtk-codec.workspace = true
 rtk-crypto = { workspace = true, features = ["sshsig"] }
 rtk-proto.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 precis-profiles.workspace = true

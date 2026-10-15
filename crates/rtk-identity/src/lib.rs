@@ -69,9 +69,11 @@ pub use core::{
     verify_principal_credential,
 };
 pub use enrollment::{
-    DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
-    EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan, TicketIssuer,
-    prepare_human_enrollment, validate_device_link,
+    DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode,
+    EnrollmentProof, EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan,
+    LinkApproval, LinkInvitation, LinkOffer, TicketClaim, TicketGrant, TicketIssuer,
+    link_comparison, link_transcript, prepare_human_enrollment, validate_device_link,
+    verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
@@ -136,6 +138,7 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
+            crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,
             crate::external::DEVICE_BINDING_REVOCATION,
             crate::external::RECOVERY_BINDING_REVOCATION,

@@ -81,6 +81,142 @@ impl EnrollmentToken {
     fn digest(&self) -> [u8; 32] {
         rtk_crypto::sha256(&self.0)
     }
+
+    /// Take the bearer bytes a [`TicketGrant`] or [`TicketClaim`] carried.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
+        if bytes.len() != 32 {
+            return Err(IdentityError::TicketNotUsable);
+        }
+        Ok(Self(Zeroizing::new(bytes.to_vec())))
+    }
+
+    /// The bearer bytes, for the separate channel a ticket travels on. Whoever holds them can
+    /// redeem the ticket once.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// An issued enrollment ticket and its bearer token, as handed to the enrolling party over a
+/// channel separate from the broker (§4.2). Deliberately not `Debug`.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketGrant {
+    /// The ticket's public metadata.
+    pub ticket: EnrollmentTicket,
+    /// The bearer token.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+}
+
+/// What the enrolling party carries back to the issuer: the ticket's ID and bearer token and a
+/// proof of possession of its locally generated device key (§4.2). Deliberately not `Debug`.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketClaim {
+    /// The ticket redeemed.
+    pub ticket: EnrollmentTicketId,
+    /// The bearer token.
+    #[serde(with = "serde_bytes")]
+    pub token: Vec<u8>,
+    /// The proof of possession.
+    pub proof: EnrollmentProof,
+}
+
+/// The class a new device signs its link offer under, proving possession of its key.
+pub const DEVICE_LINK_OFFER: StatementClass =
+    StatementClass::new("ratatoskr.identity.device-link-offer", KeyClass::Device);
+
+/// What an existing device shows a new device to start linking it, over a channel that does not
+/// pass through the broker: a QR code or a typed string (§4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkInvitation {
+    /// The principal the new device joins.
+    pub principal: PrincipalId,
+    /// Its org.
+    pub org: OrgId,
+    /// The device that will approve.
+    pub approving_device: DeviceId,
+    /// Its current key.
+    pub approving_key: VerifyingKey,
+    /// Fresh randomness binding this exchange.
+    pub nonce: [u8; 32],
+    /// When the invitation lapses.
+    pub expires: Timestamp,
+}
+
+impl LinkInvitation {
+    /// The digest a link offer names.
+    pub fn digest(&self) -> Result<[u8; 32], IdentityError> {
+        rtk_proto::tagged_digest("ratatoskr.identity.link-invitation", self)
+            .map_err(|_| IdentityError::Invalid("link invitation"))
+    }
+}
+
+/// The new device's answer to a [`LinkInvitation`], signed by its locally generated key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkOffer {
+    /// The invitation's digest.
+    pub invitation: [u8; 32],
+    /// The new device.
+    pub device: DeviceId,
+    /// Its locally generated key.
+    pub device_key: VerifyingKey,
+    /// Fresh randomness of the new device.
+    pub nonce: [u8; 32],
+}
+
+impl Statement for LinkOffer {
+    fn statement_class(&self) -> StatementClass {
+        DEVICE_LINK_OFFER
+    }
+}
+
+/// The short authenticated string both devices show for the user to compare (§4.3): it binds
+/// both keys and both devices' randomness, so a substituted key on either side changes it.
+pub fn link_comparison(invitation: &LinkInvitation, offer: &LinkOffer) -> String {
+    link_sas(
+        &invitation.approving_key,
+        &offer.device_key,
+        &link_transcript(invitation, offer),
+    )
+}
+
+/// The transcript a link ceremony's [`DeviceLinkRequest`] carries.
+pub fn link_transcript(invitation: &LinkInvitation, offer: &LinkOffer) -> Vec<u8> {
+    [invitation.nonce.as_slice(), &offer.nonce].concat()
+}
+
+/// A verified link offer: the invitation it answers, still unexpired, and its proof of
+/// possession.
+pub fn verify_link_offer(
+    invitation: &LinkInvitation,
+    offer: &Signed<LinkOffer>,
+    now: Timestamp,
+) -> Result<(), IdentityError> {
+    if now >= invitation.expires || offer.statement.invitation != invitation.digest()? {
+        return Err(IdentityError::TicketNotUsable);
+    }
+    offer
+        .verify(&offer.statement.device_key)
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    Ok(())
+}
+
+/// The approving side's completed admission (or a ticket's redemption), carried back to the new
+/// device: its certificate and who signed it, the principal's credential, and the principal's
+/// public identity facts in the endpoint library's encoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkApproval {
+    /// The new device's certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The key that signed it.
+    pub certificate_signer: VerifyingKey,
+    /// The principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The identity-authority certificate that issued the credential.
+    pub authority: crate::org::IdentityAuthorityKeyCertificate,
+    /// The principal's public facts: device-set chain, recovery binding and removals.
+    #[serde(with = "serde_bytes")]
+    pub facts: Vec<u8>,
 }
 
 /// The value signed by a newly generated device key to prove possession.
@@ -418,12 +554,12 @@ impl LinkApproved {
     }
 }
 
-fn link_sas(request: &DeviceLinkRequest) -> String {
-    let mut input = Vec::with_capacity(64 + request.transcript.len());
+fn link_sas(approving_key: &VerifyingKey, new_key: &VerifyingKey, transcript: &[u8]) -> String {
+    let mut input = Vec::with_capacity(64 + transcript.len());
     input.extend_from_slice(b"ratatoskr.device-link.sas\0");
-    input.extend_from_slice(&request.approving_key.to_bytes());
-    input.extend_from_slice(&request.new_key.to_bytes());
-    input.extend_from_slice(&request.transcript);
+    input.extend_from_slice(&approving_key.to_bytes());
+    input.extend_from_slice(&new_key.to_bytes());
+    input.extend_from_slice(transcript);
     let digest = rtk_crypto::sha256(&input);
     digest[..8]
         .iter()
@@ -462,7 +598,12 @@ pub fn validate_device_link(
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered
         || request.presented_sas.is_empty()
-        || request.presented_sas != link_sas(request)
+        || request.presented_sas
+            != link_sas(
+                &request.approving_key,
+                &request.new_key,
+                &request.transcript,
+            )
     {
         return Err(IdentityError::NotAdmitted);
     }
