@@ -21,7 +21,8 @@ pub struct Fixture {
     pub up: UpResult,
     pub binary: std::path::PathBuf,
     pub keys: devices::Keys,
-    /// The separately enrolled confirming device.
+    /// The importing (daemon) device and the separately enrolled confirming device.
+    pub importing: DeviceId,
     pub confirming: DeviceId,
 }
 impl Fixture {
@@ -41,6 +42,7 @@ impl Fixture {
         .identity
         .certificate
         .statement;
+        let importing = bootstrap.identity.certificate.statement.device;
         let confirming = cert.device;
         let entry = rtk_kt::KtEntry {
             principal: bootstrap.identity.credential.statement.principal_id,
@@ -131,6 +133,7 @@ impl Fixture {
             up,
             binary,
             keys,
+            importing,
             confirming,
         }
     }

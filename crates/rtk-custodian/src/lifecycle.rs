@@ -91,7 +91,8 @@ impl Custodian {
         Ok(handles)
     }
     /// Revoke: this custodian performs no further use (within the revocation feed's bound
-    /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed.
+    /// elsewhere). Refusing every later use is the effect; nothing is un-disclosed. An import
+    /// still waiting for its activation is discarded, so no ceremony can make it usable.
     pub async fn revoke(&self, handle: SecretHandleId) -> Result<()> {
         self.lifecycle(handle, LedgerEvent::Revocation).await
     }
@@ -105,9 +106,31 @@ impl Custodian {
         let now = self.now();
         let keys = &self.inner.keys;
         self.transact(|txn, _| {
-            let record = txn
-                .handle_mut(&handle)
-                .ok_or_else(|| Error::new(Outcome::NotFound, "unknown handle"))?;
+            let Some(record) = txn.handle_mut(&handle) else {
+                // The staged value of a pending import is its only envelope here.
+                if txn.pending(&handle).is_none() {
+                    return Err(Error::new(Outcome::NotFound, "unknown handle"));
+                }
+                txn.remove_pending(handle);
+                txn.record(
+                    keys,
+                    UseLedgerEntry {
+                        seq: 0,
+                        use_class: None,
+                        handle,
+                        event: event.clone(),
+                        use_name: String::new(),
+                        destination: String::new(),
+                        stamp: None,
+                        at: now,
+                        outcome: None,
+                        reveal_equivalent: false,
+                        echo_detected: false,
+                        attempt: None,
+                    },
+                )?;
+                return Ok(());
+            };
             match event {
                 LedgerEvent::Burn => {
                     record.state.burn();

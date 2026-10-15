@@ -162,7 +162,14 @@ async fn run_secret(backend: common::Backend) {
     let accepted = completed(accepted);
     assert_eq!(accepted.generation, Generation(1));
     assert!(accepted.seq.0 > 0);
-
+    // A completed activation cannot be confirmed again.
+    assert_eq!(
+        confirm_refusal(&fixture, &confirmation).await,
+        (
+            Outcome::PolicyDenied,
+            Some("activation already completed".into())
+        )
+    );
     secret::scan_endpoint(&scanner, endpoint_pid);
     // A burn in one of the caller's spaces is ordinary authority-feed content: every later
     // secret use still refreshes its authority from the feed (§8.5, §7.11).
@@ -312,37 +319,188 @@ async fn confirm_refusal(
     }
 }
 
-/// Activation guards (§20.1, §7.11 CI-3′ and D4), each reached by an input that is valid in
+/// Every activation guard (§20.1, §7.11 CI-3′ and D4) is reached by an input that is valid in
 /// every other respect, so each assertion fails if its own guard is removed.
 #[cfg(target_os = "linux")]
 async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Proposal) {
     use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest};
     use rtk_types::*;
+    use secret::Fixture;
     let grants = fixture.grants(proposal);
+    let digest = rtkd_core::ops::secret::render_activation(proposal, &grants)
+        .unwrap()
+        .1;
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    // A separate-device confirmation of the activation alone does not attest the grants: a
-    // controller key reachable on this CC-3 host is not a separated decision.
-    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
-    let activation_only = RenderedDigest(
-        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
-    );
-    let unattested = secret::Fixture::crafted(
-        proposal,
-        &fixture.keys.confirming_device,
-        fixture.confirming,
-        activation_only,
+    let keys = &fixture.keys;
+    let confirmed = |key, device, rendered, channel, decision, at, grants: &[_]| {
+        Fixture::crafted(
+            proposal, key, device, rendered, channel, decision, at, grants,
+        )
+    };
+    // The importing device cannot confirm its own import, even with everything else right.
+    let own = confirmed(
+        &keys.importing_device,
+        fixture.importing,
+        digest,
         CeremonyChannel::SeparateDevice,
         CeremonyDecision::Confirm,
         now,
         &grants,
     );
     assert_eq!(
-        confirm_refusal(fixture, &unattested).await,
+        confirm_refusal(fixture, &own).await.0,
+        Outcome::SeparationRequired
+    );
+    // A device outside the principal's authenticated device set confirms nothing.
+    let stranger = confirmed(
+        &keys.confirming_device,
+        DeviceId::from_bytes([77; 16]),
+        digest,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &grants,
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &stranger).await.0,
+        Outcome::NotAdmitted
+    );
+    // A separate-device confirmation of the activation alone does not attest the grants: a
+    // controller key reachable on this CC-3 host is not a separated decision.
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let activation_only = RenderedDigest(
+        rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
+    );
+    let evidence = Some("creator controller grant evidence".to_owned());
+    for (rendered, channel) in [
+        (activation_only, CeremonyChannel::SeparateDevice),
+        (RenderedDigest([9; 32]), CeremonyChannel::SeparateDevice),
+        (digest, CeremonyChannel::HardwareAuthenticator),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            rendered,
+            channel,
+            CeremonyDecision::Confirm,
+            now,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await,
+            (Outcome::CeremonyRequired, evidence.clone())
+        );
+    }
+    // A declined decision, or one dated before the proposal existed, binds nothing.
+    let binding = Some("secret activation binding".to_owned());
+    for (decision, at) in [
+        (CeremonyDecision::Decline, now),
+        (
+            CeremonyDecision::Confirm,
+            Timestamp::from_millis(proposal.created_at.as_millis() - 1),
+        ),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            digest,
+            CeremonyChannel::SeparateDevice,
+            decision,
+            at,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await,
+            (Outcome::CeremonyRequired, binding.clone())
+        );
+    }
+    // Activating a pass-through use needs the creator controller's grant for it.
+    let ungranted = confirmed(
+        &keys.confirming_device,
+        fixture.confirming,
+        rtkd_core::ops::secret::render_activation(proposal, &[])
+            .unwrap()
+            .1,
+        CeremonyChannel::SeparateDevice,
+        CeremonyDecision::Confirm,
+        now,
+        &[],
+    );
+    assert_eq!(
+        confirm_refusal(fixture, &ungranted).await,
         (
             Outcome::CeremonyRequired,
-            Some("creator controller grant evidence".into())
+            Some("creator pass-through grant is required for each use".into())
         )
     );
+}
+
+/// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
+/// first; this build's brokers supply no secret-revocation authority service, so publishing to
+/// the authority journal is refused and reported as that refusal.
+#[cfg(target_os = "linux")]
+async fn revoke_then_run(backend: common::Backend) {
+    use rtk_types::*;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let use_once = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"";
+    let once = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        use_once,
+        "tool",
+        &pinned,
+    ];
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(status.success(), "use before revocation: {response}");
+    assert_eq!(fixture.api.authorized(), 1);
+    let revoked = fixture
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await;
+    assert!(
+        matches!(
+            &revoked.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason == "broker secret-revocation authority service"
+        ),
+        "revoke: {:?}",
+        revoked.reply
+    );
+    let (status, response) = fixture.daemon.cli(&once, None).await;
+    assert!(!status.success());
+    assert_eq!(
+        response["reply"]["outcome"], "secret-use-denied",
+        "use after revocation: {response}"
+    );
+    assert_eq!(
+        fixture.api.authorized(),
+        1,
+        "a revoked secret is never used"
+    );
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_secret_stops_later_runs_sqlite() {
+    revoke_then_run(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_secret_stops_later_runs_postgres() {
+    revoke_then_run(common::Backend::Postgres).await;
 }
 
 #[cfg(target_os = "linux")]

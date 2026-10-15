@@ -1,18 +1,19 @@
 //! §7.11 handle-only execution. The sandbox owns confinement; the custodian owns credential
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, ops::DispatchContext};
-use rtk_api::{
-    OperationId,
-    dto::{RunRequest, SecretUseRequest},
-};
+use rtk_api::{OperationId, dto::RunRequest};
 use rtk_types::{CustodianClass, EnforcementClass, Outcome};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) async fn use_secret(
-    input: SecretUseRequest,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
+/// `secret.use` through the local API. S2 needs SC-1 or SC-2 and X1 or X2 on the path of use
+/// (§7.11, §12.6), and every caller this build can classify is SC-3: an agent running
+/// unconfined as the user gets SC-3 on a Linux user install (§17.5), the confined tool of
+/// `rtk run` cannot reach this API (its seccomp filter denies AF_UNIX) and uses its mount
+/// through the sidecar instead, and neither the system-install separation nor a remote
+/// custodian is assembled. The PRD's refusal is `unsupported-for-recipient`; a caller somehow
+/// classified otherwise gets `capability-absent`, never a use on an unbuilt construction.
+pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
     context.endpoint()?;
     if context.classes.custodian == CustodianClass::Sc3
         || context.classes.enforcement == EnforcementClass::X0
@@ -21,23 +22,15 @@ pub(crate) async fn use_secret(
             OperationId::SecretUse,
             Outcome::UnsupportedForRecipient,
             None,
-            None,
+            Some("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
         );
     }
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-    {
-        implementation::use_secret(input, context).await
-    }
-    #[cfg(not(all(target_os = "linux", feature = "egress-proxy")))]
-    {
-        let _ = input;
-        crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::CapabilityAbsent,
-            None,
-            None,
-        )
-    }
+    crate::api::reported(
+        OperationId::SecretUse,
+        Outcome::CapabilityAbsent,
+        None,
+        Some("local-API secret use needs a separated custodian construction this build lacks"),
+    )
 }
 
 pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
@@ -110,7 +103,6 @@ mod implementation {
 
     struct Binding {
         endpoint: rtk_sdk::Endpoint,
-        peer: crate::custody::CustodianPeer,
         state: PathBuf,
         record: crate::secret_state::Record,
         clause: UseClause,
@@ -224,7 +216,7 @@ mod implementation {
     }
     struct ProxyEffect<'a> {
         binding: &'a Binding,
-        proxy: Option<ProxyConnection>,
+        proxy: ProxyConnection,
         content: Option<Vec<u8>>,
         arguments: Vec<u8>,
         target: String,
@@ -264,33 +256,15 @@ mod implementation {
             {
                 Ok(call) => call,
                 Err(error) => {
-                    if let Some(proxy) = &self.proxy {
-                        self.decided.store(true, Ordering::SeqCst);
-                        let _ = proxy.refuse(error.outcome()).await;
-                    }
+                    self.decided.store(true, Ordering::SeqCst);
+                    let _ = self.proxy.refuse(error.outcome()).await;
                     *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some(error.outcome());
                     return CallResult::NotSent;
                 }
             };
-            let reply = match &self.proxy {
-                Some(proxy) => {
-                    self.decided.store(true, Ordering::SeqCst);
-                    proxy.authorize(call).await
-                }
-                None => self
-                    .binding
-                    .peer
-                    .gate(GateCall::Use(Box::new(call)))
-                    .await
-                    .and_then(|answer| match answer {
-                        GateAnswer::Use(answer) => Ok(answer),
-                        GateAnswer::Refused(outcome) => {
-                            Err(Error::refused(outcome, "custodian use"))
-                        }
-                        _ => Err(Error::malformed("custodian use reply")),
-                    }),
-            };
+            self.decided.store(true, Ordering::SeqCst);
+            let reply = self.proxy.authorize(call).await;
             let answer = match reply {
                 Ok(answer) => answer,
                 Err(_) => {
@@ -344,7 +318,7 @@ mod implementation {
         };
         let system = ProxyEffect {
             binding,
-            proxy: Some(proxy.clone()),
+            proxy: proxy.clone(),
             arguments: content.clone(),
             content: Some(content.clone()),
             target: request.origin,
@@ -480,195 +454,6 @@ mod implementation {
         }
     }
 
-    pub(super) async fn use_secret(
-        input: SecretUseRequest,
-        context: Arc<DispatchContext>,
-    ) -> Result<Value> {
-        let runtime = context.endpoint()?;
-        runtime
-            .sequencer()
-            .await?
-            .refresh_authority()
-            .await
-            .map_err(domain)?;
-        let endpoint = runtime.endpoint().clone();
-        let record = crate::secret_state::load(&context.state_dir, input.handle)?;
-        if record.space != input.space || input.deadline <= endpoint.now() {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "secret request scope or deadline",
-            ));
-        }
-        endpoint
-            .secret_gate_state(input.space, "secret:use".into())
-            .await
-            .map_err(domain)?;
-        if endpoint
-            .request_snapshot(input.space, input.request)
-            .await
-            .map_err(domain)?
-            .is_none()
-        {
-            return Err(Error::refused(
-                Outcome::NotFound,
-                "executing secret request",
-            ));
-        }
-        let clause = record
-            .policy
-            .clause(&input.use_name)
-            .map_err(domain)?
-            .clone();
-        let (parameters, content) = if matches!(clause.form, UseForm::Contained { .. }) {
-            let http: HttpUse = serde_json::from_value(input.args.clone())
-                .map_err(|_| Error::malformed("credential-free HTTP use"))?;
-            (BTreeMap::new(), Some(http.encode().map_err(domain)?))
-        } else {
-            let object = input
-                .args
-                .as_object()
-                .ok_or_else(|| Error::malformed("adapter parameters"))?;
-            let mut parameters = BTreeMap::new();
-            for (name, value) in object {
-                let parameter = match value {
-                    Value::String(value) => Parameter::Text(value.clone()),
-                    Value::Bool(value) => Parameter::Boolean(*value),
-                    Value::Number(value) => Parameter::Integer(
-                        value
-                            .as_i64()
-                            .ok_or_else(|| Error::malformed("adapter integer"))?,
-                    ),
-                    _ => return Err(Error::malformed("adapter parameter type")),
-                };
-                parameters.insert(name.clone(), parameter);
-            }
-            (parameters, None)
-        };
-        let peer = context
-            .custodian
-            .as_ref()
-            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?
-            .clone();
-        let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
-        let expires = input.deadline.min(record.policy.expires);
-        let (cell, attestation) = match peer
-            .gate(GateCall::RegisterCell {
-                kind: rtk_custodian::CellKind::Execution,
-                principal: runtime.principal(),
-                key: key.verifying_key(),
-                valid_until: expires,
-                need_bits: 0,
-            })
-            .await?
-        {
-            GateAnswer::Cell { cell, attestation } => (cell, attestation),
-            GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "secret use cell")),
-            _ => return Err(Error::malformed("secret use cell reply")),
-        };
-        let result = async {
-            let client = runtime.sequencer().await?;
-            let binding = Binding {
-                endpoint: endpoint.clone(),
-                peer: peer.clone(),
-                state: context.state_dir.clone(),
-                record,
-                clause: clause.clone(),
-                key,
-                attestation,
-                parameters,
-                enforcement: context.classes.enforcement,
-            };
-            let runner = EffectRunner::new(endpoint);
-            runner
-                .claim(
-                    &client,
-                    input.space,
-                    input.request,
-                    rtk_types::Generation(1),
-                )
-                .await
-                .map_err(domain)?;
-            let target = match &clause.destination {
-                Destination::Origin { origin, .. } => origin.clone(),
-                Destination::Executable { digest, .. } => hex(digest),
-            };
-            let system = ProxyEffect {
-                binding: &binding,
-                proxy: None,
-                content,
-                arguments: rtk_codec::to_vec(&input.args).map_err(domain)?,
-                target,
-                client: &client,
-                decided: AtomicBool::new(false),
-                refused: Mutex::new(None),
-            };
-            let outcome = runner
-                .run(&client, input.space, input.request, &system)
-                .await
-                .map_err(domain)?;
-            let response = match outcome {
-                rtk_sdk::EffectOutcome::Done { response, .. }
-                | rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => response,
-                rtk_sdk::EffectOutcome::OutcomeUnknown { reason } => {
-                    return crate::api::reported(
-                        OperationId::SecretUse,
-                        Outcome::OutcomeUnknown { reason },
-                        None,
-                        None,
-                    );
-                }
-                _ => {
-                    return Err(Error::refused(
-                        Outcome::OutcomeUnknown { reason: None },
-                        "secret effect recovery",
-                    ));
-                }
-            };
-            let answer: rtk_custodian::protocol::UseAnswer = rtk_codec::from_slice(&response.body)
-                .map_err(|_| Error::malformed("secret effect answer"))?;
-            match answer.result {
-                UseResult::Refused(outcome) => {
-                    crate::api::reported(OperationId::SecretUse, outcome, None, None)
-                }
-                UseResult::Done { output, .. } => {
-                    let output = if matches!(clause.form, UseForm::Contained { .. }) {
-                        let http: HttpOutput = rtk_codec::from_slice(&output)
-                            .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
-                        serde_json::to_value(http)
-                            .map_err(|_| Error::malformed("scrubbed HTTP output"))?
-                    } else {
-                        serde_json::from_slice(&output)
-                            .map_err(|_| Error::malformed("adapter projection"))?
-                    };
-                    let attempt = runner
-                        .attempts(input.space, input.request)
-                        .await
-                        .map_err(domain)?
-                        .last()
-                        .copied();
-                    crate::api::completed(
-                        OperationId::SecretUse,
-                        rtk_api::dto::SecretUseResult {
-                            handle: input.handle,
-                            output,
-                            use_class: clause.class,
-                            attempt,
-                            reveal_equivalent: clause.class == UseClass::Mediated(MraClass::Mra4),
-                        },
-                    )
-                }
-            }
-        }
-        .await;
-        let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
-        let value = result?;
-        match destroyed? {
-            GateAnswer::Done => Ok(value),
-            GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "secret use cell cleanup")),
-            _ => Err(Error::malformed("secret use cell cleanup")),
-        }
-    }
-
     pub(super) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
         let endpoint = context.endpoint()?;
         if input.secrets.len() != 1 || input.command.is_empty() {
@@ -783,7 +568,7 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: None, twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), state: context.state_dir.clone(), record, clause, key, attestation, parameters: BTreeMap::new(), enforcement: report.x.class };
             let grant_call = binding.call(run_id, UseEffect::Internal, None).await?;
             match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                 GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,

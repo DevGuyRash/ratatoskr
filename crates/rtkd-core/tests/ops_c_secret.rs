@@ -173,17 +173,33 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
     let principal = endpoint.principal();
     let device = endpoint.device();
     drop(endpoint);
+    let space = SpaceId::from_bytes([18; 16]);
+    let (handle, expires) = seed(state, principal, device, space).await;
+    (handle, expires, space)
+}
 
+/// A generated handle for `principal`'s custodian in `space`, created while no daemon runs.
+async fn seed(
+    state: &Path,
+    principal: PrincipalId,
+    device: DeviceId,
+    space: SpaceId,
+) -> (SecretHandleId, Timestamp) {
     let directory = state.join("custodian");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     let machine = MachineId::detect().unwrap();
     let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let keys = FileKeyStore::create(
-        &directory.join("keys.rce"),
-        Unlock::MachineKey(&machine_key),
-        Default::default(),
-        &machine,
-    )
+    let file = directory.join("keys.rce");
+    let keys = if file.exists() {
+        FileKeyStore::open(&file, Unlock::MachineKey(&machine_key), &machine)
+    } else {
+        FileKeyStore::create(
+            &file,
+            Unlock::MachineKey(&machine_key),
+            Default::default(),
+            &machine,
+        )
+    }
     .unwrap();
     let now = SystemClock.now();
     let custodian = Custodian::open(CustodianConfig {
@@ -314,7 +330,6 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
         source: ValueSource::Stdin,
         unconfined_same_user_agent: false,
     };
-    let space = SpaceId::from_bytes([18; 16]);
     let answer = custodian
         .generate(
             &creator,
@@ -357,7 +372,7 @@ async fn existing_handle(state: &Path) -> (SecretHandleId, Timestamp, SpaceId) {
         )
         .await
         .unwrap();
-    (handle, expires, space)
+    (handle, expires)
 }
 
 #[tokio::test]
@@ -445,11 +460,82 @@ async fn secret_list_uses_the_authenticated_principal_inventory() {
     daemon.stop().await;
 }
 
+/// `secret.list` returns the authenticated principal's handles only, and only those of the
+/// requested space when one is named.
 #[tokio::test]
-async fn secret_revoke_requires_the_broker_secret_authority_record() {
+async fn secret_list_filters_by_recipient_principal_and_space() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, _, _) = existing_handle(state.path()).await;
     let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    daemon.stop().await;
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    drop(endpoint);
+    let (own, _) = seed(state.path(), up.principal, device, up.solo.space).await;
+    let (elsewhere, _) = seed(
+        state.path(),
+        up.principal,
+        device,
+        SpaceId::from_bytes([18; 16]),
+    )
+    .await;
+    let (_, _) = seed(
+        state.path(),
+        PrincipalId::from_bytes([61; 16]),
+        DeviceId::from_bytes([62; 16]),
+        up.solo.space,
+    )
+    .await;
+    let daemon = Daemon::start(state.path()).await;
+    let list = |space| {
+        let client = &daemon.client;
+        async move {
+            let Reply::Completed { result } = client
+                .call::<ops::SecretList>(
+                    &PageRequest {
+                        space,
+                        cursor: None,
+                        limit: 10,
+                    },
+                    DEADLINE,
+                )
+                .await
+                .unwrap()
+                .reply
+            else {
+                panic!("inventory refused");
+            };
+            let mut handles: Vec<_> = result
+                .items
+                .iter()
+                .map(|item| item.handle.decode().unwrap().id())
+                .collect();
+            handles.sort();
+            handles
+        }
+    };
+    let mut expected = vec![own, elsewhere];
+    expected.sort();
+    assert_eq!(
+        list(None).await,
+        expected,
+        "another principal's handle is absent"
+    );
+    assert_eq!(list(Some(up.solo.space)).await, vec![own]);
+    daemon.stop().await;
+}
+
+/// Revocation reaches the creator's custodian before the authority journal: a pending import
+/// is discarded there, and the refusal of a broker with no secret-revocation authority service
+/// is reported as that refusal, never as a committed revocation.
+#[tokio::test]
+async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let handle = upload(&daemon, import_metadata(&up)).await;
     let response = daemon
         .client
         .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
@@ -459,39 +545,149 @@ async fn secret_revoke_requires_the_broker_secret_authority_record() {
         matches!(
             &response.reply,
             Reply::Reported {
-                outcome: Outcome::NotFound,
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
                 ..
-            }
+            } if reason == "broker secret-revocation authority service"
         ),
         "revoke response: {:?}",
         response.reply
     );
+    let unknown = daemon
+        .client
+        .call::<ops::SecretRevoke>(
+            &SecretRequest {
+                handle: SecretHandleId::from_bytes([42; 16]),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        unknown.reply,
+        Reply::Reported {
+            outcome: Outcome::NotFound,
+            ..
+        }
+    ));
     daemon.stop().await;
 }
 
+/// A reveal is refused by the creator's signed policy (`reveal: never`, the default) and for a
+/// recipient the policy does not name.
 #[tokio::test]
-async fn secret_reveal_requires_the_daemon_policy_record() {
+async fn secret_reveal_follows_the_signed_reveal_policy() {
     let state = tempfile::tempdir().unwrap();
-    let (handle, _, _) = existing_handle(state.path()).await;
     let daemon = Daemon::start(state.path()).await;
-    let recipient = PrincipalId::from_bytes([0; 16]);
-    let response = daemon
+    let up = up(&daemon).await;
+    let handle = upload(&daemon, import_metadata(&up)).await;
+    for recipient in [up.principal, PrincipalId::from_bytes([0; 16])] {
+        let response = daemon
+            .client
+            .call::<ops::SecretReveal>(&SecretRevealRequest { handle, recipient }, DEADLINE)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &response.reply,
+                Reply::Reported {
+                    outcome: Outcome::PolicyDenied,
+                    reason: Some(reason),
+                    ..
+                } if reason == "secret reveal policy"
+            ),
+            "reveal response: {:?}",
+            response.reply
+        );
+    }
+    daemon.stop().await;
+}
+
+async fn up(daemon: &Daemon) -> UpResult {
+    let Reply::Completed { result } = daemon
         .client
-        .call::<ops::SecretReveal>(&SecretRevealRequest { handle, recipient }, DEADLINE)
+        .call::<ops::Up>(
+            &UpRequest {
+                broker: None,
+                display_name: None,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("up");
+    };
+    result
+}
+
+/// Prepare an import through the daemon and stream its value straight to the custodian's
+/// ingest socket; the import is then pending its activation ceremony.
+async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleId {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let Reply::Completed { result: plan } = daemon
+        .client
+        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("import plan");
+    };
+    let token = zeroize::Zeroizing::new(
+        std::fs::read_to_string(Path::new(&plan.custodian_socket).with_extension("token")).unwrap(),
+    );
+    let stream = tokio::net::UnixStream::connect(&plan.custodian_socket)
         .await
         .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::NotFound,
-                ..
-            }
-        ),
-        "reveal response: {:?}",
-        response.reply
-    );
-    daemon.stop().await;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        connection.await.unwrap();
+    }));
+    let mut value = zeroize::Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(&mut *value);
+    let response = sender
+        .send_request(
+            http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/imports/{}", plan.request))
+                .header("host", "localhost")
+                .header("authorization", token.as_str())
+                .body(Full::new(bytes::Bytes::copy_from_slice(&*value)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(matches!(
+        serde_json::from_slice::<IngestAnswer>(&answer).unwrap(),
+        IngestAnswer::PendingActivation { .. }
+    ));
+    drop(sender);
+    drop(driver);
+    let Reply::Completed { result } = daemon
+        .client
+        .call::<ops::ProposalGet>(
+            &ProposalRequest {
+                proposal: plan.proposal.unwrap(),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("activation proposal");
+    };
+    let proposal = result.proposal.decode().unwrap();
+    rtk_codec::from_slice::<UsePolicy>(&proposal.decision)
+        .unwrap()
+        .handle
 }
 
 fn import_metadata(up: &UpResult) -> SecretMetadataInput {

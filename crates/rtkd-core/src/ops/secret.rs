@@ -86,9 +86,15 @@ pub async fn dispatch(
             }
         }
         Request::Run(input) => crate::secret_run::run(input, context).await,
-        Request::SecretUse(input) => crate::secret_run::use_secret(input, context).await,
-        Request::SecretRevoke(input) => revoke(input.handle, context).await,
-        Request::SecretReveal(input) => reveal(input, context).await,
+        Request::SecretUse(_) => crate::secret_run::use_secret(context).await,
+        Request::SecretRevoke(input) => match revoke(input.handle, context).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        },
+        Request::SecretReveal(input) => match reveal(input, context).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        },
         Request::SecretRelay(_) | Request::SecretReserve(_) | Request::SecretPolicy(_) => {
             context.endpoint()?;
             let reason = match operation {
@@ -992,6 +998,11 @@ fn grant_facts(
     }
 }
 
+/// Revoke a secret the caller created. Revocation only takes authority away, so the creator's
+/// own custodian stops first: from then on it performs no use of the handle, and a pending
+/// import can no longer be activated, even if the authority journal later refuses or is out of
+/// reach. The journal commit publishes the revocation to every other custodian (§7.11); its
+/// position is the reply, and its refusal is reported as such, never as a local-only success.
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let record = crate::secret_state::load(&context.state_dir, handle)?;
@@ -1008,6 +1019,16 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         .secret_gate_state(record.space, "secret:create".into())
         .await
         .map_err(domain)?;
+    match peer(&context)?
+        .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
+        .await?
+    {
+        rtk_custodian::protocol::GateAnswer::Done => {}
+        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
+            return crate::api::reported(OperationId::SecretRevoke, outcome, None, None);
+        }
+        _ => return Err(Error::malformed("custodian revocation reply")),
+    }
     let position = client
         .revoke_secret(record.space, handle)
         .await
@@ -1017,22 +1038,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
                 "broker secret-revocation authority service",
             )
         })?;
-    match peer(&context)?
-        .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
-        .await?
-    {
-        rtk_custodian::protocol::GateAnswer::Done => crate::api::completed(
-            OperationId::SecretRevoke,
-            rtk_api::dto::Committed {
-                generation: record.policy.generation,
-                seq: rtk_types::Seq(position),
-            },
-        ),
-        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
-            crate::api::reported(OperationId::SecretRevoke, outcome, None, None)
-        }
-        _ => Err(Error::malformed("custodian revocation reply")),
-    }
+    crate::api::completed(
+        OperationId::SecretRevoke,
+        rtk_api::dto::Committed {
+            generation: record.policy.generation,
+            seq: rtk_types::Seq(position),
+        },
+    )
 }
 
 async fn reveal(
