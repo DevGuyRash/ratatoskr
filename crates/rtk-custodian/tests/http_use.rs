@@ -9,7 +9,7 @@ use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer, TwinExchange, UseAnswe
 use rtk_custodian::{Custodian, LedgerEvent};
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
-use rtk_types::{AttemptId, EffectClass, Generation, MraClass, Outcome, SecretKind};
+use rtk_types::{AttemptId, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
