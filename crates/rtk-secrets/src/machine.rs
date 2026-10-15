@@ -917,12 +917,10 @@ impl UseState {
         if !input.share_authorized {
             return Err(Outcome::PolicyDenied.into());
         }
-        let relay = p
-            .relay
-            .as_ref()
-            .ok_or_else(|| Error::denied("not relayable"))?;
-        if !relay.targets.contains(input.target)
-            || p.depth >= relay.maximum_depth
+        if p.relay.is_none() {
+            return Err(Error::denied("not relayable"));
+        }
+        if !p.relayable_to(input.target)
             || child.depth
                 != p.depth
                     .checked_add(1)

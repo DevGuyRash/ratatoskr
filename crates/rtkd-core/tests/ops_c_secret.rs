@@ -603,6 +603,135 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
     daemon.stop().await;
 }
 
+/// Forms and budgets this daemon can never exercise are refused when the secret is created,
+/// with the PRD's outcome for an absent optional capability, and so are the operations that
+/// would need them.
+#[tokio::test]
+async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let mut sequenced = import_metadata(&up);
+    sequenced.policy.budget = SecretBudgetInput::Sequenced { uses: 2 };
+    let mut bound = import_metadata(&up);
+    bound.policy.bound_uses.push(BoundUseInput {
+        adapter: "acme-http".into(),
+        operation: "create_order".into(),
+        parameters: Default::default(),
+        charged: false,
+        twin: None,
+    });
+    let mut veiled = import_metadata(&up);
+    veiled.policy.veiled_uses.push(VeiledUseInput {
+        form: VeiledForm::Stdin {},
+        executable_digest: [7; 32],
+        arguments: Vec::new(),
+    });
+    for metadata in [sequenced, bound, veiled] {
+        let response = daemon
+            .client
+            .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                response.reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            ),
+            "secret.put: {:?}",
+            response.reply
+        );
+    }
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let reserve: SecretReserveRequest =
+        serde_json::from_value(golden["secret.reserve"].clone()).unwrap();
+    let reserved = daemon
+        .client
+        .call::<ops::SecretReserve>(&reserve, DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reserved.reply,
+        Reply::Reported {
+            outcome: Outcome::CapabilityAbsent,
+            ..
+        }
+    ));
+    let policy: SecretPolicyRequest =
+        serde_json::from_value(golden["secret.policy"].clone()).unwrap();
+    let changed = daemon
+        .client
+        .call::<ops::SecretPolicy>(&policy, DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        changed.reply,
+        Reply::Reported {
+            outcome: Outcome::CapabilityAbsent,
+            ..
+        }
+    ));
+    daemon.stop().await;
+}
+
+/// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
+/// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
+/// there is refused for that right, and an unknown handle is not found.
+#[tokio::test]
+async fn secret_relay_requires_secret_share_before_anything_moves() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let target = rtk_proto::RelayTarget::Principal(PrincipalId::from_bytes([64; 16]));
+    let mut metadata = import_metadata(&up);
+    metadata.policy.relay_to = vec![target.clone()];
+    metadata.policy.max_relay_depth = 1;
+    let handle = upload(&daemon, metadata).await;
+    let relay = |handle| SecretRelayRequest {
+        relay: RelayInput {
+            handle,
+            to: target.clone(),
+            uses: None,
+            narrowing: None,
+            request_id: RequestId::from_bytes([65; 16]),
+        },
+    };
+    let refused = daemon
+        .client
+        .call::<ops::SecretRelay>(&relay(handle), DEADLINE)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &refused.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason == "secret:share"
+        ),
+        "relay: {:?}",
+        refused.reply
+    );
+    let unknown = daemon
+        .client
+        .call::<ops::SecretRelay>(&relay(SecretHandleId::from_bytes([67; 16])), DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        unknown.reply,
+        Reply::Reported {
+            outcome: Outcome::NotFound,
+            ..
+        }
+    ));
+    daemon.stop().await;
+}
+
 async fn up(daemon: &Daemon) -> UpResult {
     let Reply::Completed { result } = daemon
         .client

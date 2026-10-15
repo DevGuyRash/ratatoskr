@@ -95,24 +95,80 @@ pub async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
         },
-        Request::SecretRelay(_) | Request::SecretReserve(_) | Request::SecretPolicy(_) => {
+        Request::SecretRelay(input) => match relay(input.relay, context).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),
+        },
+        // A sequenced budget is spent only through a spend-register reservation whose winner the
+        // custodian verifies under the space sequencer's key; resolving a sealed register is
+        // endpoint-only (§6.13) and nothing in this build signs such a winner, so sequenced
+        // budgets are refused at creation and here (an absent optional capability, §23.4).
+        Request::SecretReserve(_) => {
             context.endpoint()?;
-            let reason = match operation {
-                OperationId::SecretPut => "secret ingest policy and creator handoff",
-                OperationId::SecretList => "custodian handle inventory",
-                OperationId::SecretUse => "secret gate passport and effect runner",
-                OperationId::SecretRelay => "recipient custodian relay transport",
-                OperationId::SecretReserve => "space sequencer spend register",
-                OperationId::SecretPolicy => "controller policy ceremony",
-                OperationId::SecretRevoke => "endpoint revocation journal",
-                OperationId::SecretReveal => "separated ceremony channel",
-                OperationId::Run => "custodian proxy lifecycle is not exposed by the managed peer",
-                _ => return Err(Error::malformed("secret operation mismatch")),
-            };
-            unavailable(operation, reason)
+            crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some(SEQUENCED_ABSENT),
+            )
+        }
+        // §7.11 changes a secret's policy only by rotation (a new generation with a new value)
+        // or by a relay's narrowing; the controller statements that concern a secret are its
+        // reveal (§12.9). No in-place controller policy edit is built.
+        Request::SecretPolicy(_) => {
+            context.endpoint()?;
+            crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some("a secret's policy changes by rotation or by a relay's narrowing"),
+            )
         }
         _ => Err(Error::malformed("secret operation mismatch")),
     }
+}
+
+const SEQUENCED_ABSENT: &str =
+    "sequenced secret budgets (secret.budget.sequenced) are not built in this daemon";
+
+/// `secret.relay` (§7.11): the relayer must be a recipient holding `secret:share` under fresh
+/// authority, and the creator's policy must be relayable to the target from its depth. The
+/// recipient's custodian key and class come from its KT device set (§4.1, §25 F2) and S2 is
+/// never delivered to an SC-3 custodian (`unsupported-for-recipient`). This build publishes no
+/// custodian key certificate in KT and every daemon custodian declares SC-3, so a relay that
+/// passes the relayer's checks has no recipient custodian it may re-seal to.
+async fn relay(input: rtk_api::dto::RelayInput, context: Arc<DispatchContext>) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let record = crate::secret_state::load(&context.state_dir, input.handle)?;
+    if !record
+        .policy
+        .recipients
+        .iter()
+        .any(|recipient| recipient.principal == endpoint.principal())
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "secret relay recipient",
+        ));
+    }
+    endpoint
+        .sequencer()
+        .await?
+        .refresh_authority()
+        .await
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .secret_gate_state(record.space, "secret:share".into())
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "secret:share"))?;
+    if !record.policy.relayable_to(&input.to) {
+        return Err(Error::refused(Outcome::PolicyDenied, "secret relay policy"));
+    }
+    Err(Error::refused(
+        Outcome::UnsupportedForRecipient,
+        "no KT-published recipient custodian of class SC-1 or SC-2",
+    ))
 }
 
 async fn prepare_put(
@@ -358,13 +414,20 @@ fn policy_from_input(
     agent: bool,
     now: rtk_types::Timestamp,
 ) -> Result<UsePolicy> {
-    if !input.policy.bound_uses.is_empty()
-        || !input.policy.veiled_uses.is_empty()
-        || input.policy.adapter_domain.is_some()
-    {
+    // Every use this daemon can perform is a contained use through `rtk run`'s sidecar: the
+    // local API's callers are SC-3, so no bound use could ever be exercised (an absent optional
+    // capability, `secret.s2.bound`), and veiled execution needs the T-CELL hardware cell,
+    // which is not built (§7.11). Creating a secret that can never be used is refused.
+    if !input.policy.bound_uses.is_empty() || input.policy.adapter_domain.is_some() {
         return Err(Error::refused(
-            Outcome::TargetUnavailable,
-            "secret policy form is not assembled",
+            Outcome::CapabilityAbsent,
+            "bound uses (secret.s2.bound) are not usable through this daemon",
+        ));
+    }
+    if !input.policy.veiled_uses.is_empty() {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "veiled uses need the T-CELL hardware cell, which is not built",
         ));
     }
     let mut handle_bytes = [0u8; 16];
@@ -459,12 +522,9 @@ fn policy_from_input(
             slices: Vec::new(),
             carry: None,
         },
-        rtk_api::dto::SecretBudgetInput::Sequenced { uses } => BudgetPolicy {
-            mode: BudgetMode::Sequenced,
-            count: Some(*uses),
-            slices: Vec::new(),
-            carry: None,
-        },
+        rtk_api::dto::SecretBudgetInput::Sequenced { .. } => {
+            return Err(Error::refused(Outcome::CapabilityAbsent, SEQUENCED_ABSENT));
+        }
         rtk_api::dto::SecretBudgetInput::Partitioned { uses, slices } => BudgetPolicy {
             mode: BudgetMode::Partitioned,
             count: Some(*uses),
