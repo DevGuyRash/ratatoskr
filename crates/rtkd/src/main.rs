@@ -435,6 +435,13 @@ async fn run(
             lifecycle: Default::default(),
         });
         context.resume_joins().await;
+        // Keep the principal's identity journal current and publish its state in KT.
+        let maintenance = context.endpoint.clone().map(|runtime| {
+            tokio::spawn(rtkd_core::identity::run_maintenance(
+                runtime,
+                context.lifecycle.shutdown.clone(),
+            ))
+        });
         let executor = Arc::new(Control {
             context: context.clone(),
         });
@@ -457,6 +464,10 @@ async fn run(
             })
             .await;
         context.close_joins().await;
+        context.lifecycle.shutdown.cancel();
+        if let Some(maintenance) = maintenance {
+            let _ = maintenance.await;
+        }
         context.gateway.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
